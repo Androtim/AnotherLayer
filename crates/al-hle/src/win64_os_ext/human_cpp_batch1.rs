@@ -1573,11 +1573,54 @@ hcb1_abi_fn!(pub hle_imm_escape_w(
 
 hcb1_abi_fn!(pub hle_append_menu_a(
     h_menu: *mut c_void,
-    _u_flags: u32,
-    _u_id_new_item: usize,
-    _lp_new_item: *const u8,
+    u_flags: u32,
+    u_id_new_item: usize,
+    lp_new_item: *const u8,
 ) -> i32 {
-    if h_menu.is_null() { 0 } else { 1 }
+    if h_menu.is_null() {
+        return 0;
+    }
+    let os = default_os_ext();
+    if os.godot_user32_final_a_m.has_menu(h_menu as usize) {
+        const MF_POPUP: u32 = 0x0010;
+        const MF_BITMAP: u32 = 0x0004;
+        const MF_OWNERDRAW: u32 = 0x0100;
+        const MF_SEPARATOR: u32 = 0x0800;
+        let mut info = super::godot_user32_final_a_m::MenuItemInfoW {
+            f_mask: super::godot_user32_final_a_m::MIIM_FTYPE
+                | super::godot_user32_final_a_m::MIIM_STATE,
+            ..Default::default()
+        };
+        let mut wide_buf: Vec<u16>;
+        if (u_flags & MF_SEPARATOR) != 0 {
+            info.f_type |= super::godot_user32_final_a_m::MFT_SEPARATOR;
+        } else if (u_flags & MF_BITMAP) != 0 {
+            info.f_type |= super::godot_user32_final_a_m::MFT_BITMAP;
+        } else if (u_flags & MF_OWNERDRAW) != 0 {
+            info.f_type |= super::godot_user32_final_a_m::MFT_OWNERDRAW;
+        } else {
+            info.f_type |= super::godot_user32_final_a_m::MFT_STRING;
+            if is_valid_ptr(lp_new_item) {
+                if let Some(s) = unsafe { read_cstr_bounded(lp_new_item, 1024) } {
+                    wide_buf = s.encode_utf16().chain(std::iter::once(0)).collect();
+                    info.f_mask |= super::godot_user32_final_a_m::MIIM_STRING;
+                    info.dw_type_data = wide_buf.as_mut_ptr();
+                }
+            }
+        }
+        if (u_flags & MF_POPUP) != 0 {
+            info.f_mask |= super::godot_user32_final_a_m::MIIM_SUBMENU;
+            info.h_sub_menu = u_id_new_item as *mut c_void;
+        } else {
+            info.f_mask |= super::godot_user32_final_a_m::MIIM_ID;
+            info.w_id = u_id_new_item as u32;
+        }
+        return unsafe {
+            os.godot_user32_final_a_m
+                .insert_menu_item_w(h_menu, u32::MAX, 1, &info)
+        };
+    }
+    1
 });
 
 hcb1_abi_fn!(pub hle_insert_menu_a(

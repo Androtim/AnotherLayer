@@ -1896,6 +1896,38 @@ impl GodotUser32FinalAMState {
         1
     }
 
+    /// Returns `true` if `h_menu` is a live menu handle tracked in this state.
+    #[must_use]
+    pub fn has_menu(&self, h_menu: usize) -> bool {
+        if h_menu == 0 {
+            return false;
+        }
+        self.menus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&h_menu)
+    }
+
+    /// Returns the non-empty text labels of top-level items in `h_menu` (skipping separators).
+    #[must_use]
+    pub fn menu_item_texts(&self, h_menu: usize) -> Vec<String> {
+        if h_menu == 0 {
+            return Vec::new();
+        }
+        self.menus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&h_menu)
+            .map(|menu| {
+                menu.items
+                    .iter()
+                    .filter(|it| (it.f_type & MFT_SEPARATOR) == 0 && !it.text.is_empty())
+                    .map(|it| it.text.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// `user32.dll!GetMenuItemCount` returning the item count in `h_menu` (`-1` on invalid handle).
     pub fn get_menu_item_count(&self, h_menu: *mut c_void) -> i32 {
         self.record_call("GetMenuItemCount", HleCallDisposition::Handled);

@@ -3409,4 +3409,78 @@ mod tests {
         store.clear_dc(hdc_en);
         store.clear_dc(hdc_dis);
     }
+
+    #[test]
+    fn toplevel_menu_bar_renders_labels_and_skips_when_empty() {
+        let _global_lock = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let store = GdiFramebufferStore::global();
+        let hdc_with = 0x5620_2001usize;
+        let hdc_without = 0x5620_2002usize;
+        let os = crate::win64_os_ext::default_os_ext();
+        let h_menu = os.godot_user32_final_a_m.create_popup_menu();
+        assert!(!h_menu.is_null());
+        for label in ["&File", "&View", "&Help"] {
+            let mut wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+            let info = crate::win64_os_ext::godot_user32_final_a_m::MenuItemInfoW {
+                f_mask: crate::win64_os_ext::godot_user32_final_a_m::MIIM_FTYPE
+                    | crate::win64_os_ext::godot_user32_final_a_m::MIIM_STRING,
+                f_type: crate::win64_os_ext::godot_user32_final_a_m::MFT_STRING,
+                dw_type_data: wide.as_mut_ptr(),
+                ..Default::default()
+            };
+            let ok = unsafe {
+                os.godot_user32_final_a_m
+                    .insert_menu_item_w(h_menu, u32::MAX, 1, &info)
+            };
+            assert_eq!(ok, 1);
+        }
+        let items = os.godot_user32_final_a_m.menu_item_texts(h_menu as usize);
+        assert_eq!(items, vec!["&File", "&View", "&Help"]);
+
+        render_win32_toplevel_surface_with_bg(
+            store,
+            hdc_with,
+            "Menu Test",
+            &items,
+            260,
+            160,
+            &[],
+            None,
+        );
+        render_win32_toplevel_surface_with_bg(
+            store,
+            hdc_without,
+            "No Menu",
+            &[],
+            260,
+            160,
+            &[],
+            None,
+        );
+        let (w_with, h_with, px_with) = store.snapshot(hdc_with).expect("with menu");
+        let (w_no, h_no, _px_no) = store.snapshot(hdc_without).expect("without menu");
+        assert_eq!(w_with, w_no);
+        assert_eq!(h_with, h_no + MENU_BAR_HEIGHT as u32);
+
+        let menu_y0 = (DIALOG_FRAME_BORDER + DIALOG_CAPTION_HEIGHT) as usize;
+        let menu_y1 = menu_y0 + (MENU_BAR_HEIGHT - 1) as usize;
+        let bg_rgb =
+            crate::win64_os_ext::gdi_framebuffer::colorref_to_xrgb(CLR_BTNFACE) & 0x00FF_FFFF;
+        let mut non_bg_in_strip = 0usize;
+        for y in menu_y0..menu_y1 {
+            for x in
+                (DIALOG_FRAME_BORDER as usize)..(w_with as usize - DIALOG_FRAME_BORDER as usize)
+            {
+                if (px_with[y * w_with as usize + x] & 0x00FF_FFFF) != bg_rgb {
+                    non_bg_in_strip += 1;
+                }
+            }
+        }
+        assert!(
+            non_bg_in_strip > 40,
+            "expected menu bar glyph pixels, got {non_bg_in_strip}"
+        );
+        store.clear_dc(hdc_with);
+        store.clear_dc(hdc_without);
+    }
 }

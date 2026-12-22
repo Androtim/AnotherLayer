@@ -2491,17 +2491,26 @@ fn publish_hwnd_frame(hwnd: u64, frame: D2d1HwndFrame) {
     if hwnd == 0 {
         return;
     }
-    #[cfg(target_os = "linux")]
+    let store = crate::win64_os_ext::gdi_framebuffer::GdiFramebufferStore::global();
     let is_child = crate::win64_os_ext::gdi_framebuffer::is_child_hwnd(hwnd);
-    #[cfg(target_os = "linux")]
-    if !is_child && !crate::win64_os_ext::wgl_wsi_linux::env_prefers_headless() {
-        let xrgb = frame.to_xrgb();
-        crate::win64_os_ext::wgl_wsi_linux::imp::present_gdi_xrgb(
-            hwnd,
-            frame.width,
-            frame.height,
-            &xrgb,
-        );
+    let xrgb = frame.to_xrgb();
+    let composited_hdc = if !is_child {
+        store.composite_hwnd_client_frame(hwnd, frame.width, frame.height, &xrgb)
+    } else {
+        None
+    };
+    if let Some(hdc) = composited_hdc {
+        crate::win64_os_ext::gdi_framebuffer::present_and_capture_hdc(hdc);
+    } else {
+        #[cfg(target_os = "linux")]
+        if !is_child && !crate::win64_os_ext::wgl_wsi_linux::env_prefers_headless() {
+            crate::win64_os_ext::wgl_wsi_linux::imp::present_gdi_xrgb(
+                hwnd,
+                frame.width,
+                frame.height,
+                &xrgb,
+            );
+        }
     }
     *last_hwnd_frame_slot()
         .lock()
@@ -12544,6 +12553,100 @@ mod tests {
             pixels: vec![0xAA, 0xBB, 0xCC, 0xFF],
         };
         assert_eq!(rgba_frame.to_xrgb(), vec![0x00AA_BBCC]);
+    }
+
+    #[test]
+    fn publish_hwnd_frame_composites_client_area_preserving_chrome_and_statusbar() {
+        let _global_lock = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let store = crate::win64_os_ext::gdi_framebuffer::GdiFramebufferStore::global();
+        let hwnd = 0x5620_0001u64;
+        let hdc = 0x5620_1001usize;
+        let client_w = 240u32;
+        let client_h = 160u32;
+        let status_h = 22u32;
+        let menu_items = vec!["&File".to_owned(), "&View".to_owned(), "&Help".to_owned()];
+        let controls = vec![crate::win64_os_ext::gdi_raster::DialogPaintControl {
+            id: 2001,
+            kind: crate::win64_os_ext::gdi_raster::DialogControlKind::StatusBar,
+            text: "Ready".to_owned(),
+            x: 0,
+            y: (client_h - status_h) as i32,
+            w: client_w as i32,
+            h: status_h as i32,
+            checked: false,
+            visible: true,
+            enabled: true,
+            multiline: false,
+        }];
+        crate::win64_os_ext::gdi_raster::render_win32_toplevel_surface_with_bg(
+            store,
+            hdc,
+            "D2D Studio",
+            &menu_items,
+            client_w,
+            client_h,
+            &controls,
+            None,
+        );
+        let ox = crate::win64_os_ext::gdi_raster::DIALOG_FRAME_BORDER;
+        let oy = crate::win64_os_ext::gdi_raster::DIALOG_FRAME_BORDER
+            + crate::win64_os_ext::gdi_raster::DIALOG_CAPTION_HEIGHT
+            + crate::win64_os_ext::gdi_raster::MENU_BAR_HEIGHT;
+        store.record_hwnd_client_layout(
+            hwnd,
+            crate::win64_os_ext::gdi_framebuffer::HwndClientLayout {
+                hdc,
+                origin_x: ox,
+                origin_y: oy,
+                width: client_w,
+                height: client_h,
+                bottom_reserved: status_h,
+            },
+        );
+        let (_, _, before) = store.snapshot(hdc).expect("toplevel snapshot");
+        let w_total =
+            (client_w as i32 + crate::win64_os_ext::gdi_raster::DIALOG_FRAME_BORDER * 2) as usize;
+        // Solid teal BGRA frame covering the entire client height (should be clipped above StatusBar).
+        let mut pixels = Vec::with_capacity((client_w * client_h * 4) as usize);
+        for _ in 0..(client_w * client_h) {
+            pixels.extend_from_slice(&[0x77, 0xAA, 0x11, 0xFF]);
+        }
+        publish_hwnd_frame(
+            hwnd,
+            D2d1HwndFrame {
+                width: client_w,
+                height: client_h,
+                is_bgra: true,
+                pixels,
+            },
+        );
+        let (_, _, after) = store.snapshot(hdc).expect("composited snapshot");
+        // Titlebar row and menu bar row must be unchanged.
+        let title_row_end = (crate::win64_os_ext::gdi_raster::DIALOG_FRAME_BORDER
+            + crate::win64_os_ext::gdi_raster::DIALOG_CAPTION_HEIGHT)
+            as usize
+            * w_total;
+        assert_eq!(&before[..title_row_end], &after[..title_row_end]);
+        let menu_row_end = (oy as usize) * w_total;
+        assert_eq!(
+            &before[title_row_end..menu_row_end],
+            &after[title_row_end..menu_row_end]
+        );
+        // Client interior must contain the composited teal color (0x0011_AA77).
+        let client_sample = after[(oy as usize + 10) * w_total + (ox as usize + 10)] & 0x00FF_FFFF;
+        assert_eq!(client_sample, 0x0011_AA77);
+        // Bottom StatusBar rows must remain untouched.
+        let status_row_start = (oy as usize + (client_h - status_h) as usize) * w_total;
+        let status_row_end = (oy as usize + client_h as usize) * w_total;
+        assert_eq!(
+            &before[status_row_start..status_row_end],
+            &after[status_row_start..status_row_end]
+        );
+        // last_hwnd_frame remains populated.
+        assert!(last_hwnd_frame().is_some());
+        clear_hwnd_frame(hwnd);
+        store.clear_hwnd_client_layout(hwnd);
+        store.clear_dc(hdc);
     }
 
     #[test]

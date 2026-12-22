@@ -100,6 +100,19 @@ impl GdiSurface {
 
 type CapturedFrame = (u32, u32, Vec<u32>);
 
+/// Client-area geometry inside a top-level GDI framebuffer surface so external
+/// render targets (such as Direct2D `ID2D1HwndRenderTarget`) composite inside
+/// the client area without overwriting the titlebar, menu bar, or StatusBar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HwndClientLayout {
+    pub hdc: usize,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub bottom_reserved: u32,
+}
+
 /// Thread-safe global backing store for GDI32 software window/DC framebuffers.
 #[derive(Debug, Default)]
 pub struct GdiFramebufferStore {
@@ -107,6 +120,7 @@ pub struct GdiFramebufferStore {
     child_hwnds: Mutex<std::collections::BTreeSet<u64>>,
     last_frame: Mutex<Option<CapturedFrame>>,
     hwnd_guest_frames: Mutex<BTreeMap<u64, CapturedFrame>>,
+    hwnd_client_layouts: Mutex<BTreeMap<u64, HwndClientLayout>>,
     total_presents: AtomicU64,
 }
 
@@ -440,6 +454,73 @@ impl GdiFramebufferStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&hwnd)
             .cloned()
+    }
+
+    /// Records the composed window client-area layout for `hwnd`.
+    pub fn record_hwnd_client_layout(&self, hwnd: u64, layout: HwndClientLayout) {
+        if hwnd == 0 || layout.hdc == 0 || layout.width == 0 || layout.height == 0 {
+            return;
+        }
+        self.hwnd_client_layouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(hwnd, layout);
+    }
+
+    /// Clears any recorded client-area layout for a destroyed `hwnd`.
+    pub fn clear_hwnd_client_layout(&self, hwnd: u64) {
+        if hwnd == 0 {
+            return;
+        }
+        self.hwnd_client_layouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&hwnd);
+    }
+
+    /// Returns the recorded client-area layout for `hwnd`, if any.
+    #[must_use]
+    pub fn hwnd_client_layout(&self, hwnd: u64) -> Option<HwndClientLayout> {
+        if hwnd == 0 {
+            return None;
+        }
+        self.hwnd_client_layouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&hwnd)
+            .copied()
+    }
+
+    /// Composites an `0x00RR_GGBB` client-area frame (for example from Direct2D
+    /// `ID2D1HwndRenderTarget`) into `hwnd`'s composed GDI framebuffer surface,
+    /// preserving the titlebar, menu bar, and any bottom-docked reserved strip
+    /// such as a `StatusBar`. Returns the target `hdc` if composited.
+    pub fn composite_hwnd_client_frame(
+        &self,
+        hwnd: u64,
+        width: u32,
+        height: u32,
+        xrgb: &[u32],
+    ) -> Option<usize> {
+        let layout = self.hwnd_client_layout(hwnd)?;
+        let clip_h = layout.height.saturating_sub(layout.bottom_reserved);
+        if clip_h == 0 || layout.width == 0 {
+            return None;
+        }
+        if !self.has_surface(layout.hdc) {
+            return None;
+        }
+        self.blit_xrgb_clipped_to_hdc(
+            layout.hdc,
+            layout.origin_x,
+            layout.origin_y,
+            width,
+            height,
+            layout.width,
+            clip_h,
+            xrgb,
+        );
+        Some(layout.hdc)
     }
 
     /// Blits an `0x00RR_GGBB` pixel buffer directly onto `hdc` at `(x_dest, y_dest)`,

@@ -13434,6 +13434,8 @@ unsafe extern "win64" fn hle_destroy_window(hwnd: *mut c_void) -> i32 {
         .remove(&h);
     unregister_linux_virtual_hwnd(h);
     al_hle::d2d1_com::clear_hwnd_frame(h);
+    al_hle::win64_os_ext::gdi_framebuffer::GdiFramebufferStore::global()
+        .clear_hwnd_client_layout(h);
     al_hle::win64_os_ext::wgl_linux_bridge::notify_window_destroyed(h);
     al_hle::win64_os_ext::default_os_ext()
         .engine_ui
@@ -17701,21 +17703,37 @@ fn paint_linux_toplevel_window(hwnd: u64) {
         return;
     }
     let store = al_hle::win64_os_ext::gdi_framebuffer::GdiFramebufferStore::global();
+    let d2d_toplevel = al_hle::d2d1_com::snapshot_hwnd_frame(hwnd);
     // Never overwrite a window whose pixels the guest already painted via GDI BitBlt/StretchDIBits
-    // (for example `lite-xl.exe` or SDL2 software rendering).
-    if store.present_count(hdc) > 0 {
+    // (for example `lite-xl.exe` or SDL2 software rendering), unless this window actively renders
+    // its client area through a top-level Direct2D ID2D1HwndRenderTarget.
+    if store.present_count(hdc) > 0 && d2d_toplevel.is_none() {
         return;
     }
-    let menu_items: Vec<String> = os_ext
-        .sdl3_raylib_wgpu
-        .get_window_menu(hwnd)
-        .and_then(al_hle::win64_os_ext::human_cpp_batch1::lookup_loaded_menu)
-        .map(|tpl| {
-            tpl.items
-                .into_iter()
-                .map(|it| it.text)
-                .filter(|s| !s.is_empty())
-                .collect()
+    let h_menu = {
+        let gui_menu = os_ext.gui_apps_ext.window_menu(hwnd as usize);
+        if gui_menu != 0 {
+            Some(gui_menu)
+        } else {
+            os_ext.sdl3_raylib_wgpu.get_window_menu(hwnd)
+        }
+    };
+    let menu_items: Vec<String> = h_menu
+        .map(|hm| {
+            let loaded = al_hle::win64_os_ext::human_cpp_batch1::lookup_loaded_menu(hm)
+                .map(|tpl| {
+                    tpl.items
+                        .into_iter()
+                        .map(|it| it.text)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if !loaded.is_empty() {
+                loaded
+            } else {
+                os_ext.godot_user32_final_a_m.menu_item_texts(hm)
+            }
         })
         .unwrap_or_default();
     let mut controls = Vec::new();
@@ -17728,8 +17746,8 @@ fn paint_linux_toplevel_window(hwnd: u64) {
         _ => 2u8,
     });
     // Only synthesize classic Win32 top-level chrome for windows that actually carry
-    // a real decoded RT_MENU or visible child controls (so blank/GL/DX windows stay untouched).
-    if menu_items.is_empty() && controls.is_empty() {
+    // a real menu, visible child controls, or a top-level Direct2D surface.
+    if menu_items.is_empty() && controls.is_empty() && d2d_toplevel.is_none() {
         return;
     }
     let live_title = os_ext
@@ -17745,16 +17763,28 @@ fn paint_linux_toplevel_window(hwnd: u64) {
         });
     if al_hle::win64_os_ext::gdi_framebuffer::gdi_trace_enabled() {
         eprintln!(
-            "[win-paint] hwnd=0x{hwnd:x} hdc=0x{hdc:x} presents={} menus={} ctrls={} size={}x{} title={live_title:?}",
+            "[win-paint] hwnd=0x{hwnd:x} hdc=0x{hdc:x} presents={} menus={} ctrls={} d2d={} size={}x{} title={live_title:?}",
             store.present_count(hdc),
             menu_items.len(),
             controls.len(),
+            d2d_toplevel.is_some(),
             win_st.width,
             win_st.height,
         );
     }
     al_hle::win64_os_ext::wgl_linux_bridge::register_dc_hwnd(hdc, hwnd);
-    let guest_bg = store.last_hwnd_guest_frame(hwnd);
+    let d2d_bg = d2d_toplevel
+        .as_ref()
+        .map(|f| (f.width, f.height, f.to_xrgb()));
+    let guest_bg = if d2d_bg.is_none() {
+        store.last_hwnd_guest_frame(hwnd)
+    } else {
+        None
+    };
+    let bg_ref = d2d_bg
+        .as_ref()
+        .or(guest_bg.as_ref())
+        .map(|(bw, bh, bpx)| (*bw, *bh, bpx.as_slice()));
     al_hle::win64_os_ext::gdi_raster::render_win32_toplevel_surface_with_bg(
         store,
         hdc,
@@ -17763,9 +17793,41 @@ fn paint_linux_toplevel_window(hwnd: u64) {
         win_st.width,
         win_st.height,
         &controls,
-        guest_bg
-            .as_ref()
-            .map(|(bw, bh, bpx)| (*bw, *bh, bpx.as_slice())),
+        bg_ref,
+    );
+    let cw = win_st.width.clamp(240, 2048) as i32;
+    let ch = win_st.height.clamp(160, 2048) as i32;
+    let menu_h = if menu_items.is_empty() {
+        0
+    } else {
+        al_hle::win64_os_ext::gdi_raster::MENU_BAR_HEIGHT
+    };
+    let mut bottom_reserved = 0u32;
+    for ctrl in &controls {
+        if !ctrl.visible || ctrl.w <= 2 || ctrl.h <= 2 {
+            continue;
+        }
+        let cy0 = ctrl.y.max(0);
+        let cy1 = ctrl.y.saturating_add(ctrl.h).min(ch);
+        if ctrl.kind == al_hle::win64_os_ext::gdi_raster::DialogControlKind::StatusBar
+            && cy1 >= ch - 4
+            && cy0 >= ch - 48
+        {
+            bottom_reserved = bottom_reserved.max((ch - cy0) as u32);
+        }
+    }
+    store.record_hwnd_client_layout(
+        hwnd,
+        al_hle::win64_os_ext::gdi_framebuffer::HwndClientLayout {
+            hdc,
+            origin_x: al_hle::win64_os_ext::gdi_raster::DIALOG_FRAME_BORDER,
+            origin_y: al_hle::win64_os_ext::gdi_raster::DIALOG_FRAME_BORDER
+                + al_hle::win64_os_ext::gdi_raster::DIALOG_CAPTION_HEIGHT
+                + menu_h,
+            width: cw as u32,
+            height: ch as u32,
+            bottom_reserved,
+        },
     );
     // Give visible custom-wndproc leaf child windows (e.g. Direct2D canvases) a chance
     // to paint and composite their published ID2D1HwndRenderTarget surfaces.
@@ -26036,6 +26098,28 @@ pub(super) fn run_native_linux64(
                     .ok()
                     .map(|bytes| al_core::sha256_hex(&bytes));
                 Ok((Some((w, h)), non_black as usize, sha))
+            } else if let Some((gw, gh, gxrgb)) =
+                al_hle::win64_os_ext::gdi_framebuffer::GdiFramebufferStore::global()
+                    .last_presented_frame()
+            {
+                let non_black = gxrgb.iter().filter(|&&p| (p & 0x00FF_FFFF) != 0).count();
+                al_hle::win64_os_ext::gdi_framebuffer::write_capture_atomic(
+                    png_path, gw, gh, &gxrgb,
+                )
+                .map_err(|err| {
+                    al_core::AlError::new(
+                        al_core::ErrorKind::Io,
+                        "runtime::linux64_exec",
+                        format!(
+                            "failed writing GDI32 capture PNG `{}`: {err}",
+                            png_path.display()
+                        ),
+                    )
+                })?;
+                let sha = std::fs::read(png_path)
+                    .ok()
+                    .map(|bytes| al_core::sha256_hex(&bytes));
+                Ok((Some((gw, gh)), non_black, sha))
             } else if let Some(frame) = al_hle::d2d1_com::last_hwnd_frame() {
                 let xrgb = frame.to_xrgb();
                 let non_black = xrgb.iter().filter(|&&p| (p & 0x00FF_FFFF) != 0).count();
@@ -26059,28 +26143,6 @@ pub(super) fn run_native_linux64(
                     .ok()
                     .map(|bytes| al_core::sha256_hex(&bytes));
                 Ok((Some((frame.width, frame.height)), non_black, sha))
-            } else if let Some((gw, gh, gxrgb)) =
-                al_hle::win64_os_ext::gdi_framebuffer::GdiFramebufferStore::global()
-                    .last_presented_frame()
-            {
-                let non_black = gxrgb.iter().filter(|&&p| (p & 0x00FF_FFFF) != 0).count();
-                al_hle::win64_os_ext::gdi_framebuffer::write_capture_atomic(
-                    png_path, gw, gh, &gxrgb,
-                )
-                .map_err(|err| {
-                    al_core::AlError::new(
-                        al_core::ErrorKind::Io,
-                        "runtime::linux64_exec",
-                        format!(
-                            "failed writing GDI32 capture PNG `{}`: {err}",
-                            png_path.display()
-                        ),
-                    )
-                })?;
-                let sha = std::fs::read(png_path)
-                    .ok()
-                    .map(|bytes| al_core::sha256_hex(&bytes));
-                Ok((Some((gw, gh)), non_black, sha))
             } else {
                 capture_present_png(&env.d3d12_com, png_path)
             }
