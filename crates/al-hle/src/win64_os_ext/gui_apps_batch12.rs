@@ -349,6 +349,125 @@ b12_abi_fn!(pub hle_close_trace(_trace_handle: u64) -> u32 {
     ERROR_SUCCESS
 });
 
+b12_abi_fn!(pub hle_start_trace_a(
+    _trace_handle: *mut u64,
+    _instance_name: *const u8,
+    _properties: *mut c_void,
+) -> u32 {
+    ERROR_ACCESS_DENIED
+});
+
+b12_abi_fn!(pub hle_control_trace_a(
+    _trace_handle: u64,
+    _instance_name: *const u8,
+    _properties: *mut c_void,
+    _control_code: u32,
+) -> u32 {
+    ERROR_ACCESS_DENIED
+});
+
+b12_abi_fn!(pub hle_open_trace_a(_logfile: *mut c_void) -> u64 {
+    set_last_error(ERROR_ACCESS_DENIED);
+    INVALID_PROCESSTRACE_HANDLE
+});
+
+b12_abi_fn!(pub hle_trace_set_information(
+    _session_handle: u64,
+    _information_class: u32,
+    _trace_information: *const c_void,
+    _information_length: u32,
+) -> u32 {
+    ERROR_ACCESS_DENIED
+});
+
+b12_abi_fn!(pub hle_enumerate_trace_guids_ex(
+    _trace_query_info_class: u32,
+    _in_buffer: *const c_void,
+    _in_buffer_size: u32,
+    _out_buffer: *mut c_void,
+    _out_buffer_size: u32,
+    return_length: *mut u32,
+) -> u32 {
+    if is_valid_mut_ptr(return_length) {
+        // SAFETY: Validated writable output pointer.
+        unsafe { ptr::write_unaligned(return_length, 0) };
+    }
+    ERROR_ACCESS_DENIED
+});
+
+// ---- 5b. kernel32.dll K32 PSAPI driver/process image helpers ----
+
+const ERROR_INVALID_ADDRESS: u32 = 487;
+
+b12_abi_fn!(pub hle_k32_enum_device_drivers(
+    _lp_image_base: *mut *mut c_void,
+    _cb: u32,
+    lpcb_needed: *mut u32,
+) -> i32 {
+    if !is_valid_mut_ptr(lpcb_needed) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // Sandboxed: report zero host kernel drivers.
+    // SAFETY: Validated writable output pointer.
+    unsafe { ptr::write_unaligned(lpcb_needed, 0) };
+    set_last_error(ERROR_SUCCESS);
+    1
+});
+
+b12_abi_fn!(pub hle_k32_get_device_driver_base_name_a(
+    _image_base: *mut c_void,
+    _lp_filename: *mut u8,
+    _n_size: u32,
+) -> u32 {
+    set_last_error(ERROR_INVALID_ADDRESS);
+    0
+});
+
+b12_abi_fn!(pub hle_k32_get_device_driver_file_name_a(
+    _image_base: *mut c_void,
+    _lp_filename: *mut u8,
+    _n_size: u32,
+) -> u32 {
+    set_last_error(ERROR_INVALID_ADDRESS);
+    0
+});
+
+b12_abi_fn!(pub hle_k32_get_process_image_file_name_a(
+    h_process: *mut c_void,
+    lp_image_file_name: *mut u8,
+    n_size: u32,
+) -> u32 {
+    if h_process.is_null() {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if !is_valid_mut_ptr(lp_image_file_name) || n_size == 0 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    let path = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "C:\\app.exe".to_owned());
+    let bytes = path.as_bytes();
+    let max_copy = (n_size as usize).saturating_sub(1);
+    let copy_len = bytes.len().min(max_copy);
+    // SAFETY: Caller passed a writable buffer of at least `n_size` bytes.
+    unsafe {
+        if copy_len > 0 {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), lp_image_file_name, copy_len);
+        }
+        ptr::write_unaligned(lp_image_file_name.add(copy_len), 0);
+    }
+    if bytes.len() > max_copy {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+    } else {
+        set_last_error(ERROR_SUCCESS);
+    }
+    copy_len as u32
+});
+
 // ---- 6. gdi32.dll!SetViewportOrgEx ----
 
 b12_abi_fn!(pub hle_set_viewport_org_ex(
@@ -1004,6 +1123,25 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         ("advapi32.dll", "OpenTraceW") => hle_open_trace_w as *const () as usize,
         ("advapi32.dll", "ProcessTrace") => hle_process_trace as *const () as usize,
         ("advapi32.dll", "CloseTrace") => hle_close_trace as *const () as usize,
+        ("advapi32.dll", "StartTraceA") => hle_start_trace_a as *const () as usize,
+        ("advapi32.dll", "ControlTraceA") => hle_control_trace_a as *const () as usize,
+        ("advapi32.dll", "OpenTraceA") => hle_open_trace_a as *const () as usize,
+        ("advapi32.dll", "TraceSetInformation") => hle_trace_set_information as *const () as usize,
+        ("advapi32.dll", "EnumerateTraceGuidsEx") => {
+            hle_enumerate_trace_guids_ex as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "K32EnumDeviceDrivers") => {
+            hle_k32_enum_device_drivers as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "K32GetDeviceDriverBaseNameA") => {
+            hle_k32_get_device_driver_base_name_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "K32GetDeviceDriverFileNameA") => {
+            hle_k32_get_device_driver_file_name_a as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "K32GetProcessImageFileNameA") => {
+            hle_k32_get_process_image_file_name_a as *const () as usize
+        }
         ("gdi32.dll", "SetViewportOrgEx") => hle_set_viewport_org_ex as *const () as usize,
         ("kernel32.dll" | "kernelbase.dll", "GlobalAddAtomW") => {
             hle_global_add_atom_w as *const () as usize
@@ -1248,6 +1386,84 @@ mod tests {
                 hle_start_trace_w(ptr::null_mut(), ptr::null(), ptr::null_mut()),
                 ERROR_ACCESS_DENIED
             );
+        }
+    }
+
+    #[test]
+    fn entry558_tracy_etw_ansi_and_k32_psapi_exports() {
+        let _guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let cases = [
+            ("advapi32.dll", "StartTraceA"),
+            ("advapi32.dll", "ControlTraceA"),
+            ("advapi32.dll", "OpenTraceA"),
+            ("advapi32.dll", "TraceSetInformation"),
+            ("advapi32.dll", "EnumerateTraceGuidsEx"),
+            ("kernel32.dll", "K32EnumDeviceDrivers"),
+            ("kernel32.dll", "K32GetDeviceDriverBaseNameA"),
+            ("kernel32.dll", "K32GetDeviceDriverFileNameA"),
+            ("kernel32.dll", "K32GetProcessImageFileNameA"),
+            ("kernelbase.dll", "K32GetProcessImageFileNameA"),
+        ];
+        for (dll, sym) in cases {
+            assert!(lookup_export(dll, sym).is_some(), "missing {dll}!{sym}");
+        }
+
+        // SAFETY: All pointers reference valid stack buffers.
+        unsafe {
+            assert_eq!(
+                hle_start_trace_a(ptr::null_mut(), ptr::null(), ptr::null_mut()),
+                ERROR_ACCESS_DENIED
+            );
+            assert_eq!(
+                hle_control_trace_a(0, ptr::null(), ptr::null_mut(), 0),
+                ERROR_ACCESS_DENIED
+            );
+            assert_eq!(
+                hle_open_trace_a(ptr::null_mut()),
+                INVALID_PROCESSTRACE_HANDLE
+            );
+            assert_eq!(
+                hle_trace_set_information(0, 0, ptr::null(), 0),
+                ERROR_ACCESS_DENIED
+            );
+            let mut ret_len: u32 = 99;
+            assert_eq!(
+                hle_enumerate_trace_guids_ex(0, ptr::null(), 0, ptr::null_mut(), 0, &mut ret_len),
+                ERROR_ACCESS_DENIED
+            );
+            assert_eq!(ret_len, 0);
+
+            assert_eq!(
+                hle_k32_enum_device_drivers(ptr::null_mut(), 0, ptr::null_mut()),
+                0
+            );
+            let mut needed: u32 = 123;
+            assert_eq!(
+                hle_k32_enum_device_drivers(ptr::null_mut(), 0, &mut needed),
+                1
+            );
+            assert_eq!(needed, 0);
+            assert_eq!(
+                hle_k32_get_device_driver_base_name_a(ptr::null_mut(), ptr::null_mut(), 0),
+                0
+            );
+            assert_eq!(
+                hle_k32_get_device_driver_file_name_a(ptr::null_mut(), ptr::null_mut(), 0),
+                0
+            );
+
+            assert_eq!(
+                hle_k32_get_process_image_file_name_a(ptr::null_mut(), ptr::null_mut(), 0),
+                0
+            );
+            let mut buf = [0u8; 512];
+            let written = hle_k32_get_process_image_file_name_a(
+                usize::MAX as *mut c_void,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+            );
+            assert!(written > 0);
+            assert_eq!(buf[written as usize], 0);
         }
     }
 }
