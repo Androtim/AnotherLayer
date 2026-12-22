@@ -780,12 +780,15 @@ pub fn parse_forwarder_string(raw: &str) -> Result<(String, ForwardedSymbol), Al
             format!("forwarder string `{raw}` has empty DLL or symbol component"),
         ));
     }
-    if dll.chars().any(|c| c.is_whitespace() || c.is_control())
+    if !raw.is_ascii()
+        || dll.chars().any(|c| c.is_whitespace() || c.is_control())
         || sym.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(AlError::parse(
             "pe64::exports",
-            format!("forwarder string `{raw}` contains invalid whitespace or control characters"),
+            format!(
+                "forwarder string `{raw}` contains non-ASCII, whitespace, or control characters"
+            ),
         ));
     }
 
