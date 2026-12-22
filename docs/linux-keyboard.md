@@ -571,6 +571,29 @@ These are per-window project limits. Applications should drain input regularly.
 
 ## Checks
 
+### Win64 Raw Input demo
+
+Run the demo from the repository root on Linux x86-64.
+
+```sh
+cargo test -p al-runtime --lib keyboard_raw_mixed_reads -- --nocapture
+```
+
+The demo feeds synthetic input through the Win64 exports without a host
+window session. Each read path prints the same sequence in order. A goes
+down, the mouse moves `(+3, -2)`, then A goes up. The test reads the sequence
+through messages, through the buffer, and through one message followed by
+buffer reads.
+
+Run the full [synthetic guest raw input suite](../crates/al-runtime/src/linux64_exec/keyboard_tests/raw_input.rs)
+to check registration, single-message reads and mixed buffered reads.
+
+```sh
+cargo test -p al-runtime --lib keyboard_raw_ -- --nocapture
+```
+
+### Layout and keyboard checks
+
 From the repository root on Linux x86-64, run the focused Rust tests with
 the system XKB libraries and layout data available.
 
@@ -584,11 +607,6 @@ cargo test --lib -p al-hle keyboard_
 cargo test -p al-hle --test keyboard_layout_queries
 cargo test --lib -p al-runtime keyboard_ -- --nocapture
 ```
-
-The [synthetic guest raw input tests](../crates/al-runtime/src/linux64_exec/keyboard_tests/raw_input.rs)
-exercise registration, single-message reads and mixed buffered reads through
-the Win64 exports without a host window session. Run them with
-`cargo test -p al-runtime --lib keyboard_raw_ -- --nocapture`.
 
 The optional catalog test compiles each layout and variant named in
 `/usr/share/X11/xkb/rules/evdev.lst` with the evdev rules and pc105 model.
