@@ -349,14 +349,21 @@ struct EngineCallbackVtbl {
 
 // ---- Pointer validation helpers ----
 
+#[cfg(target_arch = "x86_64")]
+const MAX_VALID_GUEST_PTR: usize = 0x0000_7FFF_FFFF_FFFF;
+#[cfg(not(target_arch = "x86_64"))]
+const MAX_VALID_GUEST_PTR: usize = usize::MAX;
+
 #[inline]
 fn is_valid_ptr<T>(ptr: *const T) -> bool {
-    (ptr as usize) >= MIN_VALID_GUEST_PTR
+    let addr = ptr as usize;
+    (MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr)
 }
 
 #[inline]
 fn is_valid_mut_ptr<T>(ptr: *mut T) -> bool {
-    (ptr as usize) >= MIN_VALID_GUEST_PTR
+    let addr = ptr as usize;
+    (MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr)
 }
 
 #[inline]
@@ -5248,6 +5255,58 @@ mod tests {
                     assert!({ dsp2.emitter_to_listener_distance }.is_finite());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn entry578_send_list_rejects_non_canonical_pointer() {
+        let mut xa2: *mut c_void = ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                hle_xaudio2_create(&mut xa2, 0, XAUDIO2_DEFAULT_PROCESSOR),
+                S_OK
+            );
+            let bad_sends = XAudio2VoiceSends {
+                send_count: 1,
+                p_sends: 0x645F_3FA8_0000_0000usize as *const XAudio2SendDescriptor,
+            };
+            let fmt = XAudio2WaveFormatEx {
+                w_format_tag: WAVE_FORMAT_PCM,
+                n_channels: 2,
+                n_samples_per_sec: 48_000,
+                n_avg_bytes_per_sec: 48_000 * 4,
+                n_block_align: 4,
+                w_bits_per_sample: 16,
+                cb_size: 0,
+            };
+            let vtbl = *(xa2 as *const *const *const c_void);
+            let create_src: unsafe extern "win64" fn(
+                *mut c_void,
+                *mut *mut c_void,
+                *const XAudio2WaveFormatEx,
+                u32,
+                f32,
+                *mut c_void,
+                *const XAudio2VoiceSends,
+                *const XAudio2EffectChain,
+            ) -> i32 = std::mem::transmute(*vtbl.add(5));
+            let mut src: *mut c_void = ptr::null_mut();
+            let hr = create_src(
+                xa2,
+                &mut src,
+                &fmt,
+                0,
+                2.0,
+                ptr::null_mut(),
+                &bad_sends,
+                ptr::null(),
+            );
+            assert_eq!(hr, E_POINTER);
+            assert!(src.is_null());
+
+            let release: unsafe extern "win64" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(2));
+            assert_eq!(release(xa2), 0);
         }
     }
 }
