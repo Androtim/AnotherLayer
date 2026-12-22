@@ -286,6 +286,16 @@ impl ShellSandboxState {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(vfs);
     }
 
+    /// Returns a cloned handle to the currently attached [`VfsRouter`], if any.
+    #[must_use]
+    pub(crate) fn attached_vfs(&self) -> Option<Arc<VfsRouter>> {
+        self.vfs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .cloned()
+    }
+
     /// Registers a synthetic sandbox file path for `PathFileExistsA/W`.
     pub fn register_virtual_path(&self, guest_path: &str) {
         self.virtual_existing_paths

@@ -2936,17 +2936,12 @@ b2_abi_fn!(pub hle_sh_open_with_dialog(hwnd_parent: *mut c_void, poainfo: *const
 b2_abi_fn!(pub hle_sh_create_stream_on_file_ex(
     psz_file: *const u16,
     grf_mode: u32,
-    dw_attributes: u32,
+    _dw_attributes: u32,
     f_create: i32,
-    pstm_template: *mut c_void,
+    _pstm_template: *mut c_void,
     ppstm: *mut *mut c_void,
 ) -> i32 {
-    let _ = (psz_file, grf_mode, dw_attributes, f_create, pstm_template);
-    if !is_valid_mut_ptr(ppstm) {
-        return E_POINTER;
-    }
-    ptr::write_unaligned(ppstm, ptr::null_mut());
-    E_NOTIMPL
+    super::human_cpp_batch7::create_file_stream_on_path_w(psz_file, grf_mode, f_create != 0, ppstm)
 });
 
 b2_abi_fn!(pub hle_ps_get_property_key_from_name(

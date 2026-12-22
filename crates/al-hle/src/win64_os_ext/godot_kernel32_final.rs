@@ -670,7 +670,7 @@ impl GodotKernel32FinalState {
             .clone()
     }
 
-    fn set_last_error(&self, code: u32) {
+    pub(crate) fn set_last_error(&self, code: u32) {
         self.last_error_fallback.store(code, Ordering::Release);
         THREAD_LAST_ERROR.with(|c| c.set(code));
         if let Some(hook) = *self

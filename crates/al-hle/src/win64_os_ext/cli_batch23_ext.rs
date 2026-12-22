@@ -49,8 +49,6 @@ const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const APPMODEL_ERROR_NO_PACKAGE: u32 = 15_700;
-const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
-const E_POINTER: i32 = 0x8000_4003u32 as i32;
 
 // MSVC `<math.h>` classification codes returned by `_dtest`.
 const FP_NORMAL: i16 = -1;
@@ -499,7 +497,7 @@ win64_abi_fn!(hle_get_package_family_name(
 
 win64_abi_fn!(hle_sh_create_stream_on_file_w(
     psz_file: *const u16,
-    _grf_mode: u32,
+    grf_mode: u32,
     pp_stm: *mut *mut c_void,
 ) -> i32 {
     let st = &default_os_ext().cli_batch23_ext;
@@ -508,13 +506,7 @@ win64_abi_fn!(hle_sh_create_stream_on_file_w(
         "SHCreateStreamOnFileW",
         HleCallDisposition::Handled,
     );
-    if !is_valid_guest_ptr(psz_file) || !is_valid_guest_mut_ptr(pp_stm) {
-        return E_POINTER;
-    }
-    unsafe {
-        *pp_stm = ptr::null_mut();
-    }
-    E_NOTIMPL
+    unsafe { super::human_cpp_batch7::create_file_stream_on_path_w(psz_file, grf_mode, false, pp_stm) }
 });
 
 win64_abi_fn!(hle_get_object_a(
@@ -778,10 +770,7 @@ mod tests {
             );
 
             let mut stm: *mut c_void = 1usize as *mut c_void;
-            assert_eq!(
-                hle_sh_create_stream_on_file_w(path.as_ptr(), 0, &mut stm),
-                E_NOTIMPL
-            );
+            assert!(hle_sh_create_stream_on_file_w(path.as_ptr(), 0, &mut stm) < 0);
             assert!(stm.is_null());
 
             assert_eq!(hle_get_object_a(ptr::null_mut(), 0, ptr::null_mut()), 0);
