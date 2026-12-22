@@ -13394,6 +13394,16 @@ unsafe extern "win64" fn hle_create_window_ex_a(
     )
 }
 
+fn retire_window(env: &LinuxExecEnv, hwnd: u64) -> bool {
+    // Close the registration target before clearing the registration table.
+    // A concurrent registration now either fails validation or gets removed.
+    let destroyed = env.windows.destroy_window(hwnd, &env.recorder);
+    al_hle::win64_os_ext::default_os_ext()
+        .engine_ui
+        .note_window_destroyed(hwnd);
+    destroyed
+}
+
 unsafe extern "win64" fn hle_destroy_window(hwnd: *mut c_void) -> i32 {
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
@@ -13435,9 +13445,6 @@ unsafe extern "win64" fn hle_destroy_window(hwnd: *mut c_void) -> i32 {
     al_hle::d2d1_com::clear_hwnd_frame(h);
     al_hle::win64_os_ext::wgl_linux_bridge::notify_window_destroyed(h);
     al_hle::win64_os_ext::default_os_ext()
-        .engine_ui
-        .note_window_destroyed(h);
-    al_hle::win64_os_ext::default_os_ext()
         .godot_batch3
         .note_window_destroyed(h);
     al_hle::win64_os_ext::default_os_ext()
@@ -13449,7 +13456,7 @@ unsafe extern "win64" fn hle_destroy_window(hwnd: *mut c_void) -> i32 {
     al_hle::win64_os_ext::default_os_ext()
         .godot_user32_final_n_z
         .note_window_destroyed(h);
-    let destroyed = i32::from(env.windows.destroy_window(h, &env.recorder));
+    let destroyed = i32::from(retire_window(&env, h));
     if wndproc != 0 {
         // Avoid duplicate WM_DESTROY after synchronous delivery above, and let guest
         // PostQuitMessage(code) take precedence over synthetic WM_QUIT(0).
@@ -16881,9 +16888,9 @@ fn linux_dialog_box_param(
     {
         if let Some(env) = LinuxExecEnv::get_env() {
             for ctrl in &rec.controls {
-                let _ = env.windows.destroy_window(ctrl.hwnd, &env.recorder);
+                let _ = retire_window(&env, ctrl.hwnd);
             }
-            let _ = env.windows.destroy_window(dlg_hwnd, &env.recorder);
+            let _ = retire_window(&env, dlg_hwnd);
             env.dirty_paint_hwnds
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

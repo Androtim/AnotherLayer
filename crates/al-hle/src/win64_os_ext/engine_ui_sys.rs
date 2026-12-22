@@ -1588,10 +1588,23 @@ impl EngineUiSysState {
             return u32::MAX;
         }
         let (required, snapshot) = {
-            let registrations = self
+            // Match registration's lock order. Direct runtime teardown can
+            // retire a target without the User32 destruction notification.
+            let attached = self
+                .attached_windows
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut registrations = self
                 .raw_input_devices
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(windows) = attached.as_ref() {
+                registrations.retain(|&key, dev| {
+                    !matches!(key, (1, 2 | 6))
+                        || dev.hwnd_target == 0
+                        || windows.is_live_window(dev.hwnd_target)
+                });
+            }
             let required = registrations.len();
             let snapshot = capacity
                 .filter(|&capacity| capacity >= required)

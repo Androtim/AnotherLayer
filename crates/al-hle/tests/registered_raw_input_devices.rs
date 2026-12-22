@@ -286,6 +286,8 @@ fn registered_raw_input_devices_follow_registration_and_window_lifetime() {
     assert_eq!(register(&[no_hotkeys]), (1, 0));
     assert_read(2, &[live_mouse, no_hotkeys]);
     assert!(windows.destroy_window(hwnd, &recorder));
+    // Direct WindowRuntime teardown can precede the User32 notification.
+    assert_size_query(1234, 0);
     ui.note_window_destroyed(hwnd);
     assert_size_query(1234, 0);
     assert_eq!(register(&[targeted_keyboard]), (0, ERROR_INVALID_PARAMETER));

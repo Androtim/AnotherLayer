@@ -110,6 +110,56 @@ fn keyboard_raw_source_destroy_after_release() {
     check_source_destroy(SourceDestroy::Released);
 }
 
+#[test]
+fn keyboard_raw_registration_does_not_outlive_window() {
+    raw_fixture(|env, _, api| {
+        type Query = unsafe extern "win64" fn(*mut c_void, *mut u32, u32) -> u32;
+        let address = hle_target_addr_for_symbol("user32.dll", "GetRegisteredRawInputDevices")
+            .unwrap() as usize;
+        // SAFETY: address resolves to the User32 export with the stated Win64 ABI.
+        let query = unsafe { std::mem::transmute::<usize, Query>(address) };
+        let count = || {
+            let mut size = u32::MAX;
+            // SAFETY: NULL requests a count, and size is one writable UINT.
+            assert_eq!(
+                unsafe { query(ptr::null_mut(), &mut size, size_of::<Device>() as u32) },
+                0
+            );
+            size
+        };
+        assert_eq!(api.register(&[device(2, 0, 0)]), 1);
+        for direct in [true, false] {
+            let hwnd = env
+                .windows
+                .create_window_ex(true, CreateWindowDesc::default(), &env.recorder)
+                .unwrap();
+            let keyboard = || device(6, NOLEGACY, hwnd);
+
+            if direct {
+                // Force the old interleaving without depending on thread timing:
+                // early notification, registration of the live target, then teardown.
+                default_os_ext().engine_ui.note_window_destroyed(hwnd);
+            }
+            assert_eq!(api.register(&[keyboard()]), 1);
+            assert_eq!(count(), 2);
+
+            if direct {
+                assert!(env.windows.destroy_window(hwnd, &env.recorder));
+            } else {
+                // SAFETY: hwnd belongs to this active synthetic guest.
+                assert_eq!(unsafe { hle_destroy_window(hwnd as _) }, 1);
+            }
+            assert_eq!(
+                count(),
+                1,
+                "the focus-following mouse is the only registration left"
+            );
+            assert_eq!(api.register(&[keyboard()]), 0);
+            assert_eq!(count(), 1);
+        }
+    });
+}
+
 fn classic_move(env: &LinuxExecEnv, hwnd: u64) {
     post_virtual_mouse_message(
         &env.windows,
