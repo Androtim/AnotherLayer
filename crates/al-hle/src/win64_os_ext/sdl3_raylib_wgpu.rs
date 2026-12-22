@@ -4087,7 +4087,7 @@ mod tests {
         assert_eq!(st.queue_status(QS_RAWINPUT, false), current);
         windows.post_relative_motion(hwnd, 256, 0);
         assert_eq!(st.queue_status(QS_RAWINPUT, true), current | QS_RAWINPUT);
-        assert_eq!(windows.drain_raw_input(2).len(), 2);
+        assert_eq!(windows.drain_raw_input(2 * 48).unwrap().len(), 2);
         assert_eq!(st.queue_status(QS_RAWINPUT, true), 0);
     }
 

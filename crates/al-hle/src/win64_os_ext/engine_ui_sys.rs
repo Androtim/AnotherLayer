@@ -71,6 +71,8 @@ const RIDEV_REMOVE: u32 = 0x0000_0001;
 pub(crate) const RIDEV_NOLEGACY: u32 = 0x0030;
 const RIDEV_INPUTSINK: u32 = 0x0100;
 const RIDEV_CAPTUREMOUSE: u32 = 0x0200;
+const RIDEV_NOHOTKEYS: u32 = 0x0200;
+const RIDEV_APPKEYS: u32 = 0x0400;
 const RIDEV_EXINPUTSINK: u32 = 0x1000;
 const RIDEV_DEVNOTIFY: u32 = 0x2000;
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawinputheader
@@ -175,14 +177,19 @@ struct RawInputReg {
 const _: () = assert!(std::mem::size_of::<RawInputReg>() == 16);
 
 impl RawInputReg {
-    fn valid_mouse_flags(self) -> bool {
+    fn valid_foreground_flags(self) -> bool {
         // Accept sink flags for compatibility. Delivery always requires foreground
         // focus. The virtual device does not support hotplug or host capture.
+        let (class_flags, needs_no_legacy) = if self.usage == 6 {
+            (RIDEV_NOHOTKEYS | RIDEV_APPKEYS, RIDEV_APPKEYS)
+        } else {
+            (RIDEV_CAPTUREMOUSE, RIDEV_CAPTUREMOUSE)
+        };
         let sinks = self.flags & (RIDEV_INPUTSINK | RIDEV_EXINPUTSINK);
         let legacy = self.flags & RIDEV_NOLEGACY;
-        self.flags & !(RIDEV_NOLEGACY | RIDEV_CAPTUREMOUSE | RIDEV_DEVNOTIFY | sinks) == 0
+        self.flags & !(RIDEV_NOLEGACY | class_flags | RIDEV_DEVNOTIFY | sinks) == 0
             && matches!(legacy, 0 | RIDEV_NOLEGACY)
-            && (self.flags & RIDEV_CAPTUREMOUSE == 0 || legacy == RIDEV_NOLEGACY)
+            && (self.flags & needs_no_legacy == 0 || legacy == RIDEV_NOLEGACY)
             && (sinks == 0 || (sinks.is_power_of_two() && self.hwnd_target != 0))
     }
 }
@@ -449,7 +456,7 @@ impl EngineUiSysState {
             self.raw_input_devices
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .retain(|&key, dev| key != (1, 2) || dev.hwnd_target != hwnd);
+                .retain(|&key, dev| !matches!(key, (1, 2 | 6)) || dev.hwnd_target != hwnd);
         }
         let _ = self
             .foreground_hwnd
@@ -1509,36 +1516,40 @@ impl EngineUiSysState {
             .raw_input_devices
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut mouse = None;
+        let (mut mouse, mut keyboard) = (None, None);
         for &dev in updates {
             let remove = dev.flags & RIDEV_REMOVE != 0;
             if remove && (dev.flags != RIDEV_REMOVE || dev.hwnd_target != 0) {
                 return false;
             }
             // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/about-raw-input
-            if (dev.page, dev.usage) == (1, 2) {
-                if !remove && !dev.valid_mouse_flags() {
-                    return false;
-                }
-                if dev.hwnd_target != 0
-                    && attached.as_ref().is_some_and(|windows| {
-                        !windows
-                            .window_state(dev.hwnd_target)
-                            .is_some_and(|w| !w.destroyed)
-                    })
-                {
-                    return false;
-                }
-                mouse = Some(dev);
-            }
-        }
-        // Validate the entire batch before changing any class. The last mouse
-        // entry wins and WindowRuntime rechecks its target while it owns the queue.
-        if let (Some(windows), Some(dev)) = (attached.as_ref(), mouse) {
-            let reg = (dev.flags != RIDEV_REMOVE).then_some((dev.hwnd_target, dev.flags));
-            if !windows.register_raw_mouse(reg) {
+            let registration = match (dev.page, dev.usage) {
+                (1, 2) => &mut mouse,
+                (1, 6) => &mut keyboard,
+                _ => continue,
+            };
+            if !remove && !dev.valid_foreground_flags() {
                 return false;
             }
+            if dev.hwnd_target != 0
+                && attached.as_ref().is_some_and(|windows| {
+                    !windows
+                        .window_state(dev.hwnd_target)
+                        .is_some_and(|w| !w.destroyed)
+                })
+            {
+                return false;
+            }
+            *registration = Some((!remove).then_some((dev.hwnd_target, dev.flags)));
+        }
+        // The last entry per class wins. WindowRuntime rechecks both final
+        // targets under the same queue lock before applying either change.
+        if (mouse.is_some() || keyboard.is_some())
+            && attached
+                .as_ref()
+                .is_some_and(|windows| !windows.register_raw_devices(mouse, keyboard))
+        {
+            return false;
         }
         for &dev in updates {
             let key = (dev.page, dev.usage);
@@ -1699,10 +1710,9 @@ win64_abi_fn!(hle_register_raw_input_devices(
         // SAFETY: The caller supplies ui_num_devices 16-byte records, aligned to DWORD only.
         unsafe { base.add(i).read_unaligned() }
     }).collect();
-    let live_mouse = updates.iter().any(|device| (device.page, device.usage) == (1, 2))
-        && ui.active_windows().is_some_and(|windows| windows.accepts_raw_input());
-    if live_mouse {
-        // Present can already have dispatched motion. Route it with the old
+    let live = ui.active_windows().is_some_and(|windows| windows.accepts_raw_input());
+    if live && updates.iter().any(|device| matches!((device.page, device.usage), (1, 2 | 6))) {
+        // Present can already have dispatched input. Route it with the old
         // registration before taking any session or registration locks.
         super::godot_batch3::poll_window_input();
     }
@@ -1710,7 +1720,7 @@ win64_abi_fn!(hle_register_raw_input_devices(
         ui.set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if live_mouse {
+    if live && updates.iter().any(|device| (device.page, device.usage) == (1, 2)) {
         super::godot_batch3::sync_pointer_lock();
     }
     ui.set_last_error(0);

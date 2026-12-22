@@ -46,14 +46,22 @@ pub(super) struct Input {
     pub epoch: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct HeldKey {
+    vk: u16,
+    suppress_legacy: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct Keyboard {
-    held: BTreeMap<u16, u16>,
+    held: BTreeMap<u16, HeldKey>,
     recent_press: [u64; 4],
     locks: u8,
     // The guest may still need a left Ctrl release even after switching
     // to a layout where right Alt no longer supplies the Ctrl modifier.
     owes_ctrl: bool,
+    // The classic Ctrl packet can be suppressed independently of polling state.
+    owes_legacy_ctrl: bool,
     right_alt_level: bool,
     shift_after_alt: [bool; 2],
     awaiting_reset: bool,
@@ -67,7 +75,7 @@ pub(super) struct Keyboard {
 impl Keyboard {
     fn state(&self, level_layout: bool) -> [u8; 256] {
         let mut keys = [0; 256];
-        for &vk in self.held.values() {
+        for &HeldKey { vk, .. } in self.held.values() {
             keys[usize::from(vk)] = 128;
             keys[usize::from(normalize_generic_vk(vk))] = 128;
         }
@@ -178,6 +186,7 @@ impl WindowEntry {
             keyboard.held.clear();
             keyboard.shift_after_alt = [false; 2];
             keyboard.owes_ctrl = false;
+            keyboard.owes_legacy_ctrl = false;
             keyboard.right_alt_level = false;
         }
         keyboard.recent_press.fill(0);
@@ -241,14 +250,13 @@ impl WindowEntry {
     ) {
         use KeyAction::*;
         let up = key.action == Up;
-        let sys = alt || key.vkey == 121;
         // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-syskeydown
         // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-keyup
         // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/about-keyboard-input
         let make = crate::win64_os_ext::keyboard::legacy_make(key.scan);
         let message = WindowMessage {
             hwnd: self.hwnd,
-            message: 0x100 + 4 * u32::from(sys) + u32::from(up),
+            message: key_message_id(key, alt),
             wparam: u64::from(normalize_generic_vk(key.vkey)),
             lparam: 1
                 | (u64::from(make) << 16)
@@ -272,6 +280,11 @@ impl WindowEntry {
             },
         });
     }
+}
+
+// Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-syskeydown
+fn key_message_id(key: HostKey, alt: bool) -> u32 {
+    0x100 + 4 * u32::from(alt || key.vkey == 121) + u32::from(key.action == KeyAction::Up)
 }
 
 impl WindowRuntime {
@@ -336,7 +349,7 @@ impl WindowRuntime {
                 .keyboard
                 .held
                 .values()
-                .any(|&v| v == vk || normalize_generic_vk(v) == vk)
+                .any(|held| held.vk == vk || normalize_generic_vk(held.vk) == vk)
             {
                 result |= i16::MIN;
             }
@@ -365,7 +378,9 @@ impl WindowRuntime {
         }
         let mut q = self.queues();
         let WindowQueues {
-            entries, sync_keys, ..
+            entries,
+            raw,
+            sync_keys,
         } = &mut *q;
         let Some(win) = entries.get_mut(&hwnd).filter(|win| !win.destroyed) else {
             return;
@@ -377,8 +392,10 @@ impl WindowRuntime {
             }
             // A bridge with no prior keyboard did not need to send Reset.
             keyboard.held.clear();
+            raw.reset_keyboard(hwnd);
             keyboard.shift_after_alt = [false; 2];
             keyboard.owes_ctrl = false;
+            keyboard.owes_legacy_ctrl = false;
             keyboard.right_alt_level = false;
             keyboard.awaiting_reset = false;
         }
@@ -398,6 +415,7 @@ impl WindowRuntime {
         match key.action {
             Reset => {
                 win.end_focus(api, false);
+                raw.reset_keyboard(hwnd);
                 q.clear_keys(hwnd);
                 return;
             }
@@ -419,29 +437,30 @@ impl WindowRuntime {
         let mapped_vk = key.vkey;
         let time = self.elapsed_ms();
         let up = key.action == Up;
-        if up {
+        let original = if up {
             let Some(original) = keyboard.held.remove(&key.scan) else {
                 return;
             };
-            // We track physical makes for async polling and bit 30, so
-            // a real left Ctrl press after AltGr is a new make. Both
-            // share scan 1D and only the last holder sends its release.
-            if original == 162 && keyboard.owes_ctrl {
-                if !level_layout {
-                    win.publish_snapshot(sync_keys, false);
-                }
-                return;
-            }
-            key.vkey = original;
+            key.vkey = original.vk;
+            Some(original)
         } else {
             if has_map {
                 keyboard.locks = key.locks;
             }
-            if let Some(&original) = keyboard.held.get(&key.scan) {
-                key.vkey = original;
-                key.action = Repeat;
+            let original = keyboard.held.get(&key.scan).copied();
+            if let Some(original) = original {
+                key.vkey = original.vk;
+                if key.action != Held {
+                    key.action = Repeat;
+                }
             }
-        }
+            original
+        };
+        let new_key = original.is_none();
+        let was_suppressed = original.is_some_and(|held| held.suppress_legacy);
+        // A physical release still reaches raw input even if classic messages
+        // share a single Ctrl release between the physical key and AltGr.
+        let shared_ctrl_release = up && key.vkey == 162 && keyboard.owes_legacy_ctrl;
         if key.action == Down {
             for vk in [key.vkey, normalize_generic_vk(key.vkey)] {
                 keyboard.recent_press[(vk / 64) as usize] |= 1 << (vk % 64);
@@ -453,10 +472,10 @@ impl WindowRuntime {
                 _ => 0,
             };
         }
-        let mut state = keyboard.state(level_layout);
+        let mut ctrl_state = keyboard.state(level_layout);
         // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-syskeyup
         // AltGr supplies a synthetic Ctrl only if no real Ctrl was held.
-        let right_alt_make = key.vkey == 165 && matches!(key.action, Down | Held);
+        let right_alt_make = key.vkey == 165 && new_key && matches!(key.action, Down | Held);
         // A Shift action lasts until its own release, even if right Alt
         // is released or pressed again first.
         if matches!(key.vkey, 160 | 161) && matches!(key.action, Down | Held | Up) {
@@ -478,40 +497,31 @@ impl WindowRuntime {
         let synth = if up && key.vkey == 165 {
             keyboard.owes_ctrl
         } else {
-            right_alt_make && keyboard.right_alt_level && state[17] == 0
+            right_alt_make && keyboard.right_alt_level && ctrl_state[17] == 0
         };
         if synth {
             keyboard.owes_ctrl = !up;
-            state = keyboard.state(level_layout);
+            ctrl_state = keyboard.state(level_layout);
         }
-        // Only a physical left Ctrl can keep the synthetic scan 1D down.
-        let emit_ctrl = synth && (!up || state[162] == 0);
-        if key.action != Held {
-            win.reserve_transition(1 + usize::from(emit_ctrl));
-            if emit_ctrl {
-                let ctrl = HostKey {
-                    vkey: 162,
-                    scan: 29,
-                    text: None,
-                    ..key
-                };
-                // The physical release is already visible to async polling.
-                // Only this intermediate snapshot precedes the right Alt up.
-                if up {
-                    state[18] = 128;
-                    state[165] = 128;
-                }
-                win.queue_key(api, ctrl, time, state, false, layout.id());
-            }
-        }
+        let emit_ctrl = if up && key.vkey == 165 {
+            std::mem::take(&mut keyboard.owes_legacy_ctrl)
+                && !keyboard
+                    .held
+                    .values()
+                    .any(|held| held.vk == 162 && !held.suppress_legacy)
+        } else {
+            synth
+        };
         if !up {
-            win.keyboard.held.insert(key.scan, key.vkey);
+            keyboard.held.insert(
+                key.scan,
+                HeldKey {
+                    vk: key.vkey,
+                    suppress_legacy: was_suppressed,
+                },
+            );
         } else if key.vkey == 165 {
-            win.keyboard.right_alt_level = false;
-        }
-        if key.action == Held {
-            win.publish_snapshot(sync_keys, level_layout);
-            return;
+            keyboard.right_alt_level = false;
         }
         let state = win.keyboard.state(level_layout);
         // A genuine level selector remains active after an overlapping
@@ -525,6 +535,55 @@ impl WindowRuntime {
             && (state[18] != 0 || matches!(key.vkey, 164 | 165))
             && state[17] == 0
             && (!key.altgr || up);
+        // The presenter emits physical edges only from its focused keyboard.
+        // Queue routing checks visibility and the matching press for releases.
+        let raw_suppresses_legacy = match key.action {
+            Held => new_key && q.keyboard_suppresses_legacy(hwnd),
+            // A snapshot or a repeat with no known make must not create
+            // a new raw press, but it can restore a suppressed held state.
+            Repeat if new_key => q.keyboard_suppresses_legacy(hwnd),
+            _ => q.route_raw_keyboard(hwnd, key, time, key_message_id(key, alt)),
+        };
+        let WindowQueues {
+            entries, sync_keys, ..
+        } = &mut *q;
+        let win = entries
+            .get_mut(&hwnd)
+            .expect("routing keeps the source window");
+        let suppress_legacy = if new_key {
+            win.keyboard
+                .held
+                .get_mut(&key.scan)
+                .unwrap()
+                .suppress_legacy = raw_suppresses_legacy;
+            raw_suppresses_legacy
+        } else {
+            was_suppressed
+        };
+        if synth && !up {
+            win.keyboard.owes_legacy_ctrl = !suppress_legacy;
+        }
+        if key.action == Held || suppress_legacy || shared_ctrl_release {
+            if !win.keyboard.awaiting_reset && (!shared_ctrl_release || !level_layout) {
+                win.publish_snapshot(sync_keys, level_layout);
+            }
+            return;
+        }
+        win.reserve_transition(1 + usize::from(emit_ctrl));
+        if emit_ctrl {
+            let ctrl = HostKey {
+                vkey: 162,
+                scan: 29,
+                text: None,
+                ..key
+            };
+            // This intermediate snapshot precedes the right Alt up.
+            if up {
+                ctrl_state[18] = 128;
+                ctrl_state[165] = 128;
+            }
+            win.queue_key(api, ctrl, time, ctrl_state, false, layout.id());
+        }
         // A repeat keeps the original VK for polling and messages. Resolve
         // text once at the current position, including a silent result.
         if up {
