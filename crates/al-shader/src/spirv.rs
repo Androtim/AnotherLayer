@@ -302,6 +302,12 @@ const OP_GROUP_NON_UNIFORM_BITWISE_AND: u16 = 359;
 const OP_GROUP_NON_UNIFORM_BITWISE_OR: u16 = 360;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformBitwiseXor (opcode 361)
 const OP_GROUP_NON_UNIFORM_BITWISE_XOR: u16 = 361;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformLogicalAnd (opcode 362)
+const OP_GROUP_NON_UNIFORM_LOGICAL_AND: u16 = 362;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformLogicalOr (opcode 363)
+const OP_GROUP_NON_UNIFORM_LOGICAL_OR: u16 = 363;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformLogicalXor (opcode 364)
+const OP_GROUP_NON_UNIFORM_LOGICAL_XOR: u16 = 364;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformQuadBroadcast (opcode 365)
 const OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u16 = 365;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformQuadSwap (opcode 366)
@@ -383,6 +389,7 @@ const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
 const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 const CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE: u32 = 66;
+const CAP_GROUP_NON_UNIFORM_CLUSTERED: u32 = 67;
 const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
 const CAP_INT64_IMAGE_EXT: u32 = 5016;
 const CAP_SHADER_LAYER: u32 = 69;
@@ -415,10 +422,14 @@ const SC_UNIFORM_CONSTANT: u32 = 0;
 const SC_INPUT: u32 = 1;
 const SC_UNIFORM: u32 = 2;
 const SC_OUTPUT: u32 = 3;
+const SC_WORKGROUP: u32 = 4;
+const SC_CROSS_WORKGROUP: u32 = 5;
 const SC_FUNCTION: u32 = 7;
+const SC_GENERIC: u32 = 8;
 const SC_PUSH_CONSTANT: u32 = 9;
 const SC_IMAGE: u32 = 11;
 const SC_STORAGE_BUFFER: u32 = 12;
+const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
 const SC_CALLABLE_DATA_KHR: u32 = 5328;
 const SC_INCOMING_CALLABLE_DATA_KHR: u32 = 5329;
 const SC_RAY_PAYLOAD_KHR: u32 = 5338;
@@ -3367,6 +3378,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_group_non_uniform_ballot_cap = false;
     let mut has_group_non_uniform_shuffle_cap = false;
     let mut has_group_non_uniform_shuffle_relative_cap = false;
+    let mut has_group_non_uniform_clustered_cap = false;
     let mut has_group_non_uniform_quad_cap = false;
     let mut uses_sg_elect = false;
     let mut uses_sg_vote = false;
@@ -3374,6 +3386,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut uses_sg_ballot = false;
     let mut uses_sg_shuffle = false;
     let mut uses_sg_shuffle_relative = false;
+    let mut uses_sg_clustered = false;
     let mut uses_sg_quad = false;
     let mut has_ray_tracing_cap = false;
     let mut has_ray_tracing_ext = false;
@@ -3523,6 +3536,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut pending_matrix_mul_checks: Vec<(u16, u32, u32, u32, u32)> = Vec::new();
     let mut pending_const_offset_checks: Vec<(u16, u32)> = Vec::new();
     let mut pending_min_lod_checks: Vec<(u16, u32)> = Vec::new();
+    let mut pending_img_op_checks: Vec<(u16, u32, u32, Option<u32>)> = Vec::new();
     struct AtomicCheck {
         op: u16,
         res_ty: Option<u32>,
@@ -3888,6 +3902,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         || cap == CAP_GROUP_NON_UNIFORM_BALLOT
                         || cap == CAP_GROUP_NON_UNIFORM_SHUFFLE
                         || cap == CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE
+                        || cap == CAP_GROUP_NON_UNIFORM_CLUSTERED
                         || cap == CAP_GROUP_NON_UNIFORM_QUAD
                     {
                         uses_subgroup_ops = true;
@@ -3903,6 +3918,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                             }
                             CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE => {
                                 has_group_non_uniform_shuffle_relative_cap = true
+                            }
+                            CAP_GROUP_NON_UNIFORM_CLUSTERED => {
+                                has_group_non_uniform_clustered_cap = true
                             }
                             CAP_GROUP_NON_UNIFORM_QUAD => has_group_non_uniform_quad_cap = true,
                             _ => {}
@@ -5554,7 +5572,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_GROUP_NON_UNIFORM_F_MAX
             | OP_GROUP_NON_UNIFORM_BITWISE_AND
             | OP_GROUP_NON_UNIFORM_BITWISE_OR
-            | OP_GROUP_NON_UNIFORM_BITWISE_XOR => {
+            | OP_GROUP_NON_UNIFORM_BITWISE_XOR
+            | OP_GROUP_NON_UNIFORM_LOGICAL_AND
+            | OP_GROUP_NON_UNIFORM_LOGICAL_OR
+            | OP_GROUP_NON_UNIFORM_LOGICAL_XOR => {
                 if ops.len() != 5 && ops.len() != 6 {
                     return Err(AlError::parse(
                         "shader::spirv",
@@ -5566,6 +5587,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
                 uses_subgroup_ops = true;
                 uses_sg_arithmetic = true;
+                if ops.len() == 6 || ops[3] == 3 {
+                    uses_sg_clustered = true;
+                }
                 pending_gnu_checks.push(GroupNonUniformCheck {
                     op,
                     res_ty: ops[0],
@@ -5892,23 +5916,83 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 };
                 if let Some(mi) = mask_idx {
                     if let Some(&mask) = ops.get(mi) {
-                        let mut cur = mi + 1;
-                        if (mask & 0x01) != 0 {
-                            cur += 1; // Bias
-                        }
-                        if (mask & 0x02) != 0 {
-                            cur += 1; // Lod
-                        }
-                        if (mask & 0x04) != 0 {
-                            cur += 2; // Grad (dx, dy)
-                        }
-                        if cur > ops.len() {
+                        if (mask & 0x01) != 0 && (mask & 0x02) != 0 {
                             return Err(AlError::parse(
                                 "shader::spirv",
                                 format!(
-                                    "image opcode {op} truncated image operands for mask 0x{mask:x}"
+                                    "image opcode {op} cannot combine Bias (0x01) with Lod (0x02)"
                                 ),
                             ));
+                        }
+                        if (mask & 0x01) != 0 && (mask & 0x04) != 0 {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "image opcode {op} cannot combine Bias (0x01) with Grad (0x04)"
+                                ),
+                            ));
+                        }
+                        if (mask & 0x04) != 0 && (mask & 0x02) != 0 {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "image opcode {op} cannot combine Grad (0x04) with Lod (0x02)"
+                                ),
+                            ));
+                        }
+                        if (mask & 0x08) != 0 && (mask & 0x10) != 0 {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "image opcode {op} cannot combine ConstOffset (0x08) with Offset (0x10)"
+                                ),
+                            ));
+                        }
+                        if (mask & 0x80) != 0 && (mask & 0x02) != 0 {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "image opcode {op} cannot combine MinLod (0x80) with Lod (0x02)"
+                                ),
+                            ));
+                        }
+                        let mut cur = mi + 1;
+                        if (mask & 0x01) != 0 {
+                            let Some(&bias_id) = ops.get(cur) else {
+                                return Err(AlError::parse(
+                                    "shader::spirv",
+                                    format!(
+                                        "image opcode {op} truncated image operands for mask 0x{mask:x} (missing Bias)"
+                                    ),
+                                ));
+                            };
+                            pending_img_op_checks.push((op, 0x01, bias_id, None));
+                            cur += 1;
+                        }
+                        if (mask & 0x02) != 0 {
+                            let Some(&lod_id) = ops.get(cur) else {
+                                return Err(AlError::parse(
+                                    "shader::spirv",
+                                    format!(
+                                        "image opcode {op} truncated image operands for mask 0x{mask:x} (missing Lod)"
+                                    ),
+                                ));
+                            };
+                            pending_img_op_checks.push((op, 0x02, lod_id, None));
+                            cur += 1;
+                        }
+                        if (mask & 0x04) != 0 {
+                            let (Some(&dx_id), Some(&dy_id)) = (ops.get(cur), ops.get(cur + 1))
+                            else {
+                                return Err(AlError::parse(
+                                    "shader::spirv",
+                                    format!(
+                                        "image opcode {op} truncated image operands for mask 0x{mask:x} (Grad requires 2 operands)"
+                                    ),
+                                ));
+                            };
+                            pending_img_op_checks.push((op, 0x04, dx_id, Some(dy_id)));
+                            cur += 2;
                         }
                         if (mask & 0x08) != 0 {
                             let Some(&co_id) = ops.get(cur) else {
@@ -5921,42 +6005,37 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                             cur += 1;
                         }
                         if (mask & 0x10) != 0 {
-                            if cur >= ops.len() {
+                            let Some(&off_id) = ops.get(cur) else {
                                 return Err(AlError::parse(
                                     "shader::spirv",
                                     format!("image opcode {op} missing Offset operand"),
                                 ));
-                            }
-                            cur += 1; // Offset
+                            };
+                            pending_img_op_checks.push((op, 0x10, off_id, None));
+                            cur += 1;
                         }
                         if (mask & 0x20) != 0 {
-                            if cur >= ops.len() {
+                            let Some(&cos_id) = ops.get(cur) else {
                                 return Err(AlError::parse(
                                     "shader::spirv",
                                     format!("image opcode {op} missing ConstOffsets operand"),
                                 ));
-                            }
-                            cur += 1; // ConstOffsets
+                            };
+                            pending_img_op_checks.push((op, 0x20, cos_id, None));
+                            cur += 1;
                         }
                         if (mask & 0x40) != 0 {
-                            if cur >= ops.len() {
+                            let Some(&samp_id) = ops.get(cur) else {
                                 return Err(AlError::parse(
                                     "shader::spirv",
                                     format!("image opcode {op} missing Sample operand"),
                                 ));
-                            }
-                            cur += 1; // Sample
+                            };
+                            pending_img_op_checks.push((op, 0x40, samp_id, None));
+                            cur += 1;
                         }
                         if (mask & 0x80) != 0 {
                             uses_min_lod = true;
-                            if (mask & 0x02) != 0 {
-                                return Err(AlError::parse(
-                                    "shader::spirv",
-                                    format!(
-                                        "image opcode {op} cannot combine MinLod (0x80) with Lod (0x02)"
-                                    ),
-                                ));
-                            }
                             let Some(&min_lod_id) = ops.get(cur) else {
                                 return Err(AlError::parse(
                                     "shader::spirv",
@@ -5988,6 +6067,131 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     is_sample: false,
                     is_proj: false,
                 });
+                if let Some(&mask) = ops.get(4) {
+                    if (mask & 0x01) != 0 && (mask & 0x02) != 0 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!("image opcode {op} cannot combine Bias (0x01) with Lod (0x02)"),
+                        ));
+                    }
+                    if (mask & 0x01) != 0 && (mask & 0x04) != 0 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "image opcode {op} cannot combine Bias (0x01) with Grad (0x04)"
+                            ),
+                        ));
+                    }
+                    if (mask & 0x04) != 0 && (mask & 0x02) != 0 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!("image opcode {op} cannot combine Grad (0x04) with Lod (0x02)"),
+                        ));
+                    }
+                    if (mask & 0x08) != 0 && (mask & 0x10) != 0 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "image opcode {op} cannot combine ConstOffset (0x08) with Offset (0x10)"
+                            ),
+                        ));
+                    }
+                    if (mask & 0x80) != 0 && (mask & 0x02) != 0 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "image opcode {op} cannot combine MinLod (0x80) with Lod (0x02)"
+                            ),
+                        ));
+                    }
+                    let mut cur = 5usize;
+                    if (mask & 0x01) != 0 {
+                        let Some(&id) = ops.get(cur) else {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "image opcode {op} truncated image operands for mask 0x{mask:x} (missing Bias)"
+                                ),
+                            ));
+                        };
+                        pending_img_op_checks.push((op, 0x01, id, None));
+                        cur += 1;
+                    }
+                    if (mask & 0x02) != 0 {
+                        let Some(&id) = ops.get(cur) else {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "image opcode {op} truncated image operands for mask 0x{mask:x} (missing Lod)"
+                                ),
+                            ));
+                        };
+                        pending_img_op_checks.push((op, 0x02, id, None));
+                        cur += 1;
+                    }
+                    if (mask & 0x04) != 0 {
+                        let (Some(&dx), Some(&dy)) = (ops.get(cur), ops.get(cur + 1)) else {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "image opcode {op} truncated image operands for mask 0x{mask:x} (Grad requires 2 operands)"
+                                ),
+                            ));
+                        };
+                        pending_img_op_checks.push((op, 0x04, dx, Some(dy)));
+                        cur += 2;
+                    }
+                    if (mask & 0x08) != 0 {
+                        let Some(&co_id) = ops.get(cur) else {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!("image opcode {op} missing ConstOffset operand"),
+                            ));
+                        };
+                        pending_const_offset_checks.push((op, co_id));
+                        cur += 1;
+                    }
+                    if (mask & 0x10) != 0 {
+                        let Some(&off_id) = ops.get(cur) else {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!("image opcode {op} missing Offset operand"),
+                            ));
+                        };
+                        pending_img_op_checks.push((op, 0x10, off_id, None));
+                        cur += 1;
+                    }
+                    if (mask & 0x20) != 0 {
+                        let Some(&cos_id) = ops.get(cur) else {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!("image opcode {op} missing ConstOffsets operand"),
+                            ));
+                        };
+                        pending_img_op_checks.push((op, 0x20, cos_id, None));
+                        cur += 1;
+                    }
+                    if (mask & 0x40) != 0 {
+                        let Some(&samp_id) = ops.get(cur) else {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!("image opcode {op} missing Sample operand"),
+                            ));
+                        };
+                        pending_img_op_checks.push((op, 0x40, samp_id, None));
+                        cur += 1;
+                    }
+                    if (mask & 0x80) != 0 {
+                        uses_min_lod = true;
+                        let Some(&min_lod_id) = ops.get(cur) else {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!("image opcode {op} missing MinLod operand"),
+                            ));
+                        };
+                        pending_min_lod_checks.push((op, min_lod_id));
+                    }
+                }
             }
             OP_IMAGE_WRITE => {
                 if ops.len() < 3 {
@@ -6009,6 +6213,125 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     is_sample: false,
                     is_proj: false,
                 });
+                if let Some(&mask) = ops.get(3) {
+                    if (mask & 0x01) != 0 && (mask & 0x02) != 0 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            "OpImageWrite cannot combine Bias (0x01) with Lod (0x02)",
+                        ));
+                    }
+                    if (mask & 0x01) != 0 && (mask & 0x04) != 0 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            "OpImageWrite cannot combine Bias (0x01) with Grad (0x04)",
+                        ));
+                    }
+                    if (mask & 0x04) != 0 && (mask & 0x02) != 0 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            "OpImageWrite cannot combine Grad (0x04) with Lod (0x02)",
+                        ));
+                    }
+                    if (mask & 0x08) != 0 && (mask & 0x10) != 0 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            "OpImageWrite cannot combine ConstOffset (0x08) with Offset (0x10)",
+                        ));
+                    }
+                    if (mask & 0x80) != 0 && (mask & 0x02) != 0 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            "OpImageWrite cannot combine MinLod (0x80) with Lod (0x02)",
+                        ));
+                    }
+                    let mut cur = 4usize;
+                    if (mask & 0x01) != 0 {
+                        let Some(&id) = ops.get(cur) else {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "OpImageWrite truncated image operands for mask 0x{mask:x} (missing Bias)"
+                                ),
+                            ));
+                        };
+                        pending_img_op_checks.push((op, 0x01, id, None));
+                        cur += 1;
+                    }
+                    if (mask & 0x02) != 0 {
+                        let Some(&id) = ops.get(cur) else {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "OpImageWrite truncated image operands for mask 0x{mask:x} (missing Lod)"
+                                ),
+                            ));
+                        };
+                        pending_img_op_checks.push((op, 0x02, id, None));
+                        cur += 1;
+                    }
+                    if (mask & 0x04) != 0 {
+                        let (Some(&dx), Some(&dy)) = (ops.get(cur), ops.get(cur + 1)) else {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "OpImageWrite truncated image operands for mask 0x{mask:x} (Grad requires 2 operands)"
+                                ),
+                            ));
+                        };
+                        pending_img_op_checks.push((op, 0x04, dx, Some(dy)));
+                        cur += 2;
+                    }
+                    if (mask & 0x08) != 0 {
+                        let Some(&co_id) = ops.get(cur) else {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                "OpImageWrite missing ConstOffset operand",
+                            ));
+                        };
+                        pending_const_offset_checks.push((op, co_id));
+                        cur += 1;
+                    }
+                    if (mask & 0x10) != 0 {
+                        let Some(&off_id) = ops.get(cur) else {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                "OpImageWrite missing Offset operand",
+                            ));
+                        };
+                        pending_img_op_checks.push((op, 0x10, off_id, None));
+                        cur += 1;
+                    }
+                    if (mask & 0x20) != 0 {
+                        let Some(&cos_id) = ops.get(cur) else {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                "OpImageWrite missing ConstOffsets operand",
+                            ));
+                        };
+                        pending_img_op_checks.push((op, 0x20, cos_id, None));
+                        cur += 1;
+                    }
+                    if (mask & 0x40) != 0 {
+                        let Some(&samp_id) = ops.get(cur) else {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                "OpImageWrite missing Sample operand",
+                            ));
+                        };
+                        pending_img_op_checks.push((op, 0x40, samp_id, None));
+                        cur += 1;
+                    }
+                    if (mask & 0x80) != 0 {
+                        uses_min_lod = true;
+                        let Some(&min_lod_id) = ops.get(cur) else {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                "OpImageWrite missing MinLod operand",
+                            ));
+                        };
+                        pending_min_lod_checks.push((op, min_lod_id));
+                    }
+                }
             }
             OP_ATOMIC_LOAD | OP_ATOMIC_I_INCREMENT | OP_ATOMIC_I_DECREMENT => {
                 if ops.len() != 5 {
@@ -7767,6 +8090,93 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             }
         }
     }
+    for (img_op, bit, id, id2) in pending_img_op_checks {
+        require_defined_id("image operand", id)?;
+        match bit {
+            0x01 => {
+                let ty = require_id_type(&format!("image opcode {img_op} Bias"), id)?;
+                if !float_types.contains_key(&ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "image opcode {img_op} Bias operand %{id} must be a scalar float (got type %{ty})"
+                        ),
+                    ));
+                }
+            }
+            0x02 => {
+                let ty = require_id_type(&format!("image opcode {img_op} Lod"), id)?;
+                let ok = if img_op == OP_IMAGE_FETCH {
+                    int_types.contains_key(&ty)
+                } else {
+                    float_types.contains_key(&ty)
+                };
+                if !ok {
+                    let want = if img_op == OP_IMAGE_FETCH {
+                        "scalar int"
+                    } else {
+                        "scalar float"
+                    };
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "image opcode {img_op} Lod operand %{id} must be a {want} (got type %{ty})"
+                        ),
+                    ));
+                }
+            }
+            0x04 => {
+                let dy_id = id2.expect("Grad second operand");
+                require_defined_id("image operand", dy_id)?;
+                let dx_ty = require_id_type(&format!("image opcode {img_op} Grad dx"), id)?;
+                let dy_ty = require_id_type(&format!("image opcode {img_op} Grad dy"), dy_id)?;
+                if !matches!(numeric_shape(dx_ty), Some((true, _, _))) || dx_ty != dy_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "image opcode {img_op} Grad operands (%{id}: type %{dx_ty}, %{dy_id}: type %{dy_ty}) must be matching scalar or vector float"
+                        ),
+                    ));
+                }
+            }
+            0x10 => {
+                let ty = require_id_type(&format!("image opcode {img_op} Offset"), id)?;
+                match numeric_shape(ty) {
+                    Some((false, _, c)) if (1..=3).contains(&c) => {}
+                    other => {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "image opcode {img_op} Offset operand %{id} must be integer scalar or ivec2/ivec3 (got {other:?})"
+                            ),
+                        ));
+                    }
+                }
+            }
+            0x20 => {
+                if !const_ids.contains(&id) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "image opcode {img_op} ConstOffsets operand %{id} must be a constant"
+                        ),
+                    ));
+                }
+            }
+            0x40 => {
+                let ty = require_id_type(&format!("image opcode {img_op} Sample"), id)?;
+                if !int_types.contains_key(&ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "image opcode {img_op} Sample operand %{id} must be a scalar int (got type %{ty})"
+                        ),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
     if uses_min_lod && !has_min_lod_cap {
         return Err(AlError::parse(
             "shader::spirv",
@@ -8320,6 +8730,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         || uses_sg_ballot
         || uses_sg_shuffle
         || uses_sg_shuffle_relative
+        || uses_sg_clustered
         || uses_sg_quad;
     if uses_any_sg_instr && version < 0x0001_0300 {
         return Err(AlError::parse(
@@ -8363,6 +8774,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         return Err(AlError::parse(
             "shader::spirv",
             "GroupNonUniform relative shuffle instructions (ShuffleUp/ShuffleDown) require OpCapability GroupNonUniformShuffleRelative",
+        ));
+    }
+    if uses_sg_clustered && !has_group_non_uniform_clustered_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "GroupNonUniform clustered instructions (ClusterSize / ClusteredReduce) require OpCapability GroupNonUniformClustered",
         ));
     }
     if uses_sg_quad && !has_group_non_uniform_quad_cap {
@@ -8465,7 +8882,92 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         };
         int_const_vals.insert(cid, (val, is_neg));
     }
-    // Entry #515 Rule A: OpAtomic* pointer, scope, semantics, value, and capability hygiene.
+    // Entry #515 / #563 Rule A: OpAtomic* pointer storage class, type, scope, semantics, value, and capability hygiene.
+    let is_atomic_storage_class = |sc: u32| -> bool {
+        matches!(
+            sc,
+            SC_UNIFORM
+                | SC_WORKGROUP
+                | SC_CROSS_WORKGROUP
+                | SC_GENERIC
+                | SC_IMAGE
+                | SC_STORAGE_BUFFER
+                | SC_PHYSICAL_STORAGE_BUFFER
+        )
+    };
+    let check_atomic_semantics = |op: u16,
+                                  label: &str,
+                                  sem_id: u32,
+                                  allow_release: bool,
+                                  allow_acquire: bool|
+     -> Result<(), AlError> {
+        require_defined_id("operand", sem_id)?;
+        let Some(&(sem_val, sem_neg)) = int_const_vals.get(&sem_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "atomic opcode {op} {label} operand %{sem_id} must be a 32-bit scalar integer OpConstant"
+                ),
+            ));
+        };
+        let sem_ty = id_types.get(&sem_id).copied().unwrap_or(0);
+        if int_types.get(&sem_ty).copied() != Some(32) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "atomic opcode {op} {label} operand %{sem_id} must have 32-bit integer type (got type %{sem_ty})"
+                ),
+            ));
+        }
+        const KNOWN_MEM_SEMANTICS: u64 = 0x0002
+            | 0x0004
+            | 0x0008
+            | 0x0010
+            | 0x0040
+            | 0x0080
+            | 0x0100
+            | 0x0200
+            | 0x0400
+            | 0x0800
+            | 0x1000
+            | 0x2000
+            | 0x4000
+            | 0x8000;
+        if sem_neg || (sem_val & !KNOWN_MEM_SEMANTICS) != 0 {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "atomic opcode {op} {label} operand %{sem_id} has invalid memory semantics mask 0x{sem_val:x}"
+                ),
+            ));
+        }
+        let ordering_bits = sem_val & 0x001e;
+        if ordering_bits.count_ones() > 1 {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "atomic opcode {op} {label} operand %{sem_id} sets conflicting ordering bits 0x{ordering_bits:x}"
+                ),
+            ));
+        }
+        if !allow_release && (sem_val & (0x0004 | 0x0008)) != 0 {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "atomic opcode {op} {label} operand %{sem_id} cannot set Release (0x4) or AcquireRelease (0x8)"
+                ),
+            ));
+        }
+        if !allow_acquire && (sem_val & (0x0002 | 0x0008)) != 0 {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "atomic opcode {op} {label} operand %{sem_id} cannot set Acquire (0x2) or AcquireRelease (0x8)"
+                ),
+            ));
+        }
+        Ok(())
+    };
     for ac in pending_atomic_checks {
         if let Some(res_ty) = ac.res_ty {
             require_defined_id("result type", res_ty)?;
@@ -8480,6 +8982,15 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 ),
             ));
         };
+        if !is_atomic_storage_class(ptr_sc) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "atomic opcode {} pointer operand %{} uses ineligible storage class {ptr_sc}",
+                    ac.op, ac.ptr_id
+                ),
+            ));
+        }
         let is_scalar_int = int_types.contains_key(&pointee_ty);
         let is_scalar_float = float_types.contains_key(&pointee_ty);
         match ac.op {
@@ -8528,35 +9039,39 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             }
         }
         require_defined_id("operand", ac.scope_id)?;
-        if !int_const_vals.contains_key(&ac.scope_id) {
+        let Some(&(scope_val, scope_neg)) = int_const_vals.get(&ac.scope_id) else {
             return Err(AlError::parse(
                 "shader::spirv",
                 format!(
-                    "atomic opcode {} Scope operand %{} must be a scalar integer OpConstant",
+                    "atomic opcode {} Scope operand %{} must be a 32-bit scalar integer OpConstant",
+                    ac.op, ac.scope_id
+                ),
+            ));
+        };
+        let scope_ty = id_types.get(&ac.scope_id).copied().unwrap_or(0);
+        if int_types.get(&scope_ty).copied() != Some(32) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "atomic opcode {} Scope operand %{} must have 32-bit integer type (got type %{scope_ty})",
                     ac.op, ac.scope_id
                 ),
             ));
         }
-        require_defined_id("operand", ac.sem_id)?;
-        if !int_const_vals.contains_key(&ac.sem_id) {
+        if scope_neg || scope_val > 6 {
             return Err(AlError::parse(
                 "shader::spirv",
                 format!(
-                    "atomic opcode {} Semantics operand %{} must be a scalar integer OpConstant",
-                    ac.op, ac.sem_id
+                    "atomic opcode {} Scope operand %{} value {scope_val} (negative={scope_neg}) must be in 0..=6",
+                    ac.op, ac.scope_id
                 ),
             ));
         }
+        let allow_release = ac.op != OP_ATOMIC_LOAD;
+        let allow_acquire = ac.op != OP_ATOMIC_STORE;
+        check_atomic_semantics(ac.op, "Semantics", ac.sem_id, allow_release, allow_acquire)?;
         if let Some(unequal_id) = ac.unequal_sem_id {
-            require_defined_id("operand", unequal_id)?;
-            if !int_const_vals.contains_key(&unequal_id) {
-                return Err(AlError::parse(
-                    "shader::spirv",
-                    format!(
-                        "OpAtomicCompareExchange Unequal semantics operand %{unequal_id} must be a scalar integer OpConstant"
-                    ),
-                ));
-            }
+            check_atomic_semantics(ac.op, "Unequal semantics", unequal_id, false, true)?;
         }
         if let Some(val_id) = ac.val_id {
             let val_ty = require_id_type(&format!("atomic opcode {} value", ac.op), val_id)?;
@@ -8969,6 +9484,43 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     ));
                 }
                 let val_id = gnu.val_id.expect("GroupNonUniform int value");
+                let val_ty =
+                    require_id_type(&format!("GroupNonUniform opcode {} value", gnu.op), val_id)?;
+                if val_ty != gnu.res_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GroupNonUniform opcode {} %{} value %{val_id} type %{val_ty} does not match result type %{}",
+                            gnu.op, gnu.res_id, gnu.res_ty
+                        ),
+                    ));
+                }
+                if let Some(cluster_id) = gnu.extra_int_id {
+                    let cluster_ty = require_id_type("GroupNonUniform ClusterSize", cluster_id)?;
+                    if !int_types.contains_key(&cluster_ty) {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "GroupNonUniform opcode {} %{} ClusterSize %{cluster_id} must be scalar OpTypeInt",
+                                gnu.op, gnu.res_id
+                            ),
+                        ));
+                    }
+                }
+            }
+            OP_GROUP_NON_UNIFORM_LOGICAL_AND
+            | OP_GROUP_NON_UNIFORM_LOGICAL_OR
+            | OP_GROUP_NON_UNIFORM_LOGICAL_XOR => {
+                if bool_shape(gnu.res_ty).is_none() {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GroupNonUniform logical opcode {} %{} result type %{} must be scalar or vector bool",
+                            gnu.op, gnu.res_id, gnu.res_ty
+                        ),
+                    ));
+                }
+                let val_id = gnu.val_id.expect("GroupNonUniform logical value");
                 let val_ty =
                     require_id_type(&format!("GroupNonUniform opcode {} value", gnu.op), val_id)?;
                 if val_ty != gnu.res_ty {
@@ -18451,6 +19003,10 @@ mod tests {
                     OP_IMAGE_SAMPLE_IMPLICIT_LOD,
                     &[t_v4f32, res, si, c_uv, mask, c_off, c_off, c_f1],
                 ),
+                "off_minlod" => sw.emit(
+                    OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                    &[t_v4f32, res, si, c_uv, mask, c_off, c_f1],
+                ),
                 "minlod_int" => sw.emit(
                     OP_IMAGE_SAMPLE_IMPLICIT_LOD,
                     &[t_v4f32, res, si, c_uv, mask, c_i1],
@@ -18485,10 +19041,18 @@ mod tests {
         .expect("valid Bias + ConstOffset + MinLod");
         validate_spirv(&build_sample(
             &[CAP_SHADER, CAP_MIN_LOD],
+            0x10 | 0x80,
+            "off_minlod",
+        ))
+        .expect("valid Offset + MinLod");
+        assert!(validate_spirv(&build_sample(
+            &[CAP_SHADER, CAP_MIN_LOD],
             0x08 | 0x10 | 0x80,
             "co_off_minlod",
         ))
-        .expect("valid ConstOffset + Offset + MinLod");
+        .unwrap_err()
+        .message()
+        .contains("cannot combine ConstOffset"));
         assert!(validate_spirv(&build_sample(&[CAP_SHADER], 0x80, "ok"))
             .unwrap_err()
             .message()

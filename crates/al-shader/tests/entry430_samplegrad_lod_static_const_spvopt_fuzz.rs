@@ -790,12 +790,13 @@ fn spv_opt_preserves_image_texel_pointer_atomic_fadd_and_decorate_id() {
     a.push(OP_TYPE_POINTER, &[t_ptr_img, 0, t_img]); // UniformConstant
     a.push(OP_TYPE_POINTER, &[t_ptr_texel, 11, t_u32]); // Image
     a.push(OP_TYPE_POINTER, &[t_ptr_ssbo_u, 12, t_u32]); // StorageBuffer
-    a.push(OP_TYPE_POINTER, &[t_ptr_fn_f, 7, t_f32]); // Function
+    a.push(OP_TYPE_POINTER, &[t_ptr_fn_f, 4, t_f32]); // Workgroup
     a.push(OP_TYPE_FUNCTION, &[t_fn, t_void]);
 
     a.push(OP_VARIABLE, &[t_ptr_img, v_img, 0]);
     a.push(OP_VARIABLE, &[t_ptr_ssbo_u, v_ssbo, 12]);
     a.push(OP_VARIABLE, &[t_ptr_ssbo_u, v_ctr, 12]);
+    a.push(OP_VARIABLE, &[t_ptr_fn_f, v_loc, 4]);
 
     a.push(OP_CONSTANT, &[t_i32, c_0, 0]);
     a.push(OP_CONSTANT, &[t_u32, c_1, 1]);
@@ -806,7 +807,6 @@ fn spv_opt_preserves_image_texel_pointer_atomic_fadd_and_decorate_id() {
 
     a.push(OP_FUNCTION, &[t_void, fn_id, 0, t_fn]);
     a.push(OP_LABEL, &[lbl]);
-    a.push(OP_VARIABLE, &[t_ptr_fn_f, v_loc, 7]);
     a.push(OP_STORE, &[v_loc, c_f1]);
     a.push(OP_LOAD, &[t_f32, ld0, v_loc]);
     a.push(
