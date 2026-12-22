@@ -5686,18 +5686,50 @@ mod tests {
             "all resolution-switch allocations must be reclaimed (remaining: {})",
             exec.res_allocated_bytes.len()
         );
-        if let (Some(before), Ok(after)) = (base_snap, exec.vulkan_device().query_memory_budget()) {
-            // 4 cycles of 720p..4K RT/DSV/UAV + 16 MiB buffers must not grow unboundedly.
-            let growth = cycle4_peak_used.saturating_sub(cycle1_peak_used);
-            assert!(
-                growth <= 128 * 1024 * 1024,
-                "unbounded VRAM growth across 4 resolution-switch cycles: {growth} bytes"
-            );
-            let residual = after.used_bytes.saturating_sub(before.used_bytes);
-            assert!(
-                residual <= 64 * 1024 * 1024,
-                "residual VRAM after full teardown exceeded tolerance: {residual} bytes"
-            );
+        assert_eq!(
+            exec.tracked_allocated_bytes(),
+            0,
+            "tracked allocated bytes must return to zero after full teardown"
+        );
+        assert_eq!(
+            exec.slab_pool.active_slab_count(),
+            0,
+            "active slab count must return to zero after full teardown"
+        );
+        assert_eq!(
+            exec.slab_pool.resident_slab_bytes(),
+            0,
+            "resident slab bytes must return to zero after full teardown"
+        );
+        assert_eq!(
+            exec.slab_pool.pending_retire_count(),
+            0,
+            "pending retired slabs must drain completely"
+        );
+        assert_eq!(
+            exec.slab_pool.recycled_slab_count(),
+            0,
+            "recycled slabs must drain completely after teardown"
+        );
+        // Only assert driver-reported VK_EXT_memory_budget growth/residual on discrete GPUs with
+        // dedicated VRAM; software/CPU adapters like llvmpipe report shared host RAM where glibc
+        // arenas and system allocator caches retain freed pages across cycles.
+        if exec.vulkan_device().adapter_info().is_discrete {
+            if let (Some(before), Ok(after)) =
+                (base_snap, exec.vulkan_device().query_memory_budget())
+            {
+                // 4 cycles of 720p..4K RT/DSV/UAV + 16 MiB buffers must not grow unboundedly.
+                let growth = cycle4_peak_used.saturating_sub(cycle1_peak_used);
+                assert!(
+                    growth <= 128 * 1024 * 1024,
+                    "unbounded VRAM growth across 4 resolution-switch cycles: {growth} bytes"
+                );
+                let residual = after.used_bytes.saturating_sub(before.used_bytes);
+                assert!(
+                    residual <= 64 * 1024 * 1024,
+                    "residual VRAM after full teardown exceeded tolerance: {residual} bytes"
+                );
+            }
         }
     }
 
