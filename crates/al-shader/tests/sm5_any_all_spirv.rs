@@ -47,16 +47,23 @@ fn assert_reduction(words: &[u32], combine_op: u16, shape: (u32, u32), context: 
     else {
         panic!("{context}: expected a scalar OpTypeBool");
     };
-    let Some(&[output, color]) = insts
-        .iter()
-        .find_map(|&(op, operands)| (op == OP_STORE).then_some(operands))
-    else {
-        panic!("{context}: expected a single shader output store");
-    };
-    assert!(matches!(
-        definition(OP_VARIABLE, output),
-        Some([_, _, STORAGE_CLASS_OUTPUT])
-    ));
+    let mut output_values = insts.iter().filter_map(|&(op, operands)| {
+        let (OP_STORE, &[target, value, ..]) = (op, operands) else {
+            return None;
+        };
+        matches!(
+            definition(OP_VARIABLE, target),
+            Some([_, _, STORAGE_CLASS_OUTPUT, ..])
+        )
+        .then_some(value)
+    });
+    let color = output_values
+        .next()
+        .unwrap_or_else(|| panic!("{context}: missing shader output store"));
+    assert!(
+        output_values.next().is_none(),
+        "{context}: multiple shader output stores"
+    );
     let Some([_, _, first_channel, ..]) = definition(OP_COMPOSITE_CONSTRUCT, color) else {
         panic!("{context}: expected a fragment color");
     };
