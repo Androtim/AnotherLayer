@@ -60,10 +60,27 @@ removed message.
 [GetRawInputBuffer](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputbuffer)
 reads pending records for the calling thread in arrival order. In a mixed
 buffer, each keyboard record occupies 40 bytes and each mouse record
-occupies 48 bytes. Both sizes preserve eight-byte stride alignment. A
-size query reports the first pending record's size. A short buffer reads
-only the prefix of complete records that fits. Removing a `WM_INPUT`
-message keeps its handle readable and takes the record out of the buffer.
+occupies 48 bytes. Both sizes preserve eight-byte stride alignment.
+
+When combining the two read paths, retrieve the current `WM_INPUT` with
+`GetMessage` or with `PeekMessage` and `PM_REMOVE`. Read that handle with
+`GetRawInputData`, then drain the remaining records with
+`GetRawInputBuffer`. Removing the message keeps the handle readable and
+takes its record out of the buffer. With `PM_NOREMOVE`, the message and
+record both stay pending, even after a handle read. If a subsequent buffer
+read returns that record, the preview handle becomes invalid.
+
+In AnotherLayer, a null output pointer returns zero and sets `*pcbSize`
+to the size of the first pending record in bytes. If that first record
+cannot fit in the supplied buffer, the call returns `UINT_MAX` with
+`ERROR_INSUFFICIENT_BUFFER` and sets `*pcbSize` to the required bytes.
+The queue stays intact for a retry. If at least one record fits, the call
+reads the longest prefix of complete records that fits, returns the
+number of records read and sets `*pcbSize` to the bytes written. An empty
+queue returns zero for both values.
+
+Synthetic Linux guest tests cover the mixed-read and short-buffer
+behavior described here. Native Windows comparison remains open.
 
 Without keyboard `RIDEV_NOLEGACY`, the bridge continues to post ordinary
 and system key messages for text translation. With this flag, an admitted
