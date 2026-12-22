@@ -313,7 +313,8 @@ struct FileLockRange {
 
 #[derive(Debug)]
 enum FallbackHandle {
-    File(#[allow(dead_code)] File, PathBuf),
+    File(#[allow(dead_code)] Option<File>, PathBuf),
+    Dir(PathBuf),
     Afd,
 }
 
@@ -602,7 +603,9 @@ impl UvExtState {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(&handle)
                     .and_then(|fh| match fh {
-                        FallbackHandle::File(_, path) => Some(path.clone()),
+                        FallbackHandle::File(_, path) | FallbackHandle::Dir(path) => {
+                            Some(path.clone())
+                        }
                         FallbackHandle::Afd => None,
                     })
             })
@@ -813,7 +816,9 @@ uv_abi_fn!(pub hle_nt_create_file(
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(&oa.root_directory)
                     .and_then(|fh| match fh {
-                        FallbackHandle::File(_, path) => Some(path.clone()),
+                        FallbackHandle::File(_, path) | FallbackHandle::Dir(path) => {
+                            Some(path.clone())
+                        }
                         FallbackHandle::Afd => None,
                     })
             });
@@ -966,25 +971,16 @@ uv_abi_fn!(pub hle_nt_create_file(
                 }
             }
         }
-        match OpenOptions::new().read(true).open(&host_path) {
-            Ok(file) => {
-                let h = st.next_handle.fetch_add(1, Ordering::Relaxed);
-                st.fallback_handles
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(h, FallbackHandle::File(file, host_path));
-                unsafe {
-                    ptr::write_unaligned(file_handle, h as *mut c_void);
-                    write_io_status_block(io_status_block, NTSTATUS_SUCCESS, effective_info);
-                }
-                return NTSTATUS_SUCCESS;
-            }
-            Err(err) => {
-                let nts = win32_err_to_ntstatus(io_err_to_win32(&err));
-                unsafe { write_io_status_block(io_status_block, nts, 0) };
-                return nts;
-            }
+        let h = st.next_handle.fetch_add(1, Ordering::Relaxed);
+        st.fallback_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(h, FallbackHandle::Dir(host_path));
+        unsafe {
+            ptr::write_unaligned(file_handle, h as *mut c_void);
+            write_io_status_block(io_status_block, NTSTATUS_SUCCESS, effective_info);
         }
+        return NTSTATUS_SUCCESS;
     } else if resolved_path.as_ref().is_ok_and(|p| p.is_dir()) {
         if is_non_dir_flag {
             unsafe { write_io_status_block(io_status_block, STATUS_FILE_IS_A_DIRECTORY_NT, 0) };
@@ -1018,7 +1014,25 @@ uv_abi_fn!(pub hle_nt_create_file(
             return nts;
         }
     };
+    if host_path.is_dir() {
+        let h = st.next_handle.fetch_add(1, Ordering::Relaxed);
+        st.fallback_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(h, FallbackHandle::Dir(host_path));
+        unsafe {
+            ptr::write_unaligned(file_handle, h as *mut c_void);
+            write_io_status_block(io_status_block, NTSTATUS_SUCCESS, effective_info);
+        }
+        return NTSTATUS_SUCCESS;
+    }
     let mut opts = OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        opts.share_mode(0x7);
+    }
     let want_write = (effective_access & 0x5000_0002) != 0;
     opts.read(true).write(want_write);
     match effective_disp {
@@ -1043,7 +1057,7 @@ uv_abi_fn!(pub hle_nt_create_file(
             st.fallback_handles
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(h, FallbackHandle::File(file, host_path));
+                .insert(h, FallbackHandle::File(Some(file), host_path));
             unsafe {
                 ptr::write_unaligned(file_handle, h as *mut c_void);
                 write_io_status_block(io_status_block, NTSTATUS_SUCCESS, effective_info);
@@ -1257,11 +1271,28 @@ fn nt_set_file_rename(
         }
     }
 
+    #[cfg(windows)]
+    {
+        // Release held OS file handles for source/target before renaming so Windows
+        // does not reject the rename or hold a delete-pending entry open.
+        let mut handles = st
+            .fallback_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for fh in handles.values_mut() {
+            if let FallbackHandle::File(file_opt, path) = fh {
+                if *path == src_path || *path == dst_path {
+                    file_opt.take();
+                }
+            }
+        }
+    }
+
     if let Err(err) = fs::rename(&src_path, &dst_path) {
         return io_err_to_ntstatus(&err, &dst_path);
     }
 
-    if let Some(FallbackHandle::File(_, stored_path)) = st
+    if let Some(FallbackHandle::File(_, stored_path) | FallbackHandle::Dir(stored_path)) = st
         .fallback_handles
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1310,8 +1341,26 @@ fn nt_set_file_disposition(
         if let Err(err) = fs::remove_dir(&host_path) {
             return io_err_to_ntstatus(&err, &host_path);
         }
-    } else if let Err(err) = fs::remove_file(&host_path) {
-        return io_err_to_ntstatus(&err, &host_path);
+    } else {
+        #[cfg(windows)]
+        {
+            // Release held OS file handles for this path before deleting so Windows
+            // removes the directory entry immediately instead of leaving it delete-pending.
+            let mut handles = st
+                .fallback_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for fh in handles.values_mut() {
+                if let FallbackHandle::File(file_opt, path) = fh {
+                    if *path == host_path {
+                        file_opt.take();
+                    }
+                }
+            }
+        }
+        if let Err(err) = fs::remove_file(&host_path) {
+            return io_err_to_ntstatus(&err, &host_path);
+        }
     }
     NTSTATUS_SUCCESS
 }
