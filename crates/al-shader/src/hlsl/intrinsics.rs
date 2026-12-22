@@ -4448,13 +4448,24 @@ pub(crate) fn eval_builtin_call(
             expect_arg_count(l, name, args, 1, span)?;
             let v = l.eval_expr(&args[0])?;
             let bt = matching_scalar_ty(&v, ScalarTy::Bool);
-            let cb = l.cast_val(&v, &bt, span)?;
-            l.free_val(&v);
             // A matrix uses one register per row, with only its column lanes occupied.
-            let lanes = match &cb.ty {
+            let lanes = match &bt {
                 Ty::Mat { cols, .. } => *cols,
-                _ => ty_lanes(&cb.ty),
+                _ => ty_lanes(&bt),
             };
+            let cb = if v.ty == bt {
+                // Bool loads may hold raw nonzero words. Compare each lane with
+                // zero so the bitwise fold uses the same true mask as comparisons.
+                // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/ine--sm4---asm-
+                let regs = l.alloc_temps_for(&bt);
+                for (&src, &dst) in v.regs.iter().zip(&regs) {
+                    l.convert_reg_vec(ScalarTy::Uint, src, ScalarTy::Bool, dst, lanes, span)?;
+                }
+                Val { ty: bt, regs }
+            } else {
+                l.cast_val(&v, &bt, span)?
+            };
+            l.free_val(&v);
             let acc = l.alloc_temp();
             l.sm5.emit_body(
                 OP_MOV,

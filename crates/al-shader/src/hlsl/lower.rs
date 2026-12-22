@@ -9389,6 +9389,9 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 match name.as_str() {
+                    // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-any
+                    // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-all
+                    "any" | "all" if args.len() == 1 => Some(Ty::Scalar(ScalarTy::Bool)),
                     "dot" | "length" | "distance" => Some(Ty::Scalar(ScalarTy::Float)),
                     "cross" => Some(Ty::Vec(ScalarTy::Float, 3)),
                     "asfloat" => args.first().and_then(|a| {

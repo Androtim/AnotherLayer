@@ -63,7 +63,7 @@ fn compile_reduction(source: &str, input_count: usize, input_mask: u8) -> Reduct
 
 // Evaluate only the straight-line instructions used by these reduction shaders.
 impl ReductionShader {
-    fn evaluate(&self, inputs: &[[u32; 4]], scratch: u32) -> u32 {
+    fn evaluate(&self, inputs: &[[u32; 4]], cbuffer: &[[u32; 4]], scratch: u32) -> u32 {
         assert_eq!(inputs.len(), self.input_slots.len());
         let mut temps = vec![[scratch; 4]; self.temp_count];
         let mut output_x = None;
@@ -72,6 +72,14 @@ impl ReductionShader {
             assert!(!insn.saturate);
             match insn.opcode {
                 DclGlobalFlags | DclTemps | DclInputPs | DclOutput => continue,
+                DclConstantBuffer => {
+                    let [buffer] = insn.operands.as_slice() else {
+                        panic!("expected one constant-buffer declaration operand");
+                    };
+                    assert_eq!(buffer.reg_type, Sm5RegType::ConstantBuffer);
+                    assert_eq!(buffer.indices, [0, cbuffer.len() as u32]);
+                    continue;
+                }
                 Ret => return output_x.expect("shader wrote a scalar output"),
                 _ => {}
             }
@@ -82,6 +90,13 @@ impl ReductionShader {
                 match src.reg_type {
                     Sm5RegType::Temp => temps[plain_register(src) as usize][lane],
                     Sm5RegType::Input => inputs[self.input_slots[&plain_register(src)]][lane],
+                    Sm5RegType::ConstantBuffer => {
+                        assert!(!src.abs && !src.negate && src.rel_index.is_none());
+                        let [0, register] = src.indices.as_slice() else {
+                            panic!("expected an SM5.0 read from cbuffer b0");
+                        };
+                        cbuffer[*register as usize][lane]
+                    }
                     Sm5RegType::Immediate32 => {
                         assert!(!src.abs && !src.negate && src.indices.is_empty());
                         src.imm32[lane]
@@ -106,8 +121,8 @@ impl ReductionShader {
                             0
                         }
                     }
-                    (Ine, [a, b]) => {
-                        if read(a, lane) != read(b, lane) {
+                    (op @ (Ieq | Ine), [a, b]) => {
+                        if (read(a, lane) == read(b, lane)) == (op == Ieq) {
                             u32::MAX
                         } else {
                             0
@@ -149,12 +164,16 @@ fn reduce_matrix_dxbc(intrinsic: &str, rows: [[f32; 3]; 2]) -> [u32; 2] {
     let shader = compile_reduction(&source, 2, 0b0111);
     // Exercise both initial scratch values so a read of an unwritten lane cannot
     // accidentally pass only because that lane starts with a convenient value.
+    evaluate_float_rows(&shader, rows)
+}
+
+fn evaluate_float_rows(shader: &ReductionShader, rows: [[f32; 3]; 2]) -> [u32; 2] {
     [0, u32::MAX].map(|scratch| {
         let inputs = rows.map(|row| {
             let [x, y, z] = row.map(f32::to_bits);
             [x, y, z, scratch]
         });
-        shader.evaluate(&inputs, scratch)
+        shader.evaluate(&inputs, &[], scratch)
     })
 }
 
@@ -223,7 +242,7 @@ fn check_zero_patterns(element: &str, shape: &str, components: usize) {
                     };
                 }
                 assert_eq!(
-                    shader.evaluate(&inputs[..input_count], scratch),
+                    shader.evaluate(&inputs[..input_count], &[], scratch),
                     u32::from(expected),
                     "{intrinsic}({ty}), nonzero mask {pattern:#x}, scratch {scratch:#x}"
                 );
@@ -257,4 +276,90 @@ fn sm5_any_all_int_and_bool_matrices() {
         check_zero_patterns(element, "2x3", 6);
         check_zero_patterns(element, "3x2", 6);
     }
+}
+
+fn check_cbuffer_bool_equality(intrinsic: &str) {
+    let source = format!(
+        "cbuffer InputFlags : register(b0) {{ row_major bool2x3 flags; }};
+         uint main() : SV_Target {{ return (uint)({intrinsic}(flags) == true); }}"
+    );
+    let shader = compile_reduction(&source, 0, 0);
+    // Run the canonical true and false controls as well as a raw HLSL bool word of 1.
+    let results = [u32::MAX, 0, 1].map(|last| {
+        let earlier = if intrinsic == "any" { 0 } else { last.max(1) };
+        [0, u32::MAX].map(|scratch| {
+            let rows = [
+                [earlier, earlier, earlier, scratch],
+                [earlier, earlier, last, scratch],
+            ];
+            shader.evaluate(&[], &rows, scratch)
+        })
+    });
+    assert_eq!(
+        results,
+        [[1; 2], [0; 2], [1; 2]],
+        "{intrinsic}(flags) == true with canonical, false and raw bool words"
+    );
+
+    if intrinsic == "all" {
+        // AnotherLayer treats each nonzero raw bool word as true. The raw words
+        // 1 and 2 have no common set bit, so each must be normalized before AND.
+        let results = [0, u32::MAX].map(|scratch| {
+            let rows = [[1, 2, 1, scratch], [1, 1, 1, scratch]];
+            shader.evaluate(&[], &rows, scratch)
+        });
+        assert_eq!(results, [1; 2], "all(flags) with mixed raw nonzero words");
+    }
+}
+
+#[test]
+fn sm5_any_all_any_cbuffer_bool_equality() {
+    check_cbuffer_bool_equality("any");
+}
+
+#[test]
+fn sm5_any_all_all_cbuffer_bool_equality() {
+    check_cbuffer_bool_equality("all");
+}
+
+fn check_reduction_overload(intrinsic: &str) {
+    let float_overload = "uint pick(float value) { return 7u; }";
+    let bool_overload = "uint pick(bool value) { return (uint)value; }";
+    let (earlier, true_last, false_last) = if intrinsic == "any" {
+        (0.0, -2.0, 0.0)
+    } else {
+        (1.0, -2.0, 0.0)
+    };
+
+    let results = [
+        (float_overload, bool_overload),
+        (bool_overload, float_overload),
+    ]
+    .map(|(first, second)| {
+        let source = format!(
+            "{first}
+                 {second}
+                 uint main(float3 row0 : TEXCOORD0, float3 row1 : TEXCOORD1) : SV_Target {{
+                     return pick({intrinsic}(float2x3(row0, row1)));
+                 }}"
+        );
+        let shader = compile_reduction(&source, 2, 0b0111);
+        [true_last, false_last]
+            .map(|last| evaluate_float_rows(&shader, [[earlier; 3], [earlier, earlier, last]]))
+    });
+    assert_eq!(
+        results,
+        [[[1; 2], [0; 2]]; 2],
+        "pick({intrinsic}(...)) with float-first and bool-first declarations"
+    );
+}
+
+#[test]
+fn sm5_any_all_any_selects_bool_overload() {
+    check_reduction_overload("any");
+}
+
+#[test]
+fn sm5_any_all_all_selects_bool_overload() {
+    check_reduction_overload("all");
 }
