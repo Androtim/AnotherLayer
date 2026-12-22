@@ -10642,4 +10642,218 @@ mod dual_src_blend_tests {
             release_impl(dev_raw);
         }
     }
+
+    #[test]
+    fn entry575_d3d11_tess_msaa4x_stencil_resolve_records_pso_and_cmd() {
+        let (dev_raw, ctx_raw) = make_synthetic_d3d11_device_and_ctx("entry575_tess_msaa_stencil");
+        let state = unsafe { Arc::clone(valid_obj(ctx_raw).unwrap().payload.state()) };
+        let make_synth_entry = |name: &str, stage: al_shader::ShaderStage, shifted: bool| {
+            let words = vec![0x0723_0203u32, 0x0001_0500, 0, 1, 0];
+            D3d11ShaderEntry {
+                compiled: Arc::new(CompiledDxbcShader {
+                    name: name.to_owned(),
+                    stage,
+                    wave_target: al_shader::WaveTarget::Wave64,
+                    decoded_instruction_count: 0,
+                    lowered_ir_ops: 0,
+                    has_dxil: false,
+                    bindings: Vec::new(),
+                    workgroup_size: [1, 1, 1],
+                    input_signature: Vec::new(),
+                    output_signature: Vec::new(),
+                    spirv: al_shader::SpirvCompileResult {
+                        words: words.clone(),
+                        validation: al_shader::SpirvValidationReport {
+                            version: 0x0001_0500,
+                            bound: 1,
+                            instruction_count: 0,
+                            execution_model: 0,
+                            uses_ray_query: false,
+                            uses_subgroup_ops: false,
+                            uses_image_sampling: false,
+                            uses_uniform_buffers: false,
+                            uses_bindless_descriptors: false,
+                            selection_merge_count: 0,
+                            loop_merge_count: 0,
+                        },
+                    },
+                }),
+                shifted_ps_words: shifted.then(|| Arc::new(words)),
+                shifted_ps_dual_src_words: None,
+                raw_bytecode: None,
+                bindings: Vec::new(),
+            }
+        };
+        let vs_id = state.alloc_id();
+        let hs_id = state.alloc_id();
+        let ds_id = state.alloc_id();
+        let ps_id = state.alloc_id();
+        {
+            let mut inner = state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.vs_shaders.insert(
+                vs_id,
+                make_synth_entry("synth_vs_575", al_shader::ShaderStage::Vertex, false),
+            );
+            inner.hs_shaders.insert(
+                hs_id,
+                make_synth_entry("synth_hs_575", al_shader::ShaderStage::Hull, true),
+            );
+            inner.ds_shaders.insert(
+                ds_id,
+                make_synth_entry("synth_ds_575", al_shader::ShaderStage::Domain, true),
+            );
+            inner.ps_shaders.insert(
+                ps_id,
+                make_synth_entry("synth_ps_575", al_shader::ShaderStage::Fragment, true),
+            );
+        }
+
+        unsafe {
+            let vs_obj = alloc_obj(D3d11Payload::VertexShader {
+                state: Arc::clone(&state),
+                id: vs_id,
+            });
+            let hs_obj = alloc_obj(D3d11Payload::HullShader {
+                state: Arc::clone(&state),
+                id: hs_id,
+            });
+            let ds_obj = alloc_obj(D3d11Payload::DomainShader {
+                state: Arc::clone(&state),
+                id: ds_id,
+            });
+            let ps_obj = alloc_obj(D3d11Payload::PixelShader {
+                state: Arc::clone(&state),
+                id: ps_id,
+            });
+
+            let msaa_color_desc = D3d11Texture2dDesc {
+                width: 64,
+                height: 64,
+                mip_levels: 1,
+                array_size: 1,
+                format: 28, // DXGI_FORMAT_R8G8B8A8_UNORM
+                sample_desc: DxgiSampleDesc {
+                    count: 4,
+                    quality: 0,
+                },
+                usage: 0,
+                bind_flags: D3D11_BIND_RENDER_TARGET,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+            };
+            let msaa_dsv_desc = D3d11Texture2dDesc {
+                format: 45, // DXGI_FORMAT_D24_UNORM_S8_UINT
+                bind_flags: D3D11_BIND_DEPTH_STENCIL,
+                ..msaa_color_desc
+            };
+            let resolved_desc = D3d11Texture2dDesc {
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                ..msaa_color_desc
+            };
+
+            let mut msaa_tex: *mut c_void = ptr::null_mut();
+            let mut dsv_tex: *mut c_void = ptr::null_mut();
+            let mut resolved_tex: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_texture2d_impl(dev_raw, &msaa_color_desc, ptr::null(), &mut msaa_tex),
+                S_OK
+            );
+            assert_eq!(
+                dev_create_texture2d_impl(dev_raw, &msaa_dsv_desc, ptr::null(), &mut dsv_tex),
+                S_OK
+            );
+            assert_eq!(
+                dev_create_texture2d_impl(dev_raw, &resolved_desc, ptr::null(), &mut resolved_tex),
+                S_OK
+            );
+
+            let mut rtv: *mut c_void = ptr::null_mut();
+            let mut dsv: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_rtv_impl(dev_raw, msaa_tex.cast(), ptr::null(), &mut rtv),
+                S_OK
+            );
+            assert_eq!(
+                dev_create_dsv_impl(dev_raw, dsv_tex.cast(), ptr::null(), &mut dsv),
+                S_OK
+            );
+
+            let dss_desc = D3d11DepthStencilDesc {
+                depth_enable: 0,
+                depth_write_mask: 0,
+                depth_func: 8,
+                stencil_enable: 1,
+                stencil_read_mask: 0xFF,
+                stencil_write_mask: 0x00,
+                front_face: D3d11DepthStencilOpDesc {
+                    stencil_fail_op: 1,
+                    stencil_depth_fail_op: 1,
+                    stencil_pass_op: 1,
+                    stencil_func: 3, // D3D11_COMPARISON_EQUAL
+                },
+                back_face: D3d11DepthStencilOpDesc {
+                    stencil_fail_op: 1,
+                    stencil_depth_fail_op: 1,
+                    stencil_pass_op: 1,
+                    stencil_func: 3,
+                },
+            };
+            let mut dss_obj: *mut c_void = ptr::null_mut();
+            assert_eq!(dev_create_ds_impl(dev_raw, &dss_desc, &mut dss_obj), S_OK);
+
+            let rtvs = [rtv.cast::<D3d11ComObject>()];
+            ctx_om_set_render_targets_impl(ctx_raw, 1, rtvs.as_ptr(), dsv.cast());
+            ctx_om_set_ds_impl(ctx_raw, dss_obj.cast(), 1);
+            ctx_ia_set_topology_impl(ctx_raw, 36); // D3D11_PRIMITIVE_TOPOLOGY_4_CONTROL_POINT_PATCHLIST
+            ctx_vs_set_shader_impl(ctx_raw, vs_obj, ptr::null(), 0);
+            ctx_hs_set_shader_impl(ctx_raw, hs_obj, ptr::null(), 0);
+            ctx_ds_set_shader_impl(ctx_raw, ds_obj, ptr::null(), 0);
+            ctx_ps_set_shader_impl(ctx_raw, ps_obj, ptr::null(), 0);
+            ctx_draw_impl(ctx_raw, 4, 0);
+            ctx_resolve_subresource_impl(ctx_raw, resolved_tex.cast(), 0, msaa_tex.cast(), 0, 28);
+
+            {
+                let inner = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                assert_eq!(inner.gfx_pso_specs.len(), 1);
+                let spec = inner.gfx_pso_specs.values().next().unwrap();
+                assert_eq!(spec.sample_count, 4);
+                assert_eq!(spec.dsv_format, 45);
+                assert!(spec.stencil_enable);
+                assert_eq!(spec.front_stencil.func, 3);
+                assert_eq!(inner.gfx_pso_tess_specs.len(), 1);
+                assert!(inner
+                    .pending
+                    .commands
+                    .iter()
+                    .any(|c| matches!(c, D3d12ExecCommand::SetTopology(36))));
+                assert!(inner
+                    .pending
+                    .commands
+                    .iter()
+                    .any(|c| matches!(c, D3d12ExecCommand::ResolveSubresource { .. })));
+            }
+
+            release_impl(dss_obj.cast());
+            release_impl(dsv.cast());
+            release_impl(rtv.cast());
+            release_impl(resolved_tex.cast());
+            release_impl(dsv_tex.cast());
+            release_impl(msaa_tex.cast());
+            release_impl(ps_obj);
+            release_impl(ds_obj);
+            release_impl(hs_obj);
+            release_impl(vs_obj);
+            release_impl(ctx_raw);
+            release_impl(dev_raw);
+        }
+    }
 }

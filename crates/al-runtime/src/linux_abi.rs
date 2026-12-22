@@ -1705,6 +1705,45 @@ unsafe fn dispatch_guest_veh(
     false
 }
 
+/// Dispatches a software `RaiseException` to registered guest Win64 VEH handlers.
+///
+/// Returns `true` if a handler returned `EXCEPTION_CONTINUE_EXECUTION` (`-1`).
+///
+/// # Safety
+/// `exc_record_ptr` must point to a valid 152-byte Windows x64 `EXCEPTION_RECORD` and
+/// `ctx_ptr` must point to a valid `CONTEXT` buffer for the duration of the callback.
+pub unsafe fn dispatch_guest_veh_pointers(exc_record_ptr: *mut u8, ctx_ptr: *mut u8) -> bool {
+    if exc_record_ptr.is_null() || ctx_ptr.is_null() {
+        return false;
+    }
+    let bank = GUEST_VEH_ACTIVE_BANK.load(Ordering::Acquire) % VEH_BANKS;
+    let first_veh = GUEST_VEH_BANKS[bank][0].load(Ordering::Acquire);
+    if first_veh == 0 {
+        return false;
+    }
+    #[repr(C)]
+    struct RawExceptionPointers {
+        exception_record: *mut u8,
+        context_record: *mut u8,
+    }
+    let mut ptrs = RawExceptionPointers {
+        exception_record: exc_record_ptr,
+        context_record: ctx_ptr,
+    };
+    for slot in &GUEST_VEH_BANKS[bank] {
+        let addr = slot.load(Ordering::Acquire);
+        if addr == 0 {
+            break;
+        }
+        let handler: unsafe extern "win64" fn(*mut RawExceptionPointers) -> i32 =
+            std::mem::transmute(addr);
+        if handler(&raw mut ptrs) == EXCEPTION_CONTINUE_EXECUTION {
+            return true;
+        }
+    }
+    false
+}
+
 unsafe extern "C" fn guest_signal_handler(sig: i32, info: *mut SigInfo, raw_uctx: *mut c_void) {
     if info.is_null() || raw_uctx.is_null() {
         return;
@@ -2190,5 +2229,56 @@ mod tests {
                 assert_eq!(*p2.add(i as usize), 0xCAFE_0000 ^ (i * 0x111));
             }
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn dispatch_guest_veh_pointers_handles_software_exception() {
+        use std::sync::atomic::{AtomicU32, AtomicU64};
+
+        static LAST_CODE: AtomicU32 = AtomicU32::new(0);
+        static LAST_ARG: AtomicU64 = AtomicU64::new(0);
+        static HITS: AtomicU32 = AtomicU32::new(0);
+
+        unsafe extern "win64" fn test_veh(ptrs: *mut *mut u8) -> i32 {
+            let rec = *ptrs;
+            let code = u32::from_le_bytes([*rec, *rec.add(1), *rec.add(2), *rec.add(3)]);
+            if code == 0xE000_1234 {
+                let mut arg_bytes = [0u8; 8];
+                std::ptr::copy_nonoverlapping(rec.add(32), arg_bytes.as_mut_ptr(), 8);
+                LAST_CODE.store(code, Ordering::Relaxed);
+                LAST_ARG.store(u64::from_le_bytes(arg_bytes), Ordering::Relaxed);
+                HITS.fetch_add(1, Ordering::Relaxed);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            0
+        }
+
+        LAST_CODE.store(0, Ordering::Relaxed);
+        LAST_ARG.store(0, Ordering::Relaxed);
+        HITS.store(0, Ordering::Relaxed);
+
+        let handle = register_guest_veh(1, test_veh as *const () as usize);
+        assert_ne!(handle, 0);
+
+        let mut exc = [0u8; 152];
+        exc[0..4].copy_from_slice(&0xE000_1234u32.to_le_bytes());
+        exc[24..28].copy_from_slice(&1u32.to_le_bytes());
+        exc[32..40].copy_from_slice(&0x1234_ABCDu64.to_le_bytes());
+        let mut ctx = [0u8; 1232];
+
+        let handled = unsafe { dispatch_guest_veh_pointers(exc.as_mut_ptr(), ctx.as_mut_ptr()) };
+        assert!(handled);
+        assert_eq!(HITS.load(Ordering::Relaxed), 1);
+        assert_eq!(LAST_CODE.load(Ordering::Relaxed), 0xE000_1234);
+        assert_eq!(LAST_ARG.load(Ordering::Relaxed), 0x1234_ABCD);
+
+        exc[0..4].copy_from_slice(&0xE000_9999u32.to_le_bytes());
+        let handled_other =
+            unsafe { dispatch_guest_veh_pointers(exc.as_mut_ptr(), ctx.as_mut_ptr()) };
+        assert!(!handled_other);
+        assert_eq!(HITS.load(Ordering::Relaxed), 1);
+
+        assert_eq!(unregister_guest_veh(handle), 1);
     }
 }

@@ -29,8 +29,8 @@ use crate::export_forwarder::{
 };
 use crate::linux_abi::{
     call_win64_with_exit_guard, chkstk_stub_addr, clear_guest_veh_handlers,
-    clear_last_unhandled_fault, count_rwx_mappings_in_proc_maps, exit_current_guest_thread,
-    is_guard_page_armed, linux_mprotect_range, register_guard_pages,
+    clear_last_unhandled_fault, count_rwx_mappings_in_proc_maps, dispatch_guest_veh_pointers,
+    exit_current_guest_thread, is_guard_page_armed, linux_mprotect_range, register_guard_pages,
     register_guest_unhandled_filter, register_guest_veh, take_last_unhandled_fault,
     unregister_guard_pages, unregister_guest_veh, GuestCallOutcome, GuestPeb, GuestSignalBridge,
     GuestStaticTlsTemplate, GuestTeb, LinuxVmMapping, LinuxVmProt, Win64ExceptionPointers,
@@ -12512,33 +12512,55 @@ unsafe extern "win64" fn hle_raise_exception_inner(
         return;
     }
 
+    // Build the EXCEPTION_RECORD once so both VEH (first pass) and .pdata SEH see it.
+    let clamped = (num_args as usize).min(15);
+    let mut exc_rec = Win64ExceptionRecord {
+        exception_code: code,
+        exception_flags: flags,
+        exception_address: if !regs.is_null() { (*regs).rip } else { 0 },
+        number_parameters: clamped as u32,
+        ..Default::default()
+    };
+    if clamped > 0 && (args as usize) >= 0x10000 {
+        for (i, slot) in exc_rec
+            .exception_information
+            .iter_mut()
+            .enumerate()
+            .take(clamped)
+        {
+            *slot = ptr::read_unaligned(args.add(i)) as u64;
+        }
+    }
+    let mut exc_bytes = exc_rec.to_bytes();
+    let mut ctx_bytes = [0u8; WIN64_CONTEXT_SIZE];
+    let seh_disp = if !regs.is_null() {
+        active_seh_dispatcher()
+    } else {
+        None
+    };
+    if let (Some(disp), false) = (seh_disp.as_ref(), regs.is_null()) {
+        let mem = LinuxExecMem::new();
+        let snap = (*regs).to_snapshot();
+        let _ = disp.rtl_capture_context(&mem, ctx_bytes.as_mut_ptr() as usize as u64, &snap);
+    }
+
+    // Windows always runs Vectored Exception Handlers (VEH) before frame-based SEH.
+    if dispatch_guest_veh_pointers(exc_bytes.as_mut_ptr(), ctx_bytes.as_mut_ptr()) {
+        if let Some(env) = LinuxExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernel32.dll",
+                "RaiseException",
+                HleCallDisposition::Handled,
+            );
+        }
+        return;
+    }
+
     // Attempt Win64 `.pdata` SEH first-pass dispatch (used by LuaJIT `0xE24C4A02`,
     // MSVC `__try`/`__except`, and Win64 structured exception handlers).
     if !regs.is_null() {
-        if let Some(disp) = active_seh_dispatcher() {
+        if let Some(disp) = seh_disp {
             let mem = LinuxExecMem::new();
-            let snap = (*regs).to_snapshot();
-            let clamped = (num_args as usize).min(15);
-            let mut exc_rec = Win64ExceptionRecord {
-                exception_code: code,
-                exception_flags: flags,
-                exception_address: (*regs).rip,
-                number_parameters: clamped as u32,
-                ..Default::default()
-            };
-            if clamped > 0 && (args as usize) >= 0x10000 {
-                for (i, slot) in exc_rec
-                    .exception_information
-                    .iter_mut()
-                    .enumerate()
-                    .take(clamped)
-                {
-                    *slot = ptr::read_unaligned(args.add(i)) as u64;
-                }
-            }
-            let mut exc_bytes = exc_rec.to_bytes();
-            let mut ctx_bytes = [0u8; WIN64_CONTEXT_SIZE];
-            let _ = disp.rtl_capture_context(&mem, ctx_bytes.as_mut_ptr() as usize as u64, &snap);
             let mut walk_ctx_bytes = ctx_bytes;
             let mut history_table = [0u8; 256];
 
