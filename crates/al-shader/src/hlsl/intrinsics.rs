@@ -4442,13 +4442,19 @@ pub(crate) fn eval_builtin_call(
                 regs: vec![dst],
             })
         }
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-any
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-all
         "any" | "all" => {
             expect_arg_count(l, name, args, 1, span)?;
             let v = l.eval_expr(&args[0])?;
-            let lanes = ty_lanes(&v.ty).max(1);
             let bt = matching_scalar_ty(&v, ScalarTy::Bool);
             let cb = l.cast_val(&v, &bt, span)?;
             l.free_val(&v);
+            // A matrix uses one register per row, with only its column lanes occupied.
+            let lanes = match &cb.ty {
+                Ty::Mat { cols, .. } => *cols,
+                _ => ty_lanes(&cb.ty),
+            };
             let acc = l.alloc_temp();
             l.sm5.emit_body(
                 OP_MOV,
@@ -4457,17 +4463,20 @@ pub(crate) fn eval_builtin_call(
                 &[Op::dst_r(acc, 0x1), Op::src_r(cb.regs[0], [0, 0, 0, 0])],
             );
             let combine_op = if name == "any" { OP_OR } else { OP_AND };
-            for lane in 1..lanes {
-                l.sm5.emit_body(
-                    combine_op,
-                    false,
-                    false,
-                    &[
-                        Op::dst_r(acc, 0x1),
-                        Op::src_r(acc, [0, 0, 0, 0]),
-                        Op::src_r(cb.regs[0], [lane; 4]),
-                    ],
-                );
+            for (row, &reg) in cb.regs.iter().enumerate() {
+                let first_lane = u8::from(row == 0);
+                for lane in first_lane..lanes {
+                    l.sm5.emit_body(
+                        combine_op,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(acc, 0x1),
+                            Op::src_r(acc, [0, 0, 0, 0]),
+                            Op::src_r(reg, [lane; 4]),
+                        ],
+                    );
+                }
             }
             l.free_val(&cb);
             Ok(Val {
