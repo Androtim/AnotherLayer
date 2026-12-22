@@ -20,8 +20,8 @@
 
 use super::{
     default_os_ext, read_cstr_bounded, read_wstr_bounded, ERROR_ACCESS_DENIED,
-    ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, E_INVALIDARG, E_NOINTERFACE, E_POINTER, S_FALSE,
-    S_OK,
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, E_INVALIDARG,
+    E_NOINTERFACE, E_POINTER, S_FALSE, S_OK,
 };
 use crate::d3d12_com::Guid;
 use crate::resolver::ImportResolution;
@@ -767,6 +767,32 @@ hcb7_abi_fn!(pub hle_set_handle_count(u_number_of_handles: u32) -> u32 {
     u_number_of_handles
 });
 
+hcb7_abi_fn!(pub hle_get_system_time_adjustment(
+    lp_time_adjustment: *mut u32,
+    lp_time_increment: *mut u32,
+    lp_time_adjustment_disabled: *mut i32,
+) -> i32 {
+    if !is_valid_mut_ptr(lp_time_adjustment)
+        || !is_valid_mut_ptr(lp_time_increment)
+        || !is_valid_mut_ptr(lp_time_adjustment_disabled)
+    {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // Nominal 15.625 ms clock tick in 100 ns units, adjustment disabled.
+    unsafe {
+        ptr::write_unaligned(lp_time_adjustment, 156_250);
+        ptr::write_unaligned(lp_time_increment, 156_250);
+        ptr::write_unaligned(lp_time_adjustment_disabled, 1);
+    }
+    1
+});
+
+hcb7_abi_fn!(pub hle_set_system_time(_lp_system_time: *const c_void) -> i32 {
+    set_last_error(ERROR_PRIVILEGE_NOT_HELD);
+    0
+});
+
 hcb7_abi_fn!(pub hle_set_system_time_adjustment(
     _dw_time_adjustment: u32,
     _b_time_adjustment_disabled: i32,
@@ -852,8 +878,10 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         KERNEL32_DLL | KERNELBASE_DLL => match sym_name {
             "DefineDosDeviceW" => hle_define_dos_device_w as *const () as usize,
             "DeleteTimerQueueEx" => hle_delete_timer_queue_ex as *const () as usize,
+            "GetSystemTimeAdjustment" => hle_get_system_time_adjustment as *const () as usize,
             "SetFileApisToANSI" => hle_set_file_apis_to_ansi as *const () as usize,
             "SetHandleCount" => hle_set_handle_count as *const () as usize,
+            "SetSystemTime" => hle_set_system_time as *const () as usize,
             "SetSystemTimeAdjustment" => hle_set_system_time_adjustment as *const () as usize,
             "SetVolumeLabelW" => hle_set_volume_label_w as *const () as usize,
             "VirtualAllocExNuma" => hle_virtual_alloc_ex_numa as *const () as usize,
@@ -1036,6 +1064,15 @@ mod tests {
                 ERROR_ACCESS_DENIED as i32
             );
             assert_eq!(hle_define_dos_device_w(0, ptr::null(), ptr::null()), 0);
+            let mut adj = 0u32;
+            let mut inc = 0u32;
+            let mut disabled = 0i32;
+            assert_eq!(
+                hle_get_system_time_adjustment(&mut adj, &mut inc, &mut disabled),
+                1
+            );
+            assert_eq!((adj, inc, disabled), (156_250, 156_250, 1));
+            assert_eq!(hle_set_system_time(ptr::null()), 0);
             assert_eq!(hle_set_system_time_adjustment(0, 1), 0);
             assert_eq!(hle_set_volume_label_w(ptr::null(), ptr::null()), 0);
             assert!(hle_virtual_alloc_ex_numa(
@@ -1069,8 +1106,10 @@ mod tests {
             (ADVAPI32_DLL, "RegUnLoadKeyW"),
             (KERNEL32_DLL, "DefineDosDeviceW"),
             (KERNEL32_DLL, "DeleteTimerQueueEx"),
+            (KERNEL32_DLL, "GetSystemTimeAdjustment"),
             (KERNEL32_DLL, "SetFileApisToANSI"),
             (KERNEL32_DLL, "SetHandleCount"),
+            (KERNEL32_DLL, "SetSystemTime"),
             (KERNEL32_DLL, "SetSystemTimeAdjustment"),
             (KERNEL32_DLL, "SetVolumeLabelW"),
             (KERNEL32_DLL, "VirtualAllocExNuma"),

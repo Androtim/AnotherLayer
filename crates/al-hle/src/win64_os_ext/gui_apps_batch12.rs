@@ -632,26 +632,18 @@ b12_abi_fn!(pub hle_get_accept_ex_sockaddrs(
     }
 });
 
-// ---- 10. ws2_32.dll!WSAAddressToStringW / WSAStringToAddressW ----
+// ---- 10. ws2_32.dll!WSAAddressToStringA / WSAAddressToStringW / WSAStringToAddressW ----
 
-b12_abi_fn!(pub hle_wsa_address_to_string_w(
+unsafe fn format_wsa_address(
     lpsa_address: *const u8,
     dw_address_length: u32,
-    _lp_protocol_info: *const c_void,
-    lpsz_address_string: *mut u16,
-    lpdw_address_string_length: *mut u32,
-) -> i32 {
-    if !is_valid_ptr(lpsa_address) || !is_valid_mut_ptr(lpdw_address_string_length) {
-        set_last_error(WSAEFAULT as u32);
-        return -1;
-    }
+) -> Result<String, u32> {
     if dw_address_length < 2 {
-        set_last_error(WSAEINVAL as u32);
-        return -1;
+        return Err(WSAEINVAL as u32);
     }
     // SAFETY: Checked `dw_address_length >= 2`.
     let family = unsafe { u16::from_ne_bytes([*lpsa_address, *lpsa_address.add(1)]) };
-    let formatted = match family {
+    match family {
         AF_INET if dw_address_length >= 16 => {
             // SAFETY: Validated `dw_address_length >= 16`.
             let port = unsafe { u16::from_be_bytes([*lpsa_address.add(2), *lpsa_address.add(3)]) };
@@ -664,9 +656,9 @@ b12_abi_fn!(pub hle_wsa_address_to_string_w(
                 )
             };
             if port != 0 {
-                format!("{ip}:{port}")
+                Ok(format!("{ip}:{port}"))
             } else {
-                ip.to_string()
+                Ok(ip.to_string())
             }
         }
         AF_INET6 if dw_address_length >= 28 => {
@@ -676,13 +668,70 @@ b12_abi_fn!(pub hle_wsa_address_to_string_w(
             unsafe { ptr::copy_nonoverlapping(lpsa_address.add(8), octets.as_mut_ptr(), 16) };
             let ip = Ipv6Addr::from(octets);
             if port != 0 {
-                format!("[{ip}]:{port}")
+                Ok(format!("[{ip}]:{port}"))
             } else {
-                ip.to_string()
+                Ok(ip.to_string())
             }
         }
-        _ => {
-            set_last_error(WSAEAFNOSUPPORT as u32);
+        _ => Err(WSAEAFNOSUPPORT as u32),
+    }
+}
+
+b12_abi_fn!(pub hle_wsa_address_to_string_a(
+    lpsa_address: *const u8,
+    dw_address_length: u32,
+    _lp_protocol_info: *const c_void,
+    lpsz_address_string: *mut u8,
+    lpdw_address_string_length: *mut u32,
+) -> i32 {
+    if !is_valid_ptr(lpsa_address) || !is_valid_mut_ptr(lpdw_address_string_length) {
+        set_last_error(WSAEFAULT as u32);
+        return -1;
+    }
+    let formatted = match unsafe { format_wsa_address(lpsa_address, dw_address_length) } {
+        Ok(s) => s,
+        Err(err) => {
+            set_last_error(err);
+            return -1;
+        }
+    };
+    let bytes = formatted.as_bytes();
+    let needed = bytes.len() + 1;
+    // SAFETY: Validated writable length pointer.
+    let cap = unsafe { ptr::read_unaligned(lpdw_address_string_length) } as usize;
+    unsafe { ptr::write_unaligned(lpdw_address_string_length, needed as u32) };
+    if lpsz_address_string.is_null() || cap < needed {
+        set_last_error(WSAEFAULT as u32);
+        return -1;
+    }
+    if !is_valid_mut_ptr(lpsz_address_string) {
+        set_last_error(WSAEFAULT as u32);
+        return -1;
+    }
+    // SAFETY: Validated writable buffer with capacity >= `needed`.
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), lpsz_address_string, bytes.len());
+        *lpsz_address_string.add(bytes.len()) = 0;
+    }
+    set_last_error(ERROR_SUCCESS);
+    0
+});
+
+b12_abi_fn!(pub hle_wsa_address_to_string_w(
+    lpsa_address: *const u8,
+    dw_address_length: u32,
+    _lp_protocol_info: *const c_void,
+    lpsz_address_string: *mut u16,
+    lpdw_address_string_length: *mut u32,
+) -> i32 {
+    if !is_valid_ptr(lpsa_address) || !is_valid_mut_ptr(lpdw_address_string_length) {
+        set_last_error(WSAEFAULT as u32);
+        return -1;
+    }
+    let formatted = match unsafe { format_wsa_address(lpsa_address, dw_address_length) } {
+        Ok(s) => s,
+        Err(err) => {
+            set_last_error(err);
             return -1;
         }
     };
@@ -1155,6 +1204,7 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         ("mswsock.dll", "GetAcceptExSockaddrs") => {
             hle_get_accept_ex_sockaddrs as *const () as usize
         }
+        ("ws2_32.dll", "WSAAddressToStringA") => hle_wsa_address_to_string_a as *const () as usize,
         ("ws2_32.dll", "WSAAddressToStringW") => hle_wsa_address_to_string_w as *const () as usize,
         ("ws2_32.dll", "WSAStringToAddressW") => hle_wsa_string_to_address_w as *const () as usize,
         ("wlanapi.dll", "WlanOpenHandle") => hle_wlan_open_handle as *const () as usize,
@@ -1242,6 +1292,7 @@ mod tests {
             ("user32.dll", "PrivateExtractIconsW"),
             ("mswsock.dll", "AcceptEx"),
             ("mswsock.dll", "GetAcceptExSockaddrs"),
+            ("ws2_32.dll", "WSAAddressToStringA"),
             ("ws2_32.dll", "WSAAddressToStringW"),
             ("ws2_32.dll", "WSAStringToAddressW"),
             ("wlanapi.dll", "WlanOpenHandle"),
@@ -1345,6 +1396,32 @@ mod tests {
             );
             let rendered = String::from_utf16_lossy(&out_w[..(out_len as usize - 1)]);
             assert_eq!(rendered, "127.0.0.1:8080");
+            // WSAAddressToStringA IPv4 + short-buffer sizing contract.
+            let mut out_a = [0u8; 64];
+            let mut out_a_len = 4u32;
+            assert_eq!(
+                hle_wsa_address_to_string_a(
+                    sa.as_ptr(),
+                    sa_len as u32,
+                    ptr::null(),
+                    out_a.as_mut_ptr(),
+                    &mut out_a_len
+                ),
+                -1
+            );
+            assert_eq!(out_a_len, 15);
+            assert_eq!(
+                hle_wsa_address_to_string_a(
+                    sa.as_ptr(),
+                    sa_len as u32,
+                    ptr::null(),
+                    out_a.as_mut_ptr(),
+                    &mut out_a_len
+                ),
+                0
+            );
+            assert_eq!(&out_a[..(out_a_len as usize - 1)], b"127.0.0.1:8080");
+            assert_eq!(out_a[out_a_len as usize - 1], 0);
 
             // WlanOpenHandle / WlanEnumInterfaces / WlanFreeMemory / WlanCloseHandle.
             let mut neg = 0u32;

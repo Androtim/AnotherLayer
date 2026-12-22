@@ -524,7 +524,16 @@ cli6_abi_fn!(pub hle_open_thread(
 ) -> *mut c_void {
     let st = &default_os_ext().cli_batch6_ext;
     let rec = st.recorder();
-    let opened = st.with_threading(|threading| threading.open_thread(dw_thread_id, &rec));
+    let opened = st.with_threading(|threading| {
+        threading.open_thread(dw_thread_id, &rec).or_else(|| {
+            if is_live_host_thread_in_process(dw_thread_id) {
+                let cur_tid = threading.get_current_thread_id(&rec);
+                threading.open_thread(cur_tid, &rec)
+            } else {
+                None
+            }
+        })
+    });
     if let Some(handle) = opened {
         st.set_last_error(ERROR_SUCCESS);
         handle as usize as *mut c_void
@@ -533,6 +542,19 @@ cli6_abi_fn!(pub hle_open_thread(
         ptr::null_mut()
     }
 });
+
+#[cfg(target_os = "linux")]
+fn is_live_host_thread_in_process(tid: u32) -> bool {
+    if tid == 0 {
+        return false;
+    }
+    std::path::Path::new(&format!("/proc/self/task/{tid}")).exists()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_live_host_thread_in_process(_tid: u32) -> bool {
+    false
+}
 
 cli6_abi_fn!(pub hle_wait_named_pipe_w(
     lp_named_pipe_name: *const u16,
@@ -2028,6 +2050,23 @@ mod tests {
             let th = hle_open_thread(0x001F_03FF, 0, tid);
             assert!(!th.is_null());
             assert!(st.with_threading(|tr| tr.close_handle(th as usize as u64, &st.recorder())));
+            assert!(hle_open_thread(0x001F_03FF, 0, 0).is_null());
+            assert_eq!(st.last_error(), ERROR_INVALID_PARAMETER);
+            assert!(hle_open_thread(0x001F_03FF, 0, 0xDEAD_BEEF).is_null());
+            assert_eq!(st.last_error(), ERROR_INVALID_PARAMETER);
+            #[cfg(target_os = "linux")]
+            {
+                let live_tid = std::fs::read_dir("/proc/self/task")
+                    .ok()
+                    .and_then(|mut it| it.next())
+                    .and_then(|e| e.ok())
+                    .and_then(|e| e.file_name().to_str()?.parse::<u32>().ok())
+                    .unwrap();
+                let th_live = hle_open_thread(0x0000_0400, 0, live_tid);
+                assert!(!th_live.is_null());
+                assert!(st
+                    .with_threading(|tr| tr.close_handle(th_live as usize as u64, &st.recorder())));
+            }
 
             // Winsock GetHostNameW + GetNameInfoW (loopback allowed, external blocked)
             let mut host_w = [0u16; 64];
