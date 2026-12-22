@@ -97,10 +97,18 @@ Each admitted press reserves space for its release. A new keyboard press
 that cannot reserve both slots uses the classic path for that key. Keyboard
 repeats can be dropped under load. A matching focus-loss release can still
 reach its original target after the source hides. The subsequent focus
-reset clears any remaining reservations for that source. An identical
-registration preserves held associations. An actual change or removal
-forgets old raw press associations and leaves queued packets readable
-under the usual handle rules.
+reset clears any remaining reservations for that source. A registration
+update preserves an admitted press when its effective recipient stays the
+same. The new flags apply to future presses. Unregistering the keyboard or
+changing the recipient ends the old association without forwarding its
+release to the new recipient. Already queued records stay readable under
+the usual handle rules.
+
+Destroying a source window uses the reserved slot to send one matching
+release for each admitted press still held on a surviving target. The
+release keeps the original make code and virtual key and uses the matching
+key-up or system-key-up message. Destroying the recipient removes its
+pending records and retires its handles.
 
 ## Positions, layouts and characters
 

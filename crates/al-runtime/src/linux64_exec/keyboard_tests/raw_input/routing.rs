@@ -55,6 +55,61 @@ fn keyboard_raw_registration_routes_and_retires_targets() {
     });
 }
 
+#[derive(Clone, Copy)]
+enum SourceDestroy {
+    RemovedMake,
+    PendingMake,
+    Released,
+}
+
+fn check_source_destroy(mode: SourceDestroy) {
+    raw_fixture(|env, source, api| {
+        let target = env
+            .windows
+            .create_window_ex(true, CreateWindowDesc::default(), &env.recorder)
+            .unwrap();
+        assert_eq!(api.register(&[device(6, NOLEGACY, target)]), 1);
+        send(env, source, a(), Down);
+        let make = key(0x1e, 0, 0x41);
+        let release = key(0x1e, BREAK, 0x41);
+        let expected = match mode {
+            SourceDestroy::RemovedMake => {
+                let msg = api.raw(target, PM_REMOVE).unwrap();
+                assert_eq!(api.read(msg.l_param), make);
+                api.finish(&msg);
+                vec![release]
+            }
+            SourceDestroy::PendingMake => vec![make, release],
+            SourceDestroy::Released => {
+                send(env, source, a(), Up);
+                vec![make, release]
+            }
+        };
+        // SAFETY: source belongs to the active synthetic guest and target is a separate window.
+        assert_eq!(unsafe { hle_destroy_window(source as _) }, 1);
+        assert!(api.raw(source, PM_REMOVE).is_none());
+        assert_eq!(api.raw(target, 0).unwrap().hwnd, target);
+        assert_eq!(api.drain(120), expected);
+        assert!(api.raw(target, PM_REMOVE).is_none());
+        assert_eq!(api.next_size(), 0);
+    });
+}
+
+#[test]
+fn keyboard_raw_source_destroy_after_removed_make() {
+    check_source_destroy(SourceDestroy::RemovedMake);
+}
+
+#[test]
+fn keyboard_raw_source_destroy_with_pending_make() {
+    check_source_destroy(SourceDestroy::PendingMake);
+}
+
+#[test]
+fn keyboard_raw_source_destroy_after_release() {
+    check_source_destroy(SourceDestroy::Released);
+}
+
 fn classic_move(env: &LinuxExecEnv, hwnd: u64) {
     post_virtual_mouse_message(
         &env.windows,
@@ -156,12 +211,15 @@ fn keyboard_raw_nolegacy_stays_with_each_press_and_device_class() {
         classic_move(env, hwnd);
         assert!(has_classic_move());
         no_classic_key();
+        let raw_press = api.raw(hwnd, PM_REMOVE).unwrap();
+        assert_eq!(api.read(raw_press.l_param), key(0x1e, 0, 0x41));
+        api.finish(&raw_press);
         assert_eq!(api.register(&[device(6, 0, 0)]), 1);
         send(env, hwnd, a(), Repeat);
         send(env, hwnd, a(), Up);
         key_polling(false);
         no_classic_key();
-        assert_eq!(api.drain(80), [key(0x1e, 0, 0x41)]);
+        assert_eq!(api.drain(120), [key(0x1e, 0, 0x41), key(0x1e, BREAK, 0x41)]);
 
         assert_eq!(api.register(&[device(2, NOLEGACY, 0)]), 1);
         classic_move(env, hwnd);
@@ -176,7 +234,10 @@ fn keyboard_raw_nolegacy_stays_with_each_press_and_device_class() {
             api.peek(hwnd, WM_CHAR, WM_CHAR, PM_REMOVE).unwrap().w_param,
             u64::from(b'a')
         );
-        assert_eq!(api.register(&[device(6, NOLEGACY, 0)]), 1);
+        let raw_press = api.raw(hwnd, PM_REMOVE).unwrap();
+        assert_eq!(api.read(raw_press.l_param), key(0x1e, 0, 0x41));
+        api.finish(&raw_press);
+        assert_eq!(api.register(&[device(6, NOLEGACY, hwnd)]), 1);
         for (action, message) in [(Repeat, WM_KEYDOWN), (Up, WM_KEYUP)] {
             send(env, hwnd, a(), action);
             let next = api.peek(hwnd, WM_KEYDOWN, WM_KEYUP, PM_REMOVE).unwrap();
@@ -184,7 +245,7 @@ fn keyboard_raw_nolegacy_stays_with_each_press_and_device_class() {
         }
         key_polling(false);
         no_classic_key();
-        assert_eq!(api.drain(80), [key(0x1e, 0, 0x41)]);
+        assert_eq!(api.drain(120), [key(0x1e, 0, 0x41), key(0x1e, BREAK, 0x41)]);
 
         send(env, hwnd, a(), Held);
         key_polling(true);
@@ -347,6 +408,9 @@ fn keyboard_raw_altgr_classic_ctrl_release_survives_registration_change() {
         assert_eq!(api.register(&[device(6, 0, 0)]), 1);
         send(env, hwnd, altgr, Down);
         assert_eq!(classic(), [(WM_KEYDOWN, 17), (WM_KEYDOWN, 18)]);
+        let raw_press = api.raw(hwnd, PM_REMOVE).unwrap();
+        assert_eq!(api.read(raw_press.l_param), key(0x38, E0, 18));
+        api.finish(&raw_press);
         assert_eq!(api.register(&[device(6, NOLEGACY, 0)]), 1);
         send(env, hwnd, ctrl, Down);
         assert!(classic().is_empty());
@@ -354,17 +418,35 @@ fn keyboard_raw_altgr_classic_ctrl_release_survives_registration_change() {
         assert_eq!(classic(), [(WM_KEYUP, 17), (WM_KEYUP, 18)]);
         send(env, hwnd, ctrl, Up);
         assert!(classic().is_empty());
-        let packets = [key(0x38, E0, 18), key(0x1d, 0, 17), key(0x1d, BREAK, 17)];
-        assert_eq!(api.drain(120), packets);
+        assert_eq!(
+            api.drain(160),
+            [
+                key(0x1d, 0, 17),
+                key(0x38, E0 | BREAK, 18),
+                key(0x1d, BREAK, 17)
+            ]
+        );
 
         send(env, hwnd, altgr, Down);
         assert!(classic().is_empty());
+        let raw_press = api.raw(hwnd, PM_REMOVE).unwrap();
+        assert_eq!(api.read(raw_press.l_param), key(0x38, E0, 18));
+        api.finish(&raw_press);
         assert_eq!(api.register(&[device(6, 0, 0)]), 1);
         send(env, hwnd, ctrl, Down);
         send(env, hwnd, ctrl, Up);
         assert_eq!(classic(), [(WM_KEYDOWN, 17), (WM_KEYUP, 17)]);
         send(env, hwnd, altgr, Up);
         assert!(classic().is_empty());
-        assert_eq!(api.drain(120), packets);
+        let altgr_break = Record::Key {
+            scan: 0x38,
+            flags: E0 | BREAK,
+            vk: 18,
+            message: 0x105,
+        };
+        assert_eq!(
+            api.drain(160),
+            [key(0x1d, 0, 17), key(0x1d, BREAK, 17), altgr_break]
+        );
     });
 }

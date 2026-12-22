@@ -52,10 +52,10 @@ impl RawInputPacket {
         &self.bytes[..size]
     }
 
-    fn keyboard(key: HostKey, message: u32) -> Self {
+    fn keyboard(scan: u16, vkey: u16, up: bool, message: u32) -> Self {
         // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawkeyboard
-        let flags: u16 = u16::from(key.action == KeyAction::Up)
-            | match key.scan >> 8 {
+        let flags: u16 = u16::from(up)
+            | match scan >> 8 {
                 0xe0 => 2,
                 0xe1 => 4,
                 _ => 0,
@@ -64,11 +64,11 @@ impl RawInputPacket {
         bytes[..4].copy_from_slice(&RIM_TYPEKEYBOARD.to_le_bytes());
         bytes[4..8].copy_from_slice(&(KEYBOARD_PACKET_SIZE as u32).to_le_bytes());
         bytes[8..16].copy_from_slice(&(VIRTUAL_RAW_KEYBOARD_HANDLE as u64).to_le_bytes());
-        bytes[24..26].copy_from_slice(&(key.scan & 255).to_le_bytes());
+        bytes[24..26].copy_from_slice(&(scan & 255).to_le_bytes());
         bytes[26..28].copy_from_slice(&flags.to_le_bytes());
         // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/about-keyboard-input
         // Legacy VKs share the generic modifier value. The scan identifies the side.
-        bytes[30..32].copy_from_slice(&normalize_generic_vk(key.vkey).to_le_bytes());
+        bytes[30..32].copy_from_slice(&normalize_generic_vk(vkey).to_le_bytes());
         bytes[32..36].copy_from_slice(&message.to_le_bytes());
         Self {
             bytes,
@@ -82,6 +82,7 @@ struct KeyPress {
     target: u64,
     vkey: u16,
     no_legacy: bool,
+    break_message: u32,
 }
 
 #[derive(Debug)]
@@ -118,7 +119,7 @@ impl RawMouse {
         self.legacy = 0;
     }
 
-    pub(super) fn destroy(&mut self, hwnd: u64) {
+    fn destroy_target(&mut self, hwnd: u64) {
         if self.source == Some(hwnd) {
             self.source = None;
             self.reset_delivery();
@@ -133,8 +134,7 @@ impl RawMouse {
         {
             self.keyboard_registration = None;
         }
-        self.keys
-            .retain(|&(source, _), press| source != hwnd && press.target != hwnd);
+        self.keys.retain(|_, press| press.target != hwnd);
         self.pending.retain(|p| p.target != hwnd);
         self.delivered.retain(|p| p.target != hwnd);
     }
@@ -187,6 +187,30 @@ impl RawMouse {
 }
 
 impl WindowQueues {
+    pub(super) fn destroy_raw_input(&mut self, hwnd: u64, time_ms: u32) {
+        self.raw.destroy_target(hwnd);
+
+        // A destroyed source cannot deliver later host releases. Transfer
+        // each live recipient's existing reservation to a single break.
+        let mut releases = Vec::new();
+        self.raw.keys.retain(|&(source, scan), press| {
+            if source != hwnd {
+                return true;
+            }
+            releases.push((press.target, scan, press.vkey, press.break_message));
+            false
+        });
+        for (target, scan, vkey, message) in releases {
+            if self.entries.get(&target).is_some_and(|win| !win.destroyed) {
+                self.enqueue(
+                    target,
+                    time_ms,
+                    RawInputPacket::keyboard(scan, vkey, true, message),
+                );
+            }
+        }
+    }
+
     fn destination(&self, source: u64) -> Option<(u64, u32)> {
         let (target, flags) = self.raw.registration?;
         let win = self.entries.get(&source)?;
@@ -320,7 +344,7 @@ impl WindowQueues {
     pub(super) fn route_raw_keyboard(
         &mut self,
         source: u64,
-        mut key: HostKey,
+        key: HostKey,
         time_ms: u32,
         message: u32,
     ) -> bool {
@@ -331,11 +355,10 @@ impl WindowQueues {
             let Some(press) = self.raw.keys.remove(&identity) else {
                 return false;
             };
-            key.vkey = press.vkey;
             self.enqueue(
                 press.target,
                 time_ms,
-                RawInputPacket::keyboard(key, message),
+                RawInputPacket::keyboard(key.scan, press.vkey, true, message),
             );
             return press.no_legacy;
         }
@@ -346,8 +369,11 @@ impl WindowQueues {
             if matches!(key.action, KeyAction::Down | KeyAction::Repeat) {
                 let (target, no_legacy) = (press.target, press.no_legacy);
                 if self.raw.pending.len() < MAX_PENDING - self.raw.reserved_releases().max(64) {
-                    key.vkey = press.vkey;
-                    self.enqueue(target, time_ms, RawInputPacket::keyboard(key, message));
+                    self.enqueue(
+                        target,
+                        time_ms,
+                        RawInputPacket::keyboard(key.scan, press.vkey, false, message),
+                    );
                 }
                 return no_legacy;
             }
@@ -358,13 +384,20 @@ impl WindowQueues {
         {
             return false;
         }
-        self.enqueue(target, time_ms, RawInputPacket::keyboard(key, message));
+        self.enqueue(
+            target,
+            time_ms,
+            RawInputPacket::keyboard(key.scan, key.vkey, false, message),
+        );
         self.raw.keys.insert(
             identity,
             KeyPress {
                 target,
                 vkey: key.vkey,
                 no_legacy,
+                // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/about-keyboard-input
+                // WM_KEYDOWN and WM_SYSKEYDOWN precede their matching up IDs.
+                break_message: message + 1,
             },
         );
         no_legacy
@@ -439,7 +472,11 @@ impl WindowRuntime {
         }
         if let Some(registration) = keyboard.filter(|&value| value != q.raw.keyboard_registration) {
             q.raw.keyboard_registration = registration;
-            q.raw.keys.clear();
+            q.raw.keys.retain(|&(source, _), press| match registration {
+                Some((0, _)) => press.target == source,
+                Some((target, _)) => press.target == target,
+                None => false,
+            });
         }
         true
     }

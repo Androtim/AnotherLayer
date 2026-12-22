@@ -550,3 +550,135 @@ fn raw_mouse_cannot_evict_release_of_observed_click() {
         .chunks_exact(2)
         .all(|pair| { pair[0].as_slice()[28] == 1 && pair[1].as_slice()[28] == 2 }));
 }
+
+#[test]
+fn raw_mouse_keyboard_equivalent_retargeting_keeps_press() {
+    use crate::win64_os_ext::godot_user32_final_a_m::GodotUser32FinalAMState;
+
+    let key = HostKey {
+        vkey: 65,
+        scan: 0x1e,
+        action: KeyAction::Down,
+        layout: 0,
+        text: Some('a'),
+        dead: false,
+        altgr: false,
+        locks: 0,
+    };
+    for initially_suppressed in [false, true] {
+        let rt = WindowRuntime::new();
+        let api = GodotUser32FinalAMState::new();
+        let source = window(&rt);
+        let explicit = Some(Some((source, RIDEV_NOLEGACY)));
+        let follows_focus = Some(Some((0, 0)));
+        let (initial, changed) = if initially_suppressed {
+            (explicit, follows_focus)
+        } else {
+            (follows_focus, explicit)
+        };
+        let legacy = || rt.peek_message_a(source, 0x100, 0x101, PM_REMOVE, &test_recorder());
+        assert!(rt.register_raw_devices(None, initial));
+        rt.post_keyboard(source, key, &api);
+        let make = next(&rt, PM_REMOVE).unwrap();
+        assert_eq!(make.hwnd, source);
+        assert_eq!(legacy().is_none(), initially_suppressed);
+
+        assert!(rt.register_raw_devices(None, changed));
+        for action in [KeyAction::Repeat, KeyAction::Up] {
+            rt.post_keyboard(source, HostKey { action, ..key }, &api);
+            assert_eq!(legacy().is_none(), initially_suppressed);
+        }
+        let packets = rt.drain_raw_input(2 * KEYBOARD_PACKET_SIZE).unwrap();
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].as_slice()[26], 0);
+        assert_eq!(packets[1].as_slice()[26], 1);
+        assert_eq!(rt.raw_input_data(make.lparam).unwrap().as_slice()[26], 0);
+        assert!(next(&rt, PM_REMOVE).is_none());
+    }
+}
+
+#[test]
+fn raw_mouse_source_destruction_delivers_reserved_system_break_once() {
+    for (remove_make, remove_break) in [(false, false), (true, false), (true, true)] {
+        let rt = WindowRuntime::new();
+        let (source, target) = (window(&rt), window(&rt));
+        let registration = Some(Some((target, RIDEV_NOLEGACY)));
+        assert!(rt.register_raw_devices(registration, registration));
+        rt.raw_pointer_focus(source, true);
+        let alt = HostKey {
+            scan: 0xe038,
+            vkey: 165,
+            action: KeyAction::Down,
+            layout: 0,
+            text: None,
+            dead: false,
+            altgr: false,
+            locks: 0,
+        };
+        assert!(rt.queues().route_raw_keyboard(source, alt, 10, 0x104));
+        let make = remove_make.then(|| next(&rt, PM_REMOVE).unwrap());
+        if remove_break {
+            let up = HostKey {
+                action: KeyAction::Up,
+                ..alt
+            };
+            assert!(rt.queues().route_raw_keyboard(source, up, 11, 0x105));
+            assert_eq!(
+                rt.raw_input_data(next(&rt, PM_REMOVE).unwrap().lparam)
+                    .unwrap()
+                    .as_slice()[26],
+                3
+            );
+        }
+        // Use the unreserved queue space before destroying the source.
+        for _ in 0..MAX_PENDING {
+            rt.post_relative_motion(source, 256, -256);
+        }
+        for _ in 0..32 {
+            assert!(rt.route_mouse_message(source, 0x0201, 0));
+            assert!(rt.route_mouse_message(source, 0x0202, 0));
+        }
+        {
+            let q = rt.queues();
+            assert_eq!(q.raw.pending.len() + q.raw.reserved_releases(), MAX_PENDING);
+        }
+        assert!(rt.destroy_window(source, &test_recorder()));
+        assert!(!rt.destroy_window(source, &test_recorder()));
+
+        if let Some(make) = make {
+            assert_eq!(make.hwnd, target);
+            assert_eq!(rt.raw_input_data(make.lparam).unwrap().as_slice()[26], 2);
+        }
+        if remove_break {
+            let packets = rt.drain_raw_input(usize::MAX).unwrap();
+            assert_eq!(packets.len(), MAX_PENDING);
+            assert!(packets
+                .iter()
+                .all(|p| p.as_slice().len() == MOUSE_PACKET_SIZE));
+            continue;
+        }
+        if !remove_make {
+            let make = next(&rt, PM_REMOVE).unwrap();
+            assert_eq!(make.hwnd, target);
+            assert_eq!(rt.raw_input_data(make.lparam).unwrap().as_slice()[26], 2);
+        }
+        let motion_and_clicks = rt
+            .drain_raw_input((MAX_PENDING - 1 - usize::from(!remove_make)) * MOUSE_PACKET_SIZE)
+            .unwrap();
+        assert!(motion_and_clicks
+            .iter()
+            .all(|p| p.as_slice().len() == MOUSE_PACKET_SIZE));
+        let release = next(&rt, PM_REMOVE).unwrap();
+        assert_eq!(release.hwnd, target);
+        rt.finish_raw_input(source, release.lparam);
+        let packet = rt.raw_input_data(release.lparam).unwrap();
+        assert_eq!(
+            &packet.as_slice()[24..36],
+            &[0x38, 0, 3, 0, 0, 0, 18, 0, 5, 1, 0, 0]
+        );
+        rt.finish_raw_input(target, release.lparam);
+        assert!(rt.raw_input_data(release.lparam).is_none());
+        assert!(next(&rt, PM_REMOVE).is_none());
+        assert_eq!(rt.queues().raw.reserved_releases(), 0);
+    }
+}
