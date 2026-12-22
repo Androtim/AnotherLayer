@@ -505,10 +505,29 @@ impl ConPtyBridgeState {
     }
 }
 
+struct ChildIoPump {
+    stop: Arc<AtomicBool>,
+    notify_pipe: Option<Arc<LinuxPipeState>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl ChildIoPump {
+    fn finish(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(pipe) = self.notify_pipe.take() {
+            pipe.cv.notify_all();
+        }
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
 struct ConPtyChildState {
     child: Option<std::process::Child>,
     exit_code: Option<u32>,
     thread_handle: u64,
+    io_pump: Option<ChildIoPump>,
 }
 
 impl ConPtyChildState {
@@ -522,15 +541,24 @@ impl ConPtyChildState {
                     let code = status.code().unwrap_or(0) as u32;
                     self.exit_code = Some(code);
                     self.child = None;
+                    if let Some(mut pump) = self.io_pump.take() {
+                        pump.finish();
+                    }
                     return code;
                 }
                 Ok(None) => return 259, // STILL_ACTIVE
                 Err(_) => {
                     self.exit_code = Some(1);
                     self.child = None;
+                    if let Some(mut pump) = self.io_pump.take() {
+                        pump.finish();
+                    }
                     return 1;
                 }
             }
+        }
+        if let Some(mut pump) = self.io_pump.take() {
+            pump.finish();
         }
         self.exit_code.unwrap_or(0)
     }
@@ -543,6 +571,9 @@ impl ConPtyChildState {
                 forced_code.or_else(|| status.and_then(|s| s.code()).map(|c| c as u32));
         } else if self.exit_code.is_none() {
             self.exit_code = forced_code;
+        }
+        if let Some(mut pump) = self.io_pump.take() {
+            pump.finish();
         }
     }
 }
@@ -6300,12 +6331,84 @@ unsafe extern "win64" fn hle_wait_for_multiple_objects(
                 .iter()
                 .map(|&p| p as usize as u64)
                 .collect();
-            let r = env.threading.wait_for_multiple_objects(
-                &hs,
-                wait_all != 0,
-                timeout_ms,
-                &env.recorder,
-            );
+            let has_child_or_term = {
+                let term = env
+                    .terminated_thread_exit_codes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let children = env
+                    .conpty_children
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                hs.iter()
+                    .any(|h| term.contains_key(h) || children.contains_key(h))
+            };
+            let r = if !has_child_or_term {
+                env.threading.wait_for_multiple_objects(
+                    &hs,
+                    wait_all != 0,
+                    timeout_ms,
+                    &env.recorder,
+                )
+            } else {
+                let deadline = if timeout_ms == u32::MAX {
+                    None
+                } else {
+                    Some(Instant::now() + Duration::from_millis(u64::from(timeout_ms)))
+                };
+                loop {
+                    let mut all_signaled = true;
+                    let mut any_idx: Option<u32> = None;
+                    for (idx, &h) in hs.iter().enumerate() {
+                        let signaled = if env
+                            .terminated_thread_exit_codes
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .contains_key(&h)
+                        {
+                            true
+                        } else if let Some(child_state) = env
+                            .conpty_children
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get(&h)
+                            .cloned()
+                        {
+                            child_state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .poll_exit_code()
+                                != 259
+                        } else {
+                            env.threading.wait_for_single_object(h, 0, &env.recorder) == 0
+                        };
+                        if signaled {
+                            if wait_all == 0 {
+                                any_idx = Some(idx as u32);
+                                break;
+                            }
+                        } else {
+                            all_signaled = false;
+                        }
+                    }
+                    if let Some(idx) = any_idx {
+                        break idx;
+                    }
+                    if wait_all != 0 && all_signaled {
+                        break 0; // WAIT_OBJECT_0
+                    }
+                    if let Some(dl) = deadline {
+                        if Instant::now() >= dl {
+                            break 258; // WAIT_TIMEOUT
+                        }
+                    }
+                    if let Some(code) = process_exit_code_if_exited(&env) {
+                        exited_code = Some(code);
+                        break WAIT_FAILED;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
             if let Some(code) = process_exit_code_if_exited(&env) {
                 exited_code = Some(code);
             }
@@ -8422,10 +8525,15 @@ unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
             });
         if is_proc_handle || is_thread_handle {
             if is_proc_handle {
-                let keep_for_reap = children
-                    .get(&h)
-                    .is_some_and(|arc| Arc::strong_count(arc) <= 1);
-                if !keep_for_reap {
+                let can_remove = children.get(&h).is_some_and(|arc| {
+                    Arc::strong_count(arc) > 1
+                        || arc
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .exit_code
+                            .is_some()
+                });
+                if can_remove {
                     children.remove(&h);
                 }
             }
@@ -11309,6 +11417,8 @@ unsafe extern "win64" fn hle_nt_read_file(
         let st = match err {
             ERROR_INVALID_HANDLE => STATUS_INVALID_HANDLE_NT,
             ERROR_HANDLE_EOF => STATUS_END_OF_FILE_NT,
+            ERROR_BROKEN_PIPE => 0xC000_014Bu32 as i32, // STATUS_PIPE_BROKEN
+            ERROR_ACCESS_DENIED => 0xC000_0022u32 as i32, // STATUS_ACCESS_DENIED
             _ => STATUS_UNSUCCESSFUL_NT,
         };
         *io_status_block = [st as i64 as u64, 0];
@@ -11386,6 +11496,22 @@ fn resolve_linux_hle_target(
 ) -> Option<u64> {
     if canonical_dll == "ntdll.dll" && symbol_name == "NtSetInformationFile" {
         return Some(hle_nt_set_information_file as *const () as usize as u64);
+    }
+    if matches!(canonical_dll, "kernel32.dll" | "kernelbase.dll") {
+        match symbol_name {
+            "CreateProcessA" => return Some(hle_create_process_a as *const () as usize as u64),
+            "CreateProcessW" => return Some(hle_create_process_w as *const () as usize as u64),
+            _ => {}
+        }
+    }
+    if canonical_dll == "ntdll.dll" {
+        match symbol_name {
+            "NtOpenFile" => return Some(hle_nt_open_file as *const () as usize as u64),
+            "NtCreateNamedPipeFile" => {
+                return Some(hle_nt_create_named_pipe_file as *const () as usize as u64);
+            }
+            _ => {}
+        }
     }
     hle_target_addr_for(env, canonical_dll, symbol_name)
 }
@@ -23739,6 +23865,7 @@ fn bw_hook_spawn_conpty_process(
                 child: Some(child),
                 exit_code: None,
                 thread_handle: h_thread,
+                io_pump: None,
             })),
         );
     env.recorder.emit_event(
@@ -23754,6 +23881,1090 @@ fn bw_hook_spawn_conpty_process(
         process_id: pid,
         thread_id: pid,
     })
+}
+
+const CHILD_PROCESS_DEPTH_ENV: &str = "AL_CHILD_DEPTH";
+const MAX_CHILD_PROCESS_DEPTH: u32 = 16;
+const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+const PROCESS_INFORMATION_BYTES: usize = 24;
+const STARTUPINFO_MIN_BYTES: u32 = 104;
+const STARTUPINFOEX_MIN_BYTES: u32 = 112;
+const PROC_THREAD_ATTR_MAGIC_AL: u64 = 0x414C_5054_414C_0001;
+const PROC_THREAD_ATTR_HEADER_BYTES_AL: usize = 32;
+const PROC_THREAD_ATTR_ENTRY_BYTES_AL: usize = 24;
+const PROC_THREAD_ATTR_MAX_COUNT_AL: u32 = 1024;
+const MAX_CREATE_PROCESS_STR_LEN: usize = 32 * 1024;
+
+fn check_child_process_depth(current_depth: u32) -> Result<u32, u32> {
+    if current_depth >= MAX_CHILD_PROCESS_DEPTH {
+        Err(ERROR_ACCESS_DENIED)
+    } else {
+        Ok(current_depth + 1)
+    }
+}
+
+fn current_child_process_depth() -> u32 {
+    std::env::var(CHILD_PROCESS_DEPTH_ENV)
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+fn format_al_run_guest_args(args: &[String]) -> String {
+    let mut out = String::new();
+    for (idx, arg) in args.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if arg.is_empty() {
+            out.push_str("''");
+            continue;
+        }
+        let needs_quote = arg
+            .chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '\\');
+        if !needs_quote {
+            out.push_str(arg);
+            continue;
+        }
+        out.push('\'');
+        for ch in arg.chars() {
+            if ch == '\'' {
+                out.push_str("'\\''");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('\'');
+    }
+    out
+}
+
+fn is_valid_win64_pe32_plus_file(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut dos = [0u8; 64];
+    if f.read_exact(&mut dos).is_err() || &dos[0..2] != b"MZ" {
+        return false;
+    }
+    let e_lfanew = u32::from_le_bytes([dos[0x3c], dos[0x3d], dos[0x3e], dos[0x3f]]) as u64;
+    if e_lfanew < 64 || f.seek(SeekFrom::Start(e_lfanew)).is_err() {
+        return false;
+    }
+    let mut hdr = [0u8; 26];
+    if f.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    if &hdr[0..4] != b"PE\0\0" {
+        return false;
+    }
+    let machine = u16::from_le_bytes([hdr[4], hdr[5]]);
+    let opt_size = u16::from_le_bytes([hdr[20], hdr[21]]);
+    let opt_magic = u16::from_le_bytes([hdr[24], hdr[25]]);
+    machine == 0x8664 && opt_size >= 2 && opt_magic == 0x020b
+}
+
+fn strip_safe_win32_device_prefix(raw: &str) -> Option<&str> {
+    let after = if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest
+    } else if let Some(rest) = raw.strip_prefix(r"\??\") {
+        rest
+    } else if let Some(rest) = raw.strip_prefix("//?/") {
+        rest
+    } else {
+        if raw.starts_with(r"\\") || raw.starts_with("//") {
+            return None;
+        }
+        return Some(raw);
+    };
+    let bytes = after.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(after)
+    } else {
+        None
+    }
+}
+
+fn has_traversal_segment(raw: &str) -> bool {
+    raw.split(['\\', '/']).any(|seg| {
+        let trimmed = seg.trim_end_matches(' ');
+        trimmed == ".." || (trimmed.contains("..") && trimmed.trim_matches('.').is_empty())
+    })
+}
+
+fn resolve_strict_sandbox_win32_path(env: &LinuxExecEnv, raw: &str) -> Option<(PathBuf, PathBuf)> {
+    let trimmed = raw.trim_end_matches('\0').trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CREATE_PROCESS_STR_LEN
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let stripped = strip_safe_win32_device_prefix(trimmed)?;
+    if stripped.starts_with('/') || has_traversal_segment(stripped) {
+        return None;
+    }
+    let (mount_root, host_candidate) = env.vfs.resolve_guest_path(stripped).ok()?;
+    let resolved = if host_candidate.exists() {
+        host_candidate
+    } else {
+        resolve_case_insensitive_linux_path(host_candidate)
+    };
+    let canon = fs::canonicalize(&resolved).ok()?;
+    if !canon.starts_with(&mount_root) {
+        return None;
+    }
+    Some((mount_root, canon))
+}
+
+fn resolve_sandboxed_pe64_target(
+    env: &LinuxExecEnv,
+    app_name: Option<&str>,
+    cmd_line: Option<&str>,
+) -> Result<(PathBuf, Vec<String>), u32> {
+    if let Some(app) = app_name {
+        if app.len() > MAX_CREATE_PROCESS_STR_LEN || app.contains('\0') {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+    }
+    if let Some(cmd) = cmd_line {
+        if cmd.len() > MAX_CREATE_PROCESS_STR_LEN || cmd.contains('\0') {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+    }
+    let parsed_cmd = al_hle::win64_os_ext::conpty_linux::parse_win32_command_line(None, cmd_line);
+    let (target_token, child_args) = match app_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(app) => {
+            let args = if parsed_cmd.len() > 1 {
+                parsed_cmd[1..].to_vec()
+            } else {
+                Vec::new()
+            };
+            (app.to_owned(), args)
+        }
+        None => {
+            let Some(first) = parsed_cmd.first() else {
+                return Err(ERROR_ACCESS_DENIED);
+            };
+            (first.clone(), parsed_cmd[1..].to_vec())
+        }
+    };
+    let target_trimmed = target_token.trim();
+    if target_trimmed.is_empty() || target_trimmed.chars().any(char::is_control) {
+        return Err(ERROR_ACCESS_DENIED);
+    }
+    let Some(stripped) = strip_safe_win32_device_prefix(target_trimmed) else {
+        return Err(ERROR_ACCESS_DENIED);
+    };
+    if stripped.starts_with('/') || has_traversal_segment(stripped) {
+        return Err(ERROR_ACCESS_DENIED);
+    }
+
+    let bytes = stripped.as_bytes();
+    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let has_exe_ext = stripped
+        .rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".exe"));
+
+    let mut candidates = Vec::new();
+    let push_with_exe = |out: &mut Vec<String>, base: String| {
+        out.push(base.clone());
+        if !has_exe_ext {
+            out.push(format!("{base}.exe"));
+        }
+    };
+
+    if has_drive {
+        push_with_exe(&mut candidates, stripped.to_owned());
+    } else if stripped.starts_with('\\') {
+        let cwd = current_guest_cwd(env);
+        let drive = if cwd.len() >= 2 && cwd.as_bytes()[1] == b':' {
+            cwd.as_bytes()[0].to_ascii_uppercase() as char
+        } else {
+            'T'
+        };
+        push_with_exe(&mut candidates, format!("{drive}:{stripped}"));
+    } else {
+        let cwd = current_guest_cwd(env);
+        if cwd.len() >= 2 && cwd.as_bytes()[0].is_ascii_alphabetic() && cwd.as_bytes()[1] == b':' {
+            let cwd_trim = cwd.trim_end_matches(['\\', '/']);
+            push_with_exe(&mut candidates, format!("{cwd_trim}\\{stripped}"));
+        }
+        if let Some(pos) = env.guest_exe_path.rfind(['\\', '/']) {
+            let exe_dir = &env.guest_exe_path[..pos];
+            if exe_dir.len() >= 2
+                && exe_dir.as_bytes()[0].is_ascii_alphabetic()
+                && exe_dir.as_bytes()[1] == b':'
+            {
+                let dir_trim = exe_dir.trim_end_matches(['\\', '/']);
+                push_with_exe(&mut candidates, format!("{dir_trim}\\{stripped}"));
+            }
+        }
+        push_with_exe(&mut candidates, format!("T:\\{stripped}"));
+    }
+
+    for cand in candidates {
+        let Some((_root, canon)) = resolve_strict_sandbox_win32_path(env, &cand) else {
+            continue;
+        };
+        if canon.is_file() && is_valid_win64_pe32_plus_file(&canon) {
+            return Ok((canon, child_args));
+        }
+    }
+    Err(ERROR_ACCESS_DENIED)
+}
+
+fn resolve_sandboxed_child_cwd(
+    env: &LinuxExecEnv,
+    current_dir: Option<&str>,
+) -> Result<PathBuf, u32> {
+    if let Some(dir) = current_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((_root, canon)) = resolve_strict_sandbox_win32_path(env, dir) else {
+            return Err(ERROR_ACCESS_DENIED);
+        };
+        if !canon.is_dir() {
+            return Err(ERROR_DIRECTORY);
+        }
+        return Ok(canon);
+    }
+    let cwd = current_guest_cwd(env);
+    if let Some((_root, canon)) = resolve_strict_sandbox_win32_path(env, &cwd) {
+        if canon.is_dir() {
+            return Ok(canon);
+        }
+    }
+    std::env::current_dir().map_err(|_| ERROR_ACCESS_DENIED)
+}
+
+enum ChildStdTarget {
+    Inherit,
+    Null,
+    File(File),
+    Pipe {
+        pipe: Arc<LinuxPipeState>,
+        is_server: bool,
+        anon_writer_token: Option<u64>,
+    },
+}
+
+impl ChildStdTarget {
+    fn to_stdio(&self) -> std::process::Stdio {
+        match self {
+            Self::Inherit => std::process::Stdio::inherit(),
+            Self::Null => std::process::Stdio::null(),
+            Self::File(f) => f
+                .try_clone()
+                .map(std::process::Stdio::from)
+                .unwrap_or_else(|_| std::process::Stdio::null()),
+            Self::Pipe { .. } => std::process::Stdio::piped(),
+        }
+    }
+}
+
+fn classify_std_handle(env: &LinuxExecEnv, h: u64, is_input: bool) -> ChildStdTarget {
+    if h == 0 || h == u64::MAX {
+        return ChildStdTarget::Null;
+    }
+    if matches!(
+        h,
+        STD_INPUT_SENTINEL | STD_OUTPUT_SENTINEL | STD_ERROR_SENTINEL
+    ) {
+        return ChildStdTarget::Inherit;
+    }
+    if let Some(file_arc) = env
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h)
+        .cloned()
+    {
+        let guard = file_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        return guard
+            .file
+            .try_clone()
+            .map(ChildStdTarget::File)
+            .unwrap_or(ChildStdTarget::Null);
+    }
+    if let Some(pipe) = env
+        .named_pipes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h)
+        .cloned()
+    {
+        let is_server = pipe.is_server_handle(h);
+        let anon_writer_token = if !is_input && pipe.is_anon {
+            let tok = env.next_handle.fetch_add(1, Ordering::Relaxed);
+            pipe.write_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(tok);
+            Some(tok)
+        } else {
+            None
+        };
+        return ChildStdTarget::Pipe {
+            pipe,
+            is_server,
+            anon_writer_token,
+        };
+    }
+    ChildStdTarget::Null
+}
+
+fn release_unused_pipe_writer_token(target: &ChildStdTarget) {
+    if let ChildStdTarget::Pipe {
+        pipe,
+        anon_writer_token: Some(tok),
+        ..
+    } = target
+    {
+        pipe.write_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(tok);
+        pipe.cv.notify_all();
+    }
+}
+
+unsafe fn startupinfoex_has_pseudoconsole(
+    dw_creation_flags: u32,
+    lp_startup_info: *mut c_void,
+) -> bool {
+    if (dw_creation_flags & al_hle::win64_os_ext::conpty_linux::EXTENDED_STARTUPINFO_PRESENT) == 0
+        || lp_startup_info.is_null()
+    {
+        return false;
+    }
+    let si_base = lp_startup_info.cast::<u8>();
+    let cb = unsafe { ptr::read_unaligned(si_base.cast::<u32>()) };
+    if cb < STARTUPINFOEX_MIN_BYTES {
+        return false;
+    }
+    let attr_list = unsafe { ptr::read_unaligned(si_base.add(104).cast::<usize>()) };
+    if attr_list == 0 {
+        return false;
+    }
+    let base = attr_list as *const u8;
+    let magic = unsafe { ptr::read_unaligned(base.cast::<u64>()) };
+    if magic != PROC_THREAD_ATTR_MAGIC_AL {
+        return false;
+    }
+    let count = unsafe { ptr::read_unaligned(base.add(12).cast::<u32>()) }
+        .min(PROC_THREAD_ATTR_MAX_COUNT_AL);
+    for idx in 0..count {
+        let off =
+            PROC_THREAD_ATTR_HEADER_BYTES_AL + (idx as usize) * PROC_THREAD_ATTR_ENTRY_BYTES_AL;
+        let attr = unsafe { ptr::read_unaligned(base.add(off).cast::<usize>()) };
+        let cb_size = unsafe { ptr::read_unaligned(base.add(off + 8).cast::<usize>()) };
+        let lp_val = unsafe { ptr::read_unaligned(base.add(off + 16).cast::<usize>()) };
+        if attr == al_hle::win64_os_ext::conpty_linux::PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
+            && cb_size >= 4
+            && lp_val != 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn write_process_information(
+    lp_process_information: *mut c_void,
+    h_proc: u64,
+    h_thr: u64,
+    pid: u32,
+) {
+    if !lp_process_information.is_null() {
+        let out = lp_process_information.cast::<u8>();
+        ptr::write_unaligned(out.cast::<usize>(), h_proc as usize);
+        ptr::write_unaligned(out.add(8).cast::<usize>(), h_thr as usize);
+        ptr::write_unaligned(out.add(16).cast::<u32>(), pid);
+        ptr::write_unaligned(out.add(20).cast::<u32>(), pid);
+    }
+}
+
+unsafe fn zero_process_information(lp_process_information: *mut c_void) {
+    if !lp_process_information.is_null() {
+        ptr::write_bytes(
+            lp_process_information.cast::<u8>(),
+            0,
+            PROCESS_INFORMATION_BYTES,
+        );
+    }
+}
+
+unsafe fn spawn_sandboxed_win64_child(
+    sym_name: &str,
+    app_name: Option<&str>,
+    cmd_line: Option<&str>,
+    current_dir: Option<&str>,
+    lp_startup_info: *mut c_void,
+    lp_process_information: *mut c_void,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        zero_process_information(lp_process_information);
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let next_depth = match check_child_process_depth(current_child_process_depth()) {
+        Ok(d) => d,
+        Err(err) => {
+            env.recorder
+                .record_hle_call("KERNEL32.dll", sym_name, HleCallDisposition::Stubbed);
+            env.recorder.emit_event(
+                SubsystemDomain::Hle,
+                "hle.child_process_depth_denied",
+                None,
+                format!("{sym_name} rejected: child depth limit {MAX_CHILD_PROCESS_DEPTH} reached"),
+                BTreeMap::new(),
+            );
+            zero_process_information(lp_process_information);
+            set_last_error(err);
+            return 0;
+        }
+    };
+    let (child_pe, child_args) = match resolve_sandboxed_pe64_target(&env, app_name, cmd_line) {
+        Ok(pair) => pair,
+        Err(err) => {
+            env.recorder
+                .record_hle_call("KERNEL32.dll", sym_name, HleCallDisposition::Stubbed);
+            env.recorder.emit_event(
+                SubsystemDomain::Hle,
+                "hle.child_process_denied",
+                None,
+                format!(
+                    "{sym_name} denied non-sandbox or non-PE32+ target app={app_name:?} cmd={cmd_line:?}"
+                ),
+                BTreeMap::new(),
+            );
+            zero_process_information(lp_process_information);
+            set_last_error(err);
+            return 0;
+        }
+    };
+    let child_cwd = match resolve_sandboxed_child_cwd(&env, current_dir) {
+        Ok(d) => d,
+        Err(err) => {
+            env.recorder
+                .record_hle_call("KERNEL32.dll", sym_name, HleCallDisposition::Stubbed);
+            zero_process_information(lp_process_information);
+            set_last_error(err);
+            return 0;
+        }
+    };
+    let Ok(self_exe) = std::env::current_exe() else {
+        env.recorder
+            .record_hle_call("KERNEL32.dll", sym_name, HleCallDisposition::Stubbed);
+        zero_process_information(lp_process_information);
+        set_last_error(ERROR_ACCESS_DENIED);
+        return 0;
+    };
+
+    let (stdin_target, stdout_target, stderr_target) = if !lp_startup_info.is_null() {
+        let si = lp_startup_info.cast::<u8>();
+        let cb = ptr::read_unaligned(si.cast::<u32>());
+        let dw_flags = if cb >= STARTUPINFO_MIN_BYTES {
+            ptr::read_unaligned(si.add(0x3C).cast::<u32>())
+        } else {
+            0
+        };
+        if (dw_flags & STARTF_USESTDHANDLES) != 0 {
+            let h_in = ptr::read_unaligned(si.add(0x50).cast::<u64>());
+            let h_out = ptr::read_unaligned(si.add(0x58).cast::<u64>());
+            let h_err = ptr::read_unaligned(si.add(0x60).cast::<u64>());
+            (
+                classify_std_handle(&env, h_in, true),
+                classify_std_handle(&env, h_out, false),
+                classify_std_handle(&env, h_err, false),
+            )
+        } else {
+            (
+                ChildStdTarget::Inherit,
+                ChildStdTarget::Inherit,
+                ChildStdTarget::Inherit,
+            )
+        }
+    } else {
+        (
+            ChildStdTarget::Inherit,
+            ChildStdTarget::Inherit,
+            ChildStdTarget::Inherit,
+        )
+    };
+
+    let mut cmd = std::process::Command::new(&self_exe);
+    cmd.arg("--exec").arg(&child_pe);
+    if !env.live_gpu {
+        cmd.arg("--no-gpu");
+    }
+    if !child_args.is_empty() {
+        cmd.arg("--guest-args")
+            .arg(format_al_run_guest_args(&child_args));
+    }
+    cmd.current_dir(&child_cwd);
+    cmd.env(CHILD_PROCESS_DEPTH_ENV, next_depth.to_string());
+    cmd.stdin(stdin_target.to_stdio());
+    cmd.stdout(stdout_target.to_stdio());
+    cmd.stderr(stderr_target.to_stdio());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            release_unused_pipe_writer_token(&stdout_target);
+            release_unused_pipe_writer_token(&stderr_target);
+            env.recorder
+                .record_hle_call("KERNEL32.dll", sym_name, HleCallDisposition::Stubbed);
+            env.recorder.emit_event(
+                SubsystemDomain::Hle,
+                "hle.child_process_spawn_failed",
+                None,
+                format!(
+                    "{sym_name} failed to spawn al-run for {}: {err}",
+                    child_pe.display()
+                ),
+                BTreeMap::new(),
+            );
+            zero_process_information(lp_process_information);
+            set_last_error(ERROR_ACCESS_DENIED);
+            return 0;
+        }
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut notify_pipe = None;
+    let mut threads = Vec::new();
+
+    if let ChildStdTarget::Pipe {
+        pipe, is_server, ..
+    } = stdin_target
+    {
+        if let Some(mut child_in) = child.stdin.take() {
+            let stop_c = Arc::clone(&stop);
+            let pipe_c = Arc::clone(&pipe);
+            notify_pipe = Some(Arc::clone(&pipe));
+            let read_from_reply = !pipe.is_anon && !is_server;
+            if let Ok(th) = std::thread::Builder::new()
+                .name("al-child-stdin".to_owned())
+                .spawn(move || {
+                    let mut tmp = Vec::with_capacity(8192);
+                    loop {
+                        if stop_c.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let src = if read_from_reply {
+                            &pipe_c.reply_buffer
+                        } else {
+                            &pipe_c.buffer
+                        };
+                        let mut guard = src
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if guard.is_empty() {
+                            let eof = pipe_c.is_anon
+                                && pipe_c
+                                    .write_handles
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .is_empty();
+                            if eof || stop_c.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let _ = pipe_c.cv.wait_timeout(guard, Duration::from_millis(25));
+                            continue;
+                        }
+                        let n = guard.len().min(8192);
+                        tmp.clear();
+                        tmp.extend(guard.drain(..n));
+                        drop(guard);
+                        if child_in.write_all(&tmp).is_err() {
+                            break;
+                        }
+                    }
+                })
+            {
+                threads.push(th);
+            }
+        }
+    }
+
+    let spawn_out_pump = |env: &Arc<LinuxExecEnv>,
+                          target: ChildStdTarget,
+                          reader_opt: Option<Box<dyn Read + Send>>,
+                          name: &'static str,
+                          threads: &mut Vec<std::thread::JoinHandle<()>>| {
+        if let ChildStdTarget::Pipe {
+            pipe,
+            is_server,
+            anon_writer_token,
+            ..
+        } = target
+        {
+            if let Some(mut reader) = reader_opt {
+                let env_c = Arc::clone(env);
+                let pipe_thread = Arc::clone(&pipe);
+                let write_to_reply = !pipe.is_anon && is_server;
+                if let Ok(th) = std::thread::Builder::new()
+                    .name(name.to_owned())
+                    .spawn(move || {
+                        let mut buf = [0u8; 8192];
+                        loop {
+                            match reader.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    let dst = if write_to_reply {
+                                        &pipe_thread.reply_buffer
+                                    } else {
+                                        &pipe_thread.buffer
+                                    };
+                                    let mut guard = dst
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    guard.extend(&buf[..n]);
+                                    drop(guard);
+                                    drain_pending_pipe_reads(&env_c, &pipe_thread);
+                                    pipe_thread.cv.notify_all();
+                                }
+                            }
+                        }
+                        if let Some(tok) = anon_writer_token {
+                            pipe_thread
+                                .write_handles
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remove(&tok);
+                        }
+                        drain_pending_pipe_reads(&env_c, &pipe_thread);
+                        pipe_thread.cv.notify_all();
+                    })
+                {
+                    threads.push(th);
+                } else if let Some(tok) = anon_writer_token {
+                    pipe.write_handles
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&tok);
+                    pipe.cv.notify_all();
+                }
+            } else if let Some(tok) = anon_writer_token {
+                pipe.write_handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&tok);
+                pipe.cv.notify_all();
+            }
+        }
+    };
+
+    let stdout_reader = child
+        .stdout
+        .take()
+        .map(|s| Box::new(s) as Box<dyn Read + Send>);
+    let stderr_reader = child
+        .stderr
+        .take()
+        .map(|s| Box::new(s) as Box<dyn Read + Send>);
+    spawn_out_pump(
+        &env,
+        stdout_target,
+        stdout_reader,
+        "al-child-stdout",
+        &mut threads,
+    );
+    spawn_out_pump(
+        &env,
+        stderr_target,
+        stderr_reader,
+        "al-child-stderr",
+        &mut threads,
+    );
+
+    let io_pump = if threads.is_empty() {
+        None
+    } else {
+        Some(ChildIoPump {
+            stop,
+            notify_pipe,
+            threads,
+        })
+    };
+
+    let pid = child.id();
+    let h_process = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    let h_thread = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    env.conpty_children
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            h_process,
+            Arc::new(Mutex::new(ConPtyChildState {
+                child: Some(child),
+                exit_code: None,
+                thread_handle: h_thread,
+                io_pump,
+            })),
+        );
+    env.recorder
+        .record_hle_call("KERNEL32.dll", sym_name, HleCallDisposition::Handled);
+    env.recorder.emit_event(
+        SubsystemDomain::Hle,
+        "hle.child_process_spawn",
+        None,
+        format!(
+            "{sym_name} spawned sandboxed PE32+ {} (pid={pid}, depth={next_depth})",
+            child_pe.display()
+        ),
+        BTreeMap::new(),
+    );
+    write_process_information(lp_process_information, h_process, h_thread, pid);
+    set_last_error(ERROR_SUCCESS);
+    1
+}
+
+unsafe extern "win64" fn hle_create_process_a(
+    lp_application_name: *const u8,
+    lp_command_line: *mut u8,
+    _lp_process_attributes: *mut c_void,
+    _lp_thread_attributes: *mut c_void,
+    _b_inherit_handles: i32,
+    _dw_creation_flags: u32,
+    _lp_environment: *mut c_void,
+    lp_current_directory: *const u8,
+    lp_startup_info: *mut c_void,
+    lp_process_information: *mut c_void,
+) -> i32 {
+    let app_name = read_cstr(lp_application_name);
+    let cmd_line = read_cstr(lp_command_line.cast_const());
+    let current_dir = read_cstr(lp_current_directory);
+    spawn_sandboxed_win64_child(
+        "CreateProcessA",
+        app_name.as_deref(),
+        cmd_line.as_deref(),
+        current_dir.as_deref(),
+        lp_startup_info,
+        lp_process_information,
+    )
+}
+
+unsafe extern "win64" fn hle_create_process_w(
+    lp_application_name: *const u16,
+    lp_command_line: *mut u16,
+    lp_process_attributes: *mut c_void,
+    lp_thread_attributes: *mut c_void,
+    b_inherit_handles: i32,
+    dw_creation_flags: u32,
+    lp_environment: *mut c_void,
+    lp_current_directory: *const u16,
+    lp_startup_info: *mut c_void,
+    lp_process_information: *mut c_void,
+) -> i32 {
+    if startupinfoex_has_pseudoconsole(dw_creation_flags, lp_startup_info) {
+        let conpty_fn: unsafe extern "win64" fn(
+            *const u16,
+            *mut u16,
+            *mut c_void,
+            *mut c_void,
+            i32,
+            u32,
+            *mut c_void,
+            *const u16,
+            *mut c_void,
+            *mut c_void,
+        ) -> i32 = std::mem::transmute(
+            al_hle::win64_os_ext::bgfx_wgpu_100::hle_create_process_w as *const () as usize,
+        );
+        return conpty_fn(
+            lp_application_name,
+            lp_command_line,
+            lp_process_attributes,
+            lp_thread_attributes,
+            b_inherit_handles,
+            dw_creation_flags,
+            lp_environment,
+            lp_current_directory,
+            lp_startup_info,
+            lp_process_information,
+        );
+    }
+    let app_name = read_wstr(lp_application_name);
+    let cmd_line = read_wstr(lp_command_line.cast_const());
+    let current_dir = read_wstr(lp_current_directory);
+    spawn_sandboxed_win64_child(
+        "CreateProcessW",
+        app_name.as_deref(),
+        cmd_line.as_deref(),
+        current_dir.as_deref(),
+        lp_startup_info,
+        lp_process_information,
+    )
+}
+
+unsafe fn read_object_attributes_root_and_name(
+    object_attributes: *const c_void,
+) -> (u64, Option<String>) {
+    if object_attributes.is_null() {
+        return (0, None);
+    }
+    let base = object_attributes.cast::<u8>();
+    let root_dir = unsafe { ptr::read_unaligned(base.add(8).cast::<usize>()) } as u64;
+    let obj_name_ptr = unsafe { ptr::read_unaligned(base.add(16).cast::<usize>()) } as *const u8;
+    let name = read_unicode_string_opt(obj_name_ptr);
+    (root_dir, name)
+}
+
+fn nt_object_path_to_win32(nt_path: &str) -> String {
+    if let Some(rest) = nt_path.strip_prefix(r"\??\") {
+        return rest.to_owned();
+    }
+    if let Some(rest) = nt_path.strip_prefix(r"\DosDevices\") {
+        return rest.to_owned();
+    }
+    if let Some(rest) = nt_path.strip_prefix(r"\Device\NamedPipe\") {
+        return format!(r"\\.\pipe\{rest}");
+    }
+    nt_path.to_owned()
+}
+
+unsafe extern "win64" fn hle_nt_open_file(
+    file_handle: *mut *mut c_void,
+    desired_access: u32,
+    object_attributes: *const c_void,
+    io_status_block: *mut [u64; 2],
+    _share_access: u32,
+    _open_options: u32,
+) -> i32 {
+    const NT_OBJ_NAME_INVALID: i32 = 0xC000_0033u32 as i32;
+    const NT_OBJ_NAME_NOT_FOUND: i32 = 0xC000_0034u32 as i32;
+    const FILE_OPENED_INFO: u64 = 1;
+    const FILE_WRITE_DATA_BIT: u32 = 0x0000_0002;
+
+    if file_handle.is_null() || object_attributes.is_null() || io_status_block.is_null() {
+        return STATUS_INVALID_PARAMETER_NT;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return STATUS_UNSUCCESSFUL_NT;
+    };
+    env.recorder
+        .record_hle_call("ntdll.dll", "NtOpenFile", HleCallDisposition::Handled);
+    unsafe { ptr::write_unaligned(file_handle, ptr::null_mut()) };
+
+    let (root_dir, name_opt) = unsafe { read_object_attributes_root_and_name(object_attributes) };
+    let name_trimmed = name_opt.as_deref().unwrap_or("");
+
+    // Windows NT idiom for opening the client end of an anonymous pipe created via
+    // `NtCreateNamedPipeFile(RootDirectory = \Device\NamedPipe\, ObjectName = NULL)`.
+    if name_trimmed.is_empty() && root_dir != 0 && root_dir != u64::MAX {
+        let pipe_opt = env
+            .named_pipes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&root_dir)
+            .cloned();
+        if let Some(pipe) = pipe_opt {
+            let client_h = env.next_handle.fetch_add(1, Ordering::Relaxed);
+            if pipe.is_anon && (desired_access & FILE_WRITE_DATA_BIT) != 0 {
+                pipe.write_handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(client_h);
+            }
+            env.named_pipes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(client_h, pipe);
+            unsafe {
+                ptr::write_unaligned(file_handle, client_h as usize as *mut c_void);
+                ptr::write_unaligned(
+                    io_status_block,
+                    [STATUS_SUCCESS as i64 as u64, FILE_OPENED_INFO],
+                );
+            }
+            return STATUS_SUCCESS;
+        }
+        unsafe {
+            ptr::write_unaligned(io_status_block, [NT_OBJ_NAME_INVALID as i64 as u64, 0]);
+        }
+        return NT_OBJ_NAME_INVALID;
+    }
+
+    if name_trimmed.is_empty() {
+        unsafe {
+            ptr::write_unaligned(io_status_block, [NT_OBJ_NAME_INVALID as i64 as u64, 0]);
+        }
+        return NT_OBJ_NAME_INVALID;
+    }
+
+    if name_trimmed.eq_ignore_ascii_case(r"\Device\Null") {
+        match OpenOptions::new().read(true).write(true).open("/dev/null") {
+            Ok(file) => {
+                let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
+                env.files
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(
+                        h,
+                        Arc::new(Mutex::new(LinuxOpenFile {
+                            file,
+                            cursor: 0,
+                            host_path: PathBuf::from("/dev/null"),
+                            delete_on_close: false,
+                            dir_enum: None,
+                        })),
+                    );
+                unsafe {
+                    ptr::write_unaligned(file_handle, h as usize as *mut c_void);
+                    ptr::write_unaligned(
+                        io_status_block,
+                        [STATUS_SUCCESS as i64 as u64, FILE_OPENED_INFO],
+                    );
+                }
+                return STATUS_SUCCESS;
+            }
+            Err(_) => {
+                unsafe {
+                    ptr::write_unaligned(io_status_block, [NT_OBJ_NAME_NOT_FOUND as i64 as u64, 0]);
+                }
+                return NT_OBJ_NAME_NOT_FOUND;
+            }
+        }
+    }
+
+    if name_trimmed.eq_ignore_ascii_case(r"\Device\NamedPipe\")
+        || name_trimmed.eq_ignore_ascii_case(r"\Device\NamedPipe")
+    {
+        let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
+        env.named_pipes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(h, Arc::new(LinuxPipeState::new_named()));
+        unsafe {
+            ptr::write_unaligned(file_handle, h as usize as *mut c_void);
+            ptr::write_unaligned(
+                io_status_block,
+                [STATUS_SUCCESS as i64 as u64, FILE_OPENED_INFO],
+            );
+        }
+        return STATUS_SUCCESS;
+    }
+
+    let win32_path = nt_object_path_to_win32(name_trimmed);
+    match al_hook_open_existing_file(&win32_path, desired_access) {
+        Ok(h) => {
+            unsafe {
+                ptr::write_unaligned(file_handle, h as usize as *mut c_void);
+                ptr::write_unaligned(
+                    io_status_block,
+                    [STATUS_SUCCESS as i64 as u64, FILE_OPENED_INFO],
+                );
+            }
+            STATUS_SUCCESS
+        }
+        Err(err) => {
+            let status = match err {
+                ERROR_ACCESS_DENIED => 0xC000_0022u32 as i32,
+                ERROR_INVALID_PARAMETER => STATUS_INVALID_PARAMETER_NT,
+                _ => NT_OBJ_NAME_NOT_FOUND,
+            };
+            unsafe {
+                ptr::write_unaligned(io_status_block, [status as i64 as u64, 0]);
+            }
+            status
+        }
+    }
+}
+
+unsafe extern "win64" fn hle_nt_create_named_pipe_file(
+    file_handle: *mut *mut c_void,
+    desired_access: u32,
+    object_attributes: *const c_void,
+    io_status_block: *mut [u64; 2],
+    _share_access: u32,
+    _create_disposition: u32,
+    _create_options: u32,
+    _named_pipe_type: u32,
+    _read_mode: u32,
+    _completion_mode: u32,
+    _maximum_instances: u32,
+    _inbound_quota: u32,
+    _outbound_quota: u32,
+    _default_timeout: *const i64,
+) -> i32 {
+    const NT_OBJ_NAME_INVALID: i32 = 0xC000_0033u32 as i32;
+    const FILE_CREATED_INFO: u64 = 2;
+    const FILE_WRITE_DATA_BIT: u32 = 0x0000_0002;
+
+    if file_handle.is_null() || object_attributes.is_null() || io_status_block.is_null() {
+        return STATUS_INVALID_PARAMETER_NT;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return STATUS_UNSUCCESSFUL_NT;
+    };
+    env.recorder.record_hle_call(
+        "ntdll.dll",
+        "NtCreateNamedPipeFile",
+        HleCallDisposition::Handled,
+    );
+    unsafe { ptr::write_unaligned(file_handle, ptr::null_mut()) };
+
+    let (root_dir, name_opt) = unsafe { read_object_attributes_root_and_name(object_attributes) };
+    let name_trimmed = name_opt.as_deref().unwrap_or("");
+
+    if name_trimmed.is_empty() && root_dir != 0 && root_dir != u64::MAX {
+        let server_h = env.next_handle.fetch_add(1, Ordering::Relaxed);
+        let write_handles = if (desired_access & FILE_WRITE_DATA_BIT) != 0 {
+            BTreeSet::from([server_h])
+        } else {
+            BTreeSet::new()
+        };
+        let pipe = Arc::new(LinuxPipeState {
+            buffer: Mutex::new(VecDeque::new()),
+            reply_buffer: Mutex::new(VecDeque::new()),
+            is_anon: true,
+            write_handles: Mutex::new(write_handles),
+            server_handles: Mutex::new(BTreeSet::new()),
+            pending_reads: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+        });
+        env.named_pipes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(server_h, pipe);
+        unsafe {
+            ptr::write_unaligned(file_handle, server_h as usize as *mut c_void);
+            ptr::write_unaligned(
+                io_status_block,
+                [STATUS_SUCCESS as i64 as u64, FILE_CREATED_INFO],
+            );
+        }
+        return STATUS_SUCCESS;
+    }
+
+    if name_trimmed.is_empty() {
+        unsafe {
+            ptr::write_unaligned(io_status_block, [NT_OBJ_NAME_INVALID as i64 as u64, 0]);
+        }
+        return NT_OBJ_NAME_INVALID;
+    }
+
+    let pipe_name = nt_object_path_to_win32(name_trimmed);
+    let Some(h) = al_hook_create_named_pipe(&pipe_name) else {
+        unsafe {
+            ptr::write_unaligned(io_status_block, [STATUS_UNSUCCESSFUL_NT as i64 as u64, 0]);
+        }
+        return STATUS_UNSUCCESSFUL_NT;
+    };
+    unsafe {
+        ptr::write_unaligned(file_handle, h as usize as *mut c_void);
+        ptr::write_unaligned(
+            io_status_block,
+            [STATUS_SUCCESS as i64 as u64, FILE_CREATED_INFO],
+        );
+    }
+    STATUS_SUCCESS
 }
 
 fn bw_hook_get_exit_code_process(h_process: usize) -> Option<u32> {

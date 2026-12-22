@@ -10609,3 +10609,445 @@ fn entry621_preserve_last_error_across_io_success() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn entry624_sandboxed_createprocess_validation_and_handle_lifecycle() {
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _teb = GuestTeb::install().expect("install GuestTeb");
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            al_hle::win64_os_ext::bgfx_wgpu_100::set_runtime_hooks(None);
+            al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("al_entry624_cp_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let env = build_unit_test_exec_env(&dir);
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+    al_hle::win64_os_ext::bgfx_wgpu_100::set_runtime_hooks(Some(&LINUX_BGFX_WGPU_HOOKS));
+
+    // 1. resolve_linux_hle_target routes CreateProcessA/W for kernel32.dll and kernelbase.dll.
+    assert_eq!(
+        resolve_linux_hle_target(&env, "kernel32.dll", "CreateProcessA"),
+        Some(hle_create_process_a as *const () as usize as u64)
+    );
+    assert_eq!(
+        resolve_linux_hle_target(&env, "kernel32.dll", "CreateProcessW"),
+        Some(hle_create_process_w as *const () as usize as u64)
+    );
+    assert_eq!(
+        resolve_linux_hle_target(&env, "kernelbase.dll", "CreateProcessA"),
+        Some(hle_create_process_a as *const () as usize as u64)
+    );
+    assert_eq!(
+        resolve_linux_hle_target(&env, "kernelbase.dll", "CreateProcessW"),
+        Some(hle_create_process_w as *const () as usize as u64)
+    );
+
+    // 2. Depth guard boundary checks.
+    assert_eq!(check_child_process_depth(0), Ok(1));
+    assert_eq!(
+        check_child_process_depth(MAX_CHILD_PROCESS_DEPTH - 1),
+        Ok(MAX_CHILD_PROCESS_DEPTH)
+    );
+    assert_eq!(
+        check_child_process_depth(MAX_CHILD_PROCESS_DEPTH),
+        Err(ERROR_ACCESS_DENIED)
+    );
+    assert_eq!(check_child_process_depth(99), Err(ERROR_ACCESS_DENIED));
+
+    // 3. Build minimal valid PE32+ (AMD64 + 0x20b) and PE32 (x86 + 0x10b) files in sandbox.
+    let make_pe = |machine: u16, opt_magic: u16| -> Vec<u8> {
+        let mut buf = vec![0u8; 128];
+        buf[0] = b'M';
+        buf[1] = b'Z';
+        buf[0x3c..0x40].copy_from_slice(&64u32.to_le_bytes());
+        buf[64..68].copy_from_slice(b"PE\0\0");
+        buf[68..70].copy_from_slice(&machine.to_le_bytes());
+        buf[84..86].copy_from_slice(&24u16.to_le_bytes()); // SizeOfOptionalHeader
+        buf[88..90].copy_from_slice(&opt_magic.to_le_bytes());
+        buf
+    };
+    let pe64_path = dir.join("child_tool.exe");
+    fs::write(&pe64_path, make_pe(0x8664, 0x020b)).unwrap();
+    let pe32_path = dir.join("child32.exe");
+    fs::write(&pe32_path, make_pe(0x014c, 0x010b)).unwrap();
+    let txt_path = dir.join("not_pe.txt");
+    fs::write(&txt_path, b"hello world").unwrap();
+    let elf_path = dir.join("not_pe.elf");
+    fs::write(&elf_path, b"\x7fELF\x02\x01\x01\x00").unwrap();
+
+    // 4. Positive resolution & command-line tokenization.
+    let (resolved, args) = resolve_sandboxed_pe64_target(
+        &env,
+        None,
+        Some(r#""T:\child_tool.exe" --flag "hello world" -o=out.bin"#),
+    )
+    .expect("valid sandboxed PE32+ should resolve");
+    assert_eq!(resolved, fs::canonicalize(&pe64_path).unwrap());
+    assert_eq!(args, vec!["--flag", "hello world", "-o=out.bin"]);
+
+    // Case-insensitive match inside sandbox.
+    let (resolved_ci, args_ci) = resolve_sandboxed_pe64_target(
+        &env,
+        Some(r"T:\CHILD_TOOL.EXE"),
+        Some(r#""T:\CHILD_TOOL.EXE" arg1 "arg two""#),
+    )
+    .expect("case-insensitive sandboxed PE32+ should resolve");
+    assert_eq!(resolved_ci, fs::canonicalize(&pe64_path).unwrap());
+    assert_eq!(args_ci, vec!["arg1", "arg two"]);
+
+    // Quoting helper for --guest-args preserves spaces, quotes, and backslashes.
+    let formatted = format_al_run_guest_args(&[
+        "build-exe".to_owned(),
+        r"D:\My Dir\hello.zig".to_owned(),
+        "it's \"quoted\"".to_owned(),
+        String::new(),
+    ]);
+    assert!(formatted.contains("'D:\\My Dir\\hello.zig'"));
+    assert!(formatted.contains("''"));
+    assert!(formatted.contains("'\\''"));
+
+    // 5. Sandbox escape and non-PE32+ rejections (all return ERROR_ACCESS_DENIED = 5).
+    for denied_cmd in [
+        "/bin/sh -c id",
+        r"..\escape.exe",
+        r"..\..\Windows\System32\cmd.exe",
+        r"\\server\share\tool.exe",
+        r"\\?\UNC\server\share\tool.exe",
+        "echo STAMP out/gen.stamp",
+        r"T:\not_pe.txt",
+        r"T:\not_pe.elf",
+        r"T:\child32.exe",
+        r"T:\missing_tool.exe",
+    ] {
+        assert_eq!(
+            resolve_sandboxed_pe64_target(&env, None, Some(denied_cmd)),
+            Err(ERROR_ACCESS_DENIED),
+            "expected ERROR_ACCESS_DENIED for `{denied_cmd}`"
+        );
+    }
+
+    // CreateProcessW / CreateProcessA on denied targets zero PROCESS_INFORMATION and set LastError=5.
+    let mut pi = [0xAAu8; PROCESS_INFORMATION_BYTES];
+    let mut echo_w = to_wide_z("echo STAMP out/gen.stamp");
+    let ok_w = unsafe {
+        hle_create_process_w(
+            ptr::null(),
+            echo_w.as_mut_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            0,
+            0,
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null_mut(),
+            pi.as_mut_ptr().cast::<c_void>(),
+        )
+    };
+    assert_eq!(ok_w, 0);
+    assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+    assert!(pi.iter().all(|&b| b == 0));
+
+    let mut pi_a = [0xBBu8; PROCESS_INFORMATION_BYTES];
+    let mut sh_a = b"/bin/sh -c echo\0".to_vec();
+    let ok_a = unsafe {
+        hle_create_process_a(
+            ptr::null(),
+            sh_a.as_mut_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            0,
+            0,
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null_mut(),
+            pi_a.as_mut_ptr().cast::<c_void>(),
+        )
+    };
+    assert_eq!(ok_a, 0);
+    assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+    assert!(pi_a.iter().all(|&b| b == 0));
+
+    // 6. Real child handle lifecycle: WaitForSingleObject -> GetExitCodeProcess -> CloseHandle.
+    let child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("exit 42")
+        .spawn()
+        .expect("spawn exit-42 child");
+    let h_proc = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    let h_thr = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    env.conpty_children
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            h_proc,
+            Arc::new(Mutex::new(ConPtyChildState {
+                child: Some(child),
+                exit_code: None,
+                thread_handle: h_thr,
+                io_pump: None,
+            })),
+        );
+    assert_eq!(
+        unsafe { hle_wait_for_single_object(h_proc as usize as *mut c_void, 5000) },
+        0
+    );
+    let mut exit_code = 0u32;
+    assert_eq!(
+        unsafe {
+            al_hle::win64_os_ext::bgfx_wgpu_100::hle_get_exit_code_process(
+                h_proc as usize as *mut c_void,
+                &mut exit_code,
+            )
+        },
+        1
+    );
+    assert_eq!(exit_code, 42);
+    assert_eq!(
+        unsafe { hle_close_handle(h_thr as usize as *mut c_void) },
+        1
+    );
+    assert_eq!(
+        unsafe { hle_close_handle(h_proc as usize as *mut c_void) },
+        1
+    );
+    // Exited handle should be removed from table on CloseHandle.
+    assert!(!env
+        .conpty_children
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&h_proc));
+
+    // 7. WaitForMultipleObjects with child process handle.
+    let child2 = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("exit 7")
+        .spawn()
+        .expect("spawn exit-7 child");
+    let h_proc2 = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    let h_thr2 = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    env.conpty_children
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            h_proc2,
+            Arc::new(Mutex::new(ConPtyChildState {
+                child: Some(child2),
+                exit_code: None,
+                thread_handle: h_thr2,
+                io_pump: None,
+            })),
+        );
+    let hs = [h_proc2 as usize as *mut c_void];
+    assert_eq!(
+        unsafe { hle_wait_for_multiple_objects(1, hs.as_ptr(), 1, 5000) },
+        0
+    );
+    assert_eq!(
+        unsafe {
+            al_hle::win64_os_ext::bgfx_wgpu_100::hle_get_exit_code_process(
+                h_proc2 as usize as *mut c_void,
+                &mut exit_code,
+            )
+        },
+        1
+    );
+    assert_eq!(exit_code, 7);
+    assert_eq!(
+        unsafe { hle_close_handle(h_proc2 as usize as *mut c_void) },
+        1
+    );
+
+    // 8. NT anonymous pipe creation idiom used by Zig 0.17.1 stdlib:
+    //    NtOpenFile(\Device\Null), NtOpenFile(\Device\NamedPipe\),
+    //    NtCreateNamedPipeFile(RootDirectory, NULL), NtOpenFile(server_h, NULL).
+    #[repr(C)]
+    struct TestUnicodeString {
+        length: u16,
+        max_length: u16,
+        _pad: u32,
+        buffer: *const u16,
+    }
+    #[repr(C)]
+    struct TestObjectAttributes {
+        length: u32,
+        _pad: u32,
+        root_directory: *mut c_void,
+        object_name: *const TestUnicodeString,
+        attributes: u32,
+        _pad2: u32,
+        sec_desc: *mut c_void,
+        sec_qos: *mut c_void,
+    }
+    let nul_w: Vec<u16> = r"\Device\Null".encode_utf16().collect();
+    let nul_us = TestUnicodeString {
+        length: (nul_w.len() * 2) as u16,
+        max_length: (nul_w.len() * 2) as u16,
+        _pad: 0,
+        buffer: nul_w.as_ptr(),
+    };
+    let nul_oa = TestObjectAttributes {
+        length: std::mem::size_of::<TestObjectAttributes>() as u32,
+        _pad: 0,
+        root_directory: ptr::null_mut(),
+        object_name: &nul_us,
+        attributes: 0,
+        _pad2: 0,
+        sec_desc: ptr::null_mut(),
+        sec_qos: ptr::null_mut(),
+    };
+    let mut iosb = [0u64; 2];
+    let mut h_nul: *mut c_void = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            hle_nt_open_file(
+                &mut h_nul,
+                0x0010_0003,
+                (&raw const nul_oa).cast::<c_void>(),
+                &mut iosb,
+                7,
+                0x20,
+            )
+        },
+        STATUS_SUCCESS
+    );
+    assert!(!h_nul.is_null());
+    assert_eq!(unsafe { hle_close_handle(h_nul) }, 1);
+
+    let pipe_dev_w: Vec<u16> = r"\Device\NamedPipe\".encode_utf16().collect();
+    let pipe_dev_us = TestUnicodeString {
+        length: (pipe_dev_w.len() * 2) as u16,
+        max_length: (pipe_dev_w.len() * 2) as u16,
+        _pad: 0,
+        buffer: pipe_dev_w.as_ptr(),
+    };
+    let pipe_dev_oa = TestObjectAttributes {
+        length: std::mem::size_of::<TestObjectAttributes>() as u32,
+        _pad: 0,
+        root_directory: ptr::null_mut(),
+        object_name: &pipe_dev_us,
+        attributes: 0,
+        _pad2: 0,
+        sec_desc: ptr::null_mut(),
+        sec_qos: ptr::null_mut(),
+    };
+    let mut h_pipe_dev: *mut c_void = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            hle_nt_open_file(
+                &mut h_pipe_dev,
+                0x0010_0000,
+                (&raw const pipe_dev_oa).cast::<c_void>(),
+                &mut iosb,
+                7,
+                0x20,
+            )
+        },
+        STATUS_SUCCESS
+    );
+    let srv_oa = TestObjectAttributes {
+        length: std::mem::size_of::<TestObjectAttributes>() as u32,
+        _pad: 0,
+        root_directory: h_pipe_dev,
+        object_name: ptr::null(),
+        attributes: 0,
+        _pad2: 0,
+        sec_desc: ptr::null_mut(),
+        sec_qos: ptr::null_mut(),
+    };
+    let mut h_srv: *mut c_void = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            hle_nt_create_named_pipe_file(
+                &mut h_srv,
+                0x0010_0181, // READ_DATA
+                (&raw const srv_oa).cast::<c_void>(),
+                &mut iosb,
+                3,
+                2,
+                0,
+                0,
+                0,
+                0,
+                1,
+                4096,
+                0,
+                ptr::null(),
+            )
+        },
+        STATUS_SUCCESS
+    );
+    let cli_oa = TestObjectAttributes {
+        length: std::mem::size_of::<TestObjectAttributes>() as u32,
+        _pad: 0,
+        root_directory: h_srv,
+        object_name: ptr::null(),
+        attributes: 0,
+        _pad2: 0,
+        sec_desc: ptr::null_mut(),
+        sec_qos: ptr::null_mut(),
+    };
+    let mut h_cli: *mut c_void = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            hle_nt_open_file(
+                &mut h_cli,
+                0x0010_0182, // WRITE_DATA
+                (&raw const cli_oa).cast::<c_void>(),
+                &mut iosb,
+                3,
+                0x20,
+            )
+        },
+        STATUS_SUCCESS
+    );
+    let mut written = 0u32;
+    assert_eq!(
+        unsafe { hle_write_file(h_cli, b"zig".as_ptr(), 3, &mut written, ptr::null_mut()) },
+        1
+    );
+    assert_eq!(written, 3);
+    let mut buf = [0u8; 3];
+    let mut read_n = 0u32;
+    assert_eq!(
+        unsafe { hle_read_file(h_srv, buf.as_mut_ptr(), 3, &mut read_n, ptr::null_mut()) },
+        1
+    );
+    assert_eq!(read_n, 3);
+    assert_eq!(&buf, b"zig");
+    assert_eq!(unsafe { hle_close_handle(h_cli) }, 1);
+    // Reading closed anonymous pipe via NtReadFile must report STATUS_PIPE_BROKEN (0xC000_014B).
+    assert_eq!(
+        unsafe {
+            hle_nt_read_file(
+                h_srv,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                &mut iosb,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                ptr::null(),
+                ptr::null(),
+            )
+        },
+        0xC000_014Bu32 as i32
+    );
+    assert_eq!(unsafe { hle_close_handle(h_srv) }, 1);
+    assert_eq!(unsafe { hle_close_handle(h_pipe_dev) }, 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
