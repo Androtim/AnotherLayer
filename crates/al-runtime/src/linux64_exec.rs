@@ -3377,6 +3377,54 @@ unsafe extern "win64" fn hle_get_startup_info_w(lp_startup_info: *mut u8) {
     fill_startup_info(lp_startup_info, true);
 }
 
+const DEFAULT_GUEST_APPDATA: &str = r"C:\Users\AnotherLayer\AppData\Roaming";
+const DEFAULT_GUEST_LOCALAPPDATA: &str = r"C:\Users\AnotherLayer\AppData\Local";
+const DEFAULT_GUEST_USERPROFILE: &str = r"C:\Users\AnotherLayer";
+const DEFAULT_GUEST_HOMEDRIVE: &str = "C:";
+const DEFAULT_GUEST_HOMEPATH: &str = r"\Users\AnotherLayer";
+const DEFAULT_GUEST_TEMP: &str = r"C:\Users\AnotherLayer\AppData\Local\Temp";
+
+fn default_guest_env_var(upper_name: &str) -> Option<&'static str> {
+    match upper_name {
+        "APPDATA" => Some(DEFAULT_GUEST_APPDATA),
+        "LOCALAPPDATA" => Some(DEFAULT_GUEST_LOCALAPPDATA),
+        "USERPROFILE" => Some(DEFAULT_GUEST_USERPROFILE),
+        "HOMEDRIVE" => Some(DEFAULT_GUEST_HOMEDRIVE),
+        "HOMEPATH" => Some(DEFAULT_GUEST_HOMEPATH),
+        "TEMP" | "TMP" => Some(DEFAULT_GUEST_TEMP),
+        _ => None,
+    }
+}
+
+fn sanitize_host_env_fallback(
+    env: &LinuxExecEnv,
+    name: &str,
+    host_val: Option<String>,
+) -> Option<String> {
+    let upper = name.trim().to_ascii_uppercase();
+    if upper == "PWD" {
+        return match host_val {
+            Some(v) if !v.starts_with('/') => Some(v),
+            Some(_) => Some(current_guest_cwd(env)),
+            None => None,
+        };
+    }
+    if let Some(default_val) = default_guest_env_var(&upper) {
+        return Some(default_val.to_owned());
+    }
+    host_val
+}
+
+fn resolve_guest_env_var(env: &LinuxExecEnv, name: &str, wide: bool) -> Option<String> {
+    if let Some(val) = env
+        .sys_services
+        .get_environment_variable(name, wide, &env.recorder)
+    {
+        return Some(val);
+    }
+    sanitize_host_env_fallback(env, name, std::env::var(name).ok())
+}
+
 unsafe extern "win64" fn hle_get_environment_variable_a(
     name: *const u8,
     buf: *mut u8,
@@ -3390,11 +3438,7 @@ unsafe extern "win64" fn hle_get_environment_variable_a(
         set_last_error(ERROR_ENVVAR_NOT_FOUND);
         return 0;
     };
-    let Some(val) = env
-        .sys_services
-        .get_environment_variable(&name_str, false, &env.recorder)
-        .or_else(|| std::env::var(&name_str).ok())
-    else {
+    let Some(val) = resolve_guest_env_var(&env, &name_str, false) else {
         set_last_error(ERROR_ENVVAR_NOT_FOUND);
         return 0;
     };
@@ -3421,11 +3465,7 @@ unsafe extern "win64" fn hle_get_environment_variable_w(
         set_last_error(ERROR_ENVVAR_NOT_FOUND);
         return 0;
     };
-    let Some(val) = env
-        .sys_services
-        .get_environment_variable(&name_str, true, &env.recorder)
-        .or_else(|| std::env::var(&name_str).ok())
-    else {
+    let Some(val) = resolve_guest_env_var(&env, &name_str, true) else {
         set_last_error(ERROR_ENVVAR_NOT_FOUND);
         return 0;
     };
@@ -22307,10 +22347,7 @@ unsafe extern "win64" fn hle_crt_getenv(name: *const u8) -> *const u8 {
     let Some(env) = LinuxExecEnv::get_env() else {
         return ptr::null();
     };
-    let val = env
-        .sys_services
-        .get_environment_variable(&key, false, &env.recorder)
-        .or_else(|| std::env::var(&key).ok());
+    let val = resolve_guest_env_var(&env, &key, false);
     let Some(v) = val else {
         return ptr::null();
     };
@@ -22345,10 +22382,7 @@ unsafe extern "win64" fn hle_crt_getenv_s(
         set_crt_errno(&env, 22);
         return 22;
     };
-    let val = env
-        .sys_services
-        .get_environment_variable(&key, false, &env.recorder)
-        .or_else(|| std::env::var(&key).ok());
+    let val = resolve_guest_env_var(&env, &key, false);
     let Some(v) = val else {
         if !buffer.is_null() && (buffer as usize) >= 0x10000 && number_of_elements > 0 {
             *buffer = 0;
@@ -25150,10 +25184,7 @@ fn cli8_hook_crt_fd_exists(fd: i32) -> bool {
 
 fn cli8_hook_crt_wgetenv(name: &str) -> Option<*const u16> {
     let env = LinuxExecEnv::get_env()?;
-    let val = env
-        .sys_services
-        .get_environment_variable(name, true, &env.recorder)
-        .or_else(|| std::env::var(name).ok())?;
+    let val = resolve_guest_env_var(&env, name, true)?;
     let mut cache = env
         .wgetenv_cache
         .lock()
@@ -25617,13 +25648,13 @@ pub(super) fn run_native_linux64(
         .map_or(4, std::num::NonZeroUsize::get)
         .to_string();
     let seeded_env: [(&str, &str); 19] = [
-        ("APPDATA", r"C:\Users\AnotherLayer\AppData\Roaming"),
-        ("LOCALAPPDATA", r"C:\Users\AnotherLayer\AppData\Local"),
-        ("USERPROFILE", r"C:\Users\AnotherLayer"),
-        ("HOMEDRIVE", "C:"),
-        ("HOMEPATH", r"\Users\AnotherLayer"),
-        ("TEMP", r"C:\Users\AnotherLayer\AppData\Local\Temp"),
-        ("TMP", r"C:\Users\AnotherLayer\AppData\Local\Temp"),
+        ("APPDATA", DEFAULT_GUEST_APPDATA),
+        ("LOCALAPPDATA", DEFAULT_GUEST_LOCALAPPDATA),
+        ("USERPROFILE", DEFAULT_GUEST_USERPROFILE),
+        ("HOMEDRIVE", DEFAULT_GUEST_HOMEDRIVE),
+        ("HOMEPATH", DEFAULT_GUEST_HOMEPATH),
+        ("TEMP", DEFAULT_GUEST_TEMP),
+        ("TMP", DEFAULT_GUEST_TEMP),
         ("ProgramData", r"C:\ProgramData"),
         ("ALLUSERSPROFILE", r"C:\ProgramData"),
         ("ProgramFiles", r"C:\Program Files"),

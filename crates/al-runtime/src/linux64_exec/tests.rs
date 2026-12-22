@@ -9603,3 +9603,137 @@ fn treeview_tvm_getcount_and_deleteitem() {
         .remove(&hwnd_val);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn entry601_guest_env_sanitizes_host_posix_pwd_and_defaults_user_dirs() {
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _teb = GuestTeb::install().expect("install GuestTeb");
+    let dir = std::env::temp_dir().join(format!("al_entry601_env_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let env = build_unit_test_exec_env(&dir);
+    let expected_cwd = current_guest_cwd(&env);
+    assert!(
+        !expected_cwd.starts_with('/'),
+        "guest cwd must be a Windows path, got {expected_cwd}"
+    );
+
+    // 1. Deterministic sanitization checks (independent of host env).
+    assert_eq!(
+        sanitize_host_env_fallback(
+            &env,
+            "PWD",
+            Some("/mnt/c/Users/Androtim/Documents/My Games/CopGame".to_owned()),
+        ),
+        Some(expected_cwd.clone())
+    );
+    assert_eq!(
+        sanitize_host_env_fallback(&env, "pwd", Some("/home/runner/work".to_owned())),
+        Some(expected_cwd.clone())
+    );
+    assert_eq!(
+        sanitize_host_env_fallback(&env, "PWD", Some(r"C:\work\proj".to_owned())),
+        Some(r"C:\work\proj".to_owned())
+    );
+    assert_eq!(sanitize_host_env_fallback(&env, "PWD", None), None);
+
+    // 2. Fallback defaults provide valid Windows user/temp directories even if unseeded,
+    //    while resolve_guest_env_var preserves values already seeded into sys_services.
+    for (name, expected) in [
+        ("APPDATA", DEFAULT_GUEST_APPDATA),
+        ("LOCALAPPDATA", DEFAULT_GUEST_LOCALAPPDATA),
+        ("USERPROFILE", DEFAULT_GUEST_USERPROFILE),
+        ("HOMEDRIVE", DEFAULT_GUEST_HOMEDRIVE),
+        ("HOMEPATH", DEFAULT_GUEST_HOMEPATH),
+        ("TEMP", DEFAULT_GUEST_TEMP),
+        ("TMP", DEFAULT_GUEST_TEMP),
+    ] {
+        assert_eq!(
+            sanitize_host_env_fallback(&env, name, Some("/tmp/host_posix".to_owned())).as_deref(),
+            Some(expected),
+            "unexpected sanitized fallback for {name}"
+        );
+        let resolved = resolve_guest_env_var(&env, name, true)
+            .unwrap_or_else(|| panic!("missing resolved env var {name}"));
+        assert!(
+            !resolved.starts_with('/'),
+            "{name} leaked POSIX path: {resolved}"
+        );
+    }
+
+    // 3. Win32 HLE entrypoints (W & A) never leak POSIX PWD and respect SetEnvironmentVariableW.
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+
+    let read_env_w = |key: &str| -> Option<String> {
+        let k = to_wide_z(key);
+        let mut buf = vec![0u16; 512];
+        let n = unsafe { hle_get_environment_variable_w(k.as_ptr(), buf.as_mut_ptr(), 512) };
+        if n == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..n as usize]))
+    };
+    let read_env_a = |key: &str| -> Option<String> {
+        let mut k = key.as_bytes().to_vec();
+        k.push(0);
+        let mut buf = vec![0u8; 512];
+        let n = unsafe { hle_get_environment_variable_a(k.as_ptr(), buf.as_mut_ptr(), 512) };
+        if n == 0 {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+    };
+
+    if let Some(pwd_w) = read_env_w("PWD") {
+        assert!(!pwd_w.starts_with('/'), "PWD leaked POSIX path: {pwd_w}");
+    }
+    if let Some(pwd_a) = read_env_a("PWD") {
+        assert!(!pwd_a.starts_with('/'), "PWD leaked POSIX path: {pwd_a}");
+    }
+    assert_eq!(
+        read_env_w("LOCALAPPDATA").as_deref(),
+        Some(DEFAULT_GUEST_LOCALAPPDATA)
+    );
+    let temp_a = read_env_a("TEMP").expect("TEMP should be set");
+    assert!(
+        temp_a.starts_with("C:\\"),
+        "TEMP should be a Windows path, got {temp_a}"
+    );
+
+    // Explicit guest override via SetEnvironmentVariableW wins over defaults and host fallback.
+    let pwd_k = to_wide_z("PWD");
+    let pwd_v = to_wide_z(r"T:\custom\dir");
+    assert_eq!(
+        unsafe { hle_set_environment_variable_w(pwd_k.as_ptr(), pwd_v.as_ptr()) },
+        1
+    );
+    assert_eq!(read_env_w("PWD").as_deref(), Some(r"T:\custom\dir"));
+    assert_eq!(read_env_a("PWD").as_deref(), Some(r"T:\custom\dir"));
+
+    let local_k = to_wide_z("LOCALAPPDATA");
+    let local_v = to_wide_z(r"D:\custom\local");
+    assert_eq!(
+        unsafe { hle_set_environment_variable_w(local_k.as_ptr(), local_v.as_ptr()) },
+        1
+    );
+    assert_eq!(
+        read_env_w("LOCALAPPDATA").as_deref(),
+        Some(r"D:\custom\local")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
