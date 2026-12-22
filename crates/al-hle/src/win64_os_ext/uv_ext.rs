@@ -8,8 +8,7 @@
 use super::{
     default_os_ext, read_wstr_bounded, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
     ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, NTSTATUS_INVALID_HANDLE,
-    NTSTATUS_INVALID_PARAMETER, NTSTATUS_NOT_IMPLEMENTED, NTSTATUS_NOT_SUPPORTED, NTSTATUS_SUCCESS,
-    NTSTATUS_UNSUCCESSFUL,
+    NTSTATUS_INVALID_PARAMETER, NTSTATUS_NOT_SUPPORTED, NTSTATUS_SUCCESS, NTSTATUS_UNSUCCESSFUL,
 };
 use crate::resolver::ImportResolution;
 use crate::vfs::VfsRouter;
@@ -53,7 +52,12 @@ const STATUS_ACCESS_DENIED_NT: i32 = 0xC000_0022u32 as i32;
 const STATUS_OBJECT_NAME_NOT_FOUND_NT: i32 = 0xC000_0034u32 as i32;
 const STATUS_OBJECT_NAME_COLLISION_NT: i32 = 0xC000_0035u32 as i32;
 const STATUS_OBJECT_PATH_NOT_FOUND_NT: i32 = 0xC000_003Au32 as i32;
+const STATUS_FILE_IS_A_DIRECTORY_NT: i32 = 0xC000_00BAu32 as i32;
+const STATUS_NOT_A_DIRECTORY_NT: i32 = 0xC000_0103u32 as i32;
 const STATUS_NOT_A_REPARSE_POINT_NT: i32 = 0xC000_0275u32 as i32;
+
+const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 
 const FILE_OPENED_INFO: usize = 1;
 const FILE_CREATED_INFO: usize = 2;
@@ -299,7 +303,7 @@ struct FileLockRange {
 
 #[derive(Debug)]
 enum FallbackHandle {
-    File(#[allow(dead_code)] File),
+    File(#[allow(dead_code)] File, PathBuf),
     Afd,
 }
 
@@ -589,6 +593,31 @@ fn is_valid_guest_mut_ptr<T>(ptr: *mut T) -> bool {
     !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
 }
 
+fn resolve_relative_under_dir(base_dir: &Path, raw_name: &str) -> Result<PathBuf, i32> {
+    if raw_name.contains('\0') {
+        return Err(NTSTATUS_INVALID_PARAMETER);
+    }
+    let normalized = raw_name.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err(STATUS_ACCESS_DENIED_NT);
+    }
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(STATUS_ACCESS_DENIED_NT);
+    }
+    let mut out = base_dir.to_path_buf();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(STATUS_ACCESS_DENIED_NT);
+        }
+        out.push(seg);
+    }
+    Ok(out)
+}
+
 pub(super) fn strip_nt_or_dos_prefix(raw: &str) -> &str {
     let lower = raw.to_ascii_lowercase();
     if lower.starts_with(r"\??\") || lower.starts_with(r"\\?\") || lower.starts_with(r"\\.\") {
@@ -714,23 +743,162 @@ uv_abi_fn!(pub hle_nt_create_file(
         unsafe { write_io_status_block(io_status_block, NTSTATUS_INVALID_PARAMETER, 0) };
         return NTSTATUS_INVALID_PARAMETER;
     };
+
+    let mut rel_target_path: Option<PathBuf> = None;
+    let mut rel_target_str: Option<String> = None;
     if oa.root_directory != 0 {
-        unsafe { write_io_status_block(io_status_block, NTSTATUS_NOT_IMPLEMENTED, 0) };
-        return NTSTATUS_NOT_IMPLEMENTED;
+        let base_dir = active_hooks()
+            .and_then(|hooks| (hooks.file_lock_key)(oa.root_directory))
+            .map(PathBuf::from)
+            .or_else(|| {
+                st.fallback_handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&oa.root_directory)
+                    .and_then(|fh| match fh {
+                        FallbackHandle::File(_, path) => Some(path.clone()),
+                        FallbackHandle::Afd => None,
+                    })
+            });
+        let Some(base_dir) = base_dir else {
+            unsafe { write_io_status_block(io_status_block, NTSTATUS_INVALID_HANDLE, 0) };
+            return NTSTATUS_INVALID_HANDLE;
+        };
+        let joined = match resolve_relative_under_dir(&base_dir, &raw_name) {
+            Ok(p) => p,
+            Err(nts) => {
+                unsafe { write_io_status_block(io_status_block, nts, 0) };
+                return nts;
+            }
+        };
+        rel_target_str = Some(joined.to_string_lossy().into_owned());
+        rel_target_path = Some(joined);
     }
 
-    let lower = raw_name.replace('/', "\\").to_ascii_lowercase();
-    if lower.starts_with(r"\device\afd") || lower == r"\device\null" {
+    if oa.root_directory == 0 {
+        let lower = raw_name.replace('/', "\\").to_ascii_lowercase();
+        if lower.starts_with(r"\device\afd") || lower == r"\device\null" {
+            if let Some(hooks) = active_hooks() {
+                match (hooks.open_afd_handle)() {
+                    Ok(h) => {
+                        st.afd_handles
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(h);
+                        unsafe {
+                            ptr::write_unaligned(file_handle, h as *mut c_void);
+                            write_io_status_block(io_status_block, NTSTATUS_SUCCESS, FILE_OPENED_INFO);
+                        }
+                        return NTSTATUS_SUCCESS;
+                    }
+                    Err(e) => {
+                        let nts = win32_err_to_ntstatus(e);
+                        unsafe { write_io_status_block(io_status_block, nts, 0) };
+                        return nts;
+                    }
+                }
+            }
+            let h = st.next_handle.fetch_add(1, Ordering::Relaxed);
+            st.fallback_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(h, FallbackHandle::Afd);
+            st.afd_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(h);
+            unsafe {
+                ptr::write_unaligned(file_handle, h as *mut c_void);
+                write_io_status_block(io_status_block, NTSTATUS_SUCCESS, FILE_OPENED_INFO);
+            }
+            return NTSTATUS_SUCCESS;
+        }
+    }
+
+    let stripped = if let Some(rel) = rel_target_str.as_deref() {
+        rel
+    } else {
+        strip_nt_or_dos_prefix(&raw_name)
+    };
+    // Opening an existing directory via NtCreateFile on Linux must stay read-only,
+    // and FILE_DIRECTORY_FILE must create directories rather than 0-byte regular files.
+    let mut effective_access = desired_access;
+    let mut effective_disp = win32_disp;
+    let mut effective_info = default_info;
+    let is_dir_flag = (create_options & FILE_DIRECTORY_FILE) != 0;
+    let is_non_dir_flag = (create_options & FILE_NON_DIRECTORY_FILE) != 0;
+    let resolved_path = if let Some(p) = rel_target_path {
+        Ok(p)
+    } else {
+        st.resolve_sandbox_path(stripped)
+    };
+    if is_dir_flag {
+        let host_path = match resolved_path {
+            Ok(p) => p,
+            Err(e) => {
+                let nts = win32_err_to_ntstatus(e);
+                unsafe { write_io_status_block(io_status_block, nts, 0) };
+                return nts;
+            }
+        };
+        if host_path.is_dir() {
+            if create_disposition == 2 {
+                // FILE_CREATE fails when the directory already exists.
+                unsafe {
+                    write_io_status_block(io_status_block, STATUS_OBJECT_NAME_COLLISION_NT, 0);
+                }
+                return STATUS_OBJECT_NAME_COLLISION_NT;
+            }
+            if matches!(create_disposition, 0 | 4 | 5) {
+                unsafe { write_io_status_block(io_status_block, NTSTATUS_INVALID_PARAMETER, 0) };
+                return NTSTATUS_INVALID_PARAMETER;
+            }
+            effective_access = 0x8000_0000;
+            effective_disp = 3; // OPEN_EXISTING
+            effective_info = FILE_OPENED_INFO;
+        } else if host_path.exists() {
+            unsafe { write_io_status_block(io_status_block, STATUS_NOT_A_DIRECTORY_NT, 0) };
+            return STATUS_NOT_A_DIRECTORY_NT;
+        } else {
+            match create_disposition {
+                // FILE_CREATE | FILE_OPEN_IF
+                2 | 3 => {
+                    if let Err(err) = fs::create_dir(&host_path) {
+                        let win32_err = match err.kind() {
+                            std::io::ErrorKind::NotFound => ERROR_PATH_NOT_FOUND,
+                            _ => io_err_to_win32(&err),
+                        };
+                        let nts = win32_err_to_ntstatus(win32_err);
+                        unsafe { write_io_status_block(io_status_block, nts, 0) };
+                        return nts;
+                    }
+                    effective_access = 0x8000_0000;
+                    effective_disp = 3; // OPEN_EXISTING
+                    effective_info = FILE_CREATED_INFO;
+                }
+                // FILE_OPEN
+                1 => {
+                    let nts = if host_path.parent().is_some_and(|p| !p.exists()) {
+                        STATUS_OBJECT_PATH_NOT_FOUND_NT
+                    } else {
+                        STATUS_OBJECT_NAME_NOT_FOUND_NT
+                    };
+                    unsafe { write_io_status_block(io_status_block, nts, 0) };
+                    return nts;
+                }
+                // FILE_SUPERSEDE | FILE_OVERWRITE | FILE_OVERWRITE_IF
+                _ => {
+                    unsafe { write_io_status_block(io_status_block, NTSTATUS_INVALID_PARAMETER, 0) };
+                    return NTSTATUS_INVALID_PARAMETER;
+                }
+            }
+        }
         if let Some(hooks) = active_hooks() {
-            match (hooks.open_afd_handle)() {
+            match (hooks.open_file_handle)(stripped, effective_access, effective_disp) {
                 Ok(h) => {
-                    st.afd_handles
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(h);
                     unsafe {
                         ptr::write_unaligned(file_handle, h as *mut c_void);
-                        write_io_status_block(io_status_block, NTSTATUS_SUCCESS, FILE_OPENED_INFO);
+                        write_io_status_block(io_status_block, NTSTATUS_SUCCESS, effective_info);
                     }
                     return NTSTATUS_SUCCESS;
                 }
@@ -741,36 +909,39 @@ uv_abi_fn!(pub hle_nt_create_file(
                 }
             }
         }
-        let h = st.next_handle.fetch_add(1, Ordering::Relaxed);
-        st.fallback_handles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(h, FallbackHandle::Afd);
-        st.afd_handles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(h);
-        unsafe {
-            ptr::write_unaligned(file_handle, h as *mut c_void);
-            write_io_status_block(io_status_block, NTSTATUS_SUCCESS, FILE_OPENED_INFO);
+        match OpenOptions::new().read(true).open(&host_path) {
+            Ok(file) => {
+                let h = st.next_handle.fetch_add(1, Ordering::Relaxed);
+                st.fallback_handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(h, FallbackHandle::File(file, host_path));
+                unsafe {
+                    ptr::write_unaligned(file_handle, h as *mut c_void);
+                    write_io_status_block(io_status_block, NTSTATUS_SUCCESS, effective_info);
+                }
+                return NTSTATUS_SUCCESS;
+            }
+            Err(err) => {
+                let nts = win32_err_to_ntstatus(io_err_to_win32(&err));
+                unsafe { write_io_status_block(io_status_block, nts, 0) };
+                return nts;
+            }
         }
-        return NTSTATUS_SUCCESS;
-    }
-
-    let stripped = strip_nt_or_dos_prefix(&raw_name);
-    // Opening an existing directory via NtCreateFile on Linux must stay read-only.
-    let mut effective_access = desired_access;
-    let is_dir_flag = (create_options & 0x0000_0001) != 0;
-    if is_dir_flag || st.resolve_sandbox_path(stripped).is_ok_and(|p| p.is_dir()) {
+    } else if resolved_path.as_ref().is_ok_and(|p| p.is_dir()) {
+        if is_non_dir_flag {
+            unsafe { write_io_status_block(io_status_block, STATUS_FILE_IS_A_DIRECTORY_NT, 0) };
+            return STATUS_FILE_IS_A_DIRECTORY_NT;
+        }
         effective_access = 0x8000_0000;
     }
 
     if let Some(hooks) = active_hooks() {
-        match (hooks.open_file_handle)(stripped, effective_access, win32_disp) {
+        match (hooks.open_file_handle)(stripped, effective_access, effective_disp) {
             Ok(h) => {
                 unsafe {
                     ptr::write_unaligned(file_handle, h as *mut c_void);
-                    write_io_status_block(io_status_block, NTSTATUS_SUCCESS, default_info);
+                    write_io_status_block(io_status_block, NTSTATUS_SUCCESS, effective_info);
                 }
                 return NTSTATUS_SUCCESS;
             }
@@ -782,7 +953,7 @@ uv_abi_fn!(pub hle_nt_create_file(
         }
     }
 
-    let host_path = match st.resolve_sandbox_path(stripped) {
+    let host_path = match resolved_path {
         Ok(p) => p,
         Err(e) => {
             let nts = win32_err_to_ntstatus(e);
@@ -793,7 +964,7 @@ uv_abi_fn!(pub hle_nt_create_file(
     let mut opts = OpenOptions::new();
     let want_write = (effective_access & 0x5000_0002) != 0;
     opts.read(true).write(want_write);
-    match win32_disp {
+    match effective_disp {
         1 => {
             opts.write(true).create_new(true);
         }
@@ -815,10 +986,10 @@ uv_abi_fn!(pub hle_nt_create_file(
             st.fallback_handles
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(h, FallbackHandle::File(file));
+                .insert(h, FallbackHandle::File(file, host_path));
             unsafe {
                 ptr::write_unaligned(file_handle, h as *mut c_void);
-                write_io_status_block(io_status_block, NTSTATUS_SUCCESS, default_info);
+                write_io_status_block(io_status_block, NTSTATUS_SUCCESS, effective_info);
             }
             NTSTATUS_SUCCESS
         }
@@ -3436,5 +3607,345 @@ mod tests {
             "expected IOCP completions, got {}",
             comps.len()
         );
+    }
+
+    #[test]
+    fn nt_create_file_directory_flag_creates_dirs_and_enforces_type() {
+        let _guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let _uv_guard = UV_EXT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let st = &default_os_ext().uv_ext;
+        st.reset();
+        let dir = std::env::temp_dir().join(format!("al_nt_create_dir_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        let vfs = Arc::new(VfsRouter::new(Arc::new(std::sync::atomic::AtomicU64::new(
+            1,
+        ))));
+        vfs.mount_root("C:\\", &dir).expect("mount C:");
+        set_runtime_hooks(None);
+        st.attach_vfs(vfs);
+
+        let make_oa = |units: &[u16]| -> (UnicodeString, ObjectAttributes) {
+            let us = UnicodeString {
+                length: (units.len() * 2) as u16,
+                maximum_length: (units.len() * 2) as u16,
+                buffer: units.as_ptr(),
+            };
+            let oa = ObjectAttributes {
+                length: size_of::<ObjectAttributes>() as u32,
+                root_directory: 0,
+                object_name: ptr::null(),
+                attributes: 0,
+                security_descriptor: 0,
+                security_quality_of_service: 0,
+            };
+            (us, oa)
+        };
+
+        let mut iosb = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        let mut h: *mut c_void = ptr::null_mut();
+
+        // 1. FILE_CREATE + FILE_DIRECTORY_FILE creates a real directory, not a 0-byte file.
+        let cache_units: Vec<u16> = r"\??\C:\zig-cache".encode_utf16().collect();
+        let (us, mut oa) = make_oa(&cache_units);
+        oa.object_name = &us;
+        unsafe {
+            assert_eq!(
+                hle_nt_create_file(
+                    &mut h,
+                    0x0010_0001,
+                    &oa,
+                    &mut iosb,
+                    ptr::null(),
+                    0,
+                    7,
+                    2, // FILE_CREATE
+                    FILE_DIRECTORY_FILE,
+                    ptr::null(),
+                    0,
+                ),
+                NTSTATUS_SUCCESS
+            );
+        }
+        assert!(dir.join("zig-cache").is_dir());
+        assert_eq!(iosb.information, FILE_CREATED_INFO);
+
+        // 2. Repeating FILE_CREATE on existing dir returns STATUS_OBJECT_NAME_COLLISION.
+        unsafe {
+            assert_eq!(
+                hle_nt_create_file(
+                    &mut h,
+                    0x0010_0001,
+                    &oa,
+                    &mut iosb,
+                    ptr::null(),
+                    0,
+                    7,
+                    2, // FILE_CREATE
+                    FILE_DIRECTORY_FILE,
+                    ptr::null(),
+                    0,
+                ),
+                STATUS_OBJECT_NAME_COLLISION_NT
+            );
+        }
+
+        // 3. FILE_OPEN_IF on existing dir returns FILE_OPENED_INFO.
+        unsafe {
+            assert_eq!(
+                hle_nt_create_file(
+                    &mut h,
+                    0x0010_0001,
+                    &oa,
+                    &mut iosb,
+                    ptr::null(),
+                    0,
+                    7,
+                    3, // FILE_OPEN_IF
+                    FILE_DIRECTORY_FILE,
+                    ptr::null(),
+                    0,
+                ),
+                NTSTATUS_SUCCESS
+            );
+        }
+        assert_eq!(iosb.information, FILE_OPENED_INFO);
+
+        // 4. FILE_NON_DIRECTORY_FILE on existing dir returns STATUS_FILE_IS_A_DIRECTORY.
+        unsafe {
+            assert_eq!(
+                hle_nt_create_file(
+                    &mut h,
+                    0x8000_0000,
+                    &oa,
+                    &mut iosb,
+                    ptr::null(),
+                    0,
+                    7,
+                    1, // FILE_OPEN
+                    FILE_NON_DIRECTORY_FILE,
+                    ptr::null(),
+                    0,
+                ),
+                STATUS_FILE_IS_A_DIRECTORY_NT
+            );
+        }
+
+        // 5. FILE_OPEN_IF + FILE_DIRECTORY_FILE creates nested child directory.
+        let sub_units: Vec<u16> = r"\??\C:\zig-cache\h".encode_utf16().collect();
+        let (sub_us, mut sub_oa) = make_oa(&sub_units);
+        sub_oa.object_name = &sub_us;
+        unsafe {
+            assert_eq!(
+                hle_nt_create_file(
+                    &mut h,
+                    0x0010_0001,
+                    &sub_oa,
+                    &mut iosb,
+                    ptr::null(),
+                    0,
+                    7,
+                    3, // FILE_OPEN_IF
+                    FILE_DIRECTORY_FILE,
+                    ptr::null(),
+                    0,
+                ),
+                NTSTATUS_SUCCESS
+            );
+        }
+        assert!(dir.join("zig-cache").join("h").is_dir());
+        assert_eq!(iosb.information, FILE_CREATED_INFO);
+
+        // 6. FILE_OPEN + FILE_DIRECTORY_FILE on missing child returns OBJECT_NAME_NOT_FOUND,
+        //    and on missing parent returns OBJECT_PATH_NOT_FOUND.
+        let missing_units: Vec<u16> = r"\??\C:\missing-dir".encode_utf16().collect();
+        let (missing_us, mut missing_oa) = make_oa(&missing_units);
+        missing_oa.object_name = &missing_us;
+        unsafe {
+            assert_eq!(
+                hle_nt_create_file(
+                    &mut h,
+                    0x0010_0001,
+                    &missing_oa,
+                    &mut iosb,
+                    ptr::null(),
+                    0,
+                    7,
+                    1, // FILE_OPEN
+                    FILE_DIRECTORY_FILE,
+                    ptr::null(),
+                    0,
+                ),
+                STATUS_OBJECT_NAME_NOT_FOUND_NT
+            );
+        }
+        let missing_parent_units: Vec<u16> = r"\??\C:\no-parent\child".encode_utf16().collect();
+        let (mp_us, mut mp_oa) = make_oa(&missing_parent_units);
+        mp_oa.object_name = &mp_us;
+        unsafe {
+            assert_eq!(
+                hle_nt_create_file(
+                    &mut h,
+                    0x0010_0001,
+                    &mp_oa,
+                    &mut iosb,
+                    ptr::null(),
+                    0,
+                    7,
+                    1, // FILE_OPEN
+                    FILE_DIRECTORY_FILE,
+                    ptr::null(),
+                    0,
+                ),
+                STATUS_OBJECT_PATH_NOT_FOUND_NT
+            );
+        }
+
+        // 7. FILE_OPEN + FILE_DIRECTORY_FILE on regular file returns STATUS_NOT_A_DIRECTORY.
+        let file_path = dir.join("plain.txt");
+        fs::write(&file_path, b"abc").expect("write plain.txt");
+        let plain_units: Vec<u16> = r"\??\C:\plain.txt".encode_utf16().collect();
+        let (plain_us, mut plain_oa) = make_oa(&plain_units);
+        plain_oa.object_name = &plain_us;
+        unsafe {
+            assert_eq!(
+                hle_nt_create_file(
+                    &mut h,
+                    0x0010_0001,
+                    &plain_oa,
+                    &mut iosb,
+                    ptr::null(),
+                    0,
+                    7,
+                    1, // FILE_OPEN
+                    FILE_DIRECTORY_FILE,
+                    ptr::null(),
+                    0,
+                ),
+                STATUS_NOT_A_DIRECTORY_NT
+            );
+        }
+
+        // 8. Relative NtCreateFile with root_directory != 0 creates subdirectories and files.
+        let mut cache_h: *mut c_void = ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                hle_nt_create_file(
+                    &mut cache_h,
+                    0x0010_0001,
+                    &oa,
+                    &mut iosb,
+                    ptr::null(),
+                    0,
+                    7,
+                    1, // FILE_OPEN
+                    FILE_DIRECTORY_FILE,
+                    ptr::null(),
+                    0,
+                ),
+                NTSTATUS_SUCCESS
+            );
+        }
+        let rel_dir_units: Vec<u16> = "rel-sub".encode_utf16().collect();
+        let (rel_dir_us, mut rel_dir_oa) = make_oa(&rel_dir_units);
+        rel_dir_oa.root_directory = cache_h as usize;
+        rel_dir_oa.object_name = &rel_dir_us;
+        let mut rel_dir_h: *mut c_void = ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                hle_nt_create_file(
+                    &mut rel_dir_h,
+                    0x0010_0001,
+                    &rel_dir_oa,
+                    &mut iosb,
+                    ptr::null(),
+                    0,
+                    7,
+                    3, // FILE_OPEN_IF
+                    FILE_DIRECTORY_FILE,
+                    ptr::null(),
+                    0,
+                ),
+                NTSTATUS_SUCCESS
+            );
+        }
+        assert!(dir.join("zig-cache").join("rel-sub").is_dir());
+        assert_eq!(iosb.information, FILE_CREATED_INFO);
+
+        let rel_file_units: Vec<u16> = "entry.txt".encode_utf16().collect();
+        let (rel_file_us, mut rel_file_oa) = make_oa(&rel_file_units);
+        rel_file_oa.root_directory = rel_dir_h as usize;
+        rel_file_oa.object_name = &rel_file_us;
+        unsafe {
+            assert_eq!(
+                hle_nt_create_file(
+                    &mut h,
+                    0xC000_0000,
+                    &rel_file_oa,
+                    &mut iosb,
+                    ptr::null(),
+                    0,
+                    7,
+                    2, // FILE_CREATE
+                    FILE_NON_DIRECTORY_FILE,
+                    ptr::null(),
+                    0,
+                ),
+                NTSTATUS_SUCCESS
+            );
+        }
+        assert!(dir
+            .join("zig-cache")
+            .join("rel-sub")
+            .join("entry.txt")
+            .is_file());
+
+        // Traversal via '..' and invalid root_directory handle are rejected.
+        let esc_units: Vec<u16> = r"..\escape".encode_utf16().collect();
+        let (esc_us, mut esc_oa) = make_oa(&esc_units);
+        esc_oa.root_directory = cache_h as usize;
+        esc_oa.object_name = &esc_us;
+        unsafe {
+            assert_eq!(
+                hle_nt_create_file(
+                    &mut h,
+                    0x8000_0000,
+                    &esc_oa,
+                    &mut iosb,
+                    ptr::null(),
+                    0,
+                    7,
+                    1,
+                    0,
+                    ptr::null(),
+                    0,
+                ),
+                STATUS_ACCESS_DENIED_NT
+            );
+            esc_oa.root_directory = 0xDEAD_BEEF;
+            assert_eq!(
+                hle_nt_create_file(
+                    &mut h,
+                    0x8000_0000,
+                    &esc_oa,
+                    &mut iosb,
+                    ptr::null(),
+                    0,
+                    7,
+                    1,
+                    0,
+                    ptr::null(),
+                    0,
+                ),
+                NTSTATUS_INVALID_HANDLE
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
