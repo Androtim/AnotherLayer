@@ -27,7 +27,9 @@ fn compile_reduction(source: &str, input_count: usize, input_mask: u8) -> Reduct
             flags: 0,
         },
     )
-    .expect("compile the SM5 matrix reduction");
+    .unwrap_or_else(|error| {
+        panic!("SM5 to DXBC compilation failed\n{error}\nGenerated HLSL\n{source}")
+    });
     let container = parse_dxbc_container(&dxbc).expect("decode generated DXBC");
     let mut input_slots = BTreeMap::new();
     assert_eq!(container.input_signature.len(), input_count);

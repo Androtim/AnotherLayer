@@ -142,7 +142,9 @@ fn check_reduction(intrinsic: &str, inputs: &str, value: &str, shape: (u32, u32)
         defines: &[],
         flags: 0,
     };
-    let compiled = compile_hlsl_to_spirv(&source, &options).expect("lower SM5 to SPIR-V");
+    let compiled = compile_hlsl_to_spirv(&source, &options).unwrap_or_else(|error| {
+        panic!("SM5 to SPIR-V compilation failed\n{error}\nGenerated HLSL\n{source}")
+    });
     let words = compiled.spirv.words;
     let combine_op = if intrinsic == "any" {
         OP_LOGICAL_OR
