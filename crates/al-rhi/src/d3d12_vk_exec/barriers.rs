@@ -40,7 +40,9 @@ pub(super) struct PendingImageQfot {
     pub old_layout: u32,
     pub new_layout: u32,
     pub aspect_mask: u32,
+    pub base_mip_level: u32,
     pub mip_levels: u32,
+    pub base_array_layer: u32,
     pub array_layers: u32,
 }
 
@@ -605,7 +607,9 @@ fn expand_and_update_enhanced_image_barriers(
                             old_layout: ib.old_layout.0,
                             new_layout: ib.new_layout.0,
                             aspect_mask: ib.subresource_range.aspect_mask,
+                            base_mip_level: ib.subresource_range.base_mip_level,
                             mip_levels: ib.subresource_range.level_count,
+                            base_array_layer: ib.subresource_range.base_array_layer,
                             array_layers: ib.subresource_range.layer_count,
                         });
                         ib.src_queue_family_index = prev_qf;
@@ -1034,7 +1038,9 @@ impl D3d12VkExecutor {
                     old_layout,
                     new_layout,
                     aspect_mask: aspect,
+                    base_mip_level: bm,
                     mip_levels: mc,
+                    base_array_layer: bl,
                     array_layers: lc,
                 });
                 batch.image_barriers.push(VkImageMemoryBarrier2 {

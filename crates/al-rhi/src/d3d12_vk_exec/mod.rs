@@ -943,6 +943,7 @@ impl D3d12VkExecutor {
                         extra_wait_sems: wait_sems,
                         signal_fences: Vec::new(),
                         prof_query: None,
+                        unrecorded_commands: None,
                     })?;
                 }
             }
@@ -1330,6 +1331,27 @@ impl D3d12VkExecutor {
             prof.counters.cpu_ensure_psos_ns += t.elapsed().as_nanos() as u64;
         }
 
+        if readback_targets.is_empty()
+            && !sync_wait
+            && self.should_defer_for_queue(queue_kind, wait_fences)
+        {
+            self.defer_unrecorded_batch(queue_kind, commands, wait_fences, signal_fences)?;
+            let elapsed_ns = t0.elapsed().as_nanos() as u64;
+            if let Some(prof) = self.profiler.as_mut() {
+                prof.counters.cpu_execute_batch_total_ns += elapsed_ns;
+            }
+            return Ok(D3d12ExecBatchResult {
+                draw_calls: 0,
+                compute_dispatches: 0,
+                vk_barriers: 0,
+                readback_buffers: Vec::new(),
+                resolved_queries: Vec::new(),
+                exec_time_us: elapsed_ns / 1000,
+                submitted_queue_slot: submit::queue_kind_slot(queue_kind),
+                submitted_timeline_val: None,
+            });
+        }
+
         let mut budget = BatchDescriptorPoolBudget::default();
         self.accumulate_descriptor_pool_budget(commands, &mut budget);
         let t_dp0 = if prof_on { Some(Instant::now()) } else { None };
@@ -1664,7 +1686,9 @@ impl Drop for D3d12VkExecutor {
                 for sec in sub.secondary_cmds {
                     self.vk_dev.free_cmd_in_pool(sub.pool, sec);
                 }
-                self.vk_dev.free_cmd_in_pool(sub.pool, sub.cmd);
+                if !sub.cmd.is_null() {
+                    self.vk_dev.free_cmd_in_pool(sub.pool, sub.cmd);
+                }
                 if sub.desc_pool != VK_NULL_HANDLE {
                     (self.fns.destroy_descriptor_pool)(dev, sub.desc_pool, ptr::null());
                 }
@@ -1699,7 +1723,9 @@ impl Drop for D3d12VkExecutor {
                 for sec in sub.secondary_cmds {
                     self.vk_dev.free_cmd_in_pool(sub.pool, sec);
                 }
-                self.vk_dev.free_cmd_in_pool(sub.pool, sub.cmd);
+                if !sub.cmd.is_null() {
+                    self.vk_dev.free_cmd_in_pool(sub.pool, sub.cmd);
+                }
                 if sub.desc_pool != VK_NULL_HANDLE {
                     (self.fns.destroy_descriptor_pool)(dev, sub.desc_pool, ptr::null());
                 }

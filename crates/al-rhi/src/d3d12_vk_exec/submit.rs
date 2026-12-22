@@ -206,6 +206,10 @@ pub(super) struct DeferredQueueOp {
     pub extra_wait_sems: Vec<(VkSemaphore, u64, VkFlags)>,
     pub signal_fences: Vec<(u64, u64)>,
     pub prof_query: Option<ProfBatchQueries>,
+    /// When `Some`, this batch was deferred before command recording so image layouts,
+    /// buffer hazards, and QFOT releases are recorded in true timeline execution order
+    /// once `wait_fences` have been submitted.
+    pub unrecorded_commands: Option<Vec<D3d12ExecCommand>>,
 }
 
 pub(super) type ClearSubresourceKey = (u64, u32, u32, u32);
@@ -801,8 +805,64 @@ impl D3d12VkExecutor {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn vk_queue_is_shared(&self, queue: D3d12ExecQueueKind) -> bool {
         self.queue_is_shared[queue_kind_slot(queue)]
+    }
+
+    pub(super) fn should_defer_for_queue(
+        &self,
+        queue: D3d12ExecQueueKind,
+        wait_fences: &[(u64, u64)],
+    ) -> bool {
+        let queue_has_deferred = !self.deferred_shared_submits.is_empty()
+            && self
+                .deferred_shared_submits
+                .iter()
+                .any(|d| d.queue == queue);
+        queue_has_deferred || !self.deferred_wait_fences_ready(wait_fences)
+    }
+
+    pub(super) fn defer_unrecorded_batch(
+        &mut self,
+        queue: D3d12ExecQueueKind,
+        commands: &[D3d12ExecCommand],
+        wait_fences: &[(u64, u64)],
+        signal_fences: &[(u64, u64)],
+    ) -> Result<(), AlError> {
+        for &(fid, _) in wait_fences {
+            if !self.fences.contains_key(&fid) {
+                return Err(AlError::invalid_input(
+                    "rhi::d3d12_vk_exec",
+                    format!("unknown wait fence {fid}"),
+                ));
+            }
+        }
+        for &(fid, _) in signal_fences {
+            if !self.fences.contains_key(&fid) {
+                return Err(AlError::invalid_input(
+                    "rhi::d3d12_vk_exec",
+                    format!("unknown signal fence {fid}"),
+                ));
+            }
+        }
+        let (_, pool, _) = self.resolve_queue(queue);
+        self.deferred_shared_submits.push(DeferredQueueOp {
+            queue,
+            pool,
+            cmd: ptr::null_mut(),
+            secondary_cmds: Vec::new(),
+            desc_pool: VK_NULL_HANDLE,
+            overflow_desc_pools: Vec::new(),
+            inline_ubos: Vec::new(),
+            inline_ubo_chunks: Vec::new(),
+            wait_fences: wait_fences.to_vec(),
+            extra_wait_sems: Vec::new(),
+            signal_fences: signal_fences.to_vec(),
+            prof_query: None,
+            unrecorded_commands: Some(commands.to_vec()),
+        });
+        Ok(())
     }
 
     fn deferred_wait_fences_ready(&self, wait_fences: &[(u64, u64)]) -> bool {
@@ -1150,7 +1210,34 @@ impl D3d12VkExecutor {
                         .deferred_wait_fences_ready(&self.deferred_shared_submits[idx].wait_fences)
                 {
                     let op = self.deferred_shared_submits.remove(idx);
-                    let _ = self.submit_ready_op(op)?;
+                    if let Some(cmds) = op.unrecorded_commands {
+                        let mut budget = super::BatchDescriptorPoolBudget::default();
+                        self.accumulate_descriptor_pool_budget(&cmds, &mut budget);
+                        let mut batch_pool_state = super::descriptors::BatchDescPoolState::new(
+                            if budget.set_count > 0 {
+                                self.create_descriptor_pool_for_budget(&budget)?
+                            } else {
+                                VK_NULL_HANDLE
+                            },
+                            budget,
+                        );
+                        if let Err(e) = self.record_and_submit(
+                            op.queue,
+                            &mut batch_pool_state,
+                            &cmds,
+                            &op.wait_fences,
+                            &op.signal_fences,
+                        ) {
+                            batch_pool_state.destroy_all(
+                                self.vk_dev.vk_device(),
+                                self.fns.destroy_descriptor_pool,
+                            );
+                            self.clear_inline_ubos();
+                            return Err(e);
+                        }
+                    } else {
+                        let _ = self.submit_ready_op(op)?;
+                    }
                     progressed = true;
                     continue;
                 }
@@ -1184,8 +1271,10 @@ impl D3d12VkExecutor {
                 .deferred_shared_submits
                 .iter()
                 .any(|d| d.queue == queue);
-        let must_defer = self.vk_queue_is_shared(queue)
-            && (queue_has_deferred || !self.deferred_wait_fences_ready(wait_fences));
+        // Defer out-of-order batches waiting on an unsubmitted timeline fence value even on
+        // dedicated multi-queue GPUs, preventing cross-queue FIFO deadlocks (e.g. a later QFOT
+        // release or batch queuing behind the blocked consumer on the same VkQueue).
+        let must_defer = queue_has_deferred || !self.deferred_wait_fences_ready(wait_fences);
         if must_defer {
             self.deferred_shared_submits.push(DeferredQueueOp {
                 queue,
@@ -1200,6 +1289,7 @@ impl D3d12VkExecutor {
                 extra_wait_sems,
                 signal_fences: signal_fences.to_vec(),
                 prof_query,
+                unrecorded_commands: None,
             });
             return Ok(None);
         }
@@ -1232,8 +1322,9 @@ impl D3d12VkExecutor {
                 .deferred_shared_submits
                 .iter()
                 .any(|d| d.queue == op.queue);
-        let must_defer = self.vk_queue_is_shared(op.queue)
-            && (queue_has_deferred || !self.deferred_wait_fences_ready(&op.wait_fences));
+        // Defer out-of-order ops waiting on an unsubmitted timeline fence value on all adapters
+        // (both shared and dedicated multi-queue VkQueues) to avoid cross-queue FIFO deadlocks.
+        let must_defer = queue_has_deferred || !self.deferred_wait_fences_ready(&op.wait_fences);
         if must_defer {
             self.deferred_shared_submits.push(op);
             return Ok(None);
@@ -1293,6 +1384,7 @@ impl D3d12VkExecutor {
             extra_wait_sems: Vec::new(),
             signal_fences: vec![(signal_fence_id, signal_value)],
             prof_query: None,
+            unrecorded_commands: None,
         })?;
         Ok(())
     }
@@ -1337,9 +1429,9 @@ impl D3d12VkExecutor {
                     image: q.image,
                     subresource_range: Sync2SubresourceRange {
                         aspect_mask: q.aspect_mask,
-                        base_mip_level: 0,
+                        base_mip_level: q.base_mip_level,
                         level_count: q.mip_levels,
-                        base_array_layer: 0,
+                        base_array_layer: q.base_array_layer,
                         layer_count: q.array_layers,
                     },
                 });
