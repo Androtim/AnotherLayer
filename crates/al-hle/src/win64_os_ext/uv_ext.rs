@@ -48,13 +48,23 @@ const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_BAD_EXE_FORMAT: u32 = 193;
 const ERROR_NOT_FOUND: u32 = 1168;
 
+const STATUS_INFO_LENGTH_MISMATCH_NT: i32 = 0xC000_0004u32 as i32;
 const STATUS_ACCESS_DENIED_NT: i32 = 0xC000_0022u32 as i32;
 const STATUS_OBJECT_NAME_NOT_FOUND_NT: i32 = 0xC000_0034u32 as i32;
 const STATUS_OBJECT_NAME_COLLISION_NT: i32 = 0xC000_0035u32 as i32;
 const STATUS_OBJECT_PATH_NOT_FOUND_NT: i32 = 0xC000_003Au32 as i32;
 const STATUS_FILE_IS_A_DIRECTORY_NT: i32 = 0xC000_00BAu32 as i32;
+const STATUS_DIRECTORY_NOT_EMPTY_NT: i32 = 0xC000_0101u32 as i32;
 const STATUS_NOT_A_DIRECTORY_NT: i32 = 0xC000_0103u32 as i32;
 const STATUS_NOT_A_REPARSE_POINT_NT: i32 = 0xC000_0275u32 as i32;
+
+const FILE_RENAME_INFORMATION_CLASS: u32 = 10;
+const FILE_DISPOSITION_INFORMATION_CLASS: u32 = 13;
+const FILE_DISPOSITION_INFORMATION_EX_CLASS: u32 = 64;
+const FILE_RENAME_INFORMATION_EX_CLASS: u32 = 65;
+
+const FILE_RENAME_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
+const FILE_DISPOSITION_DELETE: u32 = 0x0000_0001;
 
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
@@ -581,6 +591,50 @@ impl UvExtState {
             .map(|(_, host)| host)
             .map_err(|_| ERROR_ACCESS_DENIED)
     }
+
+    fn resolve_handle_host_path(&self, handle: usize) -> Option<PathBuf> {
+        active_hooks()
+            .and_then(|hooks| (hooks.file_lock_key)(handle))
+            .map(PathBuf::from)
+            .or_else(|| {
+                self.fallback_handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&handle)
+                    .and_then(|fh| match fh {
+                        FallbackHandle::File(_, path) => Some(path.clone()),
+                        FallbackHandle::Afd => None,
+                    })
+            })
+    }
+}
+
+fn has_parent_traversal(raw_name: &str) -> bool {
+    raw_name.replace('\\', "/").split('/').any(|seg| {
+        let trimmed = seg.trim_end_matches(' ');
+        trimmed == ".." || (trimmed.contains("..") && trimmed.trim_matches('.').is_empty())
+    })
+}
+
+fn io_err_to_ntstatus(err: &std::io::Error, path: &Path) -> i32 {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => {
+            if path.parent().is_some_and(|p| !p.exists()) {
+                STATUS_OBJECT_PATH_NOT_FOUND_NT
+            } else {
+                STATUS_OBJECT_NAME_NOT_FOUND_NT
+            }
+        }
+        std::io::ErrorKind::PermissionDenied => STATUS_ACCESS_DENIED_NT,
+        std::io::ErrorKind::AlreadyExists => STATUS_OBJECT_NAME_COLLISION_NT,
+        std::io::ErrorKind::InvalidInput => NTSTATUS_INVALID_PARAMETER,
+        _ => match err.raw_os_error() {
+            Some(20) => STATUS_NOT_A_DIRECTORY_NT,     // ENOTDIR
+            Some(21) => STATUS_FILE_IS_A_DIRECTORY_NT, // EISDIR
+            Some(39) => STATUS_DIRECTORY_NOT_EMPTY_NT, // ENOTEMPTY
+            _ => STATUS_ACCESS_DENIED_NT,
+        },
+    }
 }
 
 #[inline]
@@ -610,7 +664,10 @@ fn resolve_relative_under_dir(base_dir: &Path, raw_name: &str) -> Result<PathBuf
         if seg.is_empty() || seg == "." {
             continue;
         }
-        if seg == ".." {
+        let seg_trimmed = seg.trim_end_matches(' ');
+        if seg_trimmed == ".."
+            || (seg_trimmed.contains("..") && seg_trimmed.trim_matches('.').is_empty())
+        {
             return Err(STATUS_ACCESS_DENIED_NT);
         }
         out.push(seg);
@@ -1083,6 +1140,221 @@ uv_abi_fn!(pub hle_nt_cancel_io_file_ex(
     }
     unsafe { write_io_status_block(io_status_block, NTSTATUS_SUCCESS, 0) };
     NTSTATUS_SUCCESS
+});
+
+fn nt_set_file_rename(
+    st: &UvExtState,
+    file_handle: usize,
+    file_information: *const u8,
+    length: u32,
+    is_ex: bool,
+) -> i32 {
+    if length < 24 {
+        return STATUS_INFO_LENGTH_MISMATCH_NT;
+    }
+    let replace_if_exists = if is_ex {
+        // SAFETY: Validated readable `length >= 24` bytes.
+        let flags = unsafe { ptr::read_unaligned(file_information.cast::<u32>()) };
+        (flags & FILE_RENAME_REPLACE_IF_EXISTS) != 0
+    } else {
+        // SAFETY: Validated readable `length >= 24` bytes.
+        unsafe { ptr::read_unaligned(file_information) != 0 }
+    };
+    // SAFETY: `RootDirectory` sits at offset 8 and `FileNameLength` at offset 16 on Win64.
+    let root_directory = unsafe { ptr::read_unaligned(file_information.add(8).cast::<usize>()) };
+    let file_name_length = unsafe { ptr::read_unaligned(file_information.add(16).cast::<u32>()) };
+    if file_name_length == 0 || file_name_length % 2 != 0 {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    let Some(end_offset) = 20usize.checked_add(file_name_length as usize) else {
+        return NTSTATUS_INVALID_PARAMETER;
+    };
+    if end_offset > length as usize {
+        return STATUS_INFO_LENGTH_MISMATCH_NT;
+    }
+    let unit_count = (file_name_length / 2) as usize;
+    let mut units = Vec::with_capacity(unit_count);
+    // SAFETY: `20 + file_name_length <= length` and `file_information` is guest-validated.
+    let name_ptr = unsafe { file_information.add(20) };
+    for i in 0..unit_count {
+        units.push(unsafe { ptr::read_unaligned(name_ptr.add(i * 2).cast::<u16>()) });
+    }
+    let raw_name = String::from_utf16_lossy(&units);
+    if raw_name.is_empty() || raw_name.contains('\0') {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+
+    let Some(src_path) = st.resolve_handle_host_path(file_handle) else {
+        return NTSTATUS_INVALID_HANDLE;
+    };
+    let src_meta = match fs::symlink_metadata(&src_path) {
+        Ok(m) => m,
+        Err(err) => return io_err_to_ntstatus(&err, &src_path),
+    };
+
+    let dst_path = if root_directory != 0 {
+        let Some(base_dir) = st.resolve_handle_host_path(root_directory) else {
+            return NTSTATUS_INVALID_HANDLE;
+        };
+        let joined = match resolve_relative_under_dir(&base_dir, &raw_name) {
+            Ok(p) => p,
+            Err(nts) => return nts,
+        };
+        if joined == base_dir {
+            return NTSTATUS_INVALID_PARAMETER;
+        }
+        let Some(parent) = joined.parent() else {
+            return STATUS_OBJECT_PATH_NOT_FOUND_NT;
+        };
+        if !parent.exists() {
+            return STATUS_OBJECT_PATH_NOT_FOUND_NT;
+        }
+        if let (Ok(canon_base), Ok(canon_parent)) =
+            (fs::canonicalize(&base_dir), fs::canonicalize(parent))
+        {
+            if !canon_parent.starts_with(&canon_base) {
+                return STATUS_ACCESS_DENIED_NT;
+            }
+        }
+        joined
+    } else {
+        let stripped = strip_nt_or_dos_prefix(&raw_name);
+        if stripped.is_empty() {
+            return NTSTATUS_INVALID_PARAMETER;
+        }
+        if has_parent_traversal(stripped) {
+            return STATUS_ACCESS_DENIED_NT;
+        }
+        let resolved = match st.resolve_sandbox_path(stripped) {
+            Ok(p) => p,
+            Err(e) => return win32_err_to_ntstatus(e),
+        };
+        if !resolved.parent().is_some_and(Path::exists) {
+            return STATUS_OBJECT_PATH_NOT_FOUND_NT;
+        }
+        resolved
+    };
+
+    if src_path == dst_path {
+        return NTSTATUS_SUCCESS;
+    }
+
+    if let Ok(dst_meta) = fs::symlink_metadata(&dst_path) {
+        if !replace_if_exists {
+            return STATUS_OBJECT_NAME_COLLISION_NT;
+        }
+        if src_meta.is_dir() && !dst_meta.is_dir() {
+            return STATUS_NOT_A_DIRECTORY_NT;
+        }
+        if !src_meta.is_dir() && dst_meta.is_dir() {
+            return STATUS_FILE_IS_A_DIRECTORY_NT;
+        }
+        if src_meta.is_dir()
+            && dst_meta.is_dir()
+            && fs::read_dir(&dst_path).is_ok_and(|mut it| it.next().is_some())
+        {
+            return STATUS_DIRECTORY_NOT_EMPTY_NT;
+        }
+    }
+
+    if let Err(err) = fs::rename(&src_path, &dst_path) {
+        return io_err_to_ntstatus(&err, &dst_path);
+    }
+
+    if let Some(FallbackHandle::File(_, stored_path)) = st
+        .fallback_handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_mut(&file_handle)
+    {
+        *stored_path = dst_path;
+    }
+    NTSTATUS_SUCCESS
+}
+
+fn nt_set_file_disposition(
+    st: &UvExtState,
+    file_handle: usize,
+    file_information: *const u8,
+    length: u32,
+    is_ex: bool,
+) -> i32 {
+    let should_delete = if is_ex {
+        if length < 4 {
+            return STATUS_INFO_LENGTH_MISMATCH_NT;
+        }
+        // SAFETY: Validated readable `length >= 4` bytes.
+        let flags = unsafe { ptr::read_unaligned(file_information.cast::<u32>()) };
+        (flags & FILE_DISPOSITION_DELETE) != 0
+    } else {
+        if length < 1 {
+            return STATUS_INFO_LENGTH_MISMATCH_NT;
+        }
+        // SAFETY: Validated readable `length >= 1` byte.
+        unsafe { ptr::read_unaligned(file_information) != 0 }
+    };
+    let Some(host_path) = st.resolve_handle_host_path(file_handle) else {
+        return NTSTATUS_INVALID_HANDLE;
+    };
+    if !should_delete {
+        return NTSTATUS_SUCCESS;
+    }
+    let meta = match fs::symlink_metadata(&host_path) {
+        Ok(m) => m,
+        Err(err) => return io_err_to_ntstatus(&err, &host_path),
+    };
+    if meta.is_dir() {
+        if fs::read_dir(&host_path).is_ok_and(|mut it| it.next().is_some()) {
+            return STATUS_DIRECTORY_NOT_EMPTY_NT;
+        }
+        if let Err(err) = fs::remove_dir(&host_path) {
+            return io_err_to_ntstatus(&err, &host_path);
+        }
+    } else if let Err(err) = fs::remove_file(&host_path) {
+        return io_err_to_ntstatus(&err, &host_path);
+    }
+    NTSTATUS_SUCCESS
+}
+
+uv_abi_fn!(pub hle_nt_set_information_file(
+    file_handle: *mut c_void,
+    io_status_block: *mut IoStatusBlock,
+    file_information: *const u8,
+    length: u32,
+    file_information_class: u32,
+) -> i32 {
+    let st = &default_os_ext().uv_ext;
+    st.record_call(
+        NTDLL_DLL,
+        "NtSetInformationFile",
+        HleCallDisposition::Handled,
+    );
+    let h = file_handle as usize;
+    if h == 0 || h == INVALID_HANDLE_VAL {
+        return NTSTATUS_INVALID_HANDLE;
+    }
+    if !is_valid_guest_mut_ptr(io_status_block)
+        || (length > 0 && !is_valid_guest_ptr(file_information))
+    {
+        return NTSTATUS_INVALID_PARAMETER;
+    }
+    let status = match file_information_class {
+        FILE_RENAME_INFORMATION_CLASS => {
+            nt_set_file_rename(st, h, file_information, length, false)
+        }
+        FILE_RENAME_INFORMATION_EX_CLASS => {
+            nt_set_file_rename(st, h, file_information, length, true)
+        }
+        FILE_DISPOSITION_INFORMATION_CLASS => {
+            nt_set_file_disposition(st, h, file_information, length, false)
+        }
+        FILE_DISPOSITION_INFORMATION_EX_CLASS => {
+            nt_set_file_disposition(st, h, file_information, length, true)
+        }
+        _ => NTSTATUS_SUCCESS,
+    };
+    unsafe { write_io_status_block(io_status_block, status, 0) };
+    status
 });
 
 // ---- 2. advapi32.dll Credentials (4 symbols) ----
@@ -3945,6 +4217,331 @@ mod tests {
                 NTSTATUS_INVALID_HANDLE
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nt_set_information_file_rename_and_disposition() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        set_runtime_hooks(None);
+
+        let dir = std::env::temp_dir().join(format!(
+            "al_uv_nt_set_info_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("out")).expect("create out dir");
+
+        let vfs = Arc::new(VfsRouter::default());
+        vfs.mount_root(r"T:\", &dir).expect("mount T:");
+        let st = &default_os_ext().uv_ext;
+        st.attach_vfs(vfs);
+
+        let make_oa = |units: &[u16]| {
+            let us = UnicodeString {
+                length: (units.len() * 2) as u16,
+                maximum_length: (units.len() * 2) as u16,
+                buffer: units.as_ptr(),
+            };
+            let oa = ObjectAttributes {
+                length: size_of::<ObjectAttributes>() as u32,
+                root_directory: 0,
+                object_name: ptr::null(),
+                attributes: 0,
+                security_descriptor: 0,
+                security_quality_of_service: 0,
+            };
+            (us, oa)
+        };
+        let open_path = |guest: &str, disp: u32, opts: u32| -> *mut c_void {
+            let units: Vec<u16> = guest.encode_utf16().collect();
+            let (us, mut oa) = make_oa(&units);
+            oa.object_name = &us;
+            let mut h: *mut c_void = ptr::null_mut();
+            let mut iosb = IoStatusBlock::default();
+            let rc = unsafe {
+                hle_nt_create_file(
+                    &mut h,
+                    0xC000_0000,
+                    &oa,
+                    &mut iosb,
+                    ptr::null(),
+                    0,
+                    7,
+                    disp,
+                    opts,
+                    ptr::null(),
+                    0,
+                )
+            };
+            assert_eq!(rc, NTSTATUS_SUCCESS, "open failed for {guest}");
+            h
+        };
+        let make_rename_buf = |flags: u32, root_dir: usize, name: &str| -> Vec<u8> {
+            let units: Vec<u16> = name.encode_utf16().collect();
+            let name_bytes = units.len() * 2;
+            let total = (20 + name_bytes).max(24);
+            let mut buf = vec![0u8; total];
+            buf[0..4].copy_from_slice(&flags.to_le_bytes());
+            buf[8..16].copy_from_slice(&root_dir.to_le_bytes());
+            buf[16..20].copy_from_slice(&(name_bytes as u32).to_le_bytes());
+            for (i, u) in units.iter().enumerate() {
+                buf[20 + i * 2..20 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+            }
+            buf
+        };
+
+        // 1. Rename via cli_batch5_ext forwarder with NT \??\ path (class 10).
+        fs::write(dir.join("tmp_a.obj"), b"coff-a").expect("write tmp_a");
+        let h_a = open_path(r"\??\T:\tmp_a.obj", 1, FILE_NON_DIRECTORY_FILE);
+        let mut iosb = IoStatusBlock::default();
+        let short_buf = [0u8; 16];
+        assert_eq!(
+            unsafe {
+                super::super::cli_batch5_ext::hle_nt_set_information_file(
+                    h_a,
+                    (&mut iosb as *mut IoStatusBlock).cast::<u64>(),
+                    short_buf.as_ptr(),
+                    short_buf.len() as u32,
+                    FILE_RENAME_INFORMATION_CLASS,
+                )
+            },
+            STATUS_INFO_LENGTH_MISMATCH_NT
+        );
+        let rename_abs = make_rename_buf(0, 0, r"\??\T:\out\add_win.obj");
+        assert_eq!(
+            unsafe {
+                super::super::cli_batch5_ext::hle_nt_set_information_file(
+                    h_a,
+                    (&mut iosb as *mut IoStatusBlock).cast::<u64>(),
+                    rename_abs.as_ptr(),
+                    rename_abs.len() as u32,
+                    FILE_RENAME_INFORMATION_CLASS,
+                )
+            },
+            NTSTATUS_SUCCESS
+        );
+        assert!(!dir.join("tmp_a.obj").exists());
+        assert_eq!(
+            fs::read(dir.join("out").join("add_win.obj")).expect("read renamed"),
+            b"coff-a"
+        );
+
+        // Self-rename is a no-op returning SUCCESS.
+        assert_eq!(
+            unsafe {
+                hle_nt_set_information_file(
+                    h_a,
+                    &mut iosb,
+                    rename_abs.as_ptr(),
+                    rename_abs.len() as u32,
+                    FILE_RENAME_INFORMATION_CLASS,
+                )
+            },
+            NTSTATUS_SUCCESS
+        );
+
+        // 2. ReplaceIfExists + RootDirectory + FileRenameInformationEx (Zig flags 0x42 / 0x43).
+        fs::write(dir.join("tmp_b.obj"), b"coff-b").expect("write tmp_b");
+        let h_b = open_path(r"\??\T:\tmp_b.obj", 1, FILE_NON_DIRECTORY_FILE);
+        let h_out = open_path(r"\??\T:\out", 1, FILE_DIRECTORY_FILE);
+        let no_replace = make_rename_buf(0x42, h_out as usize, "add_win.obj");
+        assert_eq!(
+            unsafe {
+                hle_nt_set_information_file(
+                    h_b,
+                    &mut iosb,
+                    no_replace.as_ptr(),
+                    no_replace.len() as u32,
+                    FILE_RENAME_INFORMATION_EX_CLASS,
+                )
+            },
+            STATUS_OBJECT_NAME_COLLISION_NT
+        );
+        let with_replace = make_rename_buf(0x43, h_out as usize, "add_win.obj");
+        assert_eq!(
+            unsafe {
+                hle_nt_set_information_file(
+                    h_b,
+                    &mut iosb,
+                    with_replace.as_ptr(),
+                    with_replace.len() as u32,
+                    FILE_RENAME_INFORMATION_EX_CLASS,
+                )
+            },
+            NTSTATUS_SUCCESS
+        );
+        assert!(!dir.join("tmp_b.obj").exists());
+        assert_eq!(
+            fs::read(dir.join("out").join("add_win.obj")).expect("read replaced"),
+            b"coff-b"
+        );
+
+        // 3. Traversal, drive prefix under RootDirectory, and invalid RootDirectory fail cleanly.
+        let esc_rel = make_rename_buf(0, h_out as usize, r"..\escape.obj");
+        assert_eq!(
+            unsafe {
+                hle_nt_set_information_file(
+                    h_b,
+                    &mut iosb,
+                    esc_rel.as_ptr(),
+                    esc_rel.len() as u32,
+                    FILE_RENAME_INFORMATION_CLASS,
+                )
+            },
+            STATUS_ACCESS_DENIED_NT
+        );
+        let drv_rel = make_rename_buf(0, h_out as usize, r"C:\escape.obj");
+        assert_eq!(
+            unsafe {
+                hle_nt_set_information_file(
+                    h_b,
+                    &mut iosb,
+                    drv_rel.as_ptr(),
+                    drv_rel.len() as u32,
+                    FILE_RENAME_INFORMATION_CLASS,
+                )
+            },
+            STATUS_ACCESS_DENIED_NT
+        );
+        let bad_root = make_rename_buf(0, 0xDEAD_BEEF, "nope.obj");
+        assert_eq!(
+            unsafe {
+                hle_nt_set_information_file(
+                    h_b,
+                    &mut iosb,
+                    bad_root.as_ptr(),
+                    bad_root.len() as u32,
+                    FILE_RENAME_INFORMATION_CLASS,
+                )
+            },
+            NTSTATUS_INVALID_HANDLE
+        );
+        let esc_abs = make_rename_buf(0, 0, r"\??\T:\..\escape.obj");
+        assert_eq!(
+            unsafe {
+                hle_nt_set_information_file(
+                    h_b,
+                    &mut iosb,
+                    esc_abs.as_ptr(),
+                    esc_abs.len() as u32,
+                    FILE_RENAME_INFORMATION_CLASS,
+                )
+            },
+            STATUS_ACCESS_DENIED_NT
+        );
+
+        // 4. Directory rename & non-empty dir collision / file-vs-dir mismatch.
+        fs::create_dir_all(dir.join("dir_src")).expect("create dir_src");
+        fs::write(dir.join("dir_src").join("child.txt"), b"x").expect("write child");
+        let h_dir_src = open_path(r"\??\T:\dir_src", 1, FILE_DIRECTORY_FILE);
+        let rename_dir_over_file = make_rename_buf(0x43, h_out as usize, "add_win.obj");
+        assert_eq!(
+            unsafe {
+                hle_nt_set_information_file(
+                    h_dir_src,
+                    &mut iosb,
+                    rename_dir_over_file.as_ptr(),
+                    rename_dir_over_file.len() as u32,
+                    FILE_RENAME_INFORMATION_EX_CLASS,
+                )
+            },
+            STATUS_NOT_A_DIRECTORY_NT
+        );
+        let rename_dir = make_rename_buf(0, 0, r"\??\T:\dir_dst");
+        assert_eq!(
+            unsafe {
+                hle_nt_set_information_file(
+                    h_dir_src,
+                    &mut iosb,
+                    rename_dir.as_ptr(),
+                    rename_dir.len() as u32,
+                    FILE_RENAME_INFORMATION_CLASS,
+                )
+            },
+            NTSTATUS_SUCCESS
+        );
+        assert!(!dir.join("dir_src").exists());
+        assert!(dir.join("dir_dst").join("child.txt").is_file());
+
+        // Overwriting a non-empty directory fails with STATUS_DIRECTORY_NOT_EMPTY.
+        fs::create_dir_all(dir.join("dir_other")).expect("create dir_other");
+        let h_dir_other = open_path(r"\??\T:\dir_other", 1, FILE_DIRECTORY_FILE);
+        let overwrite_nonempty = make_rename_buf(1, 0, r"\??\T:\dir_dst");
+        assert_eq!(
+            unsafe {
+                hle_nt_set_information_file(
+                    h_dir_other,
+                    &mut iosb,
+                    overwrite_nonempty.as_ptr(),
+                    overwrite_nonempty.len() as u32,
+                    FILE_RENAME_INFORMATION_CLASS,
+                )
+            },
+            STATUS_DIRECTORY_NOT_EMPTY_NT
+        );
+
+        // 5. FileDispositionInformation (13) and FileDispositionInformationEx (64).
+        let del_false = [0u8];
+        assert_eq!(
+            unsafe {
+                hle_nt_set_information_file(
+                    h_b,
+                    &mut iosb,
+                    del_false.as_ptr(),
+                    1,
+                    FILE_DISPOSITION_INFORMATION_CLASS,
+                )
+            },
+            NTSTATUS_SUCCESS
+        );
+        assert!(dir.join("out").join("add_win.obj").exists());
+        let del_ex_flags = (FILE_DISPOSITION_DELETE | 0x02 | 0x10).to_le_bytes();
+        assert_eq!(
+            unsafe {
+                hle_nt_set_information_file(
+                    h_b,
+                    &mut iosb,
+                    del_ex_flags.as_ptr(),
+                    4,
+                    FILE_DISPOSITION_INFORMATION_EX_CLASS,
+                )
+            },
+            NTSTATUS_SUCCESS
+        );
+        assert!(!dir.join("out").join("add_win.obj").exists());
+
+        // Non-empty directory delete fails; empty directory delete succeeds.
+        let del_true = [1u8];
+        assert_eq!(
+            unsafe {
+                hle_nt_set_information_file(
+                    h_dir_src,
+                    &mut iosb,
+                    del_true.as_ptr(),
+                    1,
+                    FILE_DISPOSITION_INFORMATION_CLASS,
+                )
+            },
+            STATUS_DIRECTORY_NOT_EMPTY_NT
+        );
+        assert_eq!(
+            unsafe {
+                hle_nt_set_information_file(
+                    h_dir_other,
+                    &mut iosb,
+                    del_true.as_ptr(),
+                    1,
+                    FILE_DISPOSITION_INFORMATION_CLASS,
+                )
+            },
+            NTSTATUS_SUCCESS
+        );
+        assert!(!dir.join("dir_other").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

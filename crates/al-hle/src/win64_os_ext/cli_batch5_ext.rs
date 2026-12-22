@@ -995,28 +995,17 @@ cli5_abi_fn!(pub hle_nt_set_information_file(
     io_status_block: *mut u64,
     file_information: *const u8,
     length: u32,
-    _file_information_class: u32,
+    file_information_class: u32,
 ) -> i32 {
-    let st = &default_os_ext().cli_batch5_ext;
-    st.record_call(
-        NTDLL_DLL,
-        "NtSetInformationFile",
-        HleCallDisposition::Handled,
-    );
-    if file_handle.is_null() || file_handle as usize == INVALID_HANDLE_VAL {
-        return STATUS_INVALID_HANDLE;
-    }
-    if !is_valid_guest_mut_ptr(io_status_block)
-        || (length > 0 && !is_valid_guest_ptr(file_information))
-    {
-        return 0xC000_000Du32 as i32; // STATUS_INVALID_PARAMETER
-    }
-    // SAFETY: Validated 16-byte `IO_STATUS_BLOCK` pointer.
     unsafe {
-        ptr::write_unaligned(io_status_block, 0);
-        ptr::write_unaligned(io_status_block.add(1), 0);
+        super::uv_ext::hle_nt_set_information_file(
+            file_handle,
+            io_status_block.cast::<super::uv_ext::IoStatusBlock>(),
+            file_information,
+            length,
+            file_information_class,
+        )
     }
-    STATUS_SUCCESS
 });
 
 cli5_abi_fn!(pub hle_debug_break() -> () {
