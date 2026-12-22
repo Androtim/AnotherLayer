@@ -332,10 +332,21 @@ fn resolve_unwind_info_with_offset(
                 format!("indirect RUNTIME_FUNCTION at 0x{target_off:x} out of bounds"),
             ));
         }
+        let begin_rva = read_u32(mapped_image, target_off)?;
+        let end_rva = read_u32(mapped_image, target_off + 4)?;
+        let unwind_info_rva = read_u32(mapped_image, target_off + 8)?;
+        if end_rva < begin_rva {
+            return Err(AlError::parse(
+                "pe64::pdata",
+                format!(
+                    "indirect RUNTIME_FUNCTION at 0x{target_off:x} has end_rva 0x{end_rva:08x} < begin_rva 0x{begin_rva:08x}"
+                ),
+            ));
+        }
         rf = RuntimeFunction {
-            begin_rva: read_u32(mapped_image, target_off)?,
-            end_rva: read_u32(mapped_image, target_off + 4)?,
-            unwind_info_rva: read_u32(mapped_image, target_off + 8)?,
+            begin_rva,
+            end_rva,
+            unwind_info_rva,
         };
     }
     Err(AlError::parse(

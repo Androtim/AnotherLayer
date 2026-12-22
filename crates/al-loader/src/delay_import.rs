@@ -436,13 +436,19 @@ pub fn patch_delay_slot_in_image(
         .and_then(|b| descriptor.iat_rva.checked_add(b))
         .ok_or_else(|| AlError::parse("pe64.delay_import", "delay-IAT slot RVA overflow"))?;
 
+    // Validate both target slots before mutating `mapped_image` so an out-of-bounds
+    // `phmod` cache slot never leaves a half-patched delay IAT slot.
+    let should_check_hmod = descriptor.module_handle_rva != 0 && module_handle != 0;
+    let existing_hmod = if should_check_hmod {
+        Some(read_u64_at_rva(mapped_image, descriptor.module_handle_rva)?)
+    } else {
+        None
+    };
+
     write_u64_at_rva(mapped_image, slot_offset, resolved_address)?;
 
-    if descriptor.module_handle_rva != 0 && module_handle != 0 {
-        let existing = read_u64_at_rva(mapped_image, descriptor.module_handle_rva)?;
-        if existing == 0 {
-            write_u64_at_rva(mapped_image, descriptor.module_handle_rva, module_handle)?;
-        }
+    if existing_hmod == Some(0) {
+        write_u64_at_rva(mapped_image, descriptor.module_handle_rva, module_handle)?;
     }
 
     Ok(DelayImportResolution {
