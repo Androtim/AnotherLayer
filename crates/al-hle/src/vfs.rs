@@ -167,6 +167,7 @@ pub struct VfsRouter {
     mounts: RwLock<Vec<VfsMount>>,
     handles: Mutex<BTreeMap<u64, Arc<Mutex<VfsOpenFile>>>>,
     find_handles: Mutex<BTreeMap<u64, FindEnumeratorState>>,
+    guest_cwd: RwLock<Option<String>>,
     next_handle: Arc<AtomicU64>,
 }
 
@@ -184,8 +185,24 @@ impl VfsRouter {
             mounts: RwLock::new(Vec::new()),
             handles: Mutex::new(BTreeMap::new()),
             find_handles: Mutex::new(BTreeMap::new()),
+            guest_cwd: RwLock::new(None),
             next_handle,
         }
+    }
+
+    /// Records the guest's current working directory so relative guest paths can resolve
+    /// safely inside a mounted sandbox root.
+    pub fn set_guest_cwd(&self, cwd: &str) {
+        let mut slot = self
+            .guest_cwd
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let trimmed = cwd.trim();
+        *slot = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
     }
 
     /// Mounts a guest root (`T:\`, `D:\`, `/content`) onto a real host sandbox directory.
@@ -300,7 +317,24 @@ impl VfsRouter {
             ));
         }
 
-        let normalized = guest_path.replace('\\', "/");
+        let mut normalized = guest_path.replace('\\', "/");
+        let has_drive_prefix = normalized.len() >= 2
+            && normalized.as_bytes()[0].is_ascii_alphabetic()
+            && normalized.as_bytes()[1] == b':';
+        if !has_drive_prefix && !normalized.starts_with('/') {
+            let cwd_opt = self
+                .guest_cwd
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(cwd) = cwd_opt {
+                let cwd_norm = cwd.replace('\\', "/");
+                let cwd_trim = cwd_norm.trim_end_matches('/');
+                if !cwd_trim.is_empty() {
+                    normalized = format!("{cwd_trim}/{normalized}");
+                }
+            }
+        }
         let mounts = self
             .mounts
             .read()
@@ -1427,6 +1461,44 @@ mod tests {
             }
         }
         assert_eq!(collected, vec![".", "..", "in.ts", "math.ts", "sub"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vfs_resolve_relative_path_uses_guest_cwd_and_blocks_escape() {
+        let dir = std::env::temp_dir().join(format!("al_vfs_rel_cwd_{}", std::process::id()));
+        let sub = dir.join("work");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&sub).expect("create temp sub dir");
+        let sample = sub.join("alpha.dat");
+        fs::write(&sample, b"abc").expect("write sample");
+
+        let vfs = VfsRouter::new(Arc::new(AtomicU64::new(0x9000)));
+        vfs.mount_root("D:\\", &dir).expect("mount D:");
+
+        // Without guest_cwd configured, bare relative paths remain rejected.
+        assert_eq!(
+            vfs.resolve_guest_path(r"work\alpha.dat")
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PolicyViolation
+        );
+
+        // With guest_cwd configured, relative paths resolve safely inside the mounted root.
+        vfs.set_guest_cwd(r"D:\work");
+        let (_, resolved) = vfs
+            .resolve_guest_path(r"alpha.dat")
+            .expect("relative path inside cwd should resolve");
+        assert_eq!(resolved, fs::canonicalize(&sample).unwrap());
+
+        // Traversal escapes above the mounted root are still rejected.
+        assert_eq!(
+            vfs.resolve_guest_path(r"..\..\escape.dat")
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PolicyViolation
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

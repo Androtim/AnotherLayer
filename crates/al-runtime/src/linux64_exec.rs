@@ -537,9 +537,13 @@ struct PendingPipeRead {
 }
 
 struct LinuxPipeState {
+    /// For anonymous pipes: sole stream. For named pipes: client -> server stream.
     buffer: Mutex<VecDeque<u8>>,
+    /// For named pipes: server -> client stream.
+    reply_buffer: Mutex<VecDeque<u8>>,
     is_anon: bool,
     write_handles: Mutex<BTreeSet<u64>>,
+    server_handles: Mutex<BTreeSet<u64>>,
     pending_reads: Mutex<VecDeque<PendingPipeRead>>,
     cv: Condvar,
 }
@@ -548,8 +552,10 @@ impl LinuxPipeState {
     fn new_named() -> Self {
         Self {
             buffer: Mutex::new(VecDeque::new()),
+            reply_buffer: Mutex::new(VecDeque::new()),
             is_anon: false,
             write_handles: Mutex::new(BTreeSet::new()),
+            server_handles: Mutex::new(BTreeSet::new()),
             pending_reads: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
         }
@@ -558,10 +564,37 @@ impl LinuxPipeState {
     fn new_anon(write_handle: u64) -> Self {
         Self {
             buffer: Mutex::new(VecDeque::new()),
+            reply_buffer: Mutex::new(VecDeque::new()),
             is_anon: true,
             write_handles: Mutex::new(BTreeSet::from([write_handle])),
+            server_handles: Mutex::new(BTreeSet::new()),
             pending_reads: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
+        }
+    }
+
+    fn is_server_handle(&self, handle: u64) -> bool {
+        !self.is_anon
+            && self
+                .server_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&handle)
+    }
+
+    fn read_buf_for(&self, handle: u64) -> &Mutex<VecDeque<u8>> {
+        if self.is_anon || self.is_server_handle(handle) {
+            &self.buffer
+        } else {
+            &self.reply_buffer
+        }
+    }
+
+    fn write_buf_for(&self, handle: u64) -> &Mutex<VecDeque<u8>> {
+        if self.is_anon || !self.is_server_handle(handle) {
+            &self.buffer
+        } else {
+            &self.reply_buffer
         }
     }
 
@@ -1539,6 +1572,7 @@ fn set_guest_cwd(env: &LinuxExecEnv, raw: &str) -> Result<(), u32> {
         NormalizedGuestPath::Posix(posix) => posix,
         NormalizedGuestPath::DeviceNull => return Err(ERROR_INVALID_PARAMETER),
     };
+    env.vfs.set_guest_cwd(&next_cwd);
     *env.guest_cwd
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = next_cwd;
@@ -7327,7 +7361,19 @@ fn create_file_common_with_flags(
             env.named_pipes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(h, pipe);
+                .insert(h, Arc::clone(&pipe));
+            let server_hs: Vec<u64> = pipe
+                .server_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .copied()
+                .collect();
+            let k32_final = &al_hle::win64_os_ext::default_os_ext().godot_kernel32_final;
+            for srv_h in server_hs {
+                k32_final.mark_pipe_connected(srv_h);
+            }
+            pipe.cv.notify_all();
             set_last_error(0);
             return h as usize as *mut c_void;
         }
@@ -7542,12 +7588,15 @@ fn drain_pending_pipe_reads(env: &LinuxExecEnv, pipe: &LinuxPipeState) {
     loop {
         let to_complete: Option<(PendingPipeRead, Option<Vec<u8>>)>;
         {
-            let mut pg = pipe
-                .buffer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut pending = pipe
                 .pending_reads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(front_h) = pending.front().map(|r| r.file_h) else {
+                break;
+            };
+            let mut pg = pipe
+                .read_buf_for(front_h)
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(req) = pending.front() else {
@@ -7745,8 +7794,8 @@ unsafe extern "win64" fn hle_read_file(
             return 1;
         }
         let slice = std::slice::from_raw_parts_mut(buf, bytes_to_read as usize);
-        let mut pg = pipe
-            .buffer
+        let read_buf = pipe.read_buf_for(h);
+        let mut pg = read_buf
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if pg.is_empty() && bytes_to_read > 0 && !overlapped.is_null() {
@@ -7765,6 +7814,33 @@ unsafe extern "win64" fn hle_read_file(
             drop(pg);
             set_last_error(ERROR_IO_PENDING_ERR);
             return 0;
+        }
+        while pg.is_empty() && bytes_to_read > 0 && overlapped.is_null() {
+            if let Some(code) = process_exit_code_if_exited(&env) {
+                drop(pg);
+                exit_current_guest_thread(code);
+            }
+            drop(pg);
+            let still_open = env
+                .named_pipes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&h);
+            if !still_open {
+                set_last_error(ERROR_INVALID_HANDLE);
+                return 0;
+            }
+            pg = read_buf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !pg.is_empty() {
+                break;
+            }
+            let (next_pg, _) = pipe
+                .cv
+                .wait_timeout(pg, Duration::from_millis(20))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pg = next_pg;
         }
         let n = pg.len().min(slice.len());
         for slot in &mut slice[..n] {
@@ -7932,7 +8008,7 @@ unsafe extern "win64" fn hle_write_file(
         .cloned();
     if let Some(pipe) = write_pipe_opt {
         let mut pg = pipe
-            .buffer
+            .write_buf_for(h)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         pg.extend(slice);
@@ -8188,8 +8264,13 @@ unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&h);
             drain_pending_pipe_reads(&env, &pipe);
-            pipe.cv.notify_all();
+        } else {
+            pipe.server_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&h);
         }
+        pipe.cv.notify_all();
         pipe.pending_reads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -8642,6 +8723,10 @@ unsafe extern "win64" fn hle_create_named_pipe_w(
         Arc::new(LinuxPipeState::new_named())
     };
     let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    pipe.server_handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(h);
     env.named_pipes
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -8671,6 +8756,14 @@ unsafe extern "win64" fn hle_disconnect_named_pipe(named_pipe: *mut c_void) -> i
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        pipe.reply_buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        pipe.cv.notify_all();
+        al_hle::win64_os_ext::default_os_ext()
+            .godot_kernel32_final
+            .notify_pipe_disconnected(h);
         set_last_error(0);
         1
     } else {
@@ -23179,7 +23272,7 @@ fn k32_final_hook_peek_pipe(handle: u64, out: Option<&mut [u8]>) -> Option<usize
         .get(&handle)
         .cloned()?;
     let buf = pipe
-        .buffer
+        .read_buf_for(handle)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let avail = buf.len();
@@ -25229,6 +25322,7 @@ pub(super) fn run_native_linux64(
     } else {
         "C:\\".to_owned()
     };
+    vfs.set_guest_cwd(&initial_guest_cwd);
     let cache_dir = resolve_cache_root().join("alsc");
     let shader_cache = Arc::new(LocalShaderCache::new(&cache_dir)?);
     let d3d12_com = D3D12ComBridge::new(
