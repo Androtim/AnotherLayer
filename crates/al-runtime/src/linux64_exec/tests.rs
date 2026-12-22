@@ -9500,3 +9500,97 @@ fn edit_control_sel_and_replace_utf16() {
     assert_eq!(s3, "Hi! AnotherLayer");
     assert_eq!(caret3, 3);
 }
+
+#[test]
+fn treeview_tvm_getcount_and_deleteitem() {
+    let dir = std::env::temp_dir().join(format!(
+        "al-entry581-tv-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    let env = build_unit_test_exec_env(&dir);
+    let hwnd_val = 0x5456_5810_u64;
+    let hwnd = hwnd_val as *mut c_void;
+    let text_utf16 = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+
+    let make_insert = |parent: usize, text_ptr: usize| -> [u8; 64] {
+        let mut buf = [0u8; 64];
+        buf[0..8].copy_from_slice(&parent.to_le_bytes());
+        buf[40..48].copy_from_slice(&text_ptr.to_le_bytes());
+        buf
+    };
+
+    let root_text = text_utf16("Root");
+    let child_a_text = text_utf16("ChildA");
+    let child_b_text = text_utf16("ChildB");
+    let root_ins = make_insert(0xFFFF_0000, root_text.as_ptr() as usize);
+
+    unsafe {
+        // Empty control reports 0
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x1105, 0, 0, true),
+            0
+        );
+
+        let root_h =
+            dispatch_builtin_control_message(&env, hwnd, 0x1132, 0, root_ins.as_ptr() as i64, true)
+                as usize;
+        assert!(root_h >= 0x5456_0001);
+
+        let child_a_ins = make_insert(root_h, child_a_text.as_ptr() as usize);
+        let child_a_h = dispatch_builtin_control_message(
+            &env,
+            hwnd,
+            0x1132,
+            0,
+            child_a_ins.as_ptr() as i64,
+            true,
+        ) as usize;
+        assert!(child_a_h > root_h);
+
+        let child_b_ins = make_insert(child_a_h, child_b_text.as_ptr() as usize);
+        let _child_b_h = dispatch_builtin_control_message(
+            &env,
+            hwnd,
+            0x1132,
+            0,
+            child_b_ins.as_ptr() as i64,
+            true,
+        ) as usize;
+
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x1105, 0, 0, true),
+            3
+        );
+
+        // Deleting ChildA removes ChildA and its descendant ChildB
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x1101, 0, child_a_h as i64, true),
+            1
+        );
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x1105, 0, 0, true),
+            1
+        );
+
+        // Deleting TVI_ROOT clears all remaining items
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x1101, 0, 0xFFFF_0000, true),
+            1
+        );
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x1105, 0, 0, true),
+            0
+        );
+    }
+
+    linux_treeview_states()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&hwnd_val);
+    let _ = fs::remove_dir_all(&dir);
+}

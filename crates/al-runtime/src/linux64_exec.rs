@@ -16085,6 +16085,42 @@ unsafe fn dispatch_builtin_control_message(
             }
             return 0x5456_0001isize;
         }
+        0x1101 => {
+            // TVM_DELETEITEM: delete all items when lparam is null or TVI_ROOT,
+            // or delete the matching item handle (and its descendants).
+            let raw = lparam as usize;
+            let mut map = linux_treeview_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(tv) = map.get_mut(&h) else {
+                return 0;
+            };
+            if raw == 0 || raw == 0xFFFF_0000 || raw == usize::wrapping_sub(0, 0x10000) {
+                tv.items.clear();
+                return 1;
+            }
+            let before = tv.items.len();
+            let mut doomed = vec![raw];
+            let mut i = 0;
+            while i < doomed.len() {
+                let target = doomed[i];
+                for &(item_h, parent_h, _) in &tv.items {
+                    if parent_h == target && !doomed.contains(&item_h) {
+                        doomed.push(item_h);
+                    }
+                }
+                i += 1;
+            }
+            tv.items.retain(|(item_h, _, _)| !doomed.contains(item_h));
+            return if tv.items.len() != before { 1 } else { 0 };
+        }
+        0x1105 => {
+            // TVM_GETCOUNT
+            let map = linux_treeview_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return map.get(&h).map_or(0, |tv| tv.items.len() as isize);
+        }
         _ => {}
     }
     hle_def_window_proc_w(hwnd, msg, wparam, lparam)
