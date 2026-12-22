@@ -54,21 +54,25 @@ is available.
 Use [GetRawInputData](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputdata)
 for the current WM_INPUT. Call DefWindowProc after processing it.
 [GetRawInputBuffer](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputbuffer)
-drains whole 48-byte records from the calling thread's remaining queue.
-A size query reports the size of the first record. A message removed by
-GetMessage or PeekMessage remains readable by handle and leaves the buffer.
+drains whole records from the calling thread's remaining queue in arrival
+order. Each mouse record occupies 48 bytes. If the guest also registers
+[raw keyboard input](linux-keyboard.md#raw-keyboard-input), the same buffer
+can include 40-byte keyboard records. A size query reports the size of the
+first record. A message removed by GetMessage or PeekMessage remains
+readable by handle and leaves the buffer.
 
 The bridge limits relative motion when 4,096 window events await delivery.
-The guest queue holds up to 1,024 raw packets per session. The last 64 slots
-are reserved for button transitions. At capacity, new motion and wheel packets
-can be lost. If all slots fill, a new button edge replaces unread motion or
-wheel data for the same target. If necessary, the queue drops a complete
-unread click instead. A peek or a handle read protects the packet. If the
-target has no such packets to discard, the press and release both use the
-classic path. Each admitted press reserves space for its release.
-The bridge also keeps the last 128 removed packets that still await
-cleanup. These limits prevent an idle reader from accumulating raw input
-without bound. The limits and the foreground restriction are project choices.
+The guest queue holds up to 1,024 raw packets per session across both classes.
+The last 64 slots are for key and button transitions. Each admitted press
+reserves space for its release. Motion, wheel and keyboard repeat packets
+can be dropped to keep that space available. Under pressure, a new mouse
+button press can replace unobserved motion or wheel data for the same target.
+It can also replace a complete unobserved click. A peek or a handle read
+protects the packet from this eviction. If there is no eligible packet to
+discard and the new press cannot reserve a release slot, both edges use the
+classic path. The bridge keeps the last 128 removed packets that still await
+cleanup across both classes. The limits and the foreground restriction are
+project choices.
 
 When the application changes its registration, the bridge first delivers input
 that the previous Present collected. Hiding or minimizing the window cancels

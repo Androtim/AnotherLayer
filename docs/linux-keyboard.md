@@ -25,6 +25,66 @@ cancels a pending or active [Wayland pointer lock](wayland-mouse.md).
 The guest still receives Escape. The bridge reads events for its own
 windows. It uses no global keyboard hooks or physical input device files.
 
+## Raw keyboard input
+
+Register the Generic Desktop keyboard (usage page 1, usage 6) with
+[RegisterRawInputDevices](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerrawinputdevices)
+to receive `WM_INPUT` from the guest's visible, non-minimized window with
+keyboard focus. A null target follows focus. An explicit target can be
+another live window in the same guest. Keyboard registration works
+independently of [relative mouse input](wayland-mouse.md). The last valid
+record for each class wins. A failed batch leaves both registrations intact,
+and `RIDEV_REMOVE` requires a null target.
+
+`RIDEV_INPUTSINK` and `RIDEV_EXINPUTSINK` are accepted for compatibility
+with an explicit target, one at a time. Delivery still requires foreground
+keyboard input. `RIDEV_DEVNOTIFY`, `RIDEV_NOHOTKEYS` and
+`RIDEV_APPKEYS` do not enable device notifications or host shortcut control.
+`RIDEV_APPKEYS` requires `RIDEV_NOLEGACY`.
+
+A Win64 keyboard record has a 24-byte `RAWINPUTHEADER` and a 16-byte
+[RAWKEYBOARD](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawkeyboard)
+payload. The make code is the low scan byte. The flags carry E0 or E1 for
+an extended make, and `RI_KEY_BREAK` for a release. Ctrl, Shift and Alt
+use the generic legacy virtual keys. The make code and prefix identify
+the physical side. A release or repeat keeps the virtual key of its admitted
+press across layout changes. The synthetic left Ctrl used for legacy AltGr
+messages produces no raw packet.
+
+Use [GetRawInputData](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputdata)
+with the `WM_INPUT` handle. `RID_HEADER` reads 24 bytes and `RID_INPUT`
+reads the full 40-byte keyboard record. Pass a null output pointer to query
+the size for the selected command. Call `DefWindowProc` after processing a
+removed message.
+
+[GetRawInputBuffer](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputbuffer)
+reads pending records for the calling thread in arrival order. In a mixed
+buffer, each keyboard record occupies 40 bytes and each mouse record
+occupies 48 bytes. Both sizes preserve eight-byte stride alignment. A
+size query reports the first pending record's size. A short buffer reads
+only the prefix of complete records that fits. Removing a `WM_INPUT`
+message keeps its handle readable and takes the record out of the buffer.
+
+Without keyboard `RIDEV_NOLEGACY`, the bridge continues to post ordinary
+and system key messages for text translation. With this flag, an admitted
+raw press suppresses those legacy messages for the press and its matching
+repeats and release. This decision follows the held key through a
+registration change. The mouse registration and physical key polling each
+retain their own behavior. A held-key snapshot restores polling state.
+A newly restored held position or orphan repeat follows the current
+legacy suppression rule without starting a raw sequence or reserving a
+raw release.
+
+The guest shares 1,024 pending raw slots between the keyboard and mouse.
+Each admitted press reserves space for its release. A new keyboard press
+that cannot reserve both slots uses the classic path for that key. Keyboard
+repeats can be dropped under load. A matching focus-loss release can still
+reach its original target after the source hides. The subsequent focus
+reset clears any remaining reservations for that source. An identical
+registration preserves held associations. An actual change or removal
+forgets old raw press associations and leaves queued packets readable
+under the usual handle rules.
+
 ## Positions, layouts and characters
 
 A physical position has a Windows make code. The key message carries the low
@@ -318,8 +378,8 @@ space for a complete result gives zero.
 
 Composition covers common vowels and Y with acute, grave, circumflex and
 diaeresis, plus selected tilde combinations. There is no general Compose
-sequence engine, IME preedit or candidate UI. This path does not add raw
-keyboard devices, background shortcuts or clipboard handling.
+sequence engine, IME preedit, candidate UI, background shortcut handling
+or clipboard handling in the text path.
 
 ## Host protocols and repeat
 
@@ -467,6 +527,11 @@ cargo test --lib -p al-hle keyboard_
 cargo test -p al-hle --test keyboard_layout_queries
 cargo test --lib -p al-runtime keyboard_ -- --nocapture
 ```
+
+The [synthetic guest raw input tests](../crates/al-runtime/src/linux64_exec/keyboard_tests/raw_input.rs)
+exercise registration, single-message reads and mixed buffered reads through
+the Win64 exports without a host window session. Run them with
+`cargo test -p al-runtime --lib keyboard_raw_`.
 
 The optional catalog test compiles each layout and variant named in
 `/usr/share/X11/xkb/rules/evdev.lst` with the evdev rules and pc105 model.
