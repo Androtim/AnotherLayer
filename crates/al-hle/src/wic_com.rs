@@ -156,6 +156,31 @@ pub const IID_IWIC_BITMAP_SCALER: Guid = Guid::new(
     0x4877,
     [0xBA, 0x0A, 0xFD, 0x2B, 0x66, 0x45, 0xFB, 0x94],
 );
+/// `IID_IWICBitmapClipper` (`E4FBCF03-223D-4E81-9333-D635556DD1B5`).
+pub const IID_IWIC_BITMAP_CLIPPER: Guid = Guid::new(
+    0xE4FB_CF03,
+    0x223D,
+    0x4E81,
+    [0x93, 0x33, 0xD6, 0x35, 0x55, 0x6D, 0xD1, 0xB5],
+);
+/// `IID_IWICBitmapFlipRotator` (`5009834F-2D6A-41CE-9E1B-17C5AFF7A782`).
+pub const IID_IWIC_BITMAP_FLIP_ROTATOR: Guid = Guid::new(
+    0x5009_834F,
+    0x2D6A,
+    0x41CE,
+    [0x9E, 0x1B, 0x17, 0xC5, 0xAF, 0xF7, 0xA7, 0x82],
+);
+
+/// `WICBitmapTransformOptions` flags (`wincodec.h`).
+pub const WIC_BITMAP_TRANSFORM_ROTATE_0: u32 = 0x00;
+pub const WIC_BITMAP_TRANSFORM_ROTATE_90: u32 = 0x01;
+pub const WIC_BITMAP_TRANSFORM_ROTATE_180: u32 = 0x02;
+pub const WIC_BITMAP_TRANSFORM_ROTATE_270: u32 = 0x03;
+pub const WIC_BITMAP_TRANSFORM_FLIP_HORIZONTAL: u32 = 0x08;
+pub const WIC_BITMAP_TRANSFORM_FLIP_VERTICAL: u32 = 0x10;
+const WIC_BITMAP_TRANSFORM_VALID_MASK: u32 = WIC_BITMAP_TRANSFORM_ROTATE_270
+    | WIC_BITMAP_TRANSFORM_FLIP_HORIZONTAL
+    | WIC_BITMAP_TRANSFORM_FLIP_VERTICAL;
 /// `IID_IWICBitmapEncoder` (`00000103-A8F2-4877-BA0A-FD2B6645FB94`).
 pub const IID_IWIC_BITMAP_ENCODER: Guid = Guid::new(
     0x0000_0103,
@@ -551,16 +576,20 @@ impl DecodedImage {
                             }
                             let w = wx * wy;
                             let off = (sy * sw + sx) * bpp;
-                            for c in 0..bpp {
-                                acc[c] += self.pixels[off + c] as f64 * w;
+                            for (acc_c, &src_c) in
+                                acc[..bpp].iter_mut().zip(&self.pixels[off..off + bpp])
+                            {
+                                *acc_c += src_c as f64 * w;
                             }
                             wsum += w;
                         }
                     }
                     let dst_off = (y * dw + x) * bpp;
                     if wsum > 0.0 {
-                        for c in 0..bpp {
-                            out[dst_off + c] = (acc[c] / wsum).round().clamp(0.0, 255.0) as u8;
+                        for (dst_c, &acc_c) in
+                            out[dst_off..dst_off + bpp].iter_mut().zip(&acc[..bpp])
+                        {
+                            *dst_c = (acc_c / wsum).round().clamp(0.0, 255.0) as u8;
                         }
                     }
                 }
@@ -599,6 +628,91 @@ impl DecodedImage {
         Ok(Self {
             width: dst_width,
             height: dst_height,
+            format: self.format,
+            container: self.container,
+            pixels: out,
+        })
+    }
+
+    /// Crops a sub-rectangle `rect` from this image into a tightly packed buffer.
+    pub fn clip(&self, rect: WicRect) -> Result<Self, i32> {
+        if rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 {
+            return Err(E_INVALIDARG);
+        }
+        let x = rect.x as u32;
+        let y = rect.y as u32;
+        let w = rect.width as u32;
+        let h = rect.height as u32;
+        if x.checked_add(w).map_or(true, |e| e > self.width)
+            || y.checked_add(h).map_or(true, |e| e > self.height)
+        {
+            return Err(E_INVALIDARG);
+        }
+        let bpp = self.format.bytes_per_pixel();
+        let total = validate_image_dims(w, h, bpp)?;
+        let dst_stride = w.checked_mul(bpp as u32).ok_or(E_OUTOFMEMORY)?;
+        let mut out = vec![0u8; total];
+        self.copy_pixels(Some(rect), dst_stride, &mut out)?;
+        Ok(Self {
+            width: w,
+            height: h,
+            format: self.format,
+            container: self.container,
+            pixels: out,
+        })
+    }
+
+    /// Applies `WICBitmapTransformOptions` (clockwise 90/180/270 rotation followed
+    /// by optional horizontal/vertical flip) into a new image buffer.
+    pub fn flip_rotate(&self, options: u32) -> Result<Self, i32> {
+        if (options & !WIC_BITMAP_TRANSFORM_VALID_MASK) != 0 {
+            return Err(E_INVALIDARG);
+        }
+        let rot = options & WIC_BITMAP_TRANSFORM_ROTATE_270;
+        let flip_h = (options & WIC_BITMAP_TRANSFORM_FLIP_HORIZONTAL) != 0;
+        let flip_v = (options & WIC_BITMAP_TRANSFORM_FLIP_VERTICAL) != 0;
+
+        if rot == WIC_BITMAP_TRANSFORM_ROTATE_0 && !flip_h && !flip_v {
+            return Ok(self.clone());
+        }
+
+        let sw = self.width as usize;
+        let sh = self.height as usize;
+        let (dst_w, dst_h) =
+            if rot == WIC_BITMAP_TRANSFORM_ROTATE_90 || rot == WIC_BITMAP_TRANSFORM_ROTATE_270 {
+                (self.height, self.width)
+            } else {
+                (self.width, self.height)
+            };
+        let dw = dst_w as usize;
+        let dh = dst_h as usize;
+        let bpp = self.format.bytes_per_pixel();
+        let total = validate_image_dims(dst_w, dst_h, bpp)?;
+        let mut out = vec![0u8; total];
+
+        for sy in 0..sh {
+            for sx in 0..sw {
+                let (mut dx, mut dy) = match rot {
+                    WIC_BITMAP_TRANSFORM_ROTATE_90 => (sh - 1 - sy, sx),
+                    WIC_BITMAP_TRANSFORM_ROTATE_180 => (sw - 1 - sx, sh - 1 - sy),
+                    WIC_BITMAP_TRANSFORM_ROTATE_270 => (sy, sw - 1 - sx),
+                    _ => (sx, sy),
+                };
+                if flip_h {
+                    dx = dw - 1 - dx;
+                }
+                if flip_v {
+                    dy = dh - 1 - dy;
+                }
+                let src_off = (sy * sw + sx) * bpp;
+                let dst_off = (dy * dw + dx) * bpp;
+                out[dst_off..dst_off + bpp].copy_from_slice(&self.pixels[src_off..src_off + bpp]);
+            }
+        }
+
+        Ok(Self {
+            width: dst_w,
+            height: dst_h,
             format: self.format,
             container: self.container,
             pixels: out,
@@ -1614,6 +1728,16 @@ struct WicScalerState {
 }
 
 #[derive(Debug)]
+struct WicClipperState {
+    clipped: Mutex<Option<StoredFrame>>,
+}
+
+#[derive(Debug)]
+struct WicFlipRotatorState {
+    transformed: Mutex<Option<StoredFrame>>,
+}
+
+#[derive(Debug)]
 struct SendStreamPtr(*mut c_void);
 unsafe impl Send for SendStreamPtr {}
 unsafe impl Sync for SendStreamPtr {}
@@ -1681,6 +1805,8 @@ enum WicPayload {
     Bitmap(Arc<DecodedImage>),
     FormatConverter(Arc<WicConverterState>),
     BitmapScaler(Arc<WicScalerState>),
+    BitmapClipper(Arc<WicClipperState>),
+    BitmapFlipRotator(Arc<WicFlipRotatorState>),
     Encoder(Arc<WicEncoderState>),
     FrameEncode(Arc<WicFrameEncodeState>),
     Stream(Arc<WicStreamState>),
@@ -1704,6 +1830,8 @@ fn vtable_for(payload: &WicPayload) -> *const *const c_void {
         WicPayload::Bitmap(_) => bitmap_vtable(),
         WicPayload::FormatConverter(_) => converter_vtable(),
         WicPayload::BitmapScaler(_) => scaler_vtable(),
+        WicPayload::BitmapClipper(_) => clipper_vtable(),
+        WicPayload::BitmapFlipRotator(_) => flip_rotator_vtable(),
         WicPayload::Encoder(_) => encoder_vtable(),
         WicPayload::FrameEncode(_) => frame_encode_vtable(),
         WicPayload::Stream(_) => stream_vtable(),
@@ -1787,6 +1915,12 @@ unsafe extern "win64" fn wic_query_interface(
             }
             WicPayload::BitmapScaler(_) => {
                 iid == IID_IWIC_BITMAP_SOURCE || iid == IID_IWIC_BITMAP_SCALER
+            }
+            WicPayload::BitmapClipper(_) => {
+                iid == IID_IWIC_BITMAP_SOURCE || iid == IID_IWIC_BITMAP_CLIPPER
+            }
+            WicPayload::BitmapFlipRotator(_) => {
+                iid == IID_IWIC_BITMAP_SOURCE || iid == IID_IWIC_BITMAP_FLIP_ROTATOR
             }
             WicPayload::Encoder(_) => iid == IID_IWIC_BITMAP_ENCODER,
             WicPayload::FrameEncode(_) => iid == IID_IWIC_BITMAP_FRAME_ENCODE,
@@ -1905,22 +2039,7 @@ unsafe fn read_bitmap_source(source: *mut c_void) -> Result<DecodedImage, i32> {
         return Err(E_INVALIDARG);
     }
     if let Some(obj) = unsafe { valid_wic_obj(source.cast()) } {
-        match &obj.payload {
-            WicPayload::FrameDecode(img, _, _) | WicPayload::Bitmap(img) => {
-                return Ok((**img).clone());
-            }
-            WicPayload::FormatConverter(conv) => {
-                let guard = conv
-                    .converted
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                return guard
-                    .as_ref()
-                    .map(|(img, _, _)| (**img).clone())
-                    .ok_or(WINCODEC_ERR_WRONGSTATE);
-            }
-            _ => return Err(E_NOINTERFACE),
-        }
+        return image_of_source(obj).map(|img| (*img).clone());
     }
 
     type FnGetSize = unsafe extern "win64" fn(*mut c_void, *mut u32, *mut u32) -> i32;
@@ -2255,6 +2374,48 @@ unsafe extern "win64" fn wic_factory_create_bitmap_scaler(
     S_OK
 }
 
+unsafe extern "win64" fn wic_factory_create_bitmap_clipper(
+    this: *mut WicComObject,
+    pp_clipper: *mut *mut c_void,
+) -> i32 {
+    if unsafe { init_out_ptr(pp_clipper) }.is_err() {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Factory(fac) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    let clipper = Arc::new(WicClipperState {
+        clipped: Mutex::new(None),
+    });
+    let clipper_obj = alloc_wic_com(WicPayload::BitmapClipper(clipper), Some(&fac.tracker));
+    unsafe { ptr::write_unaligned(pp_clipper, clipper_obj.cast()) };
+    S_OK
+}
+
+unsafe extern "win64" fn wic_factory_create_bitmap_flip_rotator(
+    this: *mut WicComObject,
+    pp_flip_rotator: *mut *mut c_void,
+) -> i32 {
+    if unsafe { init_out_ptr(pp_flip_rotator) }.is_err() {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Factory(fac) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    let fr = Arc::new(WicFlipRotatorState {
+        transformed: Mutex::new(None),
+    });
+    let fr_obj = alloc_wic_com(WicPayload::BitmapFlipRotator(fr), Some(&fac.tracker));
+    unsafe { ptr::write_unaligned(pp_flip_rotator, fr_obj.cast()) };
+    S_OK
+}
+
 unsafe extern "win64" fn wic_factory_create_bitmap_from_memory(
     this: *mut WicComObject,
     ui_width: u32,
@@ -2557,6 +2718,20 @@ fn image_and_dpi_of_source(obj: &WicComObject) -> Result<StoredFrame, i32> {
             .as_ref()
             .map(|(img, dx, dy)| (Arc::clone(img), *dx, *dy))
             .ok_or(WINCODEC_ERR_WRONGSTATE),
+        WicPayload::BitmapClipper(clipper) => clipper
+            .clipped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(img, dx, dy)| (Arc::clone(img), *dx, *dy))
+            .ok_or(WINCODEC_ERR_WRONGSTATE),
+        WicPayload::BitmapFlipRotator(fr) => fr
+            .transformed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(img, dx, dy)| (Arc::clone(img), *dx, *dy))
+            .ok_or(WINCODEC_ERR_WRONGSTATE),
         _ => Err(E_NOINTERFACE),
     }
 }
@@ -2785,6 +2960,106 @@ unsafe extern "win64" fn wic_scaler_initialize(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) =
         Some((Arc::new(scaled), src_dx, src_dy));
+    S_OK
+}
+
+unsafe extern "win64" fn wic_clipper_initialize(
+    this: *mut WicComObject,
+    p_source: *mut c_void,
+    prc: *const WicRect,
+) -> i32 {
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::BitmapClipper(clipper) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    if !is_valid_guest_ptr(p_source) {
+        return E_INVALIDARG;
+    }
+    if !is_valid_guest_ptr(prc) {
+        return E_INVALIDARG;
+    }
+    {
+        let guard = clipper
+            .clipped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_some() {
+            return WINCODEC_ERR_WRONGSTATE;
+        }
+    }
+    let rect = unsafe { ptr::read_unaligned(prc) };
+    let (src_img, src_dx, src_dy) = if let Some(src_obj) = unsafe { valid_wic_obj(p_source.cast()) }
+    {
+        match image_and_dpi_of_source(src_obj) {
+            Ok((img, dx, dy)) => ((*img).clone(), dx, dy),
+            Err(hr) => return hr,
+        }
+    } else {
+        match unsafe { read_bitmap_source(p_source) } {
+            Ok(img) => (img, 96.0, 96.0),
+            Err(hr) => return hr,
+        }
+    };
+    let clipped = match src_img.clip(rect) {
+        Ok(img) => img,
+        Err(hr) => return hr,
+    };
+    *clipper
+        .clipped
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((Arc::new(clipped), src_dx, src_dy));
+    S_OK
+}
+
+unsafe extern "win64" fn wic_flip_rotator_initialize(
+    this: *mut WicComObject,
+    p_source: *mut c_void,
+    options: u32,
+) -> i32 {
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::BitmapFlipRotator(fr) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    if !is_valid_guest_ptr(p_source) {
+        return E_INVALIDARG;
+    }
+    if (options & !WIC_BITMAP_TRANSFORM_VALID_MASK) != 0 {
+        return E_INVALIDARG;
+    }
+    {
+        let guard = fr
+            .transformed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_some() {
+            return WINCODEC_ERR_WRONGSTATE;
+        }
+    }
+    let (src_img, src_dx, src_dy) = if let Some(src_obj) = unsafe { valid_wic_obj(p_source.cast()) }
+    {
+        match image_and_dpi_of_source(src_obj) {
+            Ok((img, dx, dy)) => ((*img).clone(), dx, dy),
+            Err(hr) => return hr,
+        }
+    } else {
+        match unsafe { read_bitmap_source(p_source) } {
+            Ok(img) => (img, 96.0, 96.0),
+            Err(hr) => return hr,
+        }
+    };
+    let transformed = match src_img.flip_rotate(options) {
+        Ok(img) => img,
+        Err(hr) => return hr,
+    };
+    *fr.transformed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((Arc::new(transformed), src_dx, src_dy));
     S_OK
 }
 
@@ -3701,10 +3976,10 @@ fn factory_vtable() -> *const *const c_void {
             wic_factory_not_impl_1 as *const () as usize, // 9 CreatePalette
             wic_factory_create_format_converter as *const () as usize, // 10
             wic_factory_create_bitmap_scaler as *const () as usize, // 11 CreateBitmapScaler
-            wic_factory_not_impl_1 as *const () as usize, // 12 CreateBitmapClipper
-            wic_factory_not_impl_1 as *const () as usize, // 13 CreateBitmapFlipRotator
-            wic_factory_create_stream as *const () as usize, // 14 CreateStream
-            wic_factory_not_impl_1 as *const () as usize, // 15 CreateColorContext
+            wic_factory_create_bitmap_clipper as *const () as usize, // 12 CreateBitmapClipper
+            wic_factory_create_bitmap_flip_rotator as *const () as usize, // 13 CreateBitmapFlipRotator
+            wic_factory_create_stream as *const () as usize,              // 14 CreateStream
+            wic_factory_not_impl_1 as *const () as usize,                 // 15 CreateColorContext
             wic_factory_not_impl_1 as *const () as usize, // 16 CreateColorTransformer
             wic_factory_create_bitmap_not_impl as *const () as usize, // 17 CreateBitmap
             wic_factory_not_impl_3 as *const () as usize, // 18 CreateBitmapFromSource
@@ -3818,6 +4093,42 @@ fn scaler_vtable() -> *const *const c_void {
             wic_decoder_copy_palette as *const () as usize,    // 6
             wic_source_copy_pixels as *const () as usize,      // 7
             wic_scaler_initialize as *const () as usize,       // 8
+        ]
+    });
+    table.as_ptr().cast()
+}
+
+fn clipper_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 9]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        [
+            wic_query_interface as *const () as usize,         // 0
+            wic_add_ref as *const () as usize,                 // 1
+            wic_release as *const () as usize,                 // 2
+            wic_source_get_size as *const () as usize,         // 3
+            wic_source_get_pixel_format as *const () as usize, // 4
+            wic_source_get_resolution as *const () as usize,   // 5
+            wic_decoder_copy_palette as *const () as usize,    // 6
+            wic_source_copy_pixels as *const () as usize,      // 7
+            wic_clipper_initialize as *const () as usize,      // 8
+        ]
+    });
+    table.as_ptr().cast()
+}
+
+fn flip_rotator_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 9]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        [
+            wic_query_interface as *const () as usize,         // 0
+            wic_add_ref as *const () as usize,                 // 1
+            wic_release as *const () as usize,                 // 2
+            wic_source_get_size as *const () as usize,         // 3
+            wic_source_get_pixel_format as *const () as usize, // 4
+            wic_source_get_resolution as *const () as usize,   // 5
+            wic_decoder_copy_palette as *const () as usize,    // 6
+            wic_source_copy_pixels as *const () as usize,      // 7
+            wic_flip_rotator_initialize as *const () as usize, // 8
         ]
     });
     table.as_ptr().cast()
@@ -5573,6 +5884,187 @@ mod tests {
 
         unsafe {
             release(scaler_ptr);
+            release(bmp_ptr);
+            release(fac_ptr);
+        }
+        assert_eq!(default_os_ext().wic.active_object_count(), 0);
+    }
+
+    #[test]
+    fn wic_com_clipper_and_flip_rotator_chain() {
+        let _guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let mut fac_ptr: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { default_os_ext().wic.create_factory(&mut fac_ptr) },
+            S_OK
+        );
+        let fac_vtbl = unsafe { *fac_ptr.cast::<*const *const c_void>() };
+        let release: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            unsafe { std::mem::transmute_copy(&*fac_vtbl.add(2)) };
+        let create_clipper: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            unsafe { std::mem::transmute_copy(&*fac_vtbl.add(12)) };
+        let create_fr: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            unsafe { std::mem::transmute_copy(&*fac_vtbl.add(13)) };
+        let create_bmp: unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            u32,
+            *const Guid,
+            u32,
+            u32,
+            *const u8,
+            *mut *mut c_void,
+        ) -> i32 = unsafe { std::mem::transmute_copy(&*fac_vtbl.add(20)) };
+
+        // 4x4 BGRA32: TL=Red, TR=Green, BL=Blue, BR=Yellow; white marker at (0,0)
+        let r = [0u8, 0, 255, 255];
+        let g = [0u8, 255, 0, 255];
+        let b = [255u8, 0, 0, 255];
+        let y = [0u8, 255, 255, 255];
+        let w = [255u8, 255, 255, 255];
+        let mut px = Vec::with_capacity(4 * 4 * 4);
+        for row in [[w, r, g, g], [r, r, g, g], [b, b, y, y], [b, b, y, y]] {
+            for p in row {
+                px.extend_from_slice(&p);
+            }
+        }
+        let mut bmp_ptr: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_bmp(
+                    fac_ptr,
+                    4,
+                    4,
+                    &GUID_WIC_PIXEL_FORMAT_32BPP_BGRA,
+                    16,
+                    px.len() as u32,
+                    px.as_ptr(),
+                    &mut bmp_ptr,
+                )
+            },
+            S_OK
+        );
+
+        // Test clipper (TL 2x2)
+        let mut clip_ptr: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { create_clipper(fac_ptr, &mut clip_ptr) }, S_OK);
+        let c_vtbl = unsafe { *clip_ptr.cast::<*const *const c_void>() };
+        let c_qi: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =
+            unsafe { std::mem::transmute_copy(&*c_vtbl.add(0)) };
+        let c_get_size: unsafe extern "win64" fn(*mut c_void, *mut u32, *mut u32) -> i32 =
+            unsafe { std::mem::transmute_copy(&*c_vtbl.add(3)) };
+        let c_copy: unsafe extern "win64" fn(
+            *mut c_void,
+            *const WicRect,
+            u32,
+            u32,
+            *mut u8,
+        ) -> i32 = unsafe { std::mem::transmute_copy(&*c_vtbl.add(7)) };
+        let c_init: unsafe extern "win64" fn(*mut c_void, *mut c_void, *const WicRect) -> i32 =
+            unsafe { std::mem::transmute_copy(&*c_vtbl.add(8)) };
+
+        let mut qi_out: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { c_qi(clip_ptr, &IID_IWIC_BITMAP_CLIPPER, &mut qi_out) },
+            S_OK
+        );
+        unsafe { release(qi_out) };
+
+        // Out-of-bounds clip rejected
+        let bad_rc = WicRect {
+            x: 3,
+            y: 0,
+            width: 2,
+            height: 2,
+        };
+        assert_eq!(unsafe { c_init(clip_ptr, bmp_ptr, &bad_rc) }, E_INVALIDARG);
+
+        let rc = WicRect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        };
+        assert_eq!(unsafe { c_init(clip_ptr, bmp_ptr, &rc) }, S_OK);
+        assert_eq!(
+            unsafe { c_init(clip_ptr, bmp_ptr, &rc) },
+            WINCODEC_ERR_WRONGSTATE
+        );
+
+        let (mut cw, mut ch) = (0u32, 0u32);
+        assert_eq!(unsafe { c_get_size(clip_ptr, &mut cw, &mut ch) }, S_OK);
+        assert_eq!((cw, ch), (2, 2));
+
+        let mut cbuf = [0u8; 16];
+        assert_eq!(
+            unsafe { c_copy(clip_ptr, ptr::null(), 8, 16, cbuf.as_mut_ptr()) },
+            S_OK
+        );
+        assert_eq!(&cbuf[0..4], &w);
+        assert_eq!(&cbuf[4..8], &r);
+
+        // Chain FlipRotator (Rotate90) on clipped 2x2: (0,0) white -> (1,0)
+        let mut fr_ptr: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { create_fr(fac_ptr, &mut fr_ptr) }, S_OK);
+        let fr_vtbl = unsafe { *fr_ptr.cast::<*const *const c_void>() };
+        let fr_qi: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =
+            unsafe { std::mem::transmute_copy(&*fr_vtbl.add(0)) };
+        let fr_copy: unsafe extern "win64" fn(
+            *mut c_void,
+            *const WicRect,
+            u32,
+            u32,
+            *mut u8,
+        ) -> i32 = unsafe { std::mem::transmute_copy(&*fr_vtbl.add(7)) };
+        let fr_init: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32) -> i32 =
+            unsafe { std::mem::transmute_copy(&*fr_vtbl.add(8)) };
+
+        let mut fr_qi_out: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { fr_qi(fr_ptr, &IID_IWIC_BITMAP_FLIP_ROTATOR, &mut fr_qi_out) },
+            S_OK
+        );
+        unsafe { release(fr_qi_out) };
+
+        assert_eq!(unsafe { fr_init(fr_ptr, clip_ptr, 0x100) }, E_INVALIDARG);
+        assert_eq!(
+            unsafe { fr_init(fr_ptr, clip_ptr, WIC_BITMAP_TRANSFORM_ROTATE_90) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { fr_init(fr_ptr, clip_ptr, WIC_BITMAP_TRANSFORM_ROTATE_180) },
+            WINCODEC_ERR_WRONGSTATE
+        );
+
+        let mut rbuf = [0u8; 16];
+        assert_eq!(
+            unsafe { fr_copy(fr_ptr, ptr::null(), 8, 16, rbuf.as_mut_ptr()) },
+            S_OK
+        );
+        assert_eq!(&rbuf[0..4], &r); // BL -> TL
+        assert_eq!(&rbuf[4..8], &w); // TL -> TR
+
+        // Test unit-level non-square Rotate90/270 and FlipH/FlipV
+        let src = DecodedImage {
+            width: 4,
+            height: 4,
+            format: WicPixelFormat::Bgra32,
+            container: GUID_CONTAINER_FORMAT_BMP,
+            pixels: px,
+        };
+        let rot180 = src.flip_rotate(WIC_BITMAP_TRANSFORM_ROTATE_180).unwrap();
+        assert_eq!(&rot180.pixels[(3 * 4 + 3) * 4..(3 * 4 + 4) * 4], &w);
+        assert_eq!(&rot180.pixels[0..4], &y);
+        let flip_hv = src
+            .flip_rotate(WIC_BITMAP_TRANSFORM_FLIP_HORIZONTAL | WIC_BITMAP_TRANSFORM_FLIP_VERTICAL)
+            .unwrap();
+        assert_eq!(flip_hv, rot180);
+        let rot270 = src.flip_rotate(WIC_BITMAP_TRANSFORM_ROTATE_270).unwrap();
+        assert_eq!(&rot270.pixels[(3 * 4) * 4..(3 * 4 + 1) * 4], &w); // TL -> BL
+
+        unsafe {
+            release(fr_ptr);
+            release(clip_ptr);
             release(bmp_ptr);
             release(fac_ptr);
         }
