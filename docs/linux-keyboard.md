@@ -45,35 +45,66 @@ for Num Lock. In the reverse direction, AnotherLayer keeps its legacy
 mapping for modes 1 and 3. Both 0x45 and 0xE11D give VK_PAUSE. Use
 0xE045 for VK_NUMLOCK.
 
-The Linux window code in `al-rhi` captures the symbol, dead-key flag, layout
-and lock state as it handles each event. This preserves Shift+A when both
-keys go down and up in one dispatch.
-[XKB](https://xkbcommon.org/doc/current/group__state.html) resolves the active group and
-modifiers. The Win32 layer in `al-hle` owns pending accents.
+The Linux window code in `al-rhi` reads the compiled keymap from Wayland
+or X11. For each active group, it builds a profile of printable positions,
+virtual keys and characters in a separate [XKB state](https://xkbcommon.org/doc/current/group__state.html).
+It caches up to four groups per map. A new map gets a new identity even
+when its group names match the old ones.
 
-| Host map | Internal layout | Behavior |
-| --- | --- | --- |
-| Standard German, English (US), French | 0x0407, 0x0409, 0x040C | Use the corresponding Windows position mapping and XKB text. |
-| Usable map without a recognized Windows layout | `u16::MAX` | Keep XKB text for supported positions. Use US positions for virtual keys. |
-| Missing or unusable map | 0 | Fall back to the built-in US position and character mapping. |
+With a working profile, key presses, repeats, held keys, layout changes
+and lock updates carry the group that was active at dispatch. Releases
+and resets need no profile. In Rust, call `drain_profiled_input_events`
+once per pump and pass each keyboard event and its optional profile to
+`WindowRuntime::post_profiled_keyboard`. The legacy drain consumes the
+same events and drops their profiles.
 
-These internal identifiers describe the input source. The bridge checks both
-the XKB group name and the unshifted letters at AD01, AD06 and AB01. This
-recognizes common layouts but cannot identify every variant or custom mapping.
-Unknown physical positions may be ignored.
+The Win32 layer in `al-hle` keeps the last reported profile for each guest
+thread. It saves the character and composition context for each physical
+message. For example, Shift+3 on a British keyboard produces `£`. If you
+switch to US before the guest calls TranslateMessage, that message still
+produces `£`. A repeat produces `#` and keeps the original virtual key.
+
+| Host map | Guest behavior |
+| --- | --- |
+| Standard German, English (US), French | Keep the standard Windows handle and virtual keys. Use the profile for printable characters. |
+| Other groups, including custom maps and unnamed groups | Use the profile for input and queries. GetKeyboardLayout returns zero. There is no new handle to list or activate. |
+| XKB works but profile creation fails | Keep live XKB text. Character queries cannot reconstruct that group. |
+| Missing or unusable map | Use the built-in US fallback for input. |
+
+Standard recognition is a heuristic. The group label, all 26 letter
+positions in both cases and one distinguishing key must agree. That key is
+the apostrophe for US, the dead acute for German and the dead circumflex
+for French. Changes to other keys can still pass this test.
+
+For other groups, a unique Latin letter pair takes its letter VK. For
+example, Dvorak AC03 gives E at scan 0x20. Digits and other positions
+keep their usual VK where possible. Conflicts use free printable VKs in
+scan order. This approximates Windows shortcuts, particularly for OEM
+keys. On non-Latin layouts the physical position usually supplies the VK,
+while the symbol supplies the text. Unknown physical positions can be
+absent from the profile.
 
 The guest's layout handle (HKL) follows this priority.
 
 1. An explicit nonzero HKL in MapVirtualKeyEx or ToUnicodeEx selects the
-   mapping for that call only. It does not activate a layout.
+   mapping for that call only. A matching standard handle uses the active
+   host profile unless the guest selected a layout. Other supported handles
+   use the built-in models. The call does not activate a layout.
 2. ActivateKeyboardLayout selects a thread layout. A process selection
    updates existing thread selections and supplies the default for other
    threads. An explicit selection remaps incoming positions using the
    built-in tables, even if the host later changes groups.
 3. Otherwise GetKeyboardLayout follows the host layout reported for the
-   thread. Before the first report the default is US. After a report both
-   unknown cases in the table give HKL zero. Known handles repeat the
+   thread. Before the first report the default is US. An unknown or missing
+   host layout gives HKL zero. Known handles repeat the
    language ID, for example 0x04070407 for German.
+
+In AnotherLayer, ActivateKeyboardLayout returns the previous handle.
+If the previous host group had no Windows ID, a successful switch also
+returns NULL. Call `GetKeyboardLayout(0)` to see the new selection.
+Passing zero to ActivateKeyboardLayout means HKL_PREV. It cycles through
+the list and cannot restore automatic host tracking. For a temporary
+lookup, pass the desired handle to an Ex query without activating it.
 
 GetKeyboardLayoutList starts with US. Known host layouts and explicit
 German or French activation can add entries. A posted key has no captured
@@ -81,18 +112,26 @@ host symbol. TranslateMessage uses its virtual key, the thread's current
 keyboard state and the active mapping.
 
 [MapVirtualKey](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-mapvirtualkeyexw)
-and its Ex variants use the built-in scan and character tables. Modes 3
+and its Ex variants use the same mapping as key messages. Modes 3
 and 4 preserve more side and prefix information than modes 1 and 0. Mode 2
-marks dead characters in bit 31. These tables cover selected US, German
-and French mappings. They cannot reconstruct an arbitrary host keymap.
+marks dead characters in bit 31. Function keys, keypad keys and
+E0/E1 prefixes retain their built-in scan assignments. For posted
+keys and character queries, the host profile supplies the symbols for
+Backspace, Tab, Enter, Escape and the keypad. The keypad responds to
+Num Lock. A disabled key produces no character. A query by VK_RETURN
+uses the main Enter position. Physical presses use their actual scan.
 
 [VkKeyScanExW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-vkkeyscanexw)
-looks up a character in the built-in US, German or French keyboard tables
-and returns the virtual key and required modifiers. It accepts both the
-short language ID and the full standard handle for these profiles.
+returns the virtual key and modifiers for a single UTF-16 unit. For US,
+German and French it accepts the short language ID or the full standard
+handle.
 A NULL handle uses the calling guest thread's active layout. The lookup
 skips the numeric keypad and returns -1 for an unsupported layout or
-an unmapped character.
+an unmapped character. A dead key, a surrogate or a character that needs a
+sequence has no direct match. When a character has several matches, the
+search prefers fewer modifiers and then a stable VK order. For example,
+`VkKeyScanExW(L'£', NULL)` on British returns `0x0133`. With Shift down,
+ToUnicodeEx maps VK 0x33 back to `£`.
 
 [GetKeyboardLayoutNameW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeyboardlayoutnamew)
 writes the active profile's KLID to nine writable UTF-16 units, including
@@ -108,10 +147,11 @@ failures, preserve the previous error code.
 
 [GetKeyNameTextW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeynametextw)
 uses the active layout to label letter keys A–Z. Scan 0x15 gives Z in
-German and Y in US. Scan 0x10 gives A in French and Q in US. The German
-and French tables also supply unshifted printable OEM symbols such as
-German `ü`. For controls, dead keys and number row digits the API falls
-back to the fixed scan names. These include `Enter` for the main key,
+German and Y in US. Scan 0x10 gives A in French and Q in US. With a profile, printable
+positions use the unshifted symbol, with ASCII letters in uppercase.
+A silent printable position has no name. Without a profile the built-in
+tables supply letter names and selected German and French symbols.
+Controls use the fixed scan names. These include `Enter` for the main key,
 `Num Enter` for the keypad key and `F13` through `F24`. The API returns
 zero if no name is available.
 
@@ -162,6 +202,22 @@ to deliver their releases. A focus snapshot restores held state silently.
 Reading an old message cannot make a released key appear held again
 after a focus change.
 
+When a window gains focus, [Wayland](https://wayland.freedesktop.org/docs/html/apa.html#protocol-spec-wl_keyboard-event-enter)
+and [X11](https://xorg.freedesktop.org/archive/current/doc/xproto/x11protocol.html)
+report the held keys without their press order. The bridge compares
+those keys and the depressed XKB modifiers with the actions it measured
+for right Alt and each Shift key. A lock or latch alone cannot establish
+which key caused a modifier. Two held keys can select the same level.
+The bridge tests whether ordinary right Alt can explain the modifiers
+before it decides whether to add a synthetic Ctrl. It also accounts
+for actions that a key retains after you release Shift, Ctrl or AltGr.
+
+For example, a custom map can assign ordinary Alt to Shift+right Alt.
+If you release Shift before the window gains focus, a posted L still
+gives `l` on that map. If AltGr selected another action for Shift, that
+action can remain active after you release AltGr. The bridge cannot
+reconstruct every custom action from a focus snapshot.
+
 On Wayland and X11, restore a minimized guest window with ShowWindow
 using `SW_SHOWNORMAL`, `SW_SHOWMAXIMIZED` or `SW_RESTORE`, or with
 SetWindowPlacement using `SW_RESTORE`. A focused window accepts fresh
@@ -199,10 +255,36 @@ in order, GetKeyState and GetKeyboardState still report Alt and right
 Alt down after you remove the synthetic Ctrl release. Both clear when
 you remove the right Alt release.
 
-Without a guest selection, the host XKB state still applies. After a
-group change the compositor may keep LevelThree or Mod5 active. In that
-case right Alt can still select another character. Changing only that
-level updates AltGr without clearing a pending dead key or composition.
+For a host profile, the bridge probes the physical right Alt action.
+It offers Ctrl+Alt (mask 6) for a proven LevelThree selector. Shift plus
+Ctrl+Alt (mask 7) also requires both press orders to work. A Mod5 bit
+alone does not identify right Alt. An alternate selector can still
+produce text on a real key event. Changing only the modifier level
+preserves the pending accent. A silent combination stays silent.
+
+If Shift changes right Alt into ordinary Alt, releasing Shift first
+keeps that action until right Alt goes up. The synchronous snapshot
+retains that choice for posted messages. If you press AltGr first,
+then Shift, a posted letter can use the shifted level even when
+VkKeyScanExW cannot offer mask 7 for both orders. The bridge tests each
+Shift key after AltGr. If a custom Shift action selects another modifier,
+posted keys use that action until Shift goes up, even if you release
+AltGr first. The bridge cannot predict every combination
+of custom actions. For example, it leaves an unverified combination of
+two custom Shift actions silent.
+
+If you hold AltGr across a group switch, the original modifier can still
+affect individual keys in the new group. Posted keys use that modifier too.
+This does not enable Ctrl+Alt lookups if a new press there acts as
+ordinary Alt.
+
+A direct ToUnicodeEx call only supplies Windows modifier bits. It can
+request Ctrl+Alt without pressing a physical key.
+
+Profiles cover Shift, Caps Lock and their combinations with the supported
+right Alt action. A higher level can still supply one live XKB character.
+A key with multiple symbols has no single-character mapping. The guest
+can query only the current anonymous group, with a NULL handle.
 
 ## Text and dead keys
 
@@ -263,6 +345,16 @@ and does not trigger this warning.
 After correcting the problem, reopen the guest and check the same keys.
 If the warning is absent, check whether the application selected US with
 ActivateKeyboardLayout.
+
+### If typing works but character queries fail
+
+The message `XKB keyboard profile unavailable. Live input remains available.`
+means that XKB can still translate physical presses. AnotherLayer cannot
+reconstruct characters for queries or posted keys in this group.
+The bridge reports this once when it enters this state. A new usable keymap
+can restore queries. If the warning persists, make sure that libxkbcommon
+provides the keymap and state functions. A group without a Windows ID
+can still have a working profile.
 
 ### Wayland
 
@@ -337,8 +429,11 @@ These are per-window project limits. Applications should drain input regularly.
   still held. A whole tap can disappear, even a modifier press and release
   within a shortcut. The bridge keeps focus loss and the latest layout
   and lock changes. It silently restores keys still down at the end,
-  including positions released and pressed again, using the current AltGr
-  level. Pointer and resize events stay queued.
+  including positions released and pressed again. The bridge remembers
+  the original right Alt action and whether it was active when each Shift
+  key went down. A second overflow can select
+  individual held keys even when they share the order of one layout
+  update. Pointer and resize events stay queued.
 - The window queue holds 1,024 physical key messages. It reserves both
   slots together when one event produces two messages, as with AltGr.
   On overflow, the queue keeps the first pending release after the latest
@@ -365,10 +460,22 @@ the system XKB libraries and layout data available.
 ```sh
 cargo test --lib -p al-rhi linux_keyboard_
 cargo test --lib -p al-rhi xcb_
+cargo test --lib -p al-rhi keyboard_refresh_
+cargo test --lib -p al-rhi keyboard_xkb_ -- --nocapture
+cargo test --lib -p al-rhi keyboard_xkb_catalog -- --ignored --nocapture
 cargo test --lib -p al-hle keyboard_
 cargo test -p al-hle --test keyboard_layout_queries
-cargo test --lib -p al-runtime keyboard_
+cargo test --lib -p al-runtime keyboard_ -- --nocapture
 ```
+
+The optional catalog test compiles each layout and variant named in
+`/usr/share/X11/xkb/rules/evdev.lst` with the evdev rules and pc105 model.
+It compares the profile to a separate XKB instance. It reports rejected
+maps, unavailable modifier states, dead keys and ambiguous character
+positions. It does not run guest exports. The runtime tests pass selected
+maps through the Wayland keymap reader, the event queue and the Win64
+exports. They report the round trips for unambiguous single-unit characters
+separately. Neither test changes the desktop layout.
 
 These tests use controlled events and guest API calls. They do not prove
 that a particular desktop delivered a key. For a live check, use a Unicode
@@ -377,3 +484,9 @@ German, switch to US and compare the two Y/Z positions. Hold Backspace
 while moving focus away. On return, check that deletion has stopped and
 a pending accent does not affect the next letter. Check the reported
 backend separately for each run. A test on Xvfb exercises X11 only.
+
+With British and US groups available, try Shift+3 before and after the
+switch. Expect `£` and `#`. With Russian active, try the physical US Q
+position and expect `й`. Hold a letter across a switch and make sure
+that the release matches the original press. If a custom group has no
+Windows name, use a NULL layout handle for character queries.

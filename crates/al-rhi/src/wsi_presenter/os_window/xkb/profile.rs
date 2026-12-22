@@ -1,0 +1,669 @@
+use super::*;
+use std::cell::RefCell;
+
+const DEPRESSED_MODS: u32 = 1;
+const EFFECTIVE_MODS: u32 = 1 << 3;
+pub(super) const RIGHT_ALT: u16 = 0xe038;
+const LEVEL_THREE_SHIFT: u32 = 0xfe03;
+type KeyVisitor = unsafe extern "C" fn(Ptr, u32, Ptr);
+type Level = (u32, u32);
+// An absent probe differs from a real NoAction, which contributes zero.
+type FocusMasks = [Option<u32>; 6];
+
+#[derive(Clone, Copy)]
+struct AltProbe {
+    mask: u32,
+    level: Level,
+    both_orders: bool,
+}
+
+#[derive(Clone)]
+struct Sample {
+    profile: Arc<KeyboardProfile>,
+    alt_code: Option<u32>,
+    right_alt_levels: [Option<Level>; 2],
+    level_mask: u32,
+    held_alt_mask: u32,
+    shift_codes: [Option<u32>; 2],
+    ctrl_codes: [Option<u32>; 2],
+    shift_actions: [Option<ShiftAction>; 2],
+}
+
+#[derive(Clone, Copy)]
+struct ShiftAction {
+    alone: u32,
+    after_alt: u32,
+}
+
+pub(super) struct Projection {
+    generation: u64,
+    cache: RefCell<VecDeque<(u32, Option<Sample>)>>,
+    focus_modifiers: RefCell<BTreeMap<u32, FocusMasks>>,
+    #[cfg(test)]
+    pub(super) builds: std::cell::Cell<usize>,
+    count: LookupMap,
+    label: unsafe extern "C" fn(Ptr, u32) -> *const i8,
+    keys: unsafe extern "C" fn(Ptr, KeyVisitor, Ptr),
+    mod_index: unsafe extern "C" fn(Ptr, *const i8) -> u32,
+    new_state: unsafe extern "C" fn(Ptr) -> Ptr,
+    update_key: unsafe extern "C" fn(Ptr, u32, i32) -> u32,
+    serialize_mods: Lookup,
+    key_layout: Lookup,
+    key_level: unsafe extern "C" fn(Ptr, u32, u32) -> u32,
+}
+type LookupMap = unsafe extern "C" fn(Ptr) -> u32;
+
+struct State(Ptr, Release);
+
+impl Drop for State {
+    fn drop(&mut self) {
+        // SAFETY: this probe owns a state reference. The map and loader outlive the probe.
+        unsafe { (self.1)(self.0) };
+    }
+}
+
+impl Projection {
+    pub(super) fn load(lib: Ptr) -> Option<Self> {
+        // SAFETY: each function has its xkbcommon C signature. The containing
+        // Map keeps the library open for all uses of these entry points.
+        unsafe {
+            Some(Self {
+                generation: KeyboardProfile::generation(),
+                cache: RefCell::default(),
+                focus_modifiers: RefCell::default(),
+                #[cfg(test)]
+                builds: std::cell::Cell::default(),
+                count: dl_sym(lib, c"xkb_keymap_num_layouts")?,
+                label: dl_sym(lib, c"xkb_keymap_layout_get_name")?,
+                keys: dl_sym(lib, c"xkb_keymap_key_for_each")?,
+                mod_index: dl_sym(lib, c"xkb_keymap_mod_get_index")?,
+                new_state: dl_sym(lib, c"xkb_state_new")?,
+                update_key: dl_sym(lib, c"xkb_state_update_key")?,
+                serialize_mods: dl_sym(lib, c"xkb_state_serialize_mods")?,
+                key_layout: dl_sym(lib, c"xkb_state_key_get_layout")?,
+                key_level: dl_sym(lib, c"xkb_state_key_get_level")?,
+            })
+        }
+    }
+
+    pub(super) fn profile(&self, map: &Map) -> Option<Arc<KeyboardProfile>> {
+        self.sample(map).map(|sample| sample.profile)
+    }
+
+    pub(super) fn level_three(&self, map: &Map) -> bool {
+        let mask = self.sample(map).map_or(0, |sample| sample.level_mask);
+        // SAFETY: read the effective modifiers of the live client state.
+        mask != 0 && unsafe { (self.serialize_mods)(map.state, EFFECTIVE_MODS) } & mask == mask
+    }
+
+    pub(super) fn right_alt_level_three(&self, map: &Map, code: u32) -> bool {
+        let Some(sample) = self.sample(map) else {
+            return false;
+        };
+        // SAFETY: this is a read of the live state before the make, using the
+        // physical keycode that was checked by the event-driven probes.
+        sample.alt_code == Some(code)
+            && unsafe { self.level(map.state, code) }
+                .is_some_and(|level| sample.right_alt_levels.contains(&Some(level)))
+    }
+
+    pub(super) fn held_actions(
+        &self,
+        map: &Map,
+        codes: impl Iterator<Item = u32> + Clone,
+    ) -> HeldActions {
+        if codes.clone().next().is_none() {
+            return HeldActions::default();
+        }
+        let Some(sample) = self.sample(map) else {
+            return HeldActions::default();
+        };
+        // SAFETY: this reads the live client state. Latched and locked
+        // modifiers can select a level, but do not identify a held key action.
+        let depressed = unsafe { (self.serialize_mods)(map.state, DEPRESSED_MODS) };
+        let mut roles = [None; 3];
+        if sample.held_alt_mask != 0 {
+            roles[0] = sample.alt_code.map(|key| (key, sample.held_alt_mask));
+        }
+        for (i, action) in sample.shift_actions.into_iter().enumerate() {
+            if let Some(action) = action.filter(|a| a.alone != a.after_alt) {
+                // A custom NoAction can suppress Shift, so zero is meaningful.
+                roles[i + 1] = sample.shift_codes[i].map(|key| (key, action.after_alt));
+            }
+        }
+        if !roles
+            .iter()
+            .flatten()
+            .any(|&(code, _)| codes.clone().any(|key| key == code))
+        {
+            return HeldActions::default();
+        }
+
+        // Each held key contributes exactly one action. For each reachable
+        // mask, retain only the roles common to every way of producing it.
+        // This distinguishes two selectors from two levels of the same key.
+        let mut reachable = BTreeMap::from([(0u32, 0u8)]);
+        let mut known = 0;
+        for key in codes {
+            // SAFETY: this is a name lookup on the live keymap.
+            if unsafe { (map.name)(map.keymap, key) }.is_null() {
+                continue;
+            }
+            let role = roles.iter().position(|r| r.is_some_and(|(k, _)| k == key));
+            let masks = self.focus_masks(map, key, &sample);
+            if role.is_none() && masks.iter().flatten().all(|&m| m == 0) {
+                continue;
+            }
+            let mut next = BTreeMap::new();
+            for mask in masks.into_iter().flatten() {
+                // A composite action needs every bit in the snapshot.
+                if depressed & mask != mask {
+                    continue;
+                }
+                known |= mask;
+                let active = role
+                    .filter(|&i| roles[i] == Some((key, mask)))
+                    .map_or(0, |i| 1u8 << i);
+                for (&prefix, &common) in &reachable {
+                    let flags = common | active;
+                    next.entry(prefix | mask)
+                        .and_modify(|prior| *prior &= flags)
+                        .or_insert(flags);
+                }
+            }
+            // Bound custom maps to the number of combinations of the eight
+            // core modifiers. Do not infer a key action on overflow.
+            if next.len() > 256 {
+                return HeldActions::default();
+            }
+            if !next.is_empty() {
+                reachable = next;
+            }
+        }
+        // Unmeasured modifier bits cannot identify a retained action.
+        let common = reachable.get(&known).copied().unwrap_or_default();
+        HeldActions(std::array::from_fn(|i| {
+            roles[i]
+                .filter(|_| common & (1 << i) != 0)
+                .map(|(key, _)| key)
+        }))
+    }
+
+    fn focus_masks(&self, map: &Map, code: u32, sample: &Sample) -> FocusMasks {
+        let mut cache = self.focus_modifiers.borrow_mut();
+        if let Some(masks) = cache.get(&code) {
+            return *masks;
+        }
+        // A key can retain its action after the modifier that selected it
+        // goes up. Probe each side of Shift and Ctrl, and right Alt.
+        let [ls, rs] = sample.shift_codes;
+        let [lc, rc] = sample.ctrl_codes;
+        let prefixes = [None, ls, rs, lc, rc, sample.alt_code];
+        let masks = std::array::from_fn(|i| {
+            let prefix = prefixes[i];
+            if i != 0 && (prefix.is_none() || prefix == Some(code)) {
+                return None;
+            }
+            let server = self.state(map)?;
+            // SAFETY: the isolated state and both keycodes belong to this
+            // map. Release the prefix before reading the retained action.
+            unsafe {
+                if let Some(key) = prefix {
+                    (self.update_key)(server.0, key, 1);
+                }
+                (self.update_key)(server.0, code, 1);
+                if let Some(key) = prefix {
+                    (self.update_key)(server.0, key, 0);
+                }
+                Some((self.serialize_mods)(server.0, DEPRESSED_MODS))
+            }
+        });
+        if cache.len() < 256 {
+            cache.insert(code, masks);
+        }
+        masks
+    }
+
+    fn sample(&self, map: &Map) -> Option<Sample> {
+        let group = map.group();
+        // SAFETY: the live map owns all group data.
+        if group >= unsafe { (self.count)(map.keymap) } {
+            return None;
+        }
+        let mut cache = self.cache.borrow_mut();
+        if let Some((_, profile)) = cache.back().filter(|(index, _)| *index == group) {
+            return profile.clone();
+        }
+        let entry = if let Some(i) = cache.iter().position(|(idx, _)| *idx == group) {
+            cache.remove(i).expect("existing profile entry")
+        } else {
+            if cache.len() == 4 {
+                cache.pop_front();
+            }
+            #[cfg(test)]
+            self.builds.set(self.builds.get() + 1);
+            (group, self.project(map, group))
+        };
+        let result = entry.1.clone();
+        cache.push_back(entry);
+        result
+    }
+
+    fn state(&self, map: &Map) -> Option<State> {
+        // SAFETY: map is live and state takes its own reference to the keymap.
+        let state = unsafe { (self.new_state)(map.keymap) };
+        (!state.is_null()).then(|| State(state, map.release_state))
+    }
+
+    fn fixed_vk(scan: u16) -> Option<u16> {
+        // VK_RETURN is shared by the two Enter keys. Keep the main position
+        // for VK-only queries, while native key events still use their scan.
+        if scan == 0xe01c {
+            return None;
+        }
+        virtual_key_for_scan(scan, 0).filter(|&vk| KeyboardProfile::is_fixed_text_vk(vk))
+    }
+
+    fn project(&self, map: &Map, group: u32) -> Option<Sample> {
+        type Positions<'a> = (&'a Map, BTreeMap<u16, (bool, u32)>);
+
+        unsafe extern "C" fn visit(_: Ptr, code: u32, data: Ptr) {
+            // SAFETY: xkbcommon invokes this callback synchronously with a
+            // pointer to the unique Positions value passed by project.
+            let (map, keys) = unsafe { &mut *data.cast::<Positions<'_>>() };
+            let named = map.xcb.then(|| map.position(code)).flatten();
+            let Some((scan, _)) = named.or_else(|| code.checked_sub(8).and_then(position)) else {
+                return;
+            };
+            if !KeyboardProfile::is_printable_scan(scan)
+                && Projection::fixed_vk(scan).is_none()
+                && !matches!(scan, 29 | 0xe01d | 42 | 54 | RIGHT_ALT)
+            {
+                return;
+            }
+            // Prefer a server-provided physical name over evdev inference.
+            let priority = (named.is_none(), code);
+            keys.entry(scan)
+                .and_modify(|previous| *previous = (*previous).min(priority))
+                .or_insert(priority);
+        }
+
+        let query = self.state(map)?;
+        let mut positions: Positions<'_> = (map, BTreeMap::new());
+        // SAFETY: both keymap and callback data outlive synchronous iteration.
+        unsafe { (self.keys)(map.keymap, visit, ptr::addr_of_mut!(positions).cast()) };
+        let code = |scan| positions.1.get(&scan).map(|&(_, code)| code);
+
+        // SAFETY: modifier names and group labels are queried against the live
+        // keymap. Only use valid bit indices and borrow labels until map drop.
+        let (shift, caps, control, num_lock, hint) = unsafe {
+            let bit = |name: &CStr| {
+                1u32.checked_shl((self.mod_index)(map.keymap, name.as_ptr()))
+                    .unwrap_or(0)
+            };
+            let label = (self.label)(map.keymap, group);
+            let hint = if label.is_null() {
+                u16::MAX
+            } else {
+                match CStr::from_ptr(label).to_bytes() {
+                    b"English (US)" => 0x409,
+                    b"German" => 0x407,
+                    b"French" => 0x40c,
+                    _ => u16::MAX,
+                }
+            };
+            // Resolve NumLock through the map's virtual-to-real modifier
+            // binding. A conventional core Mod2 binding without the virtual
+            // name still works if XKB uses it to drive the Num Lock LED.
+            let num = bit(c"NumLock");
+            let locked = if num != 0 { num } else { bit(c"Mod2") };
+            (map.update)(query.0, 0, 0, locked, 0, 0, group);
+            let num_lock = if num != 0 || (map.led)(query.0, c"Num Lock".as_ptr()) > 0 {
+                (self.serialize_mods)(query.0, 1 << 2)
+            } else {
+                0
+            };
+            (bit(c"Shift"), bit(c"Lock"), bit(c"Control"), num_lock, hint)
+        };
+
+        let alt_for = |group, locked, with_shift| {
+            let alt = code(RIGHT_ALT)?;
+            let target = (group, locked);
+            if with_shift {
+                if shift == 0 {
+                    return None;
+                }
+                let mut verified = None;
+                for key in [42, 54].into_iter().filter_map(code) {
+                    if let Some(probe) = self.altgr(map, &query, target, alt, Some((shift, key))) {
+                        if probe.both_orders {
+                            return Some(probe);
+                        }
+                        verified = Some(probe);
+                    }
+                }
+                verified
+            } else {
+                self.altgr(map, &query, target, alt, None)
+                    .filter(|probe| probe.mask & (shift | caps | control) == 0)
+            }
+        };
+        let mut rows: Vec<_> = positions
+            .1
+            .iter()
+            .filter(|&(&scan, _)| KeyboardProfile::is_printable_scan(scan))
+            .map(|(&scan, &(_, code))| (scan, code, [None; 8]))
+            .collect();
+        let mut fixed_rows: Vec<_> = positions
+            .1
+            .iter()
+            .filter_map(|(&scan, &(_, code))| Some((Self::fixed_vk(scan)?, code, [None; 16])))
+            .collect();
+        let verified_selector = |group| {
+            let base = alt_for(group, 0, false)?;
+            let mask = base.mask;
+            let shifted = alt_for(group, 0, true);
+            // SAFETY: this is a dedicated client state. The serialized mask
+            // came from the corresponding down/up probes on the same map.
+            let named = unsafe {
+                (map.update)(query.0, mask, 0, 0, 0, 0, group);
+                (map.active)(query.0, c"LevelThree".as_ptr(), EFFECTIVE_MODS) > 0
+            };
+            let changes_level = |base, alt| {
+                // SAFETY: both explicit modifier states address this live map.
+                unsafe {
+                    let levels = |mask| {
+                        (map.update)(query.0, mask, 0, 0, 0, 0, group);
+                        rows.iter()
+                            .map(|&(_, code, _)| self.level(query.0, code))
+                            .collect::<Vec<_>>()
+                    };
+                    levels(base) != levels(alt)
+                }
+            };
+            if !named
+                && !changes_level(0, mask)
+                && !shifted.is_some_and(|probe| changes_level(shift, probe.mask))
+            {
+                return None;
+            }
+            Some((base, shifted))
+        };
+        let selector = verified_selector(group);
+        let altgr = selector.map(|(base, _)| base);
+        let shifted = selector.and_then(|(_, shifted)| shifted);
+        let level_three = altgr.map_or([None; 4], |base| {
+            // Lock can select a different action on RAlt or Shift. If the
+            // chosen action cannot be verified under Lock, leave it silent.
+            [
+                Some(base),
+                shifted,
+                (caps != 0).then(|| alt_for(group, caps, false)).flatten(),
+                (caps != 0).then(|| alt_for(group, caps, true)).flatten(),
+            ]
+            .map(|probe| probe.filter(|p| p.both_orders).map(|p| p.mask))
+        });
+        // A held selector keeps its original action across Shift and
+        // group changes. Every verified make uses the server probe's
+        // group-0 action. Keep fresh lookup eligibility separate below.
+        let held_mask = selector
+            .or_else(|| {
+                if group != 0 {
+                    verified_selector(0)
+                } else {
+                    None
+                }
+            })
+            .map(|(base, _)| base.mask);
+        for index in 0..8 {
+            let shifted_state = index & 1 != 0;
+            let caps_state = index & 2 != 0;
+            if shifted_state && shift == 0 || caps_state && caps == 0 {
+                continue;
+            }
+            let locked = if caps_state { caps } else { 0 };
+            let depressed = if index < 4 {
+                if shifted_state {
+                    shift
+                } else {
+                    0
+                }
+            } else if let Some(mask) = level_three[index - 4] {
+                mask
+            } else if let Some(mask) = held_mask {
+                mask | if shifted_state { shift } else { 0 }
+            } else {
+                continue;
+            };
+            // SAFETY: a dedicated client state with full masks and a valid
+            // group. xkbcommon resolves each key's own effective group/level.
+            unsafe { (map.update)(query.0, depressed, 0, locked, 0, 0, group) };
+            for (_, code, symbols) in &mut rows {
+                symbols[index] = map
+                    .symbol(query.0, *code)
+                    .filter(|(ch, _)| !ch.is_control());
+            }
+            for (_, code, symbols) in &mut fixed_rows {
+                symbols[index] = map.symbol(query.0, *code);
+            }
+            // SAFETY: sample the same native positions with the actual
+            // NumLock binding and the other modifier masks held constant.
+            unsafe { (map.update)(query.0, depressed, 0, locked | num_lock, 0, 0, group) };
+            for (_, code, symbols) in &mut fixed_rows {
+                symbols[index + 8] = map.symbol(query.0, *code);
+            }
+        }
+        let mut profile = KeyboardProfile::project(
+            self.generation | u64::from(group),
+            hint,
+            level_three.map(|mask| mask.is_some()),
+            rows.into_iter().map(|(scan, _, symbols)| (scan, symbols)),
+            fixed_rows
+                .into_iter()
+                .map(|(vk, _, symbols)| (vk, symbols))
+                .collect(),
+        );
+        // A Shift key pressed after the selector can activate another
+        // modifier. Probe each side on a fresh server state. Only unusual
+        // actions need their own character table.
+        let mut shift_actions = [None; 2];
+        if let (Some(mask), Some(alt)) = (held_mask, code(RIGHT_ALT)) {
+            use keyboard::HeldShift;
+            for (slot, scan) in [42, 54].into_iter().enumerate() {
+                let Some(key) = code(scan) else { continue };
+                let Some(server) = self.state(map) else {
+                    continue;
+                };
+                let Some(first) = self.state(map) else {
+                    continue;
+                };
+                // SAFETY: this isolated server state uses the same keymap.
+                let alone = unsafe {
+                    (self.update_key)(first.0, key, 1);
+                    (self.serialize_mods)(first.0, DEPRESSED_MODS)
+                };
+                // SAFETY: Both states belong to this map. Use the actual
+                // action only if the Shift key selects the same group and
+                // level on the server probe and in the destination group.
+                let (observed, remaining) = unsafe {
+                    (self.update_key)(server.0, alt, 1);
+                    (map.update)(query.0, mask, 0, 0, 0, 0, group);
+                    let Some(level) = self.level(server.0, key) else {
+                        continue;
+                    };
+                    if self.level(query.0, key) != Some(level) {
+                        continue;
+                    }
+                    (self.update_key)(server.0, key, 1);
+                    if (map.group)(server.0, 1 << 7) != 0 {
+                        continue;
+                    }
+                    let both = (self.serialize_mods)(server.0, DEPRESSED_MODS);
+                    (self.update_key)(server.0, alt, 0);
+                    (both, (self.serialize_mods)(server.0, DEPRESSED_MODS))
+                };
+                if observed == mask | shift && remaining == shift {
+                    profile.after_alt[slot] = HeldShift::Normal;
+                    continue;
+                }
+                shift_actions[slot] = Some(ShiftAction {
+                    alone,
+                    after_alt: remaining,
+                });
+                let mut extra = Vec::new();
+                for (&scan, &(_, key)) in &positions.1 {
+                    let Some(vk) = profile.virtual_key(scan).or_else(|| Self::fixed_vk(scan))
+                    else {
+                        continue;
+                    };
+                    let symbols = std::array::from_fn(|i| {
+                        let locked = [0, caps, num_lock, caps | num_lock][i & 3];
+                        let held = if i & 4 == 0 { remaining } else { observed };
+                        // An ordinary Shift on the other side can coexist
+                        // with this key's retained custom action.
+                        let depressed = if i & 8 == 0 { held } else { held | shift };
+                        // SAFETY: Only mutate the isolated query state.
+                        unsafe { (map.update)(query.0, depressed, 0, locked, 0, 0, group) };
+                        map.symbol(query.0, key).filter(|(ch, _)| {
+                            !KeyboardProfile::is_printable_scan(scan) || !ch.is_control()
+                        })
+                    });
+                    extra.push((vk, symbols));
+                }
+                profile.after_alt[slot] = HeldShift::Alternate(extra);
+            }
+        }
+        Some(Sample {
+            profile: Arc::new(profile),
+            alt_code: code(RIGHT_ALT),
+            right_alt_levels: [
+                altgr.map(|probe| probe.level),
+                altgr.and(shifted).map(|probe| probe.level),
+            ],
+            level_mask: altgr.map_or(0, |probe| probe.mask),
+            held_alt_mask: held_mask.unwrap_or(0),
+            shift_codes: [code(42), code(54)],
+            ctrl_codes: [code(29), code(0xe01d)],
+            shift_actions,
+        })
+    }
+
+    unsafe fn level(&self, state: Ptr, key: u32) -> Option<Level> {
+        // SAFETY: callers supply a live probe and a key from the same map.
+        let layout = unsafe { (self.key_layout)(state, key) };
+        if layout == u32::MAX {
+            return None;
+        }
+        // SAFETY: the effective layout just returned is valid for this key.
+        let level = unsafe { (self.key_level)(state, key, layout) };
+        (level != u32::MAX).then_some((layout, level))
+    }
+
+    fn altgr(
+        &self,
+        map: &Map,
+        query: &State,
+        (group, locked): (u32, u32),
+        alt: u32,
+        shift_key: Option<(u32, u32)>,
+    ) -> Option<AltProbe> {
+        let shift = shift_key.map_or(0, |(mask, _)| mask);
+        // The probe state is driven only by key events. A separate client
+        // state checks that both modifier keys pick the same layout/level in
+        // the target group as in the probe's initial group. A symbol alone
+        // cannot prove that a different group has the same key action.
+        let server = self.state(map)?;
+        // SAFETY: both probes are owned, share the live immutable keymap and
+        // keep client mask updates separate from server key updates.
+        unsafe {
+            let selector = |state, key, depressed, group, locked| {
+                (map.update)(state, depressed, 0, locked, 0, 0, group);
+                (self.level(state, key), (map.sym)(state, key))
+            };
+            for mask in [0, shift] {
+                let base = selector(query.0, alt, mask, 0, 0);
+                if base.0.is_none()
+                    || (mask == 0 && base.1 != LEVEL_THREE_SHIFT)
+                    || base != selector(query.0, alt, mask, group, locked)
+                {
+                    return None;
+                }
+            }
+            let press = |key| (self.update_key)(server.0, key, 1);
+            let release = |key| (self.update_key)(server.0, key, 0);
+            let mask = || (self.serialize_mods)(server.0, DEPRESSED_MODS);
+            let effective = || {
+                (
+                    (self.serialize_mods)(server.0, EFFECTIVE_MODS),
+                    (map.group)(server.0, 1 << 7),
+                )
+            };
+            let initial = effective();
+            press(alt);
+            let alt_mask = mask();
+            let unshifted = effective();
+            release(alt);
+            if alt_mask == 0
+                || alt_mask & shift != 0
+                || unshifted.1 != initial.1
+                || effective() != initial
+            {
+                return None;
+            }
+
+            // First prove the action selected when RAlt follows Shift.
+            // A live make can use this proof even if Alt-first would select
+            // another action for Shift, making mask 7 unsuitable for queries.
+            let expected = alt_mask | shift;
+            let mut combined = unshifted;
+            if let Some((_, key)) = shift_key {
+                let base = selector(query.0, key, 0, 0, 0);
+                if base.0.is_none() || base != selector(query.0, key, 0, group, locked) {
+                    return None;
+                }
+                press(key);
+                if mask() != shift || effective().1 != initial.1 {
+                    return None;
+                }
+                press(alt);
+                combined = effective();
+                if mask() != expected || combined.1 != initial.1 {
+                    return None;
+                }
+                release(alt);
+                release(key);
+                if effective() != initial {
+                    return None;
+                }
+            }
+
+            let level = selector(query.0, alt, shift, group, locked).0?;
+            (map.update)(query.0, expected, 0, locked, 0, 0, group);
+            let projected = (self.serialize_mods)(query.0, EFFECTIVE_MODS);
+            if (projected ^ combined.0) & !locked != 0 || (map.group)(query.0, 1 << 7) != group {
+                return None;
+            }
+
+            let both_orders = if let Some((_, key)) = shift_key {
+                let base = selector(query.0, key, alt_mask, 0, 0);
+                if base.0.is_none() || base != selector(query.0, key, alt_mask, group, locked) {
+                    false
+                } else {
+                    press(alt);
+                    press(key);
+                    let same = mask() == expected && effective() == combined;
+                    release(key);
+                    release(alt);
+                    same && effective() == initial
+                }
+            } else {
+                true
+            };
+            Some(AltProbe {
+                mask: expected,
+                level,
+                both_orders,
+            })
+        }
+    }
+}

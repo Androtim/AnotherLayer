@@ -2069,3 +2069,6 @@ fn keyboard_repeat_xkb_and_unmapped_fallback() {
         });
     }
 }
+
+#[path = "xkb_tests.rs"]
+mod xkb_tests;

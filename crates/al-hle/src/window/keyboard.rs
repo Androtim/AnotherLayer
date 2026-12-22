@@ -1,7 +1,7 @@
 //! Translate only key messages the guest explicitly passes back.
 //! Queue UTF-16 internally. ANSI conversion belongs at the API boundary.
 use super::*;
-use crate::win64_os_ext::{godot_user32_final_a_m::GodotUser32FinalAMState, keyboard::symbol};
+use crate::win64_os_ext::godot_user32_final_a_m::GodotUser32FinalAMState;
 
 // Keep space for normal bursts without letting an unresponsive guest
 // accumulate text indefinitely. Reserve each complete translation together.
@@ -37,11 +37,16 @@ impl WindowRuntime {
         let (layout, input, composition) = if let Some(captured) = win.keyboard.captured(tag, msg) {
             (captured.layout, captured.symbol, captured.composition)
         } else if tag == 0 {
-            let layout = api.resolve(0);
-            let keys = sync_keys.get(&win.owner).map_or(&[0; 256], |s| &s.keys);
+            let layout = api.current_layout(win.guest_tid);
+            let snapshot = sync_keys.get(&win.owner).map(|s| &s.snapshot);
+            let keys = snapshot.map_or(&[0; 256], |s| &s.keys);
+            let right_alt_level = snapshot
+                .filter(|s| s.keys[165] & 128 != 0)
+                .map(|s| s.right_alt_level);
+            let shift_after_alt = snapshot.map_or([false; 2], |s| s.shift_after_alt);
             (
-                layout,
-                symbol(msg.wparam as u32, keys, layout),
+                layout.id(),
+                layout.symbol_with_altgr(msg.wparam as u32, keys, right_alt_level, shift_after_alt),
                 api.composition(win.guest_tid, msg.hwnd),
             )
         } else {

@@ -593,7 +593,7 @@ pub struct GodotUser32FinalAMState {
     pub(crate) accents: Mutex<BTreeMap<u32, (u64, Arc<super::keyboard::Composition>)>>,
     loaded_hkls: Mutex<Vec<usize>>,
     thread_hkls: Mutex<BTreeMap<u32, usize>>,
-    host_hkls: Mutex<BTreeMap<u32, usize>>,
+    host_layouts: Mutex<BTreeMap<u32, super::keyboard::Layout>>,
     active_process_hkl: AtomicUsize,
     allowed_foreground_pid: Mutex<Option<u32>>,
     attached_thread_inputs: Mutex<BTreeSet<(u32, u32)>>,
@@ -640,7 +640,7 @@ impl GodotUser32FinalAMState {
             accents: Mutex::default(),
             loaded_hkls: Mutex::new(vec![DEFAULT_HKL]),
             thread_hkls: Mutex::new(BTreeMap::new()),
-            host_hkls: Mutex::default(),
+            host_layouts: Mutex::default(),
             active_process_hkl: AtomicUsize::new(0),
             allowed_foreground_pid: Mutex::new(None),
             attached_thread_inputs: Mutex::new(BTreeSet::new()),
@@ -709,7 +709,7 @@ impl GodotUser32FinalAMState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         self.active_process_hkl.store(0, Ordering::Release);
-        self.host_hkls
+        self.host_layouts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -1053,11 +1053,11 @@ impl GodotUser32FinalAMState {
     fn set_last_error(&self, code: u32) {
         self.last_error_fallback.store(code, Ordering::Release);
         THREAD_LAST_ERROR.with(|c| c.set(code));
-        if let Some(hook) = *self
+        let hook = *self
             .last_error_hook
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-        {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hook) = hook {
             hook(code);
         }
     }
@@ -1223,9 +1223,8 @@ impl GodotUser32FinalAMState {
 
     // ---- Group 1: Keyboard Layout & Virtual Key Mapping ----
 
-    // Explicit activation wins over a host change. Ex queries pass the HKL
-    // directly to the translation and never reach these maps.
-    pub(crate) fn selection(&self, tid: u32) -> Option<usize> {
+    // A guest activation keeps its built-in layout across host map changes.
+    fn selection(&self, tid: u32) -> Option<usize> {
         self.thread_hkls
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1237,30 +1236,71 @@ impl GodotUser32FinalAMState {
             })
     }
 
-    pub(super) fn active_layout(&self, tid: u32) -> usize {
-        self.selection(tid).unwrap_or_else(|| {
-            self.host_hkls
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&tid)
-                .copied()
-                .unwrap_or(DEFAULT_HKL)
-        })
-    }
-
-    pub(crate) fn host_layout(&self, tid: u32, lang: u16) {
-        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeyboardlayout
-        // Model known standard profiles as repeated LANGIDs. Report zero
-        // for an unidentified host map, including the US position fallback.
-        let hkl = match lang {
-            0x407 | 0x409 | 0x40c => usize::from(lang) * 0x10001,
-            _ => 0,
-        };
-        self.register_keyboard_layout(hkl);
-        self.host_hkls
+    pub(crate) fn current_layout(&self, tid: u32) -> super::keyboard::Layout {
+        use super::keyboard::Layout;
+        if let Some(hkl) = self.selection(tid) {
+            return Layout::builtin(hkl, true);
+        }
+        self.host_layouts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(tid, hkl);
+            .get(&tid)
+            .cloned()
+            .unwrap_or_else(|| Layout::builtin(DEFAULT_HKL, false))
+    }
+
+    pub(super) fn resolve(&self, tid: u32, hkl: usize) -> Option<super::keyboard::Layout> {
+        use super::keyboard::{standard_language, Layout};
+        if hkl == 0 {
+            return Some(self.current_layout(tid));
+        }
+        if let Some(lang) = standard_language(hkl) {
+            let canonical = usize::from(lang) * 0x10001;
+            let active = self.current_layout(tid);
+            if active.hkl == canonical && active.profile.is_some() {
+                return Some(active);
+            }
+            return Some(Layout::builtin(canonical, true));
+        }
+        self.is_loaded_hkl(hkl)
+            .map(|hkl| Layout::builtin(hkl, true))
+    }
+
+    fn active_layout(&self, tid: u32) -> usize {
+        self.current_layout(tid).hkl
+    }
+
+    pub(crate) fn host_layout(
+        &self,
+        tid: u32,
+        lang: u16,
+        level: bool,
+        profile: Option<Arc<al_rhi::wsi_presenter::KeyboardProfile>>,
+        layout_notice: bool,
+    ) {
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeyboardlayout
+        let layout = super::keyboard::Layout::host(lang, level, profile);
+        let id = layout.id();
+        let hkl = layout.hkl;
+        let previous = self
+            .host_layouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(tid, layout);
+        if previous.as_ref().map(|old| old.hkl) != Some(hkl) {
+            self.register_keyboard_layout(hkl);
+        }
+        // Queue compaction can collapse A -> B -> A into one layout notice.
+        // Lock updates alone must keep the active composition.
+        if (layout_notice || previous.as_ref().map(|old| old.id()) != Some(id))
+            && self.selection(tid).is_none()
+        {
+            // Keep the old context alive through captured messages only.
+            self.accents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&tid);
+        }
     }
 
     pub(crate) fn cancel_accent(&self, tid: u32, hwnd: u64) {
@@ -1305,36 +1345,31 @@ impl GodotUser32FinalAMState {
             let target = match raw {
                 HKL_NEXT => {
                     let pos = list.iter().position(|&x| x == prev).unwrap_or(0);
-                    list[(pos + 1) % list.len()]
+                    Some(list[(pos + 1) % list.len()])
                 }
                 HKL_PREV => {
                     let pos = list.iter().position(|&x| x == prev).unwrap_or(0);
-                    list[(pos + list.len() - 1) % list.len()]
+                    Some(list[(pos + list.len() - 1) % list.len()])
                 }
-                explicit => {
-                    let matched = if list.contains(&explicit) {
-                        Some(explicit)
-                    } else if (explicit >> 16) == 0 {
-                        list.iter()
-                            .copied()
-                            .find(|&entry| (entry & 0xFFFF) == explicit)
-                    } else {
-                        None
-                    };
-                    let Some(found) = matched else {
-                        self.set_last_error(ERROR_INVALID_PARAMETER);
-                        return ptr::null_mut();
-                    };
-                    found
-                }
+                explicit if list.contains(&explicit) => Some(explicit),
+                explicit if (explicit >> 16) == 0 => list
+                    .iter()
+                    .copied()
+                    .find(|&entry| (entry & 0xFFFF) == explicit),
+                _ => None,
             };
             if (flags & KLF_REORDER) != 0 {
-                if let Some(pos) = list.iter().position(|&x| x == target) {
-                    list.remove(pos);
-                    list.insert(0, target);
+                if let Some(pos) = target.and_then(|target| list.iter().position(|&x| x == target))
+                {
+                    let hkl = list.remove(pos);
+                    list.insert(0, hkl);
                 }
             }
             target
+        };
+        let Some(next) = next else {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return ptr::null_mut();
         };
 
         if (flags & KLF_SETFORPROCESS) != 0 {
@@ -1414,9 +1449,9 @@ impl GodotUser32FinalAMState {
     /// `user32.dll!MapVirtualKeyA` translating virtual keys, scan codes, and ANSI characters.
     pub fn map_virtual_key_a(&self, u_code: u32, u_map_type: u32) -> u32 {
         self.record_call("MapVirtualKeyA", HleCallDisposition::Handled);
-        let active = self.resolve(0);
+        let active = self.current_layout(self.current_tid());
         self.set_last_error(0);
-        super::keyboard::map(u_code, u_map_type, active)
+        super::keyboard::map(u_code, u_map_type, &active)
     }
 
     /// `user32.dll!MapVirtualKeyExA` translating virtual keys/scan codes against `dwhkl`.
@@ -1431,18 +1466,12 @@ impl GodotUser32FinalAMState {
         u_map_type: u32,
         dwhkl: *mut c_void,
     ) -> u32 {
-        let hkl = if dwhkl.is_null() {
-            self.resolve(0) as usize
-        } else if matches!(dwhkl as usize, 0x407 | 0x4070407 | 0x40c | 0x40c040c) {
-            dwhkl as usize
-        } else if let Some(resolved) = self.is_loaded_hkl(dwhkl as usize) {
-            resolved
-        } else {
+        let Some(layout) = self.resolve(self.current_tid(), dwhkl as usize) else {
             self.set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         };
         self.set_last_error(0);
-        super::keyboard::map(u_code, u_map_type, hkl as u16)
+        super::keyboard::map(u_code, u_map_type, &layout)
     }
 
     // ---- Group 2: Foreground, Thread Input, Window Enumeration & DPI ----

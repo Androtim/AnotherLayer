@@ -175,16 +175,14 @@ impl Input {
         }
     }
 
-    pub(super) fn keyboard_snapshot(&self) -> Option<HostKey> {
+    pub(super) fn keyboard_snapshot(&self) -> Option<InputUpdate> {
         self.focused
-            .then(|| xkb::signal(self.map.as_ref(), KeyAction::Layout))
+            .then(|| InputUpdate::signal(self.map.as_ref(), KeyAction::Layout))
     }
 
     fn signal(&mut self, action: KeyAction) {
-        self.pending_keys.push(InputUpdate::Keyboard(xkb::signal(
-            self.map.as_ref(),
-            action,
-        )));
+        self.pending_keys
+            .push(InputUpdate::signal(self.map.as_ref(), action));
     }
 
     // Spec: https://www.x.org/releases/current/doc/kbproto/xkbproto.html (XkbStateNotify)
@@ -242,19 +240,16 @@ impl Input {
         }
         self.focused = false;
         for (_, key) in std::mem::take(&mut self.held) {
-            self.pending_keys.push(InputUpdate::Keyboard(HostKey {
-                action: KeyAction::Up,
-                ..key
-            }));
+            self.pending_keys.push(InputUpdate::plain(key.release()));
         }
         self.suppressed.fill(0);
         self.release = None;
         self.deferred = false;
         self.snapshot = false;
         self.pending_keys
-            .push(InputUpdate::Keyboard(HostKey::new(0, 0, KeyAction::Reset)));
+            .push(InputUpdate::plain(HostKey::new(0, 0, KeyAction::Reset)));
     }
-    fn press(&mut self, code: u8, action: KeyAction) {
+    fn press(&mut self, code: u8, action: KeyAction, held: xkb::HeldActions) {
         if self.suppressed(code) {
             return;
         }
@@ -269,8 +264,7 @@ impl Input {
         };
         let mut key = HostKey::new(vkey, scan, action);
         if let Some(map) = &self.map {
-            map.resolve(&mut key, Some(xcode));
-            key.vkey = virtual_key_for_scan(scan, key.layout).unwrap_or(vkey);
+            map.resolve_key(&mut key, Some(xcode), held);
         }
         if let Some(old) = self.held.get(&code) {
             // The server can repeat a key held across FocusIn. Only a
@@ -280,12 +274,18 @@ impl Input {
             }
             key.scan = old.scan;
             key.vkey = old.vkey;
+            if key.vkey == 165 {
+                key.altgr = old.altgr;
+            }
             key.action = KeyAction::Repeat;
         } else {
             self.should_close |= action == KeyAction::Down && self.close_on_escape && scan == 1;
             self.held.insert(code, key);
         }
-        self.pending_keys.push(InputUpdate::Keyboard(key));
+        self.pending_keys.push(InputUpdate::Keyboard(
+            key,
+            self.map.as_ref().and_then(xkb::Map::profile),
+        ));
     }
     pub(super) fn finish_poll(&mut self) {
         // A classic pair can straddle two XCB reads. Keep one unresolved
@@ -302,10 +302,7 @@ impl Input {
             let (word, bit) = Self::slot(code);
             self.suppressed[word] &= !bit;
             if let Some(key) = self.held.remove(&code) {
-                self.pending_keys.push(InputUpdate::Keyboard(HostKey {
-                    action: KeyAction::Up,
-                    ..key
-                }));
+                self.pending_keys.push(InputUpdate::plain(key.release()));
             }
         }
     }
@@ -322,7 +319,10 @@ impl Input {
         self.finish();
         let snapshot = std::mem::take(&mut self.snapshot);
         match kind {
-            XCB_KEY_PRESS if self.focused => self.press(code, KeyAction::Down),
+            XCB_KEY_PRESS if self.focused => {
+                self.press(code, KeyAction::Down, xkb::HeldActions::default())
+            }
+
             XCB_KEY_RELEASE if self.focused => self.release = Some((code, time)),
             4..=8 => {
                 self.order
@@ -338,11 +338,19 @@ impl Input {
             // KeymapNotify may also follow pointer entry. Accept only the
             // snapshot immediately following FocusIn on this dedicated window.
             11 if snapshot && self.focused => {
-                for code in 8..=u8::MAX {
-                    if bytes[usize::from(code / 8)] & (1 << (code % 8)) != 0 {
-                        self.press(code, KeyAction::Held);
-                    }
+                let keys = (8..=u8::MAX)
+                    .filter(|&code| bytes[usize::from(code / 8)] & (1 << (code % 8)) != 0);
+                let held = self
+                    .map
+                    .as_ref()
+                    .map_or_else(xkb::HeldActions::default, |map| {
+                        map.held_actions(keys.clone().map(u32::from))
+                    });
+                let start = self.pending_keys.len();
+                for code in keys {
+                    self.press(code, KeyAction::Held, held);
                 }
+                InputUpdate::order_held(&mut self.pending_keys[start..]);
             }
             _ => {}
         }
@@ -382,7 +390,7 @@ mod tests {
                     });
                 }
                 for item in k {
-                    if let InputUpdate::Keyboard(key) = item {
+                    if let InputUpdate::Keyboard(key, _) = item {
                         if key.scan != 0 {
                             result.push(VirtualWindowEvent::Keyboard(*key));
                         }
@@ -439,13 +447,9 @@ mod tests {
         {
             return;
         }
-        let bytes=b"xkb_keymap { xkb_keycodes { include \"evdev\" }; xkb_types { include \"complete\" }; xkb_compatibility { include \"complete\" }; xkb_symbols { include \"pc+de+us:2\" }; };\0";
-        let path = std::env::temp_dir().join(format!("al-xkb-xcb-{}", std::process::id()));
-        let mut file = std::fs::File::create_new(&path).unwrap();
-        std::fs::remove_file(path).unwrap();
-        std::io::Write::write_all(&mut file, bytes).unwrap();
+        let source = r#"xkb_keymap { xkb_keycodes { include "evdev" }; xkb_types { include "complete" }; xkb_compatibility { include "complete" }; xkb_symbols { include "pc+de+us:2" }; };"#;
         let mut x = Input {
-            map: Some(xkb::Map::read(file, 1, bytes.len() as u32).unwrap()),
+            map: Some(xkb::test_map(source, false)),
             ..Default::default()
         };
         x.event(&event(9, 0, 0));
@@ -457,12 +461,8 @@ mod tests {
         assert_eq!(x.held[&29].text, Some('y'));
         // Even a custom map that retains the US display label must not
         // masquerade as standard US when its letter positions contradict it.
-        let bytes=b"xkb_keymap { xkb_keycodes { include \"evdev\" }; xkb_types { include \"complete\" }; xkb_compatibility { include \"complete\" }; xkb_symbols { include \"pc+us\" replace key <AD06> { [ oslash, Oslash ] }; }; };\0";
-        let path = std::env::temp_dir().join(format!("al-xkb-custom-{}", std::process::id()));
-        let mut file = std::fs::File::create_new(&path).unwrap();
-        std::fs::remove_file(path).unwrap();
-        std::io::Write::write_all(&mut file, bytes).unwrap();
-        x.map = Some(xkb::Map::read(file, 1, bytes.len() as u32).unwrap());
+        let source = r#"xkb_keymap { xkb_keycodes { include "evdev" }; xkb_types { include "complete" }; xkb_compatibility { include "complete" }; xkb_symbols { include "pc+us" replace key <AD06> { [ oslash, Oslash ] }; }; };"#;
+        x.map = Some(xkb::test_map(source, false));
         x.event(&event(3, 29, 4));
         x.event(&event(2, 29, 5));
         assert_eq!(x.held[&29].text, Some('ø'));
@@ -497,12 +497,225 @@ mod tests {
                 .pending_keys
                 .iter()
                 .filter_map(|u| match u {
-                    InputUpdate::Keyboard(k) if k.vkey == 8 => Some(k.action),
+                    InputUpdate::Keyboard(k, _) if k.vkey == 8 => Some(k.action),
                     _ => None,
                 })
                 .collect::<Vec<_>>();
             assert_eq!(actions, [Held, Up, Down, Up]);
         }
+    }
+
+    fn snapshot_test_input(source: &str, depressed: u32, keys: &[u8]) -> Input {
+        let map = xkb::test_map(source, true);
+        assert!(map.profile().unwrap().altgr);
+        let mut x = Input {
+            map: Some(map),
+            detectable: true,
+            ..Default::default()
+        };
+        x.update_masks([depressed, 0, 0, 0]);
+        x.event(&event(9, 0, 0));
+        let mut snapshot = event(11, 0, 0);
+        for &code in keys {
+            snapshot[usize::from(code / 8)] |= 1 << (code % 8);
+        }
+        x.event(&snapshot);
+        assert_eq!(x.held.len(), keys.len());
+        x
+    }
+
+    #[test]
+    fn xcb_focus_snapshot_preserves_shift_action() {
+        if xkb::Library::open(c"libxkbcommon.so.0").is_none() {
+            return;
+        }
+        for (name, code, vk) in [("LFSH", 50, 0xa0), ("RTSH", 62, 0xa1)] {
+            let source = format!(
+                r#"xkb_keymap {{
+                    xkb_keycodes {{
+                        minimum=8; maximum=255;
+                        <AC01>=38; <AC02>=39; <{name}>={code}; <RALT>=108;
+                    }};
+                    xkb_types {{
+                        type "ONE" {{ modifiers=None; }};
+                        type "GATED_SHIFT" {{ modifiers=Mod3; map[Mod3]=Level2; }};
+                        type "ALT" {{ modifiers=Shift+Mod3;
+                            map[Shift]=Level2; map[Mod3]=Level3; map[Shift+Mod3]=Level4; }};
+                        type "OTHER" {{ modifiers=Mod4; map[Mod4]=Level2; }};
+                    }};
+                    xkb_compatibility {{}};
+                    xkb_symbols {{
+                        key <AC01> {{ type="ALT", [a,A,NoSymbol,U1F600] }};
+                        key <AC02> {{ type="OTHER", [s,U2602] }};
+                        key <{name}> {{ type="GATED_SHIFT", [Shift_L, Shift_L],
+                            actions[Group1]=[SetMods(modifiers=Shift), SetMods(modifiers=Mod4)] }};
+                        key <RALT> {{ type="ONE", [ISO_Level3_Shift],
+                            actions[Group1]=[SetMods(modifiers=Mod3)] }};
+                    }};
+                }};"#
+            );
+            let composite =
+                source.replace("SetMods(modifiers=Mod4)", "SetMods(modifiers=Mod3+Mod4)");
+            // Shift first with both keys held, and AltGr first with just
+            // Shift left down after AltGr was released outside the window.
+            let shifted = [Some('😀'), Some('s')];
+            for (source, mask, keys, alternate, letters) in [
+                (&source, 33, &[code, 108][..], false, shifted),
+                (&source, 64, &[code][..], true, [Some('a'), Some('☂')]),
+                (&composite, 33, &[code, 108][..], false, shifted),
+                (&composite, 96, &[code][..], true, [None, Some('☂')]),
+            ] {
+                let mut x = snapshot_test_input(source, mask, keys);
+                let shift = x.held[&code];
+                assert_eq!(
+                    (shift.vkey, shift.action, shift.altgr),
+                    (vk, KeyAction::Held, alternate),
+                    "{name} at mask {mask}"
+                );
+                if keys.contains(&108) {
+                    assert!(x.held[&108].altgr, "{name} at mask {mask}");
+                }
+                for (key, letter) in [(38, letters[0]), (39, letters[1])] {
+                    x.event(&event(XCB_KEY_PRESS, key, 1));
+                    assert_eq!(x.held[&key].text, letter);
+                }
+            }
+        }
+    }
+
+    const ALTGR_MENU: &str = r#"type="ONE_LEVEL", [ ISO_Level3_Shift ],
+        actions[Group1]=[ SetMods(modifiers=Mod5) ]"#;
+
+    fn right_alt_keymap_available() -> bool {
+        xkb::Library::open(c"libxkbcommon.so.0").is_some()
+            && std::path::Path::new("/usr/share/X11/xkb/symbols/pl").exists()
+    }
+
+    fn right_alt_keymap(menu: &str) -> String {
+        format!(
+            r#"xkb_keymap {{
+                xkb_keycodes {{ include "evdev" }};
+                xkb_types {{
+                    include "complete"
+                    type "CTRL_MENU" {{ modifiers=Control; map[Control]=Level2; }};
+                }};
+                xkb_compatibility {{ include "complete" }};
+                xkb_symbols {{
+                    include "pc+pl"
+                    replace key <RALT> {{ type="TWO_LEVEL", [ ISO_Level3_Shift, Alt_R ],
+                        actions[Group1]=[ SetMods(modifiers=Mod5), SetMods(modifiers=Mod1) ] }};
+                    replace key <MENU> {{ {menu} }};
+                }};
+            }};"#
+        )
+    }
+
+    #[test]
+    fn xcb_focus_snapshot_preserves_right_alt_action() {
+        if !right_alt_keymap_available() {
+            return;
+        }
+        let fixed = right_alt_keymap(ALTGR_MENU);
+        let gated = right_alt_keymap(
+            r#"type="CTRL_MENU", [ Menu, ISO_Level3_Shift ],
+                actions[Group1]=[ NoAction(), SetMods(modifiers=Mod5) ]"#,
+        );
+        let composite = right_alt_keymap(
+            r#"type="TWO_LEVEL", [ Menu, ISO_Level3_Shift ],
+                actions[Group1]=[ NoAction(), SetMods(modifiers=Mod4+Mod5) ]"#,
+        );
+        for (source, mask, keys, selector, letter) in [
+            (&fixed, 8, &[108][..], false, Some('l')),
+            (&fixed, 129, &[50, 108][..], true, Some('Ł')),
+            (&fixed, 132, &[37, 108][..], true, None),
+            (&fixed, 140, &[105, 108, 135][..], false, None),
+            // Menu retains Mod5 after Ctrl goes up. Shift was down for
+            // the right Alt make, leaving Mod1 after Shift goes up.
+            (&gated, 136, &[108, 135][..], false, Some('ł')),
+            (&gated, 140, &[105, 108, 135][..], false, None),
+            (&gated, 128, &[38, 65, 108][..], true, Some('ł')),
+            // Menu had no action, or left Alt supplied Mod1. In both
+            // cases right Alt is the source of Mod5.
+            (&gated, 128, &[108, 135][..], true, Some('ł')),
+            (&gated, 136, &[64, 108][..], true, Some('ł')),
+            // Menu can supply Mod5 only together with Mod4.
+            (&composite, 128, &[108, 135][..], true, Some('ł')),
+            (&composite, 200, &[108, 135][..], false, Some('ł')),
+        ] {
+            let mut x = snapshot_test_input(source, mask, keys);
+            let alt = x.held[&108];
+            assert_eq!(
+                (alt.vkey, alt.action, alt.altgr),
+                (0xa5, KeyAction::Held, selector),
+                "right Alt at mask {mask} and keys {keys:?}"
+            );
+            if let Some(ctrl) = x.held.get(&37).or_else(|| x.held.get(&105)) {
+                assert_eq!(ctrl.action, KeyAction::Held);
+                assert_eq!(ctrl.vkey, if keys.contains(&37) { 0xa2 } else { 0xa3 });
+            }
+            if let Some(letter) = letter {
+                x.event(&event(XCB_KEY_PRESS, 46, 1));
+                assert_eq!(x.held[&46].text, Some(letter));
+            }
+            x.pending_keys.clear();
+            x.event(&event(XCB_KEY_PRESS, 108, 2));
+            assert!(x.pending_keys.is_empty());
+            x.event(&event(XCB_KEY_RELEASE, 108, 3));
+            x.finish_poll();
+            assert!(!x.held.contains_key(&108));
+            assert!(matches!(
+                x.pending_keys.as_slice(),
+                [InputUpdate::Keyboard(key, None)] if *key == alt.release()
+            ));
+        }
+    }
+
+    fn check_right_alt_after_menu_release(menu: &str, mask: u32) {
+        if !right_alt_keymap_available() {
+            return;
+        }
+        let mut x = snapshot_test_input(&right_alt_keymap(menu), mask, &[108, 135]);
+        let alt = x.held[&108];
+        assert_eq!((alt.action, alt.altgr), (KeyAction::Held, true));
+
+        x.update_masks([128, 0, 0, 0]);
+        x.event(&event(XCB_KEY_RELEASE, 135, 1));
+        x.finish_poll();
+        assert!(!x.held.contains_key(&135));
+        assert_eq!(x.held[&108], alt);
+        x.event(&event(XCB_KEY_PRESS, 46, 2));
+        assert_eq!(x.held[&46].text, Some('ł'));
+
+        x.pending_keys.clear();
+        x.event(&event(XCB_KEY_RELEASE, 108, 3));
+        x.finish_poll();
+        assert!(matches!(
+            x.pending_keys.as_slice(),
+            [InputUpdate::Keyboard(key, None)] if *key == alt.release()
+        ));
+    }
+
+    #[test]
+    fn xcb_focus_snapshot_preserves_right_alt_with_second_selector() {
+        check_right_alt_after_menu_release(ALTGR_MENU, 128);
+    }
+
+    #[test]
+    fn xcb_focus_snapshot_preserves_right_alt_with_menu_mod1() {
+        check_right_alt_after_menu_release(
+            r#"type="CTRL_MENU", [ Menu, Alt_L ],
+                actions[Group1]=[ NoAction(), SetMods(modifiers=Mod1) ]"#,
+            136,
+        );
+    }
+
+    #[test]
+    fn xcb_focus_snapshot_preserves_right_alt_with_exclusive_menu_actions() {
+        check_right_alt_after_menu_release(
+            r#"type="CTRL_MENU", [ Alt_L, ISO_Level3_Shift ],
+                actions[Group1]=[ SetMods(modifiers=Mod1+Mod4), SetMods(modifiers=Mod5) ]"#,
+            200,
+        );
     }
 
     #[test]
@@ -647,13 +860,8 @@ mod tests {
         if !std::path::Path::new("/usr/share/X11/xkb/symbols/de").exists() {
             return None;
         }
-        let bytes=b"xkb_keymap { xkb_keycodes { include \"evdev\" }; xkb_types { include \"complete\" }; xkb_compatibility { include \"complete\" }; xkb_symbols { include \"pc+de+us:2\" }; };\0";
-        let id = std::thread::current().id();
-        let path = std::env::temp_dir().join(format!("al-xkb-{}-{id:?}", std::process::id()));
-        let mut file = std::fs::File::create_new(&path).unwrap();
-        std::fs::remove_file(path).unwrap();
-        std::io::Write::write_all(&mut file, bytes).unwrap();
-        Some(xkb::Map::read(file, 1, bytes.len() as u32).unwrap())
+        let source = r#"xkb_keymap { xkb_keycodes { include "evdev" }; xkb_types { include "complete" }; xkb_compatibility { include "complete" }; xkb_symbols { include "pc+de+us:2" }; };"#;
+        Some(xkb::test_map(source, false))
     }
 
     enum Device {
@@ -692,6 +900,119 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_xkb_profile_follows_the_ordered_queue() {
+        use KeyAction::*;
+        use VirtualWindowEvent::Keyboard;
+        let (a, b) = (0xff00_574c_0371, 0xff00_574c_0372);
+        for xcb in [false, true] {
+            for hwnd in [a, b] {
+                register_virtual_hwnd(hwnd, "XKB", 10, 10, false);
+            }
+            // AD01 is server code 160 on XCB, evdev 16 on Wayland.
+            let map = Some(xkb::custom_keys(
+                xcb,
+                "ISO_Level3_Shift",
+                "SetMods(modifiers=Mod3)",
+            ));
+            let mut device = if xcb {
+                Device::X(Input {
+                    map,
+                    focused: true,
+                    detectable: true,
+                    ..Default::default()
+                })
+            } else {
+                Device::W(WaylandKeyboard {
+                    map,
+                    ..Default::default()
+                })
+            };
+            let press = |device: &mut Device, down| match device {
+                Device::X(x) => {
+                    x.event(&event(if down { 2 } else { 3 }, 160, 1));
+                    x.finish_poll();
+                }
+                Device::W(w) => w.key(16, down),
+            };
+            press(&mut device, true);
+            push_virtual_hwnd_events(a, &device.drain(), None, false);
+            assert!(virtual_hwnd_key_down(Some(a), 69));
+            push_virtual_hwnd_mouse(b, &[(0x201, 0, 0, 0)]);
+            device.masks([0, 0, 0, 1]);
+            press(&mut device, true);
+            press(&mut device, false);
+            push_virtual_hwnd_events(a, &device.drain(), Some((8, 8)), false);
+            assert!(!virtual_hwnd_key_down(Some(a), 69));
+            let got = input_events(&[b, a]);
+            let [(h, Keyboard(make), Some(first)), (mouse, VirtualWindowEvent::Mouse { .. }, None), (_, Keyboard(layout), Some(next)), (_, Keyboard(repeat), Some(active)), (_, Keyboard(up), None), (_, VirtualWindowEvent::Resized { .. }, None)] =
+                &got[..]
+            else {
+                panic!("unexpected dispatch order")
+            };
+            assert_eq!((*h, *mouse, layout.action), (a, b, Layout));
+            assert_ne!(first.id(), next.id());
+            assert!(Arc::ptr_eq(next, active));
+            assert_eq!((make.scan, make.vkey, make.text), (16, 69, Some('e')));
+            assert_eq!(
+                (repeat.action, repeat.vkey, repeat.text),
+                (Repeat, 69, Some('q'))
+            );
+            assert_eq!((up.action, up.vkey, up.text), (Up, 69, None));
+            assert_eq!(next.virtual_key(16), Some(81));
+
+            // Compaction restores the held VK with the latest group, preserving the mouse.
+            let mut queue = vec![InputUpdate::Keyboard(*make, Some(first.clone()))];
+            queue.push(InputUpdate::Pointer(got[1].1));
+            queue.push(InputUpdate::Keyboard(*layout, Some(next.clone())));
+            queue.resize(8200, InputUpdate::Keyboard(*repeat, Some(next.clone())));
+            queue.push(InputUpdate::plain(*up));
+            push_virtual_hwnd_events(a, &queue, None, false);
+            let drained = input_events(&[a]);
+            assert!(matches!(drained[0].1, VirtualWindowEvent::Mouse { .. }));
+            assert!(
+                matches!(&drained[2], (_, Keyboard(k), Some(p)) if k.action == Held && k.vkey == 69 && Arc::ptr_eq(p,next))
+            );
+            assert_eq!(drained.last().unwrap().1, Keyboard(*up));
+            assert!(drain_virtual_hwnd_events(a).is_empty());
+
+            // The make selects ordinary Alt even when the new snapshot
+            // reports an active LevelThree modifier from a different key.
+            let alt = HostKey::new(165, 0xe038, Down);
+            let locks = HostKey {
+                action: Locks,
+                altgr: true,
+                ..*layout
+            };
+            let mut burst = vec![InputUpdate::Keyboard(alt, Some(first.clone()))];
+            burst.resize(8193, InputUpdate::Keyboard(locks, Some(next.clone())));
+            burst.push(InputUpdate::plain(alt.release()));
+            push_virtual_hwnd_events(a, &burst, None, false);
+            let compacted = input_events(&[a]);
+            assert!(compacted.iter().any(|(_, event, profile)| {
+                matches!(event, Keyboard(k) if k.action == Held && k.vkey == 165 && !k.altgr)
+                    && profile.as_ref().is_some_and(|p| Arc::ptr_eq(p, next))
+            }));
+
+            // A release triggers compaction after the second HWND changes the group.
+            push_virtual_hwnd_events(a, &queue[..8193], None, false);
+            push_virtual_hwnd_events(
+                b,
+                &[InputUpdate::Keyboard(*layout, Some(first.clone()))],
+                None,
+                false,
+            );
+            push_virtual_hwnd_events(a, &[InputUpdate::plain(*up)], None, false);
+            let final_events = input_events(&[a, b]);
+            let (last, _, profile) = final_events.iter().rev().find(|e| e.2.is_some()).unwrap();
+            assert_eq!(*last, b);
+            assert!(Arc::ptr_eq(profile.as_ref().unwrap(), first));
+            for hwnd in [a, b] {
+                unregister_virtual_hwnd(hwnd);
+            }
+        }
+    }
+
+    #[test]
     fn wayland_snapshot_ctrl_before_altgr() {
         use KeyAction::*;
         let Some(map) = keyboard_map() else { return };
@@ -703,7 +1024,7 @@ mod tests {
             w.pending
                 .drain(..)
                 .map(|update| {
-                    let InputUpdate::Keyboard(k) = update else {
+                    let InputUpdate::Keyboard(k, _) = update else {
                         unreachable!()
                     };
                     assert_eq!(k.layout, 0x407);
@@ -747,7 +1068,7 @@ mod tests {
             for level in [0, 0, 128, 128] {
                 d.masks([level, 0, 0, 1]);
                 for item in d.drain() {
-                    let InputUpdate::Keyboard(k) = item else {
+                    let InputUpdate::Keyboard(k, _) = item else {
                         unreachable!()
                     };
                     got.push((xcb, k.action, k.layout, k.locks, k.altgr));
@@ -782,14 +1103,14 @@ mod tests {
                 locks: 1,
                 ..HostKey::new(0, 0, Layout)
             };
-            let mut queue = vec![InputUpdate::Keyboard(down), InputUpdate::Keyboard(layout)];
+            let mut queue = vec![InputUpdate::plain(down), InputUpdate::plain(layout)];
             for _ in 0..4095 {
                 for action in [Down, Up] {
-                    queue.push(InputUpdate::Keyboard(HostKey::new(65, 30, action)));
+                    queue.push(InputUpdate::plain(HostKey::new(65, 30, action)));
                 }
             }
             let up = HostKey { action: Up, ..down };
-            queue.push(InputUpdate::Keyboard(up));
+            queue.push(InputUpdate::plain(up));
             assert_eq!(queue.len(), 8193);
             push_virtual_hwnd_events(hwnd, &queue, None, false);
             let events = drain_virtual_hwnd_events(hwnd);
@@ -870,12 +1191,12 @@ mod tests {
                 }
                 WindowEventSnapshot::default()
             }
-            fn keyboard_snapshot(&self) -> Option<HostKey> {
+            fn keyboard_snapshot(&self) -> Option<InputUpdate> {
                 match &self.0 {
                     Device::X(x) => x.keyboard_snapshot(),
                     Device::W(w) => {
                         let inside = !matches!(self.1, Leave) || self.2 < 2;
-                        inside.then(|| xkb::signal(w.map.as_ref(), KeyAction::Layout))
+                        inside.then(|| InputUpdate::signal(w.map.as_ref(), KeyAction::Layout))
                     }
                 }
             }
@@ -1123,14 +1444,14 @@ mod tests {
             }
             x.event(&event(2, 38, next));
             assert!(
-                matches!(x.pending_keys.last(),Some(InputUpdate::Keyboard(k)) if k.action==expected)
+                matches!(x.pending_keys.last(),Some(InputUpdate::Keyboard(k, _)) if k.action==expected)
             );
             x.event(&event(3, 38, 4));
             x.finish_poll();
             x.finish_poll();
             assert!(x.held.is_empty());
             assert!(
-                matches!(x.pending_keys.last(),Some(InputUpdate::Keyboard(k)) if k.action==KeyAction::Up)
+                matches!(x.pending_keys.last(),Some(InputUpdate::Keyboard(k, _)) if k.action==KeyAction::Up)
             );
         }
     }

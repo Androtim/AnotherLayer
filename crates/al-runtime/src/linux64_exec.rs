@@ -12818,6 +12818,7 @@ fn keyboard_message_sides_and_make() {
     assert_eq!(key_message(13, 0xe01c, true), (0x100, 13, 0x011c0001));
 }
 
+#[cfg(test)]
 fn post_keyboard(env: &LinuxExecEnv, hwnd: u64, key: al_rhi::wsi_presenter::HostKey) {
     env.windows.post_keyboard(
         hwnd,
@@ -12846,7 +12847,7 @@ fn pump_virtual_hwnd_events(env: &LinuxExecEnv) {
         .tracked_hwnds
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for (hwnd, ev) in al_rhi::wsi_presenter::drain_linux_virtual_input_events(&hwnds) {
+    for (hwnd, ev, profile) in al_rhi::wsi_presenter::drain_profiled_input_events(&hwnds) {
         match ev {
             VirtualWindowEvent::CloseRequested => {
                 let _ = env.windows.post_message(hwnd, WM_CLOSE, 0, 0);
@@ -12878,7 +12879,12 @@ fn pump_virtual_hwnd_events(env: &LinuxExecEnv) {
                     (x, y),
                 );
             }
-            VirtualWindowEvent::Keyboard(key) => post_keyboard(env, hwnd, key),
+            VirtualWindowEvent::Keyboard(key) => env.windows.post_profiled_keyboard(
+                hwnd,
+                key,
+                profile,
+                &al_hle::win64_os_ext::default_os_ext().godot_user32_final_a_m,
+            ),
             VirtualWindowEvent::Key {
                 vkey,
                 scan_code,

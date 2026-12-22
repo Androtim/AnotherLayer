@@ -2,13 +2,13 @@
 //! state advances on removal. Each packet retains its own translation.
 use super::*;
 use crate::win64_os_ext::godot_user32_final_a_m::GodotUser32FinalAMState;
-use crate::win64_os_ext::{godot_batch3::normalize_generic_vk, keyboard::symbol};
-use al_rhi::wsi_presenter::{HostKey, KeyAction};
+use crate::win64_os_ext::{godot_batch3::normalize_generic_vk, keyboard::LayoutId};
+use al_rhi::wsi_presenter::{HostKey, KeyAction, KeyboardProfile};
 
 #[derive(Debug, Clone)]
 struct Packet {
     order: u64,
-    keys: [u8; 256],
+    snapshot: KeySnapshot,
     input: Input,
 }
 
@@ -41,7 +41,7 @@ impl Packet {
 pub(super) struct Input {
     pub composition: Arc<crate::win64_os_ext::keyboard::Composition>,
     pub message: WindowMessage,
-    pub layout: u16,
+    pub layout: LayoutId,
     pub symbol: Option<(char, bool)>,
     pub epoch: u64,
 }
@@ -50,12 +50,12 @@ pub(super) struct Input {
 pub(super) struct Keyboard {
     held: BTreeMap<u16, u16>,
     recent_press: [u64; 4],
-    host: Option<u16>,
     locks: u8,
     // The guest may still need a left Ctrl release even after switching
     // to a layout where right Alt no longer supplies the Ctrl modifier.
     owes_ctrl: bool,
-    host_level: bool,
+    right_alt_level: bool,
+    shift_after_alt: [bool; 2],
     awaiting_reset: bool,
     pending: VecDeque<Packet>,
     // At most one entry per observed scan or VK. Retain capacity across taps.
@@ -81,6 +81,14 @@ impl Keyboard {
         keys
     }
 
+    fn snapshot(&self, keys: [u8; 256]) -> KeySnapshot {
+        KeySnapshot {
+            keys,
+            right_alt_level: self.right_alt_level,
+            shift_after_alt: self.shift_after_alt,
+        }
+    }
+
     pub(super) fn captured(&self, tag: u32, msg: WindowMessage) -> Option<Input> {
         self.recent
             .iter()
@@ -95,7 +103,11 @@ impl Keyboard {
             })
     }
 
-    pub(super) fn dequeue(&mut self, order: u64, remove: bool) -> Option<(u32, Option<[u8; 256]>)> {
+    pub(super) fn dequeue(
+        &mut self,
+        order: u64,
+        remove: bool,
+    ) -> Option<(u32, Option<KeySnapshot>)> {
         let pos = self.pending.iter().position(|k| k.order == order)?;
         let tag = order as u32;
         if !remove {
@@ -122,7 +134,7 @@ impl Keyboard {
         }
         let current = !self.awaiting_reset && packet.input.epoch == self.epoch;
         self.recent.push_back((tag, packet.input));
-        Some((tag, current.then_some(packet.keys)))
+        Some((tag, current.then_some(packet.snapshot)))
     }
 }
 
@@ -135,7 +147,7 @@ impl WindowEntry {
         sync_keys: &mut std::collections::HashMap<std::thread::ThreadId, SyncKeys>,
         level_layout: bool,
     ) {
-        let keys = self.keyboard.state(level_layout);
+        let snapshot = self.keyboard.snapshot(self.keyboard.state(level_layout));
         let epoch = self.keyboard.epoch;
         if let Some(packet) = self.keyboard.pending.back_mut().filter(|k| {
             k.input.epoch == epoch
@@ -143,14 +155,14 @@ impl WindowEntry {
                     .get(&self.owner)
                     .map_or(true, |s| k.order > s.order)
         }) {
-            packet.keys = keys;
+            packet.snapshot = snapshot;
         } else {
             sync_keys.insert(
                 self.owner,
                 SyncKeys {
                     hwnd: self.hwnd,
                     order: Messages::next_order(),
-                    keys,
+                    snapshot,
                 },
             );
         }
@@ -164,10 +176,11 @@ impl WindowEntry {
         keyboard.awaiting_reset = awaiting_reset;
         if !awaiting_reset {
             keyboard.held.clear();
+            keyboard.shift_after_alt = [false; 2];
             keyboard.owes_ctrl = false;
+            keyboard.right_alt_level = false;
         }
         keyboard.recent_press.fill(0);
-        keyboard.host = None;
         keyboard.epoch = keyboard.epoch.wrapping_add(1);
         // Discard pending repeats only, never another window's packets.
         let repeat = |packet: &Packet| packet.input.message.lparam & 0xc0000000 == 0x40000000;
@@ -224,6 +237,7 @@ impl WindowEntry {
         time_ms: u32,
         keys: [u8; 256],
         alt: bool,
+        layout: LayoutId,
     ) {
         use KeyAction::*;
         let up = key.action == Up;
@@ -248,11 +262,11 @@ impl WindowEntry {
         let order = self.messages.0.back().unwrap().0;
         self.keyboard.pending.push_back(Packet {
             order,
-            keys,
+            snapshot: self.keyboard.snapshot(keys),
             input: Input {
                 composition: api.composition(self.guest_tid, self.hwnd),
                 message,
-                layout: key.layout,
+                layout,
                 symbol: key.text.map(|c| (c, key.dead)),
                 epoch: self.keyboard.epoch,
             },
@@ -270,7 +284,7 @@ impl WindowRuntime {
         let mut keys = q
             .sync_keys
             .get(&std::thread::current().id())
-            .map_or([0; 256], |s| s.keys);
+            .map_or([0; 256], |s| s.snapshot.keys);
         drop(q);
         for vk in [1, 2, 4, 5, 6] {
             if al_rhi::linux_virtual_hwnd_key_down(None, vk) {
@@ -291,7 +305,7 @@ impl WindowRuntime {
         self.queues()
             .sync_keys
             .get(&std::thread::current().id())
-            .map_or(0, |s| s.keys[vk as usize])
+            .map_or(0, |s| s.snapshot.keys[vk as usize])
     }
 
     /// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getasynckeystate
@@ -330,8 +344,21 @@ impl WindowRuntime {
         result
     }
 
-    /// Apply one ordered key transition to the target window's owner.
-    pub fn post_keyboard(&self, hwnd: u64, mut key: HostKey, api: &GodotUser32FinalAMState) {
+    /// Apply a transition without a profile. For XKB layout queries, use
+    /// [`Self::post_profiled_keyboard`] with the profile returned by
+    /// [`al_rhi::wsi_presenter::drain_profiled_input_events`].
+    pub fn post_keyboard(&self, hwnd: u64, key: HostKey, api: &GodotUser32FinalAMState) {
+        self.post_profiled_keyboard(hwnd, key, None, api);
+    }
+
+    /// Apply a transition with the host layout captured alongside the event.
+    pub fn post_profiled_keyboard(
+        &self,
+        hwnd: u64,
+        mut key: HostKey,
+        profile: Option<Arc<KeyboardProfile>>,
+        api: &GodotUser32FinalAMState,
+    ) {
         use KeyAction::*;
         if !self.accepts_raw_input() {
             return;
@@ -350,26 +377,24 @@ impl WindowRuntime {
             }
             // A bridge with no prior keyboard did not need to send Reset.
             keyboard.held.clear();
+            keyboard.shift_after_alt = [false; 2];
             keyboard.owes_ctrl = false;
+            keyboard.right_alt_level = false;
             keyboard.awaiting_reset = false;
         }
-        if matches!(key.action, Layout | Down | Held)
-            && (key.action == Layout || keyboard.host != Some(key.layout))
-        {
-            api.host_layout(win.guest_tid, key.layout);
-            keyboard.host = Some(key.layout);
+        // A release carries the original make's layout. Only current reports
+        // advance the owning guest thread's selection.
+        if matches!(key.action, Layout | Down | Repeat | Locks | Held) {
+            api.host_layout(
+                win.guest_tid,
+                key.layout,
+                key.altgr,
+                profile,
+                key.action == Layout,
+            );
         }
-        let explicit = api.selection(win.guest_tid);
-        // New shortcuts follow the selected HKL or the current host group.
-        // This does not change the make/release pairing of held modifiers.
-        // A release carries its original make's layout and AltGr flag.
-        // Only fresh host observations can change the active level.
-        if key.action != Up {
-            keyboard.host_level = key.altgr || matches!(key.layout, 0x407 | 0x40c);
-        }
-        let level_layout = explicit.map_or(keyboard.host_level, |hkl| {
-            matches!(hkl as u16, 0x407 | 0x40c)
-        });
+        let layout = api.current_layout(win.guest_tid);
+        let level_layout = layout.altgr();
         match key.action {
             Reset => {
                 win.end_focus(api, false);
@@ -377,10 +402,6 @@ impl WindowRuntime {
                 return;
             }
             Layout | Locks => {
-                if key.action == Layout {
-                    api.cancel_accent(win.guest_tid, hwnd);
-                }
-
                 keyboard.locks = key.locks;
                 win.publish_snapshot(sync_keys, level_layout);
                 return;
@@ -388,11 +409,9 @@ impl WindowRuntime {
             _ if key.vkey >= 256 => return,
             _ => {}
         }
-        let has_map = key.layout != 0;
-        if let Some(selected) = explicit {
-            key.layout = selected as u16;
-            key.vkey = al_rhi::wsi_presenter::virtual_key_for_scan(key.scan, key.layout)
-                .unwrap_or(key.vkey);
+        let has_map = key.layout != 0 || layout.profile.is_some();
+        if layout.explicit {
+            key.vkey = layout.virtual_key(key.scan).unwrap_or(key.vkey);
             key.text = None;
             key.dead = false;
             key.altgr = false;
@@ -437,12 +456,30 @@ impl WindowRuntime {
         let mut state = keyboard.state(level_layout);
         // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-syskeyup
         // AltGr supplies a synthetic Ctrl only if no real Ctrl was held.
-        let synth = key.vkey == 165
-            && if up {
-                keyboard.owes_ctrl
-            } else {
-                matches!(key.action, Down | Held) && level_layout && state[17] == 0
+        let right_alt_make = key.vkey == 165 && matches!(key.action, Down | Held);
+        // A Shift action lasts until its own release, even if right Alt
+        // is released or pressed again first.
+        if matches!(key.vkey, 160 | 161) && matches!(key.action, Down | Held | Up) {
+            keyboard.shift_after_alt[usize::from(key.vkey - 160)] = match key.action {
+                Held if layout.profile.is_some() => key.altgr,
+                Up => false,
+                _ => keyboard.right_alt_level,
             };
+        }
+        if right_alt_make {
+            // A restored press can carry a newer group's profile. Keep the
+            // original action here. Keyboard::state gates Ctrl on the active group.
+            keyboard.right_alt_level = if layout.profile.is_some() {
+                key.altgr
+            } else {
+                level_layout
+            };
+        }
+        let synth = if up && key.vkey == 165 {
+            keyboard.owes_ctrl
+        } else {
+            right_alt_make && keyboard.right_alt_level && state[17] == 0
+        };
         if synth {
             keyboard.owes_ctrl = !up;
             state = keyboard.state(level_layout);
@@ -464,21 +501,26 @@ impl WindowRuntime {
                     state[18] = 128;
                     state[165] = 128;
                 }
-                win.queue_key(api, ctrl, time, state, false);
+                win.queue_key(api, ctrl, time, state, false, layout.id());
             }
         }
         if !up {
             win.keyboard.held.insert(key.scan, key.vkey);
+        } else if key.vkey == 165 {
+            win.keyboard.right_alt_level = false;
         }
         if key.action == Held {
             win.publish_snapshot(sync_keys, level_layout);
             return;
         }
         let state = win.keyboard.state(level_layout);
-        // Right Alt remains a level selector after a real Ctrl used
-        // during its make has gone up. Keep modifier releases distinct.
-        let level =
-            state[165] != 0 && state[164] == 0 && level_layout && !matches!(key.vkey, 160..=165);
+        // A genuine level selector remains active after an overlapping
+        // physical Ctrl goes up. Keep modifier releases distinct.
+        let level = state[165] != 0
+            && state[164] == 0
+            && level_layout
+            && (layout.profile.is_none() || win.keyboard.right_alt_level)
+            && !matches!(key.vkey, 160..=165);
         let alt = !level
             && (state[18] != 0 || matches!(key.vkey, 164 | 165))
             && state[17] == 0
@@ -487,26 +529,26 @@ impl WindowRuntime {
         // text once at the current position, including a silent result.
         if up {
             key.text = None;
-        } else if key.text.is_none()
-            && (explicit.is_some()
+        } else if key.text.is_none() && !layout.uses_host_text() {
+            // XKB also owns silent controls and keypad keys. Only legacy
+            // packets, missing maps and guest overrides can need a lookup.
+            let fallback = layout.explicit
                 || key.layout == 0
                 || key.vkey < 32
-                || (state[17] != 0 && !key.altgr))
-        {
-            // The host can also supply the original VK on a repeat without
-            // XKB text. Explicit selections already mapped the scan above.
-            let vk = if explicit.is_none() && key.action == Repeat {
-                al_rhi::wsi_presenter::virtual_key_for_scan(key.scan, key.layout)
-                    .unwrap_or(mapped_vk)
-            } else {
-                mapped_vk
-            };
-            if let Some((c, dead)) = symbol(vk.into(), &state, key.layout) {
-                key.text = Some(c);
-                key.dead = dead;
+                || (state[17] != 0 && !key.altgr);
+            if fallback {
+                let vk = if key.action == Repeat {
+                    layout.virtual_key(key.scan).unwrap_or(mapped_vk)
+                } else {
+                    mapped_vk
+                };
+                if let Some((c, dead)) = layout.symbol(vk.into(), &state) {
+                    key.text = Some(c);
+                    key.dead = dead;
+                }
             }
         }
-        win.queue_key(api, key, time, state, alt);
+        win.queue_key(api, key, time, state, alt, layout.id());
     }
 }
 #[cfg(test)]
@@ -857,7 +899,14 @@ mod tests {
             let mut queues = rt.queues();
             let win = queues.entries.get_mut(&w).unwrap();
             for c in ['a', 'A'] {
-                win.queue_key(&api, sample(c), 17, [0; 256], false);
+                win.queue_key(
+                    &api,
+                    sample(c),
+                    17,
+                    [0; 256],
+                    false,
+                    LayoutId::Static(0x0409_0409),
+                );
             }
         }
         let take = || {
