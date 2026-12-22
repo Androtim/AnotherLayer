@@ -9117,7 +9117,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             }
         }
     }
-    // Entry #515 Rule B: barrier scope/semantics and GroupNonUniform scope/type hygiene.
+    // Entry #515 Rule B / Entry #571 Rule A: barrier scope/semantics and GroupNonUniform hygiene.
     let require_barrier_scope = |op_name: &str,
                                  label: &str,
                                  scope_id: u32|
@@ -9127,10 +9127,19 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             return Err(AlError::parse(
                 "shader::spirv",
                 format!(
-                    "{op_name} {label} operand %{scope_id} must be a scalar integer OpConstant"
+                    "{op_name} {label} operand %{scope_id} must be a 32-bit scalar integer OpConstant"
                 ),
             ));
         };
+        let scope_ty = id_types.get(&scope_id).copied().unwrap_or(0);
+        if int_types.get(&scope_ty).copied() != Some(32) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{op_name} {label} operand %{scope_id} must have 32-bit integer type (got type %{scope_ty})"
+                ),
+            ));
+        }
         if is_neg || !(1..=4).contains(&val) {
             return Err(AlError::parse(
                 "shader::spirv",
@@ -9141,6 +9150,20 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         }
         Ok(())
     };
+    const BARRIER_KNOWN_MEM_SEMANTICS: u64 = 0x0002
+        | 0x0004
+        | 0x0008
+        | 0x0010
+        | 0x0040
+        | 0x0080
+        | 0x0100
+        | 0x0200
+        | 0x0400
+        | 0x0800
+        | 0x1000
+        | 0x2000
+        | 0x4000
+        | 0x8000;
     for bc in pending_barrier_checks {
         let op_name = if bc.op == OP_CONTROL_BARRIER {
             "OpControlBarrier"
@@ -9152,11 +9175,40 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         }
         require_barrier_scope(op_name, "Memory scope", bc.mem_scope_id)?;
         require_defined_id("operand", bc.sem_id)?;
-        if !int_const_vals.contains_key(&bc.sem_id) {
+        let Some(&(sem_val, sem_neg)) = int_const_vals.get(&bc.sem_id) else {
             return Err(AlError::parse(
                 "shader::spirv",
                 format!(
-                    "{op_name} Semantics operand %{} must be a scalar integer OpConstant",
+                    "{op_name} Semantics operand %{} must be a 32-bit scalar integer OpConstant",
+                    bc.sem_id
+                ),
+            ));
+        };
+        let sem_ty = id_types.get(&bc.sem_id).copied().unwrap_or(0);
+        if int_types.get(&sem_ty).copied() != Some(32) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{op_name} Semantics operand %{} must have 32-bit integer type (got type %{sem_ty})",
+                    bc.sem_id
+                ),
+            ));
+        }
+        if sem_neg || (sem_val & !BARRIER_KNOWN_MEM_SEMANTICS) != 0 {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{op_name} Semantics operand %{} has invalid memory semantics mask 0x{sem_val:x}",
+                    bc.sem_id
+                ),
+            ));
+        }
+        let ordering_bits = sem_val & 0x001e;
+        if ordering_bits.count_ones() > 1 {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{op_name} Semantics operand %{} sets conflicting ordering bits 0x{ordering_bits:x}",
                     bc.sem_id
                 ),
             ));
@@ -10333,10 +10385,19 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     return Err(AlError::parse(
                         "shader::spirv",
                         format!(
-                            "{op_name} %{res_id} index[{idx_pos}] id %{idx_id} into OpTypeStruct %{cur_ty} must be a scalar integer OpConstant"
+                            "{op_name} %{res_id} index[{idx_pos}] id %{idx_id} into OpTypeStruct %{cur_ty} must be a scalar integer OpConstant (32-bit)"
                         ),
                     ));
                 };
+                let idx_ty = id_types.get(&idx_id).copied().unwrap_or(0);
+                if int_types.get(&idx_ty).copied() != Some(32) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} index[{idx_pos}] id %{idx_id} into OpTypeStruct %{cur_ty} must have 32-bit integer type (got %{idx_ty})"
+                        ),
+                    ));
+                }
                 if is_neg || val >= members.len() as u64 {
                     return Err(AlError::parse(
                         "shader::spirv",
@@ -11044,18 +11105,24 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     ));
                 }
             }
-        } else if let Some(&elem_ty) = array_elem_types.get(&res_ty) {
-            if let Some(&len_const_id) = array_length_ids.get(&res_ty) {
-                if let Some(&(arr_len, len_neg)) = int_const_vals.get(&len_const_id) {
-                    if !len_neg && constituents.len() as u64 != arr_len {
-                        return Err(AlError::parse(
-                            "shader::spirv",
-                            format!(
-                                "OpCompositeConstruct %{res_id} constituent count {} does not match OpTypeArray %{res_ty} length {arr_len}",
-                                constituents.len()
-                            ),
-                        ));
-                    }
+        } else if let Some(&len_const_id) = array_length_ids.get(&res_ty) {
+            let Some(&elem_ty) = array_elem_types.get(&res_ty) else {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpCompositeConstruct %{res_id} OpTypeArray %{res_ty} has unknown element type"
+                    ),
+                ));
+            };
+            if let Some(&(arr_len, len_neg)) = int_const_vals.get(&len_const_id) {
+                if !len_neg && constituents.len() as u64 != arr_len {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpCompositeConstruct %{res_id} constituent count {} does not match OpTypeArray %{res_ty} length {arr_len}",
+                            constituents.len()
+                        ),
+                    ));
                 }
             }
             for (ci, &cid) in constituents.iter().enumerate() {
