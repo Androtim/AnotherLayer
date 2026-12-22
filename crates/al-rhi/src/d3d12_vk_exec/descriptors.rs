@@ -1493,7 +1493,7 @@ impl D3d12VkExecutor {
             pending_write_access2: 0,
             current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
             subresource_layouts: Vec::new(),
-            views: BTreeMap::new(),
+            views: super::FxHashMap::default(),
         };
         self.get_or_create_view(&mut img_res, 0, 1)?;
         Ok(img_res)

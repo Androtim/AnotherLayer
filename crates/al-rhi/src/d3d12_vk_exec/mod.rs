@@ -113,17 +113,102 @@ use crate::wsi_presenter::{
     LiveVkSwapchain, SwapchainPresentOutcome,
 };
 use al_core::{AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryValue};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::Path;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+/// Fast non-cryptographic hasher (FxHash / Fibonacci hashing) for internal
+/// `u64`-keyed resource, pipeline, fence, and query lookup tables.
+#[derive(Default)]
+pub(super) struct FxHasher {
+    hash: usize,
+}
+
+#[cfg(target_pointer_width = "64")]
+const FX_SEED: usize = 0x517c_c1b7_2722_0a95;
+#[cfg(target_pointer_width = "32")]
+const FX_SEED: usize = 0x9e37_79b9;
+
+impl FxHasher {
+    #[inline]
+    fn add_to_hash(&mut self, i: usize) {
+        self.hash = (self.hash.rotate_left(5) ^ i).wrapping_mul(FX_SEED);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash as u64
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let v = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            self.add_to_hash(v as usize);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let v = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+            self.add_to_hash(v as usize);
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let v = u16::from_ne_bytes(bytes[..2].try_into().unwrap());
+            self.add_to_hash(v as usize);
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add_to_hash(b as usize);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add_to_hash(i as usize);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add_to_hash(i as usize);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_to_hash(i as usize);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        #[cfg(target_pointer_width = "64")]
+        self.add_to_hash(i as usize);
+        #[cfg(target_pointer_width = "32")]
+        {
+            self.add_to_hash(i as usize);
+            self.add_to_hash((i >> 32) as usize);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_to_hash(i);
+    }
+}
+
+pub(super) type FxBuildHasher = BuildHasherDefault<FxHasher>;
+pub(super) type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+pub(super) type FxHashSet<K> = HashSet<K, FxBuildHasher>;
 
 /// Persistent Vulkan 1.4 backend executing real multi-pass D3D12 command lists.
 pub struct D3d12VkExecutor {
     vk_dev: VulkanDevice,
     fns: D3d12VkFns,
     queue_family_indices: Vec<u32>,
+    queue_is_shared: [bool; 3],
     transfer_command_pool: VkCommandPool,
     free_cmds: [(VkCommandPool, Vec<VkCommandBuffer>); 3],
     record_scratch: submit::RecordCmdScratch,
@@ -134,31 +219,33 @@ pub struct D3d12VkExecutor {
     exec_tracker_sems: [VkSemaphore; 3],
     exec_tracker_seqs: [u64; 3],
     last_completed_tracker_seqs: [u64; 3],
-    pending_submits: Vec<PendingTimelineSubmit>,
+    pending_submits: VecDeque<PendingTimelineSubmit>,
     deferred_shared_submits: Vec<DeferredQueueOp>,
     in_flight_upload_ranges: HashMap<u64, Vec<submit::InFlightUploadRange>>,
     heaps: BTreeMap<u64, GpuHeapRes>,
     /// Fence ID -> (VkSemaphore, highest submitted/signaled timeline value).
-    fences: BTreeMap<u64, (VkSemaphore, u64)>,
-    query_heaps: BTreeMap<u64, GpuQueryHeapRes>,
+    fences: FxHashMap<u64, (VkSemaphore, u64)>,
+    query_heaps: FxHashMap<u64, GpuQueryHeapRes>,
     swapchains: BTreeMap<u64, LiveVkSwapchain>,
     placed_bound_count: u64,
     placed_fallback_count: u64,
-    buffers: BTreeMap<u64, GpuBufferRes>,
-    images: BTreeMap<u64, GpuImageRes>,
+    buffers: FxHashMap<u64, GpuBufferRes>,
+    images: FxHashMap<u64, GpuImageRes>,
     slab_pool: SlabPool<SlabBlockKey, VkSlabBacking>,
     pending_res_destroys: Vec<PendingResourceDestroy>,
+    pending_res_destroys_blocked: bool,
     res_allocated_bytes: BTreeMap<u64, u64>,
     evicted_resources: BTreeSet<u64>,
-    uav_image_ids: BTreeSet<u64>,
+    uav_image_ids: FxHashSet<u64>,
     sparse_images: BTreeMap<u64, SparseImageState>,
     samplers: BTreeMap<SamplerKey, VkSampler>,
     custom_border_sampler_count: u32,
     buffer_views: BTreeMap<(u64, u32, u64, u64), ffi::VkBufferView>,
     gfx_pso_ext: BTreeMap<u64, D3d12ExecGraphicsPsoExt>,
-    gfx_pso_data: BTreeMap<u64, CachedGraphicsPsoData>,
-    gfx_pipelines: HashMap<GfxPipelineKey, VkPipeline>,
-    cmp_pipelines: BTreeMap<u64, CachedComputePipe>,
+    gfx_pso_data: FxHashMap<u64, CachedGraphicsPsoData>,
+    gfx_pipelines: FxHashMap<GfxPipelineKey, VkPipeline>,
+    last_gfx_pipe_hit: Option<pipelines::LastGfxPipeHit>,
+    cmp_pipelines: FxHashMap<u64, CachedComputePipe>,
     shader_module_cache: HashMap<ShaderModuleCacheKey, VkShaderModule>,
     shader_module_cache_hits: u64,
     shader_module_cache_misses: u64,
@@ -315,40 +402,43 @@ impl D3d12VkExecutor {
             vk_dev,
             fns,
             queue_family_indices,
+            queue_is_shared: [false; 3],
             transfer_command_pool,
             free_cmds: [(0, Vec::new()), (0, Vec::new()), (0, Vec::new())],
             record_scratch: submit::RecordCmdScratch::default(),
             exec_tracker_sems,
             exec_tracker_seqs: [0; 3],
             last_completed_tracker_seqs: [0; 3],
-            pending_submits: Vec::new(),
+            pending_submits: VecDeque::new(),
             deferred_shared_submits: Vec::new(),
             in_flight_upload_ranges: HashMap::new(),
             heaps: BTreeMap::new(),
-            fences: BTreeMap::new(),
-            query_heaps: BTreeMap::new(),
+            fences: FxHashMap::default(),
+            query_heaps: FxHashMap::default(),
             swapchains: BTreeMap::new(),
             placed_bound_count: 0,
             placed_fallback_count: 0,
-            buffers: BTreeMap::new(),
-            images: BTreeMap::new(),
+            buffers: FxHashMap::default(),
+            images: FxHashMap::default(),
             slab_pool: SlabPool::with_recycle_cap(
                 COMMITTED_SLAB_BYTES,
                 COMMITTED_SLAB_MAX_ALLOC_BYTES,
                 DEFAULT_SLAB_RECYCLE_CAP,
             ),
             pending_res_destroys: Vec::new(),
+            pending_res_destroys_blocked: false,
             res_allocated_bytes: BTreeMap::new(),
             evicted_resources: BTreeSet::new(),
-            uav_image_ids: BTreeSet::new(),
+            uav_image_ids: FxHashSet::default(),
             sparse_images: BTreeMap::new(),
             samplers: BTreeMap::new(),
             custom_border_sampler_count: 0,
             buffer_views: BTreeMap::new(),
             gfx_pso_ext: BTreeMap::new(),
-            gfx_pso_data: BTreeMap::new(),
-            gfx_pipelines: HashMap::new(),
-            cmp_pipelines: BTreeMap::new(),
+            gfx_pso_data: FxHashMap::default(),
+            gfx_pipelines: FxHashMap::default(),
+            last_gfx_pipe_hit: None,
+            cmp_pipelines: FxHashMap::default(),
             shader_module_cache: HashMap::new(),
             shader_module_cache_hits: 0,
             shader_module_cache_misses: 0,
@@ -379,6 +469,14 @@ impl D3d12VkExecutor {
             profiler,
             barrier_telemetry: BarrierCoalesceTelemetry::default(),
         };
+        let direct_q = exec.resolve_queue(D3d12ExecQueueKind::Direct).0;
+        let compute_q = exec.resolve_queue(D3d12ExecQueueKind::Compute).0;
+        let copy_q = exec.resolve_queue(D3d12ExecQueueKind::Copy).0;
+        exec.queue_is_shared = [
+            direct_q == compute_q || direct_q == copy_q,
+            compute_q == direct_q || compute_q == copy_q,
+            copy_q == direct_q || copy_q == compute_q,
+        ];
         exec.init_fallbacks()?;
         Ok(exec)
     }
@@ -925,6 +1023,13 @@ impl D3d12VkExecutor {
                 let _ = self.prewarmer.invalidate(pkey);
             }
         }
+        if self
+            .last_gfx_pipe_hit
+            .as_ref()
+            .is_some_and(|h| h.pso_id == pso_id)
+        {
+            self.last_gfx_pipe_hit = None;
+        }
         let keys_to_remove: Vec<GfxPipelineKey> = self
             .gfx_pipelines
             .keys()
@@ -1103,8 +1208,8 @@ impl D3d12VkExecutor {
         let mut batch_uav_ids = Vec::<u64>::new();
         fn scan_uav_ids(
             commands: &[D3d12ExecCommand],
-            uav_image_ids: &mut BTreeSet<u64>,
-            images: &BTreeMap<u64, memory::GpuImageRes>,
+            uav_image_ids: &mut FxHashSet<u64>,
+            images: &FxHashMap<u64, memory::GpuImageRes>,
             batch_uav_ids: &mut Vec<u64>,
         ) {
             for cmd in commands {
@@ -7006,5 +7111,132 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
         assert_eq!(px(arr, stride * 2, 3, 3), [0, 0, 255, 255]); // slice 2 center cleared blue
         assert_eq!(px(arr, stride * 2, 0, 0), [255, 0, 0, 255]); // slice 2 border preserved red
         assert_eq!(px(arr, stride * 3, 3, 3), [255, 0, 0, 255]); // slice 3 untouched
+    }
+
+    #[test]
+    fn entry600_fast_path_edge_cases() {
+        use std::hash::Hasher;
+
+        // 1. FxHasher / FxHashMap handles boundary u64 keys and arbitrary byte tails deterministically.
+        let mut map: FxHashMap<u64, u32> = FxHashMap::default();
+        for (i, k) in [0u64, 1, 2, 42, u64::MAX - 1, u64::MAX]
+            .into_iter()
+            .enumerate()
+        {
+            map.insert(k, i as u32 + 10);
+        }
+        for (i, k) in [0u64, 1, 2, 42, u64::MAX - 1, u64::MAX]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(map.get(&k).copied(), Some(i as u32 + 10));
+        }
+        assert_eq!(map.get(&999), None);
+        for len in 0..=17usize {
+            let data: Vec<u8> = (0..len)
+                .map(|b| (b as u8).wrapping_mul(13).wrapping_add(7))
+                .collect();
+            let mut h1 = FxHasher::default();
+            let mut h2 = FxHasher::default();
+            h1.write(&data);
+            h2.write(&data);
+            assert_eq!(h1.finish(), h2.finish());
+        }
+
+        // 2. GpuImageRes::for_each_layout_run matches collect_layout_runs across uniform, split, and empty ranges.
+        let mut img = GpuImageRes {
+            image: 0,
+            memory: 0,
+            memory_offset: 0,
+            memory_size: 0,
+            owns_memory: false,
+            image_type: 1,
+            vk_format: 37,
+            dxgi_format: 28,
+            width: 64,
+            height: 64,
+            depth: 1,
+            array_layers: 3,
+            mip_levels: 4,
+            sample_count: 1,
+            is_depth: false,
+            is_rtv: true,
+            has_storage_usage: false,
+            has_fsr_attachment_usage: false,
+            is_sparse: false,
+            is_mutable: false,
+            is_exclusive: true,
+            owner_queue_family: None,
+            pending_write_stage2: 0,
+            pending_write_access2: 0,
+            current_layout: 1,
+            subresource_layouts: Vec::new(),
+            views: FxHashMap::default(),
+        };
+        let collect_via_cb = |res: &GpuImageRes, bm, mc, bl, lc| {
+            let mut out = Vec::new();
+            res.for_each_layout_run(bm, mc, bl, lc, |m, c, l, a, lay| {
+                out.push((m, c, l, a, lay));
+            });
+            out
+        };
+        // Uniform fast path + empty range.
+        assert_eq!(
+            collect_via_cb(&img, 0, u32::MAX, 0, u32::MAX),
+            img.collect_layout_runs(0, u32::MAX, 0, u32::MAX)
+        );
+        assert_eq!(collect_via_cb(&img, 0, 0, 0, 1), Vec::new());
+        // Split mip on layer 0, uniform matching layers 1 and 2 (merged).
+        img.set_subresource_range_layout(0, 2, 0, 1, 5);
+        img.set_subresource_range_layout(2, 2, 0, 1, 7);
+        img.set_subresource_range_layout(0, 4, 1, 2, 3);
+        let expected = img.collect_layout_runs(0, 4, 0, 3);
+        let actual = collect_via_cb(&img, 0, 4, 0, 3);
+        assert_eq!(actual, expected);
+        assert_eq!(
+            actual,
+            vec![(0, 2, 0, 1, 5), (2, 2, 0, 1, 7), (0, 4, 1, 2, 3)]
+        );
+
+        // 3. ResetQueryScratch clears cleanly across reused passes without leaking stale slots.
+        let mut rq = timestamps::ResetQueryScratch::default();
+        rq.reset_slots.insert((10, 0));
+        rq.reset_slots.insert((10, 1));
+        assert_eq!(rq.reset_slots.len(), 2);
+        rq.clear();
+        assert!(rq.reset_slots.is_empty());
+        rq.reset_slots.insert((20, 4));
+        assert!(!rq.reset_slots.contains(&(10, 0)));
+        assert!(rq.reset_slots.contains(&(20, 4)));
+
+        // 4. LastGfxPipeHit exact matching detects any change in key fields.
+        let hit = pipelines::LastGfxPipeHit {
+            pso_id: 7,
+            d3d_topology: 4,
+            depth_format: 126,
+            sample_count: 1,
+            ib_dxgi_format: Some(42),
+            strides: pipelines::InlineKeyList::from_slice(&[(0, 32), (1, 16)]),
+            rt_formats: pipelines::InlineKeyList::from_slice(&[28]),
+            resolved: (
+                100,
+                200,
+                300,
+                Arc::from([]),
+                true,
+                pipelines::GfxPipelineMeta {
+                    depth_bias: 0.0,
+                    slope_scaled_depth_bias: 0.0,
+                    depth_bounds_test_enable: false,
+                    has_storage_image_kinds: false,
+                    has_binding_counts: false,
+                },
+            ),
+        };
+        assert_eq!(hit.pso_id, 7);
+        assert_eq!(hit.strides.as_slice(), &[(0, 32), (1, 16)]);
+        assert_eq!(hit.rt_formats.as_slice(), &[28]);
+        assert_ne!(hit.strides.as_slice(), &[(0, 32)]);
+        assert_ne!(hit.rt_formats.as_slice(), &[28, 28]);
     }
 }

@@ -176,6 +176,20 @@ pub(super) type ResolvedGfxPipeline = (
     GfxPipelineMeta,
 );
 
+/// Single-slot fast cache for the most recently resolved graphics pipeline variant, avoiding
+/// `InlineKeyList` construction and `FxHashMap` probing across repeated consecutive draws.
+#[derive(Clone)]
+pub(super) struct LastGfxPipeHit {
+    pub pso_id: u64,
+    pub d3d_topology: u32,
+    pub depth_format: u32,
+    pub sample_count: u32,
+    pub ib_dxgi_format: Option<u32>,
+    pub strides: InlineKeyList<(u32, u32), 4>,
+    pub rt_formats: InlineKeyList<u32, 8>,
+    pub resolved: ResolvedGfxPipeline,
+}
+
 #[derive(Clone)]
 pub(super) struct ExecGfxPrewarmDesc {
     pub spec: D3d12ExecGraphicsPsoSpec,
@@ -2042,6 +2056,25 @@ impl D3d12VkExecutor {
         sample_count: u32,
         ib_dxgi_format: Option<u32>,
     ) -> Result<ResolvedGfxPipeline, AlError> {
+        if let Some(hit) = &self.last_gfx_pipe_hit {
+            if hit.pso_id == pso_id
+                && hit.d3d_topology == d3d_topology
+                && hit.depth_format == depth_format
+                && hit.sample_count == sample_count
+                && hit.ib_dxgi_format == ib_dxgi_format
+                && hit.strides.as_slice() == sorted_strides
+                && hit.rt_formats.as_slice() == rt_formats
+            {
+                return Ok((
+                    hit.resolved.0,
+                    hit.resolved.1,
+                    hit.resolved.2,
+                    Arc::clone(&hit.resolved.3),
+                    hit.resolved.4,
+                    hit.resolved.5,
+                ));
+            }
+        }
         let pso_data = self.gfx_pso_data.get(&pso_id).ok_or_else(|| {
             AlError::invalid_input(
                 "rhi::d3d12_vk_exec",
@@ -2090,6 +2123,24 @@ impl D3d12VkExecutor {
             has_binding_counts: !pso_data.layout.binding_counts.is_empty(),
         };
         if let Some(&pipe) = self.gfx_pipelines.get(&key) {
+            let resolved = (
+                pipe,
+                pipe_layout,
+                set_layout,
+                Arc::clone(&binding_defs),
+                uses_push_descriptor,
+                pso_meta,
+            );
+            self.last_gfx_pipe_hit = Some(LastGfxPipeHit {
+                pso_id,
+                d3d_topology,
+                depth_format,
+                sample_count,
+                ib_dxgi_format,
+                strides: InlineKeyList::from_slice(sorted_strides),
+                rt_formats: InlineKeyList::from_slice(rt_formats),
+                resolved,
+            });
             return Ok((
                 pipe,
                 pipe_layout,
@@ -2198,6 +2249,24 @@ impl D3d12VkExecutor {
         self.pipelines_compiled_since_flush += 1;
         self.lock_cache_stats().pipelines_compiled += 1;
         self.gfx_pipelines.insert(key, pipeline);
+        let resolved = (
+            pipeline,
+            pipe_layout,
+            set_layout,
+            Arc::clone(&binding_defs),
+            uses_push_descriptor,
+            pso_meta,
+        );
+        self.last_gfx_pipe_hit = Some(LastGfxPipeHit {
+            pso_id,
+            d3d_topology,
+            depth_format,
+            sample_count,
+            ib_dxgi_format,
+            strides: InlineKeyList::from_slice(sorted_strides),
+            rt_formats: InlineKeyList::from_slice(rt_formats),
+            resolved,
+        });
         Ok((
             pipeline,
             pipe_layout,

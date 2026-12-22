@@ -52,7 +52,7 @@ use crate::vulkan::{
     VK_STRUCTURE_TYPE_RENDERING_INFO_VAL, VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, VK_SUCCESS,
 };
 use al_core::{AlError, ErrorKind};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::ptr;
 
@@ -118,7 +118,7 @@ pub(super) struct RecordCmdScratch {
     sc_keys_scratch: Vec<[i32; 4]>,
     desc_scratch: DescriptorWriteScratch,
     dset_cache: BatchDsetCache,
-    last_bound_vbs: BTreeMap<u32, (VkBuffer, u64)>,
+    last_bound_vbs: super::FxHashMap<u32, (VkBuffer, u64)>,
     pending_rtv_clears: BTreeMap<ClearSubresourceKey, [f32; 4]>,
     pending_dsv_clears: BTreeMap<ClearSubresourceKey, PendingDsvClear>,
     pending_discards: BTreeSet<ClearSubresourceKey>,
@@ -129,12 +129,13 @@ pub(super) struct RecordCmdScratch {
     rt_formats_scratch: Vec<u32>,
     rt_infos_scratch: Vec<VkRenderingAttachmentInfo>,
     stride_scratch: Vec<(u32, u32)>,
-    hoisted_barrier_cmds: HashSet<usize>,
+    hoisted_barrier_cmds: super::FxHashSet<usize>,
     barrier_batch_scratch: TranslatedBarrierBatch,
     barrier_sub_batch_scratch: TranslatedBarrierBatch,
     pre_pass_hoist_scratch: PrePassHoist,
-    hoist_rt_ids_scratch: HashSet<u64>,
-    hoist_touched_ids_scratch: HashSet<u64>,
+    hoist_rt_ids_scratch: super::FxHashSet<u64>,
+    hoist_touched_ids_scratch: super::FxHashSet<u64>,
+    reset_query_scratch: super::timestamps::ResetQueryScratch,
 }
 
 impl RecordCmdScratch {
@@ -172,6 +173,7 @@ impl RecordCmdScratch {
         self.pre_pass_hoist_scratch.clear();
         self.hoist_rt_ids_scratch.clear();
         self.hoist_touched_ids_scratch.clear();
+        self.reset_query_scratch.clear();
     }
 }
 
@@ -423,7 +425,11 @@ impl D3d12VkExecutor {
             let done = self.pending_submits[idx].completion_val
                 <= completed[self.pending_submits[idx].queue_slot];
             if done {
-                let sub = self.pending_submits.remove(idx);
+                let sub = if idx == 0 {
+                    self.pending_submits.pop_front().unwrap()
+                } else {
+                    self.pending_submits.remove(idx).unwrap()
+                };
                 for sec in sub.secondary_cmds {
                     self.vk_dev.free_cmd_in_pool(sub.pool, sec);
                 }
@@ -796,14 +802,7 @@ impl D3d12VkExecutor {
     }
 
     pub(super) fn vk_queue_is_shared(&self, queue: D3d12ExecQueueKind) -> bool {
-        let target = self.resolve_queue(queue).0;
-        [
-            D3d12ExecQueueKind::Direct,
-            D3d12ExecQueueKind::Compute,
-            D3d12ExecQueueKind::Copy,
-        ]
-        .into_iter()
-        .any(|other| other != queue && self.resolve_queue(other).0 == target)
+        self.queue_is_shared[queue_kind_slot(queue)]
     }
 
     fn deferred_wait_fences_ready(&self, wait_fences: &[(u64, u64)]) -> bool {
@@ -819,28 +818,68 @@ impl D3d12VkExecutor {
     }
 
     fn submit_ready_op(&mut self, op: DeferredQueueOp) -> Result<u64, AlError> {
+        self.submit_ready_op_parts(
+            op.queue,
+            op.pool,
+            op.cmd,
+            op.secondary_cmds,
+            op.desc_pool,
+            op.overflow_desc_pools,
+            op.inline_ubos,
+            op.inline_ubo_chunks,
+            &op.wait_fences,
+            &op.extra_wait_sems,
+            &op.signal_fences,
+            op.prof_query,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_ready_op_parts(
+        &mut self,
+        queue: D3d12ExecQueueKind,
+        op_pool: VkCommandPool,
+        op_cmd: VkCommandBuffer,
+        op_secondary_cmds: Vec<VkCommandBuffer>,
+        op_desc_pool: VkDescriptorPool,
+        op_overflow_desc_pools: Vec<VkDescriptorPool>,
+        op_inline_ubos: Vec<GpuBufferRes>,
+        op_inline_ubo_chunks: Vec<InlineUboChunk>,
+        op_wait_fences: &[(u64, u64)],
+        op_extra_wait_sems: &[(VkSemaphore, u64, VkFlags)],
+        op_signal_fences: &[(u64, u64)],
+        op_prof_query: Option<ProfBatchQueries>,
+    ) -> Result<u64, AlError> {
         const INLINE_FENCES: usize = 8;
-        let queue_slot = queue_kind_slot(op.queue);
-        let (vk_queue, pool, wait_stage) = self.resolve_queue(op.queue);
+        let queue_slot = queue_kind_slot(queue);
+        let (vk_queue, pool, wait_stage) = self.resolve_queue(queue);
         let tracker_val = self.exec_tracker_seqs[queue_slot] + 1;
-        let cleanup_op = |this: &Self, op: DeferredQueueOp| {
+        let cleanup_op = |this: &Self,
+                          op_pool: VkCommandPool,
+                          op_cmd: VkCommandBuffer,
+                          op_secondary_cmds: Vec<VkCommandBuffer>,
+                          op_desc_pool: VkDescriptorPool,
+                          op_overflow_desc_pools: Vec<VkDescriptorPool>,
+                          op_inline_ubos: Vec<GpuBufferRes>,
+                          op_inline_ubo_chunks: Vec<InlineUboChunk>,
+                          op_prof_query: Option<ProfBatchQueries>| {
             let dfns = this.vk_dev.device_fns();
             let dev = this.vk_dev.vk_device();
-            for sec in op.secondary_cmds {
-                this.vk_dev.free_cmd_in_pool(op.pool, sec);
+            for sec in op_secondary_cmds {
+                this.vk_dev.free_cmd_in_pool(op_pool, sec);
             }
-            this.vk_dev.free_cmd_in_pool(op.pool, op.cmd);
-            if op.desc_pool != VK_NULL_HANDLE {
+            this.vk_dev.free_cmd_in_pool(op_pool, op_cmd);
+            if op_desc_pool != VK_NULL_HANDLE {
                 unsafe {
-                    (this.fns.destroy_descriptor_pool)(dev, op.desc_pool, ptr::null());
+                    (this.fns.destroy_descriptor_pool)(dev, op_desc_pool, ptr::null());
                 }
             }
-            for ov in op.overflow_desc_pools {
+            for ov in op_overflow_desc_pools {
                 unsafe {
                     (this.fns.destroy_descriptor_pool)(dev, ov, ptr::null());
                 }
             }
-            for b in op.inline_ubos {
+            for b in op_inline_ubos {
                 unsafe {
                     (dfns.destroy_buffer)(dev, b.buffer, ptr::null());
                     if b.owns_memory {
@@ -851,16 +890,16 @@ impl D3d12VkExecutor {
                     }
                 }
             }
-            for chunk in op.inline_ubo_chunks {
+            for chunk in op_inline_ubo_chunks {
                 this.destroy_inline_ubo_chunk(chunk);
             }
-            if let Some(pq) = op.prof_query {
+            if let Some(pq) = op_prof_query {
                 RhiProfiler::destroy_pending_only(dev, this.fns.destroy_query_pool, pq);
             }
         };
 
-        let use_inline = op.wait_fences.len() + op.extra_wait_sems.len() <= INLINE_FENCES
-            && op.signal_fences.len() < INLINE_FENCES;
+        let use_inline = op_wait_fences.len() + op_extra_wait_sems.len() <= INLINE_FENCES
+            && op_signal_fences.len() < INLINE_FENCES;
 
         let mut inline_sig_fences = [(0u64, 0u64); INLINE_FENCES];
         let mut inline_sig_fence_len = 0usize;
@@ -869,7 +908,7 @@ impl D3d12VkExecutor {
         if use_inline {
             let mut dedup_waits = [(0u64, 0u64); INLINE_FENCES];
             let mut dedup_wait_len = 0usize;
-            for &(fid, val) in &op.wait_fences {
+            for &(fid, val) in op_wait_fences {
                 if let Some(slot) = dedup_waits[..dedup_wait_len]
                     .iter_mut()
                     .find(|(id, _)| *id == fid)
@@ -884,7 +923,17 @@ impl D3d12VkExecutor {
             let mut wait_len = 0usize;
             for &(fid, val) in &dedup_waits[..dedup_wait_len] {
                 let Some(&(sem, _)) = self.fences.get(&fid) else {
-                    cleanup_op(self, op);
+                    cleanup_op(
+                        self,
+                        op_pool,
+                        op_cmd,
+                        op_secondary_cmds,
+                        op_desc_pool,
+                        op_overflow_desc_pools,
+                        op_inline_ubos,
+                        op_inline_ubo_chunks,
+                        op_prof_query,
+                    );
                     return Err(AlError::invalid_input(
                         "rhi::d3d12_vk_exec",
                         format!("unknown wait fence {fid}"),
@@ -893,14 +942,14 @@ impl D3d12VkExecutor {
                 wait_pairs[wait_len] = (sem, val, wait_stage);
                 wait_len += 1;
             }
-            for &extra in &op.extra_wait_sems {
+            for &extra in op_extra_wait_sems {
                 wait_pairs[wait_len] = extra;
                 wait_len += 1;
             }
 
             let mut dedup_signals = [(0u64, 0u64); INLINE_FENCES];
             let mut dedup_sig_len = 0usize;
-            for &(fid, val) in &op.signal_fences {
+            for &(fid, val) in op_signal_fences {
                 if let Some(slot) = dedup_signals[..dedup_sig_len]
                     .iter_mut()
                     .find(|(id, _)| *id == fid)
@@ -916,18 +965,25 @@ impl D3d12VkExecutor {
             let mut sig_len = 1usize;
             for &(fid, val) in &dedup_signals[..dedup_sig_len] {
                 let Some(&(sem, last_submitted)) = self.fences.get(&fid) else {
-                    cleanup_op(self, op);
+                    cleanup_op(
+                        self,
+                        op_pool,
+                        op_cmd,
+                        op_secondary_cmds,
+                        op_desc_pool,
+                        op_overflow_desc_pools,
+                        op_inline_ubos,
+                        op_inline_ubo_chunks,
+                        op_prof_query,
+                    );
                     return Err(AlError::invalid_input(
                         "rhi::d3d12_vk_exec",
                         format!("unknown signal fence {fid}"),
                     ));
                 };
-                let cur = self
-                    .vk_dev
-                    .timeline_semaphore_value(sem)
-                    .unwrap_or(0)
-                    .max(last_submitted);
-                if val > cur {
+                // `self.fences` is strictly private and monotonically tracks every signal
+                // issued on `sem` (CPU or GPU), so `last_submitted` avoids a driver call.
+                if val > last_submitted {
                     signal_pairs[sig_len] = (sem, val);
                     sig_len += 1;
                     inline_sig_fences[inline_sig_fence_len] = (fid, val);
@@ -937,26 +993,46 @@ impl D3d12VkExecutor {
 
             if let Err(e) = self.vk_dev.submit_queue_timeline(
                 vk_queue,
-                op.cmd,
+                op_cmd,
                 &wait_pairs[..wait_len],
                 &signal_pairs[..sig_len],
             ) {
-                cleanup_op(self, op);
+                cleanup_op(
+                    self,
+                    op_pool,
+                    op_cmd,
+                    op_secondary_cmds,
+                    op_desc_pool,
+                    op_overflow_desc_pools,
+                    op_inline_ubos,
+                    op_inline_ubo_chunks,
+                    op_prof_query,
+                );
                 return Err(e);
             }
         } else {
             // Fallback for >8 wait/signal semaphores: deduplicate with BTreeMap.
             let mut dedup_waits: BTreeMap<u64, u64> = BTreeMap::new();
-            for &(fid, val) in &op.wait_fences {
+            for &(fid, val) in op_wait_fences {
                 dedup_waits
                     .entry(fid)
                     .and_modify(|v| *v = (*v).max(val))
                     .or_insert(val);
             }
-            let mut wait_pairs = Vec::with_capacity(dedup_waits.len() + op.extra_wait_sems.len());
+            let mut wait_pairs = Vec::with_capacity(dedup_waits.len() + op_extra_wait_sems.len());
             for (fid, val) in dedup_waits {
                 let Some(&(sem, _)) = self.fences.get(&fid) else {
-                    cleanup_op(self, op);
+                    cleanup_op(
+                        self,
+                        op_pool,
+                        op_cmd,
+                        op_secondary_cmds,
+                        op_desc_pool,
+                        op_overflow_desc_pools,
+                        op_inline_ubos,
+                        op_inline_ubo_chunks,
+                        op_prof_query,
+                    );
                     return Err(AlError::invalid_input(
                         "rhi::d3d12_vk_exec",
                         format!("unknown wait fence {fid}"),
@@ -964,12 +1040,12 @@ impl D3d12VkExecutor {
                 };
                 wait_pairs.push((sem, val, wait_stage));
             }
-            wait_pairs.extend_from_slice(&op.extra_wait_sems);
+            wait_pairs.extend_from_slice(op_extra_wait_sems);
 
             // Deduplicate signal fences by keeping the highest requested value per fence ID so
             // pSignalSemaphores never repeats the same semaphore (VUID-vkQueueSubmit-pSignalSemaphores-03262).
             let mut dedup_signals: BTreeMap<u64, u64> = BTreeMap::new();
-            for &(fid, val) in &op.signal_fences {
+            for &(fid, val) in op_signal_fences {
                 dedup_signals
                     .entry(fid)
                     .and_modify(|v| *v = (*v).max(val))
@@ -978,18 +1054,23 @@ impl D3d12VkExecutor {
             let mut signal_pairs = vec![(self.exec_tracker_sems[queue_slot], tracker_val)];
             for (fid, val) in dedup_signals {
                 let Some(&(sem, last_submitted)) = self.fences.get(&fid) else {
-                    cleanup_op(self, op);
+                    cleanup_op(
+                        self,
+                        op_pool,
+                        op_cmd,
+                        op_secondary_cmds,
+                        op_desc_pool,
+                        op_overflow_desc_pools,
+                        op_inline_ubos,
+                        op_inline_ubo_chunks,
+                        op_prof_query,
+                    );
                     return Err(AlError::invalid_input(
                         "rhi::d3d12_vk_exec",
                         format!("unknown signal fence {fid}"),
                     ));
                 };
-                let cur = self
-                    .vk_dev
-                    .timeline_semaphore_value(sem)
-                    .unwrap_or(0)
-                    .max(last_submitted);
-                if val > cur {
+                if val > last_submitted {
                     signal_pairs.push((sem, val));
                     heap_sig_fences.push((fid, val));
                 }
@@ -997,20 +1078,35 @@ impl D3d12VkExecutor {
 
             if let Err(e) =
                 self.vk_dev
-                    .submit_queue_timeline(vk_queue, op.cmd, &wait_pairs, &signal_pairs)
+                    .submit_queue_timeline(vk_queue, op_cmd, &wait_pairs, &signal_pairs)
             {
-                cleanup_op(self, op);
+                cleanup_op(
+                    self,
+                    op_pool,
+                    op_cmd,
+                    op_secondary_cmds,
+                    op_desc_pool,
+                    op_overflow_desc_pools,
+                    op_inline_ubos,
+                    op_inline_ubo_chunks,
+                    op_prof_query,
+                );
                 return Err(e);
             }
         }
         self.exec_tracker_seqs[queue_slot] = tracker_val;
         let still_has_deferred = !self.deferred_shared_submits.is_empty();
-        for entry in &mut self.pending_res_destroys {
-            if entry.blocked_by_deferred {
-                entry.retire_seqs[queue_slot] = entry.retire_seqs[queue_slot].max(tracker_val);
-                if !still_has_deferred {
-                    entry.blocked_by_deferred = false;
+        if self.pending_res_destroys_blocked {
+            for entry in &mut self.pending_res_destroys {
+                if entry.blocked_by_deferred {
+                    entry.retire_seqs[queue_slot] = entry.retire_seqs[queue_slot].max(tracker_val);
+                    if !still_has_deferred {
+                        entry.blocked_by_deferred = false;
+                    }
                 }
+            }
+            if !still_has_deferred {
+                self.pending_res_destroys_blocked = false;
             }
         }
         self.slab_pool
@@ -1025,17 +1121,17 @@ impl D3d12VkExecutor {
                 entry.1 = entry.1.max(val);
             }
         }
-        self.pending_submits.push(PendingTimelineSubmit {
+        self.pending_submits.push_back(PendingTimelineSubmit {
             queue_slot,
             pool,
-            cmd: op.cmd,
-            secondary_cmds: op.secondary_cmds,
-            desc_pool: op.desc_pool,
-            overflow_desc_pools: op.overflow_desc_pools,
-            inline_ubos: op.inline_ubos,
-            inline_ubo_chunks: op.inline_ubo_chunks,
+            cmd: op_cmd,
+            secondary_cmds: op_secondary_cmds,
+            desc_pool: op_desc_pool,
+            overflow_desc_pools: op_overflow_desc_pools,
+            inline_ubos: op_inline_ubos,
+            inline_ubo_chunks: op_inline_ubo_chunks,
             completion_val: tracker_val,
-            prof_query: op.prof_query,
+            prof_query: op_prof_query,
         });
         Ok(tracker_val)
     }
@@ -1067,14 +1163,75 @@ impl D3d12VkExecutor {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn submit_or_defer_parts(
+        &mut self,
+        queue: D3d12ExecQueueKind,
+        pool: VkCommandPool,
+        cmd: VkCommandBuffer,
+        secondary_cmds: Vec<VkCommandBuffer>,
+        desc_pool: VkDescriptorPool,
+        overflow_desc_pools: Vec<VkDescriptorPool>,
+        inline_ubos: Vec<GpuBufferRes>,
+        inline_ubo_chunks: Vec<InlineUboChunk>,
+        wait_fences: &[(u64, u64)],
+        extra_wait_sems: Vec<(VkSemaphore, u64, VkFlags)>,
+        signal_fences: &[(u64, u64)],
+        prof_query: Option<ProfBatchQueries>,
+    ) -> Result<Option<u64>, AlError> {
+        let queue_has_deferred = !self.deferred_shared_submits.is_empty()
+            && self
+                .deferred_shared_submits
+                .iter()
+                .any(|d| d.queue == queue);
+        let must_defer = self.vk_queue_is_shared(queue)
+            && (queue_has_deferred || !self.deferred_wait_fences_ready(wait_fences));
+        if must_defer {
+            self.deferred_shared_submits.push(DeferredQueueOp {
+                queue,
+                pool,
+                cmd,
+                secondary_cmds,
+                desc_pool,
+                overflow_desc_pools,
+                inline_ubos,
+                inline_ubo_chunks,
+                wait_fences: wait_fences.to_vec(),
+                extra_wait_sems,
+                signal_fences: signal_fences.to_vec(),
+                prof_query,
+            });
+            return Ok(None);
+        }
+        let tracker_val = self.submit_ready_op_parts(
+            queue,
+            pool,
+            cmd,
+            secondary_cmds,
+            desc_pool,
+            overflow_desc_pools,
+            inline_ubos,
+            inline_ubo_chunks,
+            wait_fences,
+            &extra_wait_sems,
+            signal_fences,
+            prof_query,
+        )?;
+        if !self.deferred_shared_submits.is_empty() {
+            self.flush_ready_deferred_submits()?;
+        }
+        Ok(Some(tracker_val))
+    }
+
     pub(super) fn submit_or_defer_op(
         &mut self,
         op: DeferredQueueOp,
     ) -> Result<Option<u64>, AlError> {
-        let queue_has_deferred = self
-            .deferred_shared_submits
-            .iter()
-            .any(|d| d.queue == op.queue);
+        let queue_has_deferred = !self.deferred_shared_submits.is_empty()
+            && self
+                .deferred_shared_submits
+                .iter()
+                .any(|d| d.queue == op.queue);
         let must_defer = self.vk_queue_is_shared(op.queue)
             && (queue_has_deferred || !self.deferred_wait_fences_ready(&op.wait_fences));
         if must_defer {
@@ -1082,7 +1239,9 @@ impl D3d12VkExecutor {
             return Ok(None);
         }
         let tracker_val = self.submit_ready_op(op)?;
-        self.flush_ready_deferred_submits()?;
+        if !self.deferred_shared_submits.is_empty() {
+            self.flush_ready_deferred_submits()?;
+        }
         Ok(Some(tracker_val))
     }
 
@@ -1206,7 +1365,7 @@ impl D3d12VkExecutor {
                 return Err(e);
             }
             self.exec_tracker_seqs[prev_slot] = rel_val;
-            self.pending_submits.push(PendingTimelineSubmit {
+            self.pending_submits.push_back(PendingTimelineSubmit {
                 queue_slot: prev_slot,
                 pool: prev_pool,
                 cmd: rel_cmd,
@@ -1355,20 +1514,20 @@ impl D3d12VkExecutor {
         } else {
             None
         };
-        let submitted_timeline_val = self.submit_or_defer_op(DeferredQueueOp {
-            queue: queue_kind,
+        let submitted_timeline_val = self.submit_or_defer_parts(
+            queue_kind,
             pool,
-            cmd: vk_cmd,
+            vk_cmd,
             secondary_cmds,
-            desc_pool: owned_pool,
-            overflow_desc_pools: owned_overflow_pools,
+            owned_pool,
+            owned_overflow_pools,
             inline_ubos,
             inline_ubo_chunks,
-            wait_fences: wait_fences.to_vec(),
+            wait_fences,
             extra_wait_sems,
-            signal_fences: signal_fences.to_vec(),
+            signal_fences,
             prof_query,
-        })?;
+        )?;
         if let (Some(t), Some(prof)) = (t_sub0, self.profiler.as_mut()) {
             prof.counters.cpu_queue_submit_ns += t.elapsed().as_nanos() as u64;
         }
@@ -1754,34 +1913,44 @@ impl D3d12VkExecutor {
         wrote_gpu_work: &mut bool,
     ) {
         let (res_id, base, bl, lc) = key;
-        let overlapping: Vec<ClearSubresourceKey> = pending_rtv_clears
-            .keys()
-            .copied()
-            .filter(|&(eid, ebase, ebl, elc)| {
+        if !pending_rtv_clears.is_empty() {
+            let has_overlap = pending_rtv_clears.keys().any(|&(eid, ebase, ebl, elc)| {
                 eid == res_id
                     && ebase == base
                     && (ebl, elc) != (bl, lc)
                     && Self::layer_ranges_overlap(bl, lc, ebl, elc)
-            })
-            .collect();
-        for ok in overlapping {
-            if Self::layer_range_covers(bl, lc, ok.2, ok.3) {
-                // Fully overwritten by the new clear: drop redundant earlier clear.
-                pending_rtv_clears.remove(&ok);
-            } else if let Some(prev_col) = pending_rtv_clears.remove(&ok) {
-                // Partially overlaps or is wider than the new clear: flush in order first.
-                self.emit_raw_clear_rtv(
-                    vk_cmd,
-                    queue_kind,
-                    pending_qfots,
-                    vk_barriers,
-                    ok.0,
-                    ok.1,
-                    ok.2,
-                    ok.3,
-                    prev_col,
-                    wrote_gpu_work,
-                );
+            });
+            if has_overlap {
+                let overlapping: Vec<ClearSubresourceKey> = pending_rtv_clears
+                    .keys()
+                    .copied()
+                    .filter(|&(eid, ebase, ebl, elc)| {
+                        eid == res_id
+                            && ebase == base
+                            && (ebl, elc) != (bl, lc)
+                            && Self::layer_ranges_overlap(bl, lc, ebl, elc)
+                    })
+                    .collect();
+                for ok in overlapping {
+                    if Self::layer_range_covers(bl, lc, ok.2, ok.3) {
+                        // Fully overwritten by the new clear: drop redundant earlier clear.
+                        pending_rtv_clears.remove(&ok);
+                    } else if let Some(prev_col) = pending_rtv_clears.remove(&ok) {
+                        // Partially overlaps or is wider than the new clear: flush in order first.
+                        self.emit_raw_clear_rtv(
+                            vk_cmd,
+                            queue_kind,
+                            pending_qfots,
+                            vk_barriers,
+                            ok.0,
+                            ok.1,
+                            ok.2,
+                            ok.3,
+                            prev_col,
+                            wrote_gpu_work,
+                        );
+                    }
+                }
             }
         }
         pending_rtv_clears.insert(key, color);
@@ -1804,39 +1973,49 @@ impl D3d12VkExecutor {
         let norm_flags = |f: u8| if f == 0 { 3u8 } else { f & 3u8 };
         let nf = norm_flags(clear_flags);
         let (res_id, base, bl, lc) = key;
-        let overlapping: Vec<ClearSubresourceKey> = pending_dsv_clears
-            .keys()
-            .copied()
-            .filter(|&(eid, ebase, ebl, elc)| {
+        if !pending_dsv_clears.is_empty() {
+            let has_overlap = pending_dsv_clears.keys().any(|&(eid, ebase, ebl, elc)| {
                 eid == res_id
                     && ebase == base
                     && (ebl, elc) != (bl, lc)
                     && Self::layer_ranges_overlap(bl, lc, ebl, elc)
-            })
-            .collect();
-        for ok in overlapping {
-            let Some(&(ef, ed, es)) = pending_dsv_clears.get(&ok) else {
-                continue;
-            };
-            let ef_n = norm_flags(ef);
-            if Self::layer_range_covers(bl, lc, ok.2, ok.3) && (ef_n & !nf) == 0 {
-                pending_dsv_clears.remove(&ok);
-            } else {
-                pending_dsv_clears.remove(&ok);
-                self.emit_raw_clear_dsv(
-                    vk_cmd,
-                    queue_kind,
-                    pending_qfots,
-                    vk_barriers,
-                    ok.0,
-                    ok.1,
-                    ok.2,
-                    ok.3,
-                    ef,
-                    ed,
-                    es,
-                    wrote_gpu_work,
-                );
+            });
+            if has_overlap {
+                let overlapping: Vec<ClearSubresourceKey> = pending_dsv_clears
+                    .keys()
+                    .copied()
+                    .filter(|&(eid, ebase, ebl, elc)| {
+                        eid == res_id
+                            && ebase == base
+                            && (ebl, elc) != (bl, lc)
+                            && Self::layer_ranges_overlap(bl, lc, ebl, elc)
+                    })
+                    .collect();
+                for ok in overlapping {
+                    let Some(&(ef, ed, es)) = pending_dsv_clears.get(&ok) else {
+                        continue;
+                    };
+                    let ef_n = norm_flags(ef);
+                    if Self::layer_range_covers(bl, lc, ok.2, ok.3) && (ef_n & !nf) == 0 {
+                        pending_dsv_clears.remove(&ok);
+                    } else {
+                        pending_dsv_clears.remove(&ok);
+                        self.emit_raw_clear_dsv(
+                            vk_cmd,
+                            queue_kind,
+                            pending_qfots,
+                            vk_barriers,
+                            ok.0,
+                            ok.1,
+                            ok.2,
+                            ok.3,
+                            ef,
+                            ed,
+                            es,
+                            wrote_gpu_work,
+                        );
+                    }
+                }
             }
         }
         let existing = pending_dsv_clears.get(&key).copied();
@@ -1985,7 +2164,6 @@ impl D3d12VkExecutor {
         prof_rec: &mut Option<ProfBatchRecorder>,
     ) -> Result<RecordedBatchSummary, AlError> {
         let mut sc = std::mem::take(&mut self.record_scratch);
-        sc.clear();
         let res = self.record_commands_inner(
             vk_cmd,
             queue_kind,
@@ -2020,8 +2198,14 @@ impl D3d12VkExecutor {
         let mut rp_broken_continuation = false;
 
         let ts_valid_bits = self.queue_timestamp_valid_bits(queue_kind);
-        let mut pre_reset_unused =
-            self.reset_batch_queries_before_pass(vk_cmd, commands, ts_valid_bits)?;
+        let mut reset_query_scratch = std::mem::take(&mut sc.reset_query_scratch);
+        self.reset_batch_queries_before_pass(
+            vk_cmd,
+            commands,
+            ts_valid_bits,
+            &mut reset_query_scratch,
+        )?;
+        let pre_reset_unused = &mut reset_query_scratch.reset_slots;
         let mut pending_query_resolves = Vec::new();
         let mut wrote_gpu_work = false;
 
@@ -2527,7 +2711,7 @@ impl D3d12VkExecutor {
                     self.record_begin_query(
                         vk_cmd,
                         &mut in_render_pass,
-                        &mut pre_reset_unused,
+                        pre_reset_unused,
                         &mut deferred_occlusion_begins,
                         &mut active_occlusion_queries,
                         *query_heap_id,
@@ -2553,7 +2737,7 @@ impl D3d12VkExecutor {
                         vk_cmd,
                         &mut in_render_pass,
                         wrote_gpu_work,
-                        &mut pre_reset_unused,
+                        pre_reset_unused,
                         &mut deferred_occlusion_begins,
                         &mut active_occlusion_queries,
                         *query_heap_id,
@@ -4297,7 +4481,7 @@ impl D3d12VkExecutor {
                     )?;
                     self.flush_deferred_pipeline_stats_for_dispatch(
                         vk_cmd,
-                        &mut pre_reset_unused,
+                        pre_reset_unused,
                         &mut deferred_occlusion_begins,
                         &mut active_occlusion_queries,
                     );
@@ -4381,7 +4565,7 @@ impl D3d12VkExecutor {
                     )?;
                     self.flush_deferred_pipeline_stats_for_dispatch(
                         vk_cmd,
-                        &mut pre_reset_unused,
+                        pre_reset_unused,
                         &mut deferred_occlusion_begins,
                         &mut active_occlusion_queries,
                     );
@@ -4489,7 +4673,7 @@ impl D3d12VkExecutor {
                         )?;
                         self.flush_deferred_pipeline_stats_for_dispatch(
                             vk_cmd,
-                            &mut pre_reset_unused,
+                            pre_reset_unused,
                             &mut deferred_occlusion_begins,
                             &mut active_occlusion_queries,
                         );
@@ -6021,7 +6205,7 @@ impl D3d12VkExecutor {
                         cur_pass_view_mask = draw_view_mask;
                         self.flush_deferred_occlusion_queries_in_pass(
                             vk_cmd,
-                            &mut pre_reset_unused,
+                            pre_reset_unused,
                             &mut deferred_occlusion_begins,
                             &mut active_occlusion_queries,
                         );
@@ -6717,6 +6901,7 @@ impl D3d12VkExecutor {
         sc.pre_pass_hoist_scratch = pre_pass_hoist_scratch;
         sc.hoist_rt_ids_scratch = hoist_rt_ids_scratch;
         sc.hoist_touched_ids_scratch = hoist_touched_ids_scratch;
+        sc.reset_query_scratch = reset_query_scratch;
         Ok((
             draw_calls,
             compute_dispatches,
@@ -6919,7 +7104,7 @@ impl D3d12VkExecutor {
                 );
             }
         }
-        let mut seen_bufs: HashSet<u64> = HashSet::new();
+        let mut seen_bufs: super::FxHashSet<u64> = super::FxHashSet::default();
         for &(bid, is_uav) in &buf_hazards {
             if seen_bufs.insert(bid) {
                 if is_uav {
@@ -9237,8 +9422,8 @@ impl D3d12VkExecutor {
         pending_rtv_clears: &BTreeMap<ClearSubresourceKey, [f32; 4]>,
         pending_dsv_clears: &BTreeMap<ClearSubresourceKey, PendingDsvClear>,
         out: &mut PrePassHoist,
-        rt_ids: &mut HashSet<u64>,
-        touched_ids: &mut HashSet<u64>,
+        rt_ids: &mut super::FxHashSet<u64>,
+        touched_ids: &mut super::FxHashSet<u64>,
     ) {
         out.clear();
         if cmd_idx + 1 >= commands.len()

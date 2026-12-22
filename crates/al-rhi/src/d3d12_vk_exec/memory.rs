@@ -99,7 +99,7 @@ pub(super) struct RawTextureAlloc {
     pub reqs: VkMemoryRequirements,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct ImageViewKey {
     pub view_type: u32,
     pub vk_format: u32,
@@ -141,7 +141,7 @@ pub(super) struct GpuImageRes {
     /// from `current_layout`. Indexed as `layer * mip_levels + mip`.
     /// Empty on the fast path when all subresources share `current_layout`.
     pub subresource_layouts: Vec<u32>,
-    pub views: BTreeMap<ImageViewKey, VkImageView>,
+    pub views: super::FxHashMap<ImageViewKey, VkImageView>,
 }
 
 impl GpuImageRes {
@@ -287,14 +287,16 @@ impl GpuImageRes {
 
     /// Collects contiguous `(base_mip, level_count, base_layer, layer_count, layout)` runs
     /// covering the clamped range. On the uniform fast path, emits exactly one run.
-    #[must_use]
-    pub(super) fn collect_layout_runs(
+    /// Iterates contiguous `(base_mip, mip_count, base_layer, layer_count, layout)` runs across
+    /// the resolved subresource range without allocating on the uniform-layout fast path.
+    pub(super) fn for_each_layout_run(
         &self,
         base_mip_level: u32,
         level_count: u32,
         base_array_layer: u32,
         layer_count: u32,
-    ) -> Vec<(u32, u32, u32, u32, u32)> {
+        mut f: impl FnMut(u32, u32, u32, u32, u32),
+    ) {
         let (base_mip, mip_end, base_layer, layer_end) = self.resolve_subrange_bounds(
             base_mip_level,
             level_count,
@@ -302,16 +304,17 @@ impl GpuImageRes {
             layer_count,
         );
         if base_mip >= mip_end || base_layer >= layer_end {
-            return Vec::new();
+            return;
         }
         if self.subresource_layouts.is_empty() {
-            return vec![(
+            f(
                 base_mip,
                 mip_end - base_mip,
                 base_layer,
                 layer_end - base_layer,
                 self.current_layout,
-            )];
+            );
+            return;
         }
         let mut runs: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
         for layer in base_layer..layer_end {
@@ -337,6 +340,28 @@ impl GpuImageRes {
                 }
             }
         }
+        for (bm, mc, bl, lc, lay) in runs {
+            f(bm, mc, bl, lc, lay);
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn collect_layout_runs(
+        &self,
+        base_mip_level: u32,
+        level_count: u32,
+        base_array_layer: u32,
+        layer_count: u32,
+    ) -> Vec<(u32, u32, u32, u32, u32)> {
+        let mut runs = Vec::new();
+        self.for_each_layout_run(
+            base_mip_level,
+            level_count,
+            base_array_layer,
+            layer_count,
+            |bm, mc, bl, lc, lay| runs.push((bm, mc, bl, lc, lay)),
+        );
         runs
     }
 }
@@ -2764,7 +2789,7 @@ impl D3d12VkExecutor {
                 pending_write_access2: 0,
                 current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
                 subresource_layouts: Vec::new(),
-                views: BTreeMap::new(),
+                views: super::FxHashMap::default(),
             },
         );
         Ok(tiling)
@@ -3187,6 +3212,9 @@ impl D3d12VkExecutor {
             || image_dedicated_mem.is_some()
             || !accel_structs.is_empty()
         {
+            if blocked_by_deferred {
+                self.pending_res_destroys_blocked = true;
+            }
             self.pending_res_destroys.push(PendingResourceDestroy {
                 retire_seqs,
                 blocked_by_deferred,
@@ -3462,7 +3490,7 @@ impl D3d12VkExecutor {
                 pending_write_access2: 0,
                 current_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 subresource_layouts: Vec::new(),
-                views: BTreeMap::new(),
+                views: super::FxHashMap::default(),
             },
         );
         Ok(())
@@ -3531,7 +3559,7 @@ impl D3d12VkExecutor {
                             pending_write_access2: 0,
                             current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
                             subresource_layouts: Vec::new(),
-                            views: BTreeMap::new(),
+                            views: super::FxHashMap::default(),
                         },
                     );
                     return Ok(());
@@ -3655,7 +3683,7 @@ impl D3d12VkExecutor {
                 pending_write_access2: 0,
                 current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
                 subresource_layouts: Vec::new(),
-                views: BTreeMap::new(),
+                views: super::FxHashMap::default(),
             },
         );
         Ok(())

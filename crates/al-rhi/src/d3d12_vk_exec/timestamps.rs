@@ -34,7 +34,6 @@ use crate::vulkan::{
     VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_SUCCESS,
 };
 use al_core::{AlError, ErrorKind};
-use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::ptr;
 
@@ -79,6 +78,23 @@ pub(super) struct PendingQueryResolve {
     pub dst_res_id: u64,
     pub aligned_dst_offset: u64,
     pub valid_bits: u32,
+}
+
+/// Reusable scratch state for [`D3d12VkExecutor::reset_batch_queries_before_pass`] so
+/// steady-state batches with timestamp/occlusion/stats queries allocate zero heap containers.
+#[derive(Default)]
+pub(super) struct ResetQueryScratch {
+    per_heap_indices: Vec<(u64, Vec<u32>)>,
+    pub(super) reset_slots: super::FxHashSet<(u64, u32)>,
+}
+
+impl ResetQueryScratch {
+    pub(super) fn clear(&mut self) {
+        for (_, indices) in &mut self.per_heap_indices {
+            indices.clear();
+        }
+        self.reset_slots.clear();
+    }
 }
 
 /// Returns the bitmask covering `valid_bits` of a Vulkan GPU timestamp counter.
@@ -407,8 +423,10 @@ impl D3d12VkExecutor {
         vk_cmd: VkCommandBuffer,
         commands: &[D3d12ExecCommand],
         valid_bits: u32,
-    ) -> Result<BTreeSet<(u64, u32)>, AlError> {
-        let mut per_heap_indices: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+        scratch: &mut ResetQueryScratch,
+    ) -> Result<(), AlError> {
+        scratch.clear();
+        let mut any_heap = false;
         for cmd in commands {
             match cmd {
                 D3d12ExecCommand::BeginQuery {
@@ -431,10 +449,18 @@ impl D3d12VkExecutor {
                             index.saturating_add(1),
                         )?;
                     }
-                    per_heap_indices
-                        .entry(*query_heap_id)
-                        .or_default()
-                        .push(*index);
+                    any_heap = true;
+                    if let Some((_, indices)) = scratch
+                        .per_heap_indices
+                        .iter_mut()
+                        .find(|(hid, _)| *hid == *query_heap_id)
+                    {
+                        indices.push(*index);
+                    } else {
+                        scratch
+                            .per_heap_indices
+                            .push((*query_heap_id, vec![*index]));
+                    }
                 }
                 D3d12ExecCommand::ResolveQueryData {
                     query_heap_id,
@@ -456,8 +482,17 @@ impl D3d12VkExecutor {
             }
         }
 
-        let mut reset_slots = BTreeSet::new();
-        for (heap_id, mut indices) in per_heap_indices {
+        if !any_heap {
+            return Ok(());
+        }
+
+        let per_heap_len = scratch.per_heap_indices.len();
+        for hi in 0..per_heap_len {
+            let (heap_id, indices) = &mut scratch.per_heap_indices[hi];
+            if indices.is_empty() {
+                continue;
+            }
+            let heap_id = *heap_id;
             indices.sort_unstable();
             indices.dedup();
             let max_plus_one = indices.last().copied().unwrap_or(0).saturating_add(1);
@@ -474,7 +509,7 @@ impl D3d12VkExecutor {
                 && (is_occlusion_heap_type(heap_type)
                     || is_pipeline_statistics_heap_type(heap_type)
                     || valid_bits > 0);
-            if can_reset && !indices.is_empty() {
+            if can_reset {
                 // Coalesce contiguous indices into minimal vkCmdResetQueryPool calls outside any render pass.
                 let mut run_start = indices[0];
                 let mut run_len = 1u32;
@@ -492,12 +527,12 @@ impl D3d12VkExecutor {
                 unsafe {
                     (self.fns.cmd_reset_query_pool)(vk_cmd, pool, run_start, run_len);
                 }
-                for idx in indices {
-                    reset_slots.insert((heap_id, idx));
+                for &idx in indices.iter() {
+                    scratch.reset_slots.insert((heap_id, idx));
                 }
             }
         }
-        Ok(reset_slots)
+        Ok(())
     }
 
     pub(super) fn end_render_pass_with_queries(
@@ -533,7 +568,7 @@ impl D3d12VkExecutor {
     pub(super) fn flush_deferred_pipeline_stats_for_dispatch(
         &mut self,
         vk_cmd: VkCommandBuffer,
-        pre_reset_unused: &mut BTreeSet<(u64, u32)>,
+        pre_reset_unused: &mut super::FxHashSet<(u64, u32)>,
         deferred: &mut Vec<(u64, u32, u32)>,
         active: &mut Vec<(u64, u32, u32)>,
     ) {
@@ -578,7 +613,7 @@ impl D3d12VkExecutor {
     pub(super) fn flush_deferred_occlusion_queries_in_pass(
         &mut self,
         vk_cmd: VkCommandBuffer,
-        pre_reset_unused: &mut BTreeSet<(u64, u32)>,
+        pre_reset_unused: &mut super::FxHashSet<(u64, u32)>,
         deferred: &mut Vec<(u64, u32, u32)>,
         active: &mut Vec<(u64, u32, u32)>,
     ) {
@@ -606,7 +641,7 @@ impl D3d12VkExecutor {
         &mut self,
         vk_cmd: VkCommandBuffer,
         in_render_pass: &mut bool,
-        pre_reset_unused: &mut BTreeSet<(u64, u32)>,
+        pre_reset_unused: &mut super::FxHashSet<(u64, u32)>,
         deferred: &mut Vec<(u64, u32, u32)>,
         active: &mut Vec<(u64, u32, u32)>,
         query_heap_id: u64,
@@ -655,7 +690,7 @@ impl D3d12VkExecutor {
         vk_cmd: VkCommandBuffer,
         in_render_pass: &mut bool,
         wrote_gpu_work: bool,
-        pre_reset_unused: &mut BTreeSet<(u64, u32)>,
+        pre_reset_unused: &mut super::FxHashSet<(u64, u32)>,
         deferred: &mut Vec<(u64, u32, u32)>,
         active: &mut Vec<(u64, u32, u32)>,
         query_heap_id: u64,
@@ -705,7 +740,6 @@ impl D3d12VkExecutor {
         if query_type != D3D12_QUERY_TYPE_TIMESTAMP {
             return;
         }
-        let fallback_ns = self.start_instant.elapsed().as_nanos().max(1) as u64;
         let slot = index as usize;
         let should_fallback = {
             let Some(qh) = self.query_heaps.get_mut(&query_heap_id) else {
@@ -715,6 +749,7 @@ impl D3d12VkExecutor {
                 return;
             }
             if valid_bits == 0 || qh.pool == VK_NULL_HANDLE {
+                let fallback_ns = self.start_instant.elapsed().as_nanos().max(1) as u64;
                 qh.fallback_ns[slot] = fallback_ns;
                 qh.written[slot] = true;
                 true
