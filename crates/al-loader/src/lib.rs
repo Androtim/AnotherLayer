@@ -858,13 +858,18 @@ fn parse_imports(
             break;
         }
 
-        let dll_name_off = rva_to_offset(sections, name_rva).ok_or_else(|| {
-            AlError::parse(
-                "pe64",
-                format!("import DLL name RVA 0x{name_rva:08x} unmapped"),
-            )
-        })?;
-        let dll_name = read_c_string(bytes, dll_name_off)?;
+        let (dll_name_off, dll_name_rem) =
+            rva_raw_remaining(sections, name_rva).ok_or_else(|| {
+                AlError::parse(
+                    "pe64",
+                    format!("import DLL name RVA 0x{name_rva:08x} unmapped"),
+                )
+            })?;
+        let dll_name_end = dll_name_off
+            .checked_add(dll_name_rem)
+            .ok_or_else(|| AlError::parse("pe64", "import DLL name offset overflow"))?
+            .min(bytes.len());
+        let dll_name = read_c_string(&bytes[..dll_name_end], dll_name_off)?;
 
         let thunk_table_rva = if original_first_thunk_rva != 0 {
             original_first_thunk_rva
@@ -959,17 +964,28 @@ pub(crate) fn parse_thunk_table64(
             if hint_name_rva == 0 {
                 return Err(AlError::parse("pe64", "import hint/name RVA resolved to 0"));
             }
-            let hint_name_off = rva_to_offset(sections, hint_name_rva).ok_or_else(|| {
-                AlError::parse(
+            let (hint_name_off, sec_rem) =
+                rva_raw_remaining(sections, hint_name_rva).ok_or_else(|| {
+                    AlError::parse(
+                        "pe64",
+                        format!("import hint/name RVA 0x{hint_name_rva:08x} unmapped"),
+                    )
+                })?;
+            if sec_rem < 2 {
+                return Err(AlError::parse(
                     "pe64",
-                    format!("import hint/name RVA 0x{hint_name_rva:08x} unmapped"),
-                )
-            })?;
-            let hint = read_u16(bytes, hint_name_off)?;
+                    "import hint/name entry extends past section bounds",
+                ));
+            }
+            let hint_end = hint_name_off
+                .checked_add(sec_rem)
+                .ok_or_else(|| AlError::parse("pe64", "import hint/name offset overflow"))?
+                .min(bytes.len());
+            let hint = read_u16(&bytes[..hint_end], hint_name_off)?;
             let name_off = hint_name_off
                 .checked_add(2)
                 .ok_or_else(|| AlError::parse("pe64", "import hint/name offset overflow"))?;
-            let name = read_c_string(bytes, name_off)?;
+            let name = read_c_string(&bytes[..hint_end], name_off)?;
             symbols.push(ImportSymbol::ByName { hint, name });
         }
         thunk_off = thunk_end;
@@ -1669,5 +1685,75 @@ pub(crate) mod tests {
             u64::from_le_bytes(mapped[0x5060..0x5068].try_into().unwrap()),
             0x7FFE_1000_0000
         );
+    }
+
+    #[test]
+    fn import_strings_cannot_bleed_past_section_raw_bounds() {
+        let mut pe = build_synthetic_pe64_with_extras();
+        // .rdata is raw 0x600..0x800 (VA 0x2000..0x2200), followed immediately by .pdata (0x800).
+        // Point the import descriptor's DLL name RVA to the last 4 bytes of .rdata (0x21FC => 0x7FC)
+        // filled with non-NUL bytes, while 0x800 starts with a NUL byte.
+        write_u32(&mut pe, 0x600 + 12, 0x21FC);
+        pe[0x7FC..0x800].copy_from_slice(b"ABCD");
+        pe[0x800] = 0;
+
+        let err = Pe64Image::parse(&pe).expect_err("unterminated DLL name in section must error");
+        assert!(
+            err.to_string().contains("unterminated"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn malformed_pe64_deterministic_fuzz_no_panics() {
+        let seed_pe = build_synthetic_pe64_with_extras();
+        let mut state: u64 = 0x5EED_0566_CAFE_BABEu64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for iter in 0..1000usize {
+            let mut buf = if iter % 5 == 0 {
+                // Pure pseudo-random bytes of varying lengths (0..=512).
+                let len = (next_u64() as usize) % 513;
+                (0..len).map(|_| (next_u64() & 0xFF) as u8).collect()
+            } else {
+                let mut mutated = seed_pe.clone();
+                if iter % 3 == 0 && !mutated.is_empty() {
+                    let new_len = (next_u64() as usize) % (mutated.len() + 1);
+                    mutated.truncate(new_len);
+                }
+                let flips = 1 + ((next_u64() as usize) % 16);
+                if !mutated.is_empty() {
+                    for _ in 0..flips {
+                        let idx = (next_u64() as usize) % mutated.len();
+                        let val = (next_u64() & 0xFF) as u8;
+                        mutated[idx] = val;
+                    }
+                }
+                mutated
+            };
+
+            if iter % 7 == 0 && buf.len() >= 4 {
+                // Stress-test boundary values like 0xFFFFFFFF in header offsets/sizes.
+                let pos = ((next_u64() as usize) % (buf.len() - 3)) & !3;
+                if pos + 4 <= buf.len() {
+                    buf[pos..pos + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+                }
+            }
+
+            if let Ok(pe) = Pe64Image::parse(&buf) {
+                let _ = pe.map_image_buffer(&buf, None);
+                let _ = parse_base_relocations(&buf, &pe);
+                let _ = parse_runtime_functions(&buf, &pe);
+                let _ = parse_tls_directory(&buf, &pe);
+                let _ = pe.parse_delay_imports_table(&buf);
+                let _ = pe.parse_exports(&buf);
+                let _ = scan_pdata_amd_isa(&buf, &pe, None);
+            }
+        }
     }
 }
