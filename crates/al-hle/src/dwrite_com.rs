@@ -10763,17 +10763,21 @@ unsafe fn dw_tl_get_stretch_impl(
         return E_POINTER;
     }
     with_layout(this, |tl| {
-        write_optional_range(tl, pos, range_out);
-        let sr = tl
-            .overrides
-            .iter()
-            .rev()
-            .find_map(|o| {
-                (pos >= o.start && pos < o.end)
-                    .then_some(o.font_stretch)
-                    .flatten()
-            })
-            .unwrap_or(tl.format.font_stretch);
+        let val_at = |p: u32| {
+            tl.overrides
+                .iter()
+                .rev()
+                .find_map(|o| {
+                    (p >= o.start && p < o.end)
+                        .then_some(o.font_stretch)
+                        .flatten()
+                })
+                .unwrap_or(tl.format.font_stretch)
+        };
+        let sr = val_at(pos);
+        if is_valid_guest_mut_ptr(range_out) {
+            unsafe { ptr::write_unaligned(range_out, tl.contiguous_override_range(pos, val_at)) };
+        }
         unsafe { ptr::write_unaligned(out, sr) };
         S_OK
     })
@@ -10790,17 +10794,22 @@ unsafe fn dw_tl_get_size_impl(
         return E_POINTER;
     }
     with_layout(this, |tl| {
-        write_optional_range(tl, pos, range_out);
-        let sz = tl
-            .overrides
-            .iter()
-            .rev()
-            .find_map(|o| {
-                (pos >= o.start && pos < o.end)
-                    .then_some(o.font_size)
-                    .flatten()
-            })
-            .unwrap_or(tl.format.font_size);
+        let val_at = |p: u32| {
+            tl.overrides
+                .iter()
+                .rev()
+                .find_map(|o| (p >= o.start && p < o.end).then_some(o.font_size).flatten())
+                .unwrap_or(tl.format.font_size)
+        };
+        let sz = val_at(pos);
+        if is_valid_guest_mut_ptr(range_out) {
+            unsafe {
+                ptr::write_unaligned(
+                    range_out,
+                    tl.contiguous_override_range(pos, |p| val_at(p).to_bits()),
+                );
+            }
+        }
         unsafe { ptr::write_unaligned(out, sz) };
         S_OK
     })
@@ -19526,6 +19535,290 @@ mod tests {
                 assert_eq!(dw270_release(p), 0);
             }
             assert_eq!(eff.refs.load(Ordering::Relaxed), 1);
+            assert_none_tracked(&[tl, tf, coll_ptr, fac]);
+        }
+    }
+
+    #[test]
+    fn entry603_layout_range_queries_clusters_and_overhang() {
+        let _os_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                hle_dwrite_create_factory(
+                    DWRITE_FACTORY_TYPE_ISOLATED,
+                    &IID_IDWRITE_FACTORY,
+                    &mut fac,
+                )
+            },
+            S_OK
+        );
+        unsafe {
+            let get_sys_coll: dw270_fn!(fn(*mut c_void, *mut *mut c_void, i32) -> i32) =
+                dw270_slot(fac, 3);
+            let mut coll_ptr: *mut c_void = ptr::null_mut();
+            assert_eq!(get_sys_coll(fac, &mut coll_ptr, 0), S_OK);
+
+            let create_tf: dw270_fn!(
+                fn(
+                    *mut c_void,
+                    *const u16,
+                    *mut c_void,
+                    u32,
+                    u32,
+                    u32,
+                    f32,
+                    *const u16,
+                    *mut *mut c_void,
+                ) -> i32
+            ) = dw270_slot(fac, 15);
+            let family: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+            let locale: Vec<u16> = "en-US\0".encode_utf16().collect();
+            let mut tf: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_tf(
+                    fac,
+                    family.as_ptr(),
+                    coll_ptr,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    16.0,
+                    locale.as_ptr(),
+                    &mut tf
+                ),
+                S_OK
+            );
+
+            let text: Vec<u16> = "Hello World!\nSized".encode_utf16().collect();
+            assert_eq!(text.len(), 18);
+            let create_tl: dw270_fn!(
+                fn(*mut c_void, *const u16, u32, *mut c_void, f32, f32, *mut *mut c_void) -> i32
+            ) = dw270_slot(fac, 18);
+            let mut tl: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_tl(
+                    fac,
+                    text.as_ptr(),
+                    text.len() as u32,
+                    tf,
+                    320.0,
+                    160.0,
+                    &mut tl
+                ),
+                S_OK
+            );
+
+            let set_weight: dw270_fn!(fn(*mut c_void, u32, DwriteTextRange) -> i32) =
+                dw270_slot(tl, 32);
+            let set_style: dw270_fn!(fn(*mut c_void, u32, DwriteTextRange) -> i32) =
+                dw270_slot(tl, 33);
+            let set_stretch: dw270_fn!(fn(*mut c_void, u32, DwriteTextRange) -> i32) =
+                dw270_slot(tl, 34);
+            let set_size: dw270_fn!(fn(*mut c_void, f32, DwriteTextRange) -> i32) =
+                dw270_slot(tl, 35);
+            let set_ul: dw270_fn!(fn(*mut c_void, i32, DwriteTextRange) -> i32) =
+                dw270_slot(tl, 36);
+            let set_st: dw270_fn!(fn(*mut c_void, i32, DwriteTextRange) -> i32) =
+                dw270_slot(tl, 37);
+
+            let get_weight: dw270_fn!(fn(*mut c_void, u32, *mut u32, *mut DwriteTextRange) -> i32) =
+                dw270_slot(tl, 47);
+            let get_style: dw270_fn!(fn(*mut c_void, u32, *mut u32, *mut DwriteTextRange) -> i32) =
+                dw270_slot(tl, 48);
+            let get_stretch: dw270_fn!(
+                fn(*mut c_void, u32, *mut u32, *mut DwriteTextRange) -> i32
+            ) = dw270_slot(tl, 49);
+            let get_size: dw270_fn!(fn(*mut c_void, u32, *mut f32, *mut DwriteTextRange) -> i32) =
+                dw270_slot(tl, 50);
+            let get_ul: dw270_fn!(fn(*mut c_void, u32, *mut i32, *mut DwriteTextRange) -> i32) =
+                dw270_slot(tl, 51);
+            let get_st: dw270_fn!(fn(*mut c_void, u32, *mut i32, *mut DwriteTextRange) -> i32) =
+                dw270_slot(tl, 52);
+            let get_overhang: dw270_fn!(fn(*mut c_void, *mut DwriteOverhangMetrics) -> i32) =
+                dw270_slot(tl, 61);
+            let get_clusters: dw270_fn!(
+                fn(*mut c_void, *mut DwriteClusterMetrics, u32, *mut u32) -> i32
+            ) = dw270_slot(tl, 62);
+
+            assert_eq!(
+                set_weight(
+                    tl,
+                    DWRITE_FONT_WEIGHT_BOLD,
+                    DwriteTextRange {
+                        start_position: 0,
+                        length: 5
+                    }
+                ),
+                S_OK
+            );
+            assert_eq!(
+                set_style(
+                    tl,
+                    DWRITE_FONT_STYLE_ITALIC,
+                    DwriteTextRange {
+                        start_position: 6,
+                        length: 6
+                    }
+                ),
+                S_OK
+            );
+            assert_eq!(
+                set_stretch(
+                    tl,
+                    7,
+                    DwriteTextRange {
+                        start_position: 2,
+                        length: 4
+                    }
+                ),
+                S_OK
+            );
+            assert_eq!(
+                set_size(
+                    tl,
+                    28.0,
+                    DwriteTextRange {
+                        start_position: 13,
+                        length: 5
+                    }
+                ),
+                S_OK
+            );
+            assert_eq!(
+                set_ul(
+                    tl,
+                    1,
+                    DwriteTextRange {
+                        start_position: 0,
+                        length: 12
+                    }
+                ),
+                S_OK
+            );
+            assert_eq!(
+                set_st(
+                    tl,
+                    1,
+                    DwriteTextRange {
+                        start_position: 13,
+                        length: 5
+                    }
+                ),
+                S_OK
+            );
+
+            let mut u32_val = 0u32;
+            let mut f32_val = 0.0f32;
+            let mut bool_val = 0i32;
+            let mut r = DwriteTextRange::default();
+
+            assert_eq!(get_weight(tl, 0, &mut u32_val, &mut r), S_OK);
+            assert_eq!(u32_val, DWRITE_FONT_WEIGHT_BOLD);
+            assert_eq!(
+                r,
+                DwriteTextRange {
+                    start_position: 0,
+                    length: 5
+                }
+            );
+
+            assert_eq!(get_style(tl, 6, &mut u32_val, &mut r), S_OK);
+            assert_eq!(u32_val, DWRITE_FONT_STYLE_ITALIC);
+            assert_eq!(
+                r,
+                DwriteTextRange {
+                    start_position: 6,
+                    length: 6
+                }
+            );
+
+            assert_eq!(get_stretch(tl, 0, &mut u32_val, &mut r), S_OK);
+            assert_eq!(u32_val, DWRITE_FONT_STRETCH_NORMAL);
+            assert_eq!(
+                r,
+                DwriteTextRange {
+                    start_position: 0,
+                    length: 2
+                }
+            );
+            assert_eq!(get_stretch(tl, 2, &mut u32_val, &mut r), S_OK);
+            assert_eq!(u32_val, 7);
+            assert_eq!(
+                r,
+                DwriteTextRange {
+                    start_position: 2,
+                    length: 4
+                }
+            );
+
+            assert_eq!(get_size(tl, 0, &mut f32_val, &mut r), S_OK);
+            assert!((f32_val - 16.0).abs() < 0.01);
+            assert_eq!(
+                r,
+                DwriteTextRange {
+                    start_position: 0,
+                    length: 13
+                }
+            );
+            assert_eq!(get_size(tl, 13, &mut f32_val, &mut r), S_OK);
+            assert!((f32_val - 28.0).abs() < 0.01);
+            assert_eq!(
+                r,
+                DwriteTextRange {
+                    start_position: 13,
+                    length: 5
+                }
+            );
+
+            assert_eq!(get_ul(tl, 0, &mut bool_val, &mut r), S_OK);
+            assert_eq!(bool_val, 1);
+            assert_eq!(
+                r,
+                DwriteTextRange {
+                    start_position: 0,
+                    length: 12
+                }
+            );
+            assert_eq!(get_st(tl, 13, &mut bool_val, &mut r), S_OK);
+            assert_eq!(bool_val, 1);
+            assert_eq!(
+                r,
+                DwriteTextRange {
+                    start_position: 13,
+                    length: 5
+                }
+            );
+
+            let mut count = 0u32;
+            assert_eq!(
+                get_clusters(tl, ptr::null_mut(), 0, &mut count),
+                E_NOT_SUFFICIENT_BUFFER
+            );
+            assert_eq!(count, 18);
+            let mut clusters = vec![DwriteClusterMetrics::default(); count as usize];
+            let mut fetched = 0u32;
+            assert_eq!(
+                get_clusters(tl, clusters.as_mut_ptr(), count, &mut fetched),
+                S_OK
+            );
+            assert_eq!(fetched, 18);
+            assert_ne!(clusters[5].flags & (1 << 1), 0); // whitespace
+            assert_ne!(clusters[12].flags & (1 << 2), 0); // newline
+            assert!(clusters[0].width > 0.0 && clusters[13].width > 0.0);
+
+            let mut om = DwriteOverhangMetrics::default();
+            assert_eq!(get_overhang(tl, &mut om), S_OK);
+            assert!(
+                om.left.is_finite()
+                    && om.top.is_finite()
+                    && om.right.is_finite()
+                    && om.bottom.is_finite()
+            );
+
+            for p in [tl, tf, coll_ptr, fac] {
+                assert_eq!(dw270_release(p), 0);
+            }
             assert_none_tracked(&[tl, tf, coll_ptr, fac]);
         }
     }
