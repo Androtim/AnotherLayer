@@ -343,6 +343,7 @@ struct LinuxFileMapping {
     max_size: usize,
     protect: LinuxVmProt,
     backing_file: Option<Arc<Mutex<LinuxOpenFile>>>,
+    shared_anon_file: Option<Arc<std::fs::File>>,
     name: Option<String>,
 }
 
@@ -4461,15 +4462,24 @@ unsafe extern "win64" fn hle_create_file_mapping2(
     };
     let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
     let mapping_name = read_wstr(name).filter(|s| !s.is_empty());
+    let aligned_max = (eff_max as usize).next_multiple_of(PAGE_SIZE);
+    let shared_anon_file = if backing_file.is_none() {
+        LinuxVmMapping::create_anon_shared_file(aligned_max)
+            .ok()
+            .map(Arc::new)
+    } else {
+        None
+    };
     env.file_mappings
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(
             h,
             LinuxFileMapping {
-                max_size: (eff_max as usize).next_multiple_of(PAGE_SIZE),
+                max_size: aligned_max,
                 protect: prot,
                 backing_file,
+                shared_anon_file,
                 name: mapping_name,
             },
         );
@@ -4554,8 +4564,15 @@ unsafe extern "win64" fn hle_map_view_of_file3(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&(mapping as usize as u64))
-        .map(|m| (m.max_size, m.protect, m.backing_file.clone()));
-    let Some((max_sz, map_prot, backing_file)) = mapping_entry else {
+        .map(|m| {
+            (
+                m.max_size,
+                m.protect,
+                m.backing_file.clone(),
+                m.shared_anon_file.clone(),
+            )
+        });
+    let Some((max_sz, map_prot, backing_file, shared_anon_file)) = mapping_entry else {
         set_last_error(ERROR_INVALID_HANDLE);
         return ptr::null_mut();
     };
@@ -4600,6 +4617,20 @@ unsafe extern "win64" fn hle_map_view_of_file3(
             return ptr::null_mut();
         }
         reg.mapping
+    } else if let Some(ref anon_file) = shared_anon_file {
+        use std::os::unix::io::AsRawFd;
+        let Ok(mapped) = LinuxVmMapping::map_shared_fd_aligned(
+            (!base_addr.is_null()).then_some(base_addr as usize as u64),
+            anon_file.as_raw_fd(),
+            offset,
+            req_sz,
+            65_536,
+            initial_prot,
+        ) else {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return ptr::null_mut();
+        };
+        LinuxVmSpan::from_mapping(mapped)
     } else {
         let Ok(mapped) = LinuxVmMapping::map_with_prot_aligned(
             (!base_addr.is_null()).then_some(base_addr as usize as u64),
@@ -6766,6 +6797,9 @@ struct LinuxFiberRuntime {
     _stack: Option<LinuxVmMapping>,
     stack_base: AtomicU64,
     stack_limit: AtomicU64,
+    // Inline Windows x64 `GetFiberData()` reads `*(PVOID *)__readgsqword(0x20)`.
+    // Storing a stable pointer to this field in `TEB+0x20` satisfies both inline and imported callers.
+    fiber_data_slot: AtomicU64,
 }
 
 unsafe impl Send for LinuxFiberRuntime {}
@@ -6923,7 +6957,8 @@ unsafe extern "win64" fn hle_convert_thread_to_fiber_ex(
             } else {
                 (0, 0)
             };
-            env.fiber_contexts
+            let rt = env
+                .fiber_contexts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .entry(id)
@@ -6933,9 +6968,13 @@ unsafe extern "win64" fn hle_convert_thread_to_fiber_ex(
                         _stack: None,
                         stack_base: AtomicU64::new(stack_base),
                         stack_limit: AtomicU64::new(stack_limit),
+                        fiber_data_slot: AtomicU64::new(param as usize as u64),
                     })
-                });
-            GuestTeb::set_current_fiber_data(param as usize as u64);
+                })
+                .clone();
+            rt.fiber_data_slot
+                .store(param as usize as u64, Ordering::Relaxed);
+            GuestTeb::set_current_fiber_data(ptr::addr_of!(rt.fiber_data_slot) as u64);
             id as usize as *mut c_void
         }
         Err(_) => ptr::null_mut(),
@@ -7022,6 +7061,7 @@ unsafe extern "win64" fn hle_create_fiber_ex(
                 _stack: Some(mapping),
                 stack_base: AtomicU64::new(stack_base),
                 stack_limit: AtomicU64::new(stack_limit),
+                fiber_data_slot: AtomicU64::new(param as usize as u64),
             }),
         );
     id as usize as *mut c_void
@@ -7036,10 +7076,6 @@ unsafe extern "win64" fn hle_switch_to_fiber(fiber: *mut c_void) {
     else {
         return;
     };
-    GuestTeb::set_current_fiber_data(param);
-    if prev_id == target_id {
-        return;
-    }
     let (old_rt, new_rt) = {
         let map = env
             .fiber_contexts
@@ -7050,6 +7086,11 @@ unsafe extern "win64" fn hle_switch_to_fiber(fiber: *mut c_void) {
     let Some(new_rt) = new_rt else {
         return;
     };
+    new_rt.fiber_data_slot.store(param, Ordering::Relaxed);
+    GuestTeb::set_current_fiber_data(ptr::addr_of!(new_rt.fiber_data_slot) as u64);
+    if prev_id == target_id {
+        return;
+    }
     if let Some(teb) = active_guest_teb_words() {
         if let Some(old) = old_rt.as_ref() {
             if old.stack_base.load(Ordering::Relaxed) == 0 {
@@ -24413,6 +24454,7 @@ fn cli7_hook_open_file_mapping_w(
                 max_size: m.max_size,
                 protect: m.protect,
                 backing_file: m.backing_file.clone(),
+                shared_anon_file: m.shared_anon_file.clone(),
                 name: m.name.clone(),
             })
     };

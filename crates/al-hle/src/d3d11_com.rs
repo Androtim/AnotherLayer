@@ -10488,4 +10488,158 @@ mod dual_src_blend_tests {
             release_impl(dev);
         }
     }
+
+    #[test]
+    fn entry574_d3d11_gs_mrt2_instanced_builds_two_rtv_pso() {
+        let (dev_raw, ctx_raw) = make_synthetic_d3d11_device_and_ctx("entry574_gs_mrt2");
+        let state = unsafe { Arc::clone(valid_obj(ctx_raw).unwrap().payload.state()) };
+        let make_synth_entry = |name: &str, stage: al_shader::ShaderStage, shifted: bool| {
+            let words = vec![0x0723_0203u32, 0x0001_0500, 0, 1, 0];
+            D3d11ShaderEntry {
+                compiled: Arc::new(CompiledDxbcShader {
+                    name: name.to_owned(),
+                    stage,
+                    wave_target: al_shader::WaveTarget::Wave64,
+                    decoded_instruction_count: 0,
+                    lowered_ir_ops: 0,
+                    has_dxil: false,
+                    bindings: Vec::new(),
+                    workgroup_size: [1, 1, 1],
+                    input_signature: Vec::new(),
+                    output_signature: Vec::new(),
+                    spirv: al_shader::SpirvCompileResult {
+                        words: words.clone(),
+                        validation: al_shader::SpirvValidationReport {
+                            version: 0x0001_0500,
+                            bound: 1,
+                            instruction_count: 0,
+                            execution_model: 0,
+                            uses_ray_query: false,
+                            uses_subgroup_ops: false,
+                            uses_image_sampling: false,
+                            uses_uniform_buffers: false,
+                            uses_bindless_descriptors: false,
+                            selection_merge_count: 0,
+                            loop_merge_count: 0,
+                        },
+                    },
+                }),
+                shifted_ps_words: shifted.then(|| Arc::new(words)),
+                shifted_ps_dual_src_words: None,
+                raw_bytecode: None,
+                bindings: Vec::new(),
+            }
+        };
+
+        unsafe {
+            let vs_id = state.alloc_id();
+            let gs_id = state.alloc_id();
+            let ps_id = state.alloc_id();
+            {
+                let mut inner = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                inner.vs_shaders.insert(
+                    vs_id,
+                    make_synth_entry("synth_vs_574", al_shader::ShaderStage::Vertex, false),
+                );
+                inner.gs_shaders.insert(
+                    gs_id,
+                    make_synth_entry("synth_gs_574", al_shader::ShaderStage::Geometry, true),
+                );
+                inner.ps_shaders.insert(
+                    ps_id,
+                    make_synth_entry("synth_ps_574", al_shader::ShaderStage::Fragment, true),
+                );
+            }
+            let vs_obj = alloc_obj(D3d11Payload::VertexShader {
+                state: Arc::clone(&state),
+                id: vs_id,
+            });
+            let gs_obj = alloc_obj(D3d11Payload::GeometryShader {
+                state: Arc::clone(&state),
+                id: gs_id,
+            });
+            let ps_obj = alloc_obj(D3d11Payload::PixelShader {
+                state: Arc::clone(&state),
+                id: ps_id,
+            });
+
+            let tex_desc = D3d11Texture2dDesc {
+                width: 64,
+                height: 64,
+                mip_levels: 1,
+                array_size: 1,
+                format: 28, // DXGI_FORMAT_R8G8B8A8_UNORM
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                usage: 0,
+                bind_flags: D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+            };
+            let mut tex0: *mut c_void = ptr::null_mut();
+            let mut tex1: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_texture2d_impl(dev_raw, &tex_desc, ptr::null(), &mut tex0),
+                S_OK
+            );
+            assert_eq!(
+                dev_create_texture2d_impl(dev_raw, &tex_desc, ptr::null(), &mut tex1),
+                S_OK
+            );
+            let mut rtv0: *mut c_void = ptr::null_mut();
+            let mut rtv1: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_rtv_impl(dev_raw, tex0.cast(), ptr::null(), &mut rtv0),
+                S_OK
+            );
+            assert_eq!(
+                dev_create_rtv_impl(dev_raw, tex1.cast(), ptr::null(), &mut rtv1),
+                S_OK
+            );
+
+            let rtvs = [rtv0.cast::<D3d11ComObject>(), rtv1.cast::<D3d11ComObject>()];
+            ctx_om_set_render_targets_impl(ctx_raw, 2, rtvs.as_ptr(), ptr::null_mut());
+            ctx_ia_set_topology_impl(ctx_raw, 1); // D3D11_PRIMITIVE_TOPOLOGY_POINTLIST
+            ctx_vs_set_shader_impl(ctx_raw, vs_obj, ptr::null(), 0);
+            ctx_gs_set_shader_impl(ctx_raw, gs_obj, ptr::null(), 0);
+            ctx_ps_set_shader_impl(ctx_raw, ps_obj, ptr::null(), 0);
+            ctx_draw_instanced_impl(ctx_raw, 1, 16, 0, 0);
+
+            {
+                let inner = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                assert_eq!(inner.gfx_pso_specs.len(), 1);
+                let spec = inner.gfx_pso_specs.values().next().unwrap();
+                assert_eq!(spec.num_rts, 2);
+                assert_eq!(spec.rtv_formats[0], 28);
+                assert_eq!(spec.rtv_formats[1], 28);
+                assert!(spec.gs_spirv.is_some());
+                assert!(inner.pending.commands.iter().any(|c| matches!(
+                    c,
+                    D3d12ExecCommand::DrawInstanced {
+                        vertex_count: 1,
+                        instance_count: 16,
+                        ..
+                    }
+                )));
+            }
+
+            release_impl(rtv1.cast());
+            release_impl(rtv0.cast());
+            release_impl(tex1.cast());
+            release_impl(tex0.cast());
+            release_impl(ps_obj);
+            release_impl(gs_obj);
+            release_impl(vs_obj);
+            release_impl(ctx_raw);
+            release_impl(dev_raw);
+        }
+    }
 }

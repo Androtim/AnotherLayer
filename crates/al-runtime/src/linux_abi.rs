@@ -29,6 +29,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 const SYS_ARCH_PRCTL: i64 = 158;
 const SYS_GETTID: i64 = 186;
+const SYS_MEMFD_CREATE: i64 = 319;
+const MFD_CLOEXEC: u32 = 0x0001;
 const ARCH_SET_GS: i64 = 0x1001;
 const ARCH_GET_GS: i64 = 0x1004;
 
@@ -38,7 +40,9 @@ const PROT_NONE: i32 = 0x0;
 const PROT_READ: i32 = 0x1;
 const PROT_WRITE: i32 = 0x2;
 const PROT_EXEC: i32 = 0x4;
+const MAP_SHARED: i32 = 0x01;
 const MAP_PRIVATE: i32 = 0x02;
+const MAP_FIXED: i32 = 0x10;
 const MAP_ANONYMOUS: i32 = 0x20;
 const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
 const MAP_FAILED: *mut c_void = (!0usize) as *mut c_void;
@@ -836,6 +840,70 @@ impl LinuxVmMapping {
             base: NonNull::new(aligned_addr as *mut u8).expect("non-null aligned mmap"),
             size,
         })
+    }
+
+    /// Maps `min_bytes` of `fd` at page-aligned `offset` with `MAP_SHARED` aligned to `align`.
+    /// Multiple views of the same `fd` (including anonymous `memfd_create` mappings) share live
+    /// physical pages directly through the kernel page cache.
+    pub fn map_shared_fd_aligned(
+        preferred_addr: Option<u64>,
+        fd: i32,
+        offset: u64,
+        min_bytes: usize,
+        align: usize,
+        prot: LinuxVmProt,
+    ) -> Result<Self, AlError> {
+        if fd < 0 || (offset as usize) % PAGE_SIZE != 0 {
+            return Err(backend_error("map_shared_fd_aligned invalid fd or offset"));
+        }
+        let align = align
+            .max(PAGE_SIZE)
+            .checked_next_power_of_two()
+            .ok_or_else(|| backend_error("mmap alignment overflow"))?;
+        let size = min_bytes
+            .max(1)
+            .checked_add(PAGE_SIZE - 1)
+            .map(|v| v & !(PAGE_SIZE - 1))
+            .ok_or_else(|| backend_error("mmap size overflow"))?;
+        let posix_prot = prot.to_posix();
+        let reserved =
+            Self::map_with_prot_aligned(preferred_addr, size, align, LinuxVmProt::NoAccess)?;
+        let addr = reserved.base_addr();
+        // SAFETY: `reserved` owns `[addr, addr + size)` exclusively in this process; `MAP_FIXED`
+        // replaces only that reserved region with a shared mapping of `fd` at `offset`.
+        let mapped = unsafe {
+            mmap(
+                addr as usize as *mut c_void,
+                size,
+                posix_prot,
+                MAP_SHARED | MAP_FIXED,
+                fd,
+                offset as isize,
+            )
+        };
+        if mapped == MAP_FAILED || mapped.is_null() {
+            return Err(backend_error(format!(
+                "mmap(MAP_SHARED, fd={fd}, off=0x{offset:x}, size={size}) failed"
+            )));
+        }
+        Ok(reserved)
+    }
+
+    /// Creates an anonymous shared backing file via `memfd_create` sized to `size` bytes.
+    pub fn create_anon_shared_file(size: usize) -> Result<std::fs::File, AlError> {
+        use std::os::unix::io::FromRawFd;
+        let name = b"al_anon_section\0";
+        // SAFETY: `name` is a valid NUL-terminated C string; `MFD_CLOEXEC` prevents fd leaks.
+        let fd = unsafe { syscall(SYS_MEMFD_CREATE, name.as_ptr(), MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(backend_error("memfd_create failed"));
+        }
+        // SAFETY: `fd` is a newly created, uniquely owned file descriptor.
+        let file = unsafe { std::fs::File::from_raw_fd(fd as i32) };
+        let aligned = size.max(PAGE_SIZE);
+        file.set_len(aligned as u64)
+            .map_err(|e| backend_error(format!("memfd set_len({aligned}) failed: {e}")))?;
+        Ok(file)
     }
 
     /// Changes page protection over `[offset, offset + len)` via `mprotect` (never `RWX`).
@@ -2086,5 +2154,41 @@ mod tests {
         guard_map
             .protect_range(0, PAGE_SIZE, LinuxVmProt::ReadWrite)
             .unwrap();
+    }
+
+    #[test]
+    fn anon_shared_memfd_views_share_live_writes() {
+        use std::os::unix::io::AsRawFd;
+        let memfd = LinuxVmMapping::create_anon_shared_file(PAGE_SIZE).unwrap();
+        let v1 = LinuxVmMapping::map_shared_fd_aligned(
+            None,
+            memfd.as_raw_fd(),
+            0,
+            PAGE_SIZE,
+            65_536,
+            LinuxVmProt::ReadWrite,
+        )
+        .unwrap();
+        let v2 = LinuxVmMapping::map_shared_fd_aligned(
+            None,
+            memfd.as_raw_fd(),
+            0,
+            PAGE_SIZE,
+            65_536,
+            LinuxVmProt::ReadOnly,
+        )
+        .unwrap();
+        assert_ne!(v1.base_addr(), v2.base_addr());
+        // SAFETY: both views cover `PAGE_SIZE` bytes of the same `memfd`.
+        unsafe {
+            let p1 = v1.base_addr() as usize as *mut u32;
+            let p2 = v2.base_addr() as usize as *const u32;
+            for i in 0..8u32 {
+                *p1.add(i as usize) = 0xCAFE_0000 ^ (i * 0x111);
+            }
+            for i in 0..8u32 {
+                assert_eq!(*p2.add(i as usize), 0xCAFE_0000 ^ (i * 0x111));
+            }
+        }
     }
 }
