@@ -1153,6 +1153,25 @@ impl GodotKernel32Batch6State {
             "GetConsoleScreenBufferInfo",
             HleCallDisposition::Handled,
         );
+        if let Some((size, cursor_pos, window, attrs)) = default_os_ext()
+            .cli_batch_ext
+            .console_buffer_info(h_console_output)
+        {
+            if !is_valid_guest_ptr(lp_console_screen_buffer_info) {
+                self.set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            let info = ConsoleScreenBufferInfo {
+                dw_size: size,
+                dw_cursor_position: cursor_pos,
+                w_attributes: attrs,
+                sr_window: window,
+                dw_maximum_window_size: size,
+            };
+            unsafe { ptr::write_unaligned(lp_console_screen_buffer_info, info) };
+            self.set_last_error(0);
+            return 1;
+        }
         if !self.is_valid_console_output_handle(h_console_output) {
             self.set_last_error(ERROR_INVALID_HANDLE);
             return 0;

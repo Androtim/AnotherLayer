@@ -572,6 +572,7 @@ mod tests {
         let _guard = lock_global_os_ext_for_test();
         let os = default_os_ext();
         os.cli_batch20_ext.reset();
+        os.cli_batch_ext.reset();
 
         unsafe {
             assert_eq!(hle_lstrcmp_a(ptr::null(), ptr::null()), 0);
@@ -603,6 +604,7 @@ mod tests {
         let _guard = lock_global_os_ext_for_test();
         let os = default_os_ext();
         os.cli_batch20_ext.reset();
+        os.cli_batch_ext.reset();
 
         let mut info = ConsoleScreenBufferInfoEx {
             cb_size: 0,
@@ -663,6 +665,7 @@ mod tests {
         let _guard = lock_global_os_ext_for_test();
         let os = default_os_ext();
         os.cli_batch20_ext.reset();
+        os.cli_batch_ext.reset();
 
         unsafe {
             let mut buf: *mut u8 = usize::MAX as *mut u8;

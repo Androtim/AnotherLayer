@@ -3326,6 +3326,8 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("kernel32.dll", "SetConsoleWindowInfo"),
     ("kernel32.dll", "FillConsoleOutputCharacterA"),
     ("kernel32.dll", "FillConsoleOutputAttribute"),
+    ("kernel32.dll", "WriteConsoleOutputCharacterW"),
+    ("kernel32.dll", "ReadConsoleOutputCharacterW"),
     ("kernel32.dll", "CompareObjectHandles"),
     ("kernel32.dll", "GetPhysicallyInstalledSystemMemory"),
     ("kernel32.dll", "HeapQueryInformation"),

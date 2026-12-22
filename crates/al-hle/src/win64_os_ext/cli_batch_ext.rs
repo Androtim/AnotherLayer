@@ -170,6 +170,7 @@ struct ConsoleBufferState {
     cursor_info: ConsoleCursorInfo,
     window: SmallRect,
     attributes: u16,
+    chars: BTreeMap<(i16, i16), u16>,
 }
 
 impl Default for ConsoleBufferState {
@@ -188,6 +189,7 @@ impl Default for ConsoleBufferState {
                 bottom: 29,
             },
             attributes: 0x07,
+            chars: BTreeMap::new(),
         }
     }
 }
@@ -360,8 +362,26 @@ impl CliBatchState {
     pub(crate) fn set_console_buffer_size(&self, h: *mut c_void, x: i16, y: i16) -> bool {
         self.with_console_output_mut(h, |buf| {
             buf.size = Coord { x, y };
+            buf.chars.retain(|&(cx, cy), _| cx < x && cy < y);
         })
         .is_some()
+    }
+
+    pub(crate) fn console_buffer_info(
+        &self,
+        h: *mut c_void,
+    ) -> Option<(Coord, Coord, SmallRect, u16)> {
+        let key = h as usize;
+        if h.is_null() || key == INVALID_HANDLE_VAL {
+            return None;
+        }
+        let buffers = self
+            .screen_buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        buffers
+            .get(&key)
+            .map(|b| (b.size, b.cursor_pos, b.window, b.attributes))
     }
 
     fn clear_fallback_allocs(&self) {
@@ -1256,6 +1276,126 @@ cli_abi_fn!(pub hle_fill_console_output_attribute(
     )
 });
 
+cli_abi_fn!(pub hle_write_console_output_character_w(
+    h_console_output: *mut c_void,
+    lp_character: *const u16,
+    n_length: u32,
+    dw_write_coord: u32,
+    lp_number_of_chars_written: *mut u32,
+) -> i32 {
+    let st = &default_os_ext().cli_batch_ext;
+    st.record_call(
+        KERNEL32_DLL,
+        "WriteConsoleOutputCharacterW",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_guest_mut_ptr(lp_number_of_chars_written) {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if n_length > 0 && !is_valid_guest_ptr(lp_character) {
+        unsafe { ptr::write_unaligned(lp_number_of_chars_written, 0) };
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let start_x = (dw_write_coord & 0xFFFF) as i16;
+    let start_y = ((dw_write_coord >> 16) & 0xFFFF) as i16;
+    if start_x < 0 || start_y < 0 {
+        unsafe { ptr::write_unaligned(lp_number_of_chars_written, 0) };
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(written) = st.with_console_output_mut(h_console_output, |buf| {
+        let width = buf.size.x.max(1) as usize;
+        let height = buf.size.y.max(1) as usize;
+        let max_cells = width.saturating_mul(height);
+        let start_idx = (start_y as usize)
+            .saturating_mul(width)
+            .saturating_add(start_x as usize);
+        let mut count = 0u32;
+        for i in 0..n_length as usize {
+            let idx = start_idx.saturating_add(i);
+            if idx >= max_cells {
+                break;
+            }
+            let cx = (idx % width) as i16;
+            let cy = (idx / width) as i16;
+            // SAFETY: `lp_character` validated readable for `n_length` UTF-16 code units.
+            let ch = unsafe { ptr::read_unaligned(lp_character.add(i)) };
+            buf.chars.insert((cx, cy), ch);
+            count += 1;
+        }
+        count
+    }) else {
+        unsafe { ptr::write_unaligned(lp_number_of_chars_written, 0) };
+        st.set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    unsafe { ptr::write_unaligned(lp_number_of_chars_written, written) };
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
+cli_abi_fn!(pub hle_read_console_output_character_w(
+    h_console_output: *mut c_void,
+    lp_character: *mut u16,
+    n_length: u32,
+    dw_read_coord: u32,
+    lp_number_of_chars_read: *mut u32,
+) -> i32 {
+    let st = &default_os_ext().cli_batch_ext;
+    st.record_call(
+        KERNEL32_DLL,
+        "ReadConsoleOutputCharacterW",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_guest_mut_ptr(lp_number_of_chars_read) {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if n_length > 0 && !is_valid_guest_mut_ptr(lp_character) {
+        unsafe { ptr::write_unaligned(lp_number_of_chars_read, 0) };
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let start_x = (dw_read_coord & 0xFFFF) as i16;
+    let start_y = ((dw_read_coord >> 16) & 0xFFFF) as i16;
+    if start_x < 0 || start_y < 0 {
+        unsafe { ptr::write_unaligned(lp_number_of_chars_read, 0) };
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(read_count) = st.with_console_output_mut(h_console_output, |buf| {
+        let width = buf.size.x.max(1) as usize;
+        let height = buf.size.y.max(1) as usize;
+        let max_cells = width.saturating_mul(height);
+        let start_idx = (start_y as usize)
+            .saturating_mul(width)
+            .saturating_add(start_x as usize);
+        let mut count = 0u32;
+        for i in 0..n_length as usize {
+            let idx = start_idx.saturating_add(i);
+            if idx >= max_cells {
+                break;
+            }
+            let cx = (idx % width) as i16;
+            let cy = (idx / width) as i16;
+            let ch = buf.chars.get(&(cx, cy)).copied().unwrap_or(u16::from(b' '));
+            // SAFETY: `lp_character` validated writable for `n_length` UTF-16 code units.
+            unsafe { ptr::write_unaligned(lp_character.add(i), ch) };
+            count += 1;
+        }
+        count
+    }) else {
+        unsafe { ptr::write_unaligned(lp_number_of_chars_read, 0) };
+        st.set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    unsafe { ptr::write_unaligned(lp_number_of_chars_read, read_count) };
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
 cli_abi_fn!(pub hle_compare_object_handles(
     h_first: *mut c_void,
     h_second: *mut c_void,
@@ -1722,6 +1862,8 @@ pub(super) fn classify_export(canonical_dll: &str, sym: &str) -> Option<ImportRe
             | "SetConsoleWindowInfo"
             | "FillConsoleOutputCharacterA"
             | "FillConsoleOutputAttribute"
+            | "WriteConsoleOutputCharacterW"
+            | "ReadConsoleOutputCharacterW"
             | "CompareObjectHandles"
             | "GetPhysicallyInstalledSystemMemory"
             | "HeapQueryInformation"
@@ -1790,6 +1932,12 @@ pub(super) fn lookup_export(canonical_dll: &str, sym: &str) -> Option<u64> {
         }
         (KERNEL32_DLL | KERNELBASE_DLL, "FillConsoleOutputAttribute") => {
             hle_fill_console_output_attribute as *const () as usize
+        }
+        (KERNEL32_DLL | KERNELBASE_DLL, "WriteConsoleOutputCharacterW") => {
+            hle_write_console_output_character_w as *const () as usize
+        }
+        (KERNEL32_DLL | KERNELBASE_DLL, "ReadConsoleOutputCharacterW") => {
+            hle_read_console_output_character_w as *const () as usize
         }
         (KERNEL32_DLL | KERNELBASE_DLL, "CompareObjectHandles") => {
             hle_compare_object_handles as *const () as usize
@@ -1889,6 +2037,8 @@ mod tests {
             ("kernel32.dll", "SetConsoleWindowInfo"),
             ("kernel32.dll", "FillConsoleOutputCharacterA"),
             ("kernel32.dll", "FillConsoleOutputAttribute"),
+            ("kernel32.dll", "WriteConsoleOutputCharacterW"),
+            ("kernel32.dll", "ReadConsoleOutputCharacterW"),
             ("api-ms-win-core-handle-l1-1-0.dll", "CompareObjectHandles"),
             ("kernel32.dll", "GetPhysicallyInstalledSystemMemory"),
             ("kernel32.dll", "HeapQueryInformation"),
@@ -2307,6 +2457,95 @@ mod tests {
 
         let _ = ws.closesocket(listener, &rec);
         os_ext.cli_batch_ext.detach_runtime_hooks();
+        os_ext.cli_batch_ext.reset();
+    }
+
+    #[test]
+    fn console_screen_buffer_write_read_and_size_roundtrip() {
+        let _global = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let os_ext = default_os_ext();
+        os_ext.cli_batch_ext.reset();
+
+        unsafe {
+            let h = hle_create_console_screen_buffer(
+                0xC000_0000,
+                3,
+                ptr::null(),
+                CONSOLE_TEXTMODE_BUFFER,
+                ptr::null(),
+            );
+            assert_ne!(h as usize, INVALID_HANDLE_VAL);
+            assert!(os_ext.cli_batch_ext.set_console_buffer_size(h, 80, 25));
+
+            let msg: Vec<u16> = "AL_W71_CONSOLE_OK".encode_utf16().collect();
+            let coord: u32 = (2u32 << 16) | 4u32;
+            let mut written = 0u32;
+            assert_eq!(
+                hle_write_console_output_character_w(
+                    h,
+                    msg.as_ptr(),
+                    msg.len() as u32,
+                    coord,
+                    &mut written
+                ),
+                1
+            );
+            assert_eq!(written, msg.len() as u32);
+
+            let mut out = vec![0u16; msg.len()];
+            let mut read_count = 0u32;
+            assert_eq!(
+                hle_read_console_output_character_w(
+                    h,
+                    out.as_mut_ptr(),
+                    msg.len() as u32,
+                    coord,
+                    &mut read_count
+                ),
+                1
+            );
+            assert_eq!(read_count, msg.len() as u32);
+            assert_eq!(out, msg);
+
+            let mut info = ConsoleScreenBufferInfo {
+                dw_size: Coord { x: 0, y: 0 },
+                dw_cursor_position: Coord { x: 0, y: 0 },
+                w_attributes: 0,
+                sr_window: SmallRect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                dw_maximum_window_size: Coord { x: 0, y: 0 },
+            };
+            assert_eq!(
+                os_ext
+                    .godot_kernel32_batch6
+                    .get_console_screen_buffer_info(h, &mut info),
+                1
+            );
+            assert_eq!(info.dw_size.x, 80);
+            assert_eq!(info.dw_size.y, 25);
+
+            // Unwritten cell defaults to ASCII space.
+            let mut space_out = [0u16; 1];
+            assert_eq!(
+                hle_read_console_output_character_w(
+                    h,
+                    space_out.as_mut_ptr(),
+                    1,
+                    0,
+                    &mut read_count
+                ),
+                1
+            );
+            assert_eq!(space_out[0], u16::from(b' '));
+        }
+
         os_ext.cli_batch_ext.reset();
     }
 }

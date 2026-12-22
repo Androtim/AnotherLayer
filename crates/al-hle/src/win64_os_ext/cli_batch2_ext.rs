@@ -162,9 +162,25 @@ fn active_hooks() -> Option<&'static CliBatch2RuntimeHooks> {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 struct JobObjectEntry {
     assigned_pids: BTreeSet<usize>,
+    basic_limit_info: [u8; 64],
+    extended_limit_info: [u8; 144],
+    ui_restrictions: u32,
+    cpu_rate_control: [u8; 8],
+}
+
+impl Default for JobObjectEntry {
+    fn default() -> Self {
+        Self {
+            assigned_pids: BTreeSet::new(),
+            basic_limit_info: [0u8; 64],
+            extended_limit_info: [0u8; 144],
+            ui_restrictions: 0,
+            cpu_rate_control: [0u8; 8],
+        }
+    }
 }
 
 /// Stateful sandboxed HLE store for `cli_batch2_ext`.
@@ -582,6 +598,7 @@ cli2_abi_fn!(pub hle_create_job_object_w(
             handle,
             JobObjectEntry {
                 assigned_pids: existing_pids,
+                ..JobObjectEntry::default()
             },
         );
     st.set_last_error(if already_exists {
@@ -639,7 +656,7 @@ cli2_abi_fn!(pub hle_query_information_job_object(
         HleCallDisposition::Handled,
     );
 
-    let pids: Vec<usize> = if h_job.is_null() {
+    let (pids, stored_basic, stored_ext, stored_ui, stored_cpu) = if h_job.is_null() {
         let jobs = st
             .job_objects
             .lock()
@@ -648,7 +665,13 @@ cli2_abi_fn!(pub hle_query_information_job_object(
             st.set_last_error(ERROR_ACCESS_DENIED);
             return 0;
         };
-        first.assigned_pids.iter().copied().collect()
+        (
+            first.assigned_pids.iter().copied().collect::<Vec<usize>>(),
+            first.basic_limit_info,
+            first.extended_limit_info,
+            first.ui_restrictions,
+            first.cpu_rate_control,
+        )
     } else {
         let jobs = st
             .job_objects
@@ -658,7 +681,13 @@ cli2_abi_fn!(pub hle_query_information_job_object(
             st.set_last_error(ERROR_INVALID_HANDLE);
             return 0;
         };
-        entry.assigned_pids.iter().copied().collect()
+        (
+            entry.assigned_pids.iter().copied().collect::<Vec<usize>>(),
+            entry.basic_limit_info,
+            entry.extended_limit_info,
+            entry.ui_restrictions,
+            entry.cpu_rate_control,
+        )
     };
 
     let required = match job_object_information_class {
@@ -704,21 +733,36 @@ cli2_abi_fn!(pub hle_query_information_job_object(
 
     // SAFETY: Caller guarantees `lp_job_object_information` is writable for `buf_len >= required` bytes.
     unsafe { ptr::write_bytes(lp_job_object_information, 0, required) };
-    if job_object_information_class == JOB_OBJECT_BASIC_PROCESS_ID_LIST {
-        // SAFETY: `required >= 16` for `JOB_OBJECT_BASIC_PROCESS_ID_LIST`.
-        unsafe {
-            ptr::write_unaligned(lp_job_object_information.cast::<u32>(), pids.len() as u32);
-            ptr::write_unaligned(
-                lp_job_object_information.add(4).cast::<u32>(),
-                pids.len() as u32,
-            );
-            for (idx, pid) in pids.iter().enumerate() {
+    match job_object_information_class {
+        JOB_OBJECT_BASIC_LIMIT_INFORMATION => unsafe {
+            ptr::copy_nonoverlapping(stored_basic.as_ptr(), lp_job_object_information, 64);
+        },
+        JOB_OBJECT_BASIC_UI_RESTRICTIONS => unsafe {
+            ptr::write_unaligned(lp_job_object_information.cast::<u32>(), stored_ui);
+        },
+        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION => unsafe {
+            ptr::copy_nonoverlapping(stored_ext.as_ptr(), lp_job_object_information, 144);
+        },
+        JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION => unsafe {
+            ptr::copy_nonoverlapping(stored_cpu.as_ptr(), lp_job_object_information, 8);
+        },
+        JOB_OBJECT_BASIC_PROCESS_ID_LIST => {
+            // SAFETY: `required >= 16` for `JOB_OBJECT_BASIC_PROCESS_ID_LIST`.
+            unsafe {
+                ptr::write_unaligned(lp_job_object_information.cast::<u32>(), pids.len() as u32);
                 ptr::write_unaligned(
-                    lp_job_object_information.add(8 + idx * 8).cast::<usize>(),
-                    *pid,
+                    lp_job_object_information.add(4).cast::<u32>(),
+                    pids.len() as u32,
                 );
+                for (idx, pid) in pids.iter().enumerate() {
+                    ptr::write_unaligned(
+                        lp_job_object_information.add(8 + idx * 8).cast::<usize>(),
+                        *pid,
+                    );
+                }
             }
         }
+        _ => {}
     }
     if is_valid_guest_mut_ptr(lp_return_length) {
         // SAFETY: Validated non-null guest output pointer.
@@ -757,13 +801,59 @@ cli2_abi_fn!(pub hle_set_information_job_object(
         st.set_last_error(ERROR_BAD_LENGTH);
         return 0;
     }
-    let jobs = st
+    let mut jobs = st
         .job_objects
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if h_job.is_null() || !jobs.contains_key(&(h_job as usize)) {
+    if h_job.is_null() {
         st.set_last_error(ERROR_INVALID_HANDLE);
         return 0;
+    }
+    let Some(entry) = jobs.get_mut(&(h_job as usize)) else {
+        st.set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    match job_object_information_class {
+        JOB_OBJECT_BASIC_LIMIT_INFORMATION => {
+            // SAFETY: `lp_job_object_information` validated and length >= 64.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    lp_job_object_information,
+                    entry.basic_limit_info.as_mut_ptr(),
+                    64,
+                );
+            }
+            entry.extended_limit_info[..64].copy_from_slice(&entry.basic_limit_info);
+        }
+        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION => {
+            // SAFETY: `lp_job_object_information` validated and length >= 144.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    lp_job_object_information,
+                    entry.extended_limit_info.as_mut_ptr(),
+                    144,
+                );
+            }
+            entry
+                .basic_limit_info
+                .copy_from_slice(&entry.extended_limit_info[..64]);
+        }
+        JOB_OBJECT_BASIC_UI_RESTRICTIONS => {
+            // SAFETY: `lp_job_object_information` validated and length >= 4.
+            entry.ui_restrictions =
+                unsafe { ptr::read_unaligned(lp_job_object_information.cast::<u32>()) };
+        }
+        JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION => {
+            // SAFETY: `lp_job_object_information` validated and length >= 8.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    lp_job_object_information,
+                    entry.cpu_rate_control.as_mut_ptr(),
+                    8,
+                );
+            }
+        }
+        _ => {}
     }
     st.set_last_error(ERROR_SUCCESS);
     1
@@ -1769,6 +1859,73 @@ mod tests {
                 hle_wsa_enum_protocols_a(protos.as_ptr(), abuf.as_mut_ptr(), &mut abuf_len),
                 2
             );
+        }
+
+        os_ext.cli_batch2_ext.reset();
+    }
+
+    #[test]
+    fn job_object_extended_limit_roundtrips() {
+        let _global = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let os_ext = default_os_ext();
+        os_ext.cli_batch2_ext.reset();
+
+        unsafe {
+            let job = hle_create_job_object_w(ptr::null_mut(), ptr::null());
+            assert!(!job.is_null());
+
+            // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000 at offset 16 (LimitFlags)
+            let mut set_buf = [0u8; 144];
+            let kill_flag: u32 = 0x2000;
+            set_buf[16..20].copy_from_slice(&kill_flag.to_le_bytes());
+            assert_eq!(
+                hle_set_information_job_object(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    set_buf.as_ptr(),
+                    set_buf.len() as u32
+                ),
+                1
+            );
+
+            let mut get_buf = [0u8; 144];
+            let mut ret_len = 0u32;
+            assert_eq!(
+                hle_query_information_job_object(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    get_buf.as_mut_ptr(),
+                    get_buf.len() as u32,
+                    &mut ret_len
+                ),
+                1
+            );
+            assert_eq!(ret_len, 144);
+            assert_eq!(
+                u32::from_le_bytes(get_buf[16..20].try_into().unwrap()),
+                kill_flag
+            );
+
+            let mut basic_buf = [0u8; 64];
+            assert_eq!(
+                hle_query_information_job_object(
+                    job,
+                    JOB_OBJECT_BASIC_LIMIT_INFORMATION,
+                    basic_buf.as_mut_ptr(),
+                    basic_buf.len() as u32,
+                    &mut ret_len
+                ),
+                1
+            );
+            assert_eq!(
+                u32::from_le_bytes(basic_buf[16..20].try_into().unwrap()),
+                kill_flag
+            );
+
+            assert!(os_ext.cli_batch2_ext.close_job_handle(job as u64));
         }
 
         os_ext.cli_batch2_ext.reset();

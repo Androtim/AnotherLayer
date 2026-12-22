@@ -801,6 +801,7 @@ mod tests {
         let _guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let os = default_os_ext();
         os.cli_batch12_ext.reset();
+        os.cli_batch_ext.reset();
 
         unsafe {
             // 1. Console window size & buffer resize
@@ -917,5 +918,6 @@ mod tests {
         }
 
         os.cli_batch12_ext.reset();
+        os.cli_batch_ext.reset();
     }
 }
