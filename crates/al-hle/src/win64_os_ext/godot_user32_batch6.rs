@@ -3040,7 +3040,10 @@ mod tests {
         };
         queue();
 
-        let mut bytes = [0xffu8; 144];
+        #[repr(C, align(8))]
+        struct AlignedBuffer([u8; 144]);
+        let mut storage = AlignedBuffer([0xff; 144]);
+        let bytes = &mut storage.0;
         let mut size = 39;
         // SAFETY: size and bytes are writable. No call supplies more than the array length.
         unsafe {
@@ -3050,7 +3053,7 @@ mod tests {
             );
             assert_eq!(st.last_error(), ERROR_INSUFFICIENT_BUFFER);
             assert_eq!(size, 40);
-            assert_eq!(bytes, [0xff; 144]);
+            assert_eq!(*bytes, [0xff; 144]);
             // There is room for the first keyboard record and another
             // keyboard record, but not for the mouse at the head of the tail.
             size = 87;
