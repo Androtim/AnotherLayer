@@ -7025,6 +7025,9 @@ unsafe fn mf_bs_is_eos_impl(this: *mut MfComObject, pf_eos: *mut i32) -> i32 {
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.closed {
+        return MF_E_INVALIDREQUEST;
+    }
     let eos = i32::from(guard.pos >= guard.data.len());
     // SAFETY: `pf_eos` was validated writable above.
     unsafe { ptr::write_unaligned(pf_eos, eos) };
@@ -14821,6 +14824,112 @@ mod tests {
                 mf_release_impl(bs);
             }
         }
+        assert_eq!(platform.active_object_count(), 0);
+    }
+
+    #[test]
+    fn bytestream_closed_eos_and_standalone_2dbuffer() {
+        let _guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let platform = MfPlatformState::new();
+        assert_eq!(platform.startup(0x0002_0070, 0), S_OK);
+        unsafe {
+            // 1. IMFByteStream position, read, EOF, and closed-stream semantics.
+            let mut bs: *mut MfComObject = ptr::null_mut();
+            let payload = b"YUV4MPEG2 W4 H4\n".to_vec();
+            assert_eq!(
+                platform.create_memory_byte_stream(payload.clone(), &mut bs),
+                S_OK
+            );
+            let bs_vt = (*bs).lp_vtbl;
+            let get_caps: abi_fn!(fn(*mut MfComObject, *mut u32) -> i32) =
+                std::mem::transmute(*bs_vt.add(3));
+            let get_len: abi_fn!(fn(*mut MfComObject, *mut u64) -> i32) =
+                std::mem::transmute(*bs_vt.add(4));
+            let get_pos: abi_fn!(fn(*mut MfComObject, *mut u64) -> i32) =
+                std::mem::transmute(*bs_vt.add(6));
+            let set_pos: abi_fn!(fn(*mut MfComObject, u64) -> i32) =
+                std::mem::transmute(*bs_vt.add(7));
+            let is_eos: abi_fn!(fn(*mut MfComObject, *mut i32) -> i32) =
+                std::mem::transmute(*bs_vt.add(8));
+            let read: abi_fn!(fn(*mut MfComObject, *mut u8, u32, *mut u32) -> i32) =
+                std::mem::transmute(*bs_vt.add(9));
+            let seek: abi_fn!(fn(*mut MfComObject, u32, i64, u32, *mut u64) -> i32) =
+                std::mem::transmute(*bs_vt.add(15));
+            let close: abi_fn!(fn(*mut MfComObject) -> i32) = std::mem::transmute(*bs_vt.add(17));
+
+            let mut caps = 0u32;
+            assert_eq!(get_caps(bs, &mut caps), S_OK);
+            assert_eq!(caps, MFBYTESTREAM_IS_READABLE | MFBYTESTREAM_IS_SEEKABLE);
+
+            let mut len = 0u64;
+            assert_eq!(get_len(bs, &mut len), S_OK);
+            assert_eq!(len, payload.len() as u64);
+
+            let mut eos = 1i32;
+            assert_eq!(is_eos(bs, &mut eos), S_OK);
+            assert_eq!(eos, 0);
+
+            let mut buf = [0u8; 9];
+            let mut got = 0u32;
+            assert_eq!(read(bs, buf.as_mut_ptr(), 9, &mut got), S_OK);
+            assert_eq!(got, 9);
+            assert_eq!(&buf, b"YUV4MPEG2");
+
+            let mut pos = 0u64;
+            assert_eq!(get_pos(bs, &mut pos), S_OK);
+            assert_eq!(pos, 9);
+
+            assert_eq!(set_pos(bs, len), S_OK);
+            assert_eq!(is_eos(bs, &mut eos), S_OK);
+            assert_eq!(eos, 1);
+
+            assert_eq!(close(bs), S_OK);
+            assert_eq!(get_caps(bs, &mut caps), S_OK);
+            assert_eq!(caps, 0);
+            assert_eq!(is_eos(bs, &mut eos), MF_E_INVALIDREQUEST);
+            assert_eq!(read(bs, buf.as_mut_ptr(), 4, &mut got), MF_E_INVALIDREQUEST);
+            assert_eq!(seek(bs, 0, 0, 0, &mut pos), MF_E_INVALIDREQUEST);
+            mf_release_impl(bs);
+
+            // 2. Standalone MFCreateDXGISurfaceBuffer(IID_IUNKNOWN, null, ...) -> QI(IID_IMF_2D_BUFFER).
+            let before = default_mf_platform().active_object_count();
+            let mut surf: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                MFCreateDXGISurfaceBuffer(&IID_IUNKNOWN, ptr::null_mut(), 0, 0, &mut surf),
+                S_OK
+            );
+            let mut b2d: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                com_query_interface_raw(surf, &IID_IMF_2D_BUFFER, &mut b2d),
+                S_OK
+            );
+            let b2_vt = (*(b2d as *mut MfComObject)).lp_vtbl;
+            let lock2d: abi_fn!(fn(*mut c_void, *mut *mut u8, *mut i32) -> i32) =
+                std::mem::transmute(*b2_vt.add(3));
+            let unlock2d: abi_fn!(fn(*mut c_void) -> i32) = std::mem::transmute(*b2_vt.add(4));
+            let is_contig: abi_fn!(fn(*mut c_void, *mut i32) -> i32) =
+                std::mem::transmute(*b2_vt.add(6));
+            let get_clen: abi_fn!(fn(*mut c_void, *mut u32) -> i32) =
+                std::mem::transmute(*b2_vt.add(7));
+
+            let mut scan0: *mut u8 = ptr::null_mut();
+            let mut pitch = -1i32;
+            assert_eq!(lock2d(b2d, &mut scan0, &mut pitch), S_OK);
+            assert!(!scan0.is_null());
+            assert_eq!(pitch, 0);
+            let mut contig = 0i32;
+            assert_eq!(is_contig(b2d, &mut contig), S_OK);
+            assert_eq!(contig, 1);
+            let mut clen = 99u32;
+            assert_eq!(get_clen(b2d, &mut clen), S_OK);
+            assert_eq!(clen, 0);
+            assert_eq!(unlock2d(b2d), S_OK);
+
+            com_release_raw(b2d);
+            com_release_raw(surf);
+            assert_eq!(default_mf_platform().active_object_count(), before);
+        }
+        assert_eq!(platform.shutdown(), S_OK);
         assert_eq!(platform.active_object_count(), 0);
     }
 }
