@@ -8,7 +8,7 @@ use std::time::Instant;
 /// Byte size of an `IMAGE_BASE_RELOCATION` block header (`VirtualAddress` + `SizeOfBlock`).
 pub const RELOC_BLOCK_HEADER_SIZE: usize = 8;
 const MAX_RELOC_BLOCKS: usize = 65_536;
-const MAX_RELOC_ENTRIES: usize = 1_048_576;
+const MAX_RELOC_ENTRIES: usize = 4_194_304;
 
 /// Canonical PE/COFF base relocation type codes (`IMAGE_REL_BASED_*`).
 pub const IMAGE_REL_BASED_ABSOLUTE: u16 = 0;
@@ -442,6 +442,7 @@ pub fn choose_aslr_base(preferred_base: u64, seed: u64) -> u64 {
 mod tests {
     use super::*;
     use crate::tests::{build_synthetic_pe64_with_extras, write_u16, write_u32, write_u64};
+    use crate::{DataDirectory, SectionHeader};
     use al_core::{HostCpuFeatures, ProvenanceMetadata, RunKind};
 
     #[test]
@@ -600,5 +601,68 @@ mod tests {
         assert_eq!(u16::from_le_bytes([mapped[0x1002], mapped[0x1003]]), 0x000C);
         // HIGHADJ: ((0x1000 << 16) + (-0x1000) + 0x0002_0008 + 0x8000) >> 16 = 0x1002
         assert_eq!(u16::from_le_bytes([mapped[0x1004], mapped[0x1005]]), 0x1002);
+    }
+
+    fn build_synthetic_reloc_blob(total_entries: usize) -> (Vec<u8>, Pe64Image) {
+        const ENTRIES_PER_BLOCK: usize = 16_384;
+        let mut blob = Vec::new();
+        let mut remaining = total_entries;
+        let mut block_idx = 0u32;
+        while remaining > 0 {
+            let count = remaining.min(ENTRIES_PER_BLOCK);
+            let block_size = (RELOC_BLOCK_HEADER_SIZE + count * 2) as u32;
+            let page_rva = 0x1000u32.wrapping_add(block_idx.wrapping_mul(0x1000));
+            blob.extend_from_slice(&page_rva.to_le_bytes());
+            blob.extend_from_slice(&block_size.to_le_bytes());
+            // Use DIR64 entries with offset 0 so each block is valid and non-empty.
+            let dir64_entry: u16 = IMAGE_REL_BASED_DIR64 << 12;
+            for _ in 0..count {
+                blob.extend_from_slice(&dir64_entry.to_le_bytes());
+            }
+            remaining -= count;
+            block_idx += 1;
+        }
+        let dir_size = blob.len() as u32;
+        let base_bytes = build_synthetic_pe64_with_extras();
+        let mut pe = Pe64Image::parse(&base_bytes).expect("synthetic PE64 parses");
+        pe.sections = vec![SectionHeader {
+            name: ".reloc".to_string(),
+            virtual_size: dir_size,
+            virtual_address: 0x1000,
+            size_of_raw_data: dir_size,
+            pointer_to_raw_data: 0,
+            characteristics: 0x4200_0040,
+        }];
+        // Ensure pointer_to_raw_data is non-zero so rva_to_file_offset treats it as file-backed.
+        let pad = 16usize;
+        let mut file_bytes = vec![0u8; pad];
+        file_bytes.append(&mut blob);
+        pe.sections[0].pointer_to_raw_data = pad as u32;
+        pe.optional.data_directories[IMAGE_DIRECTORY_ENTRY_BASERELOC] = DataDirectory {
+            virtual_address: 0x1000,
+            size: dir_size,
+        };
+        (file_bytes, pe)
+    }
+
+    #[test]
+    fn parses_large_reloc_table_above_1m_and_rejects_above_4m_cap() {
+        // Large native binaries (e.g. GHC RTS executables) exceed 1,048,576 entries.
+        let above_old_cap = 1_320_000usize;
+        let (bytes, pe) = build_synthetic_reloc_blob(above_old_cap);
+        let table = parse_base_relocations(&bytes, &pe)
+            .expect("reloc table above old 1M cap should parse cleanly");
+        assert_eq!(table.total_entries, above_old_cap);
+
+        // Just above the 4M safety cap must still be rejected cleanly.
+        let above_new_cap = MAX_RELOC_ENTRIES + 1;
+        let (over_bytes, over_pe) = build_synthetic_reloc_blob(above_new_cap);
+        let err = parse_base_relocations(&over_bytes, &over_pe)
+            .expect_err("reloc table exceeding MAX_RELOC_ENTRIES must be rejected");
+        assert_eq!(err.kind(), al_core::ErrorKind::ParseError);
+        assert!(
+            err.to_string().contains("4194304"),
+            "unexpected error message: {err}"
+        );
     }
 }
