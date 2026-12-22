@@ -7745,6 +7745,15 @@ fn linux64_detect_bin_layout_root_distinguishes_toolchain_roots() {
         Some(src_pkg_root.as_path())
     );
 
+    let share_root = base.join("portable_tool");
+    let share_bin = share_root.join("bin");
+    fs::create_dir_all(&share_bin).expect("mkdir portable_tool/bin");
+    fs::create_dir_all(share_root.join("share")).expect("mkdir portable_tool/share");
+    assert_eq!(
+        detect_bin_layout_root(&share_bin).as_deref(),
+        Some(share_root.as_path())
+    );
+
     let plain_bin = base.join("plain").join("bin");
     fs::create_dir_all(&plain_bin).expect("mkdir plain/bin");
     assert_eq!(detect_bin_layout_root(&plain_bin), None);

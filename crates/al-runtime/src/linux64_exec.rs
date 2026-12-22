@@ -1689,6 +1689,7 @@ fn detect_bin_layout_root(exe_dir: &Path) -> Option<PathBuf> {
         if let Some(parent) = exe_dir.parent() {
             if parent.join("go.env").is_file()
                 || (parent.join("src").is_dir() && parent.join("pkg").is_dir())
+                || (parent.components().count() >= 4 && parent.join("share").is_dir())
             {
                 return Some(parent.to_owned());
             }
