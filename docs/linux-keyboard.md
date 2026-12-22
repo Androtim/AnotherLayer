@@ -70,6 +70,12 @@ reads pending records for the calling thread in arrival order. In a mixed
 buffer, each keyboard record occupies 40 bytes and each mouse record
 occupies 48 bytes. Both sizes preserve eight-byte stride alignment.
 
+For both calls, AnotherLayer requires a `cbSizeHeader` of 24 bytes.
+`pcbSize` and any non-null output pointer must be DWORD-aligned (4 bytes).
+An invalid header size or misaligned pointer returns `UINT_MAX` with
+`ERROR_INVALID_PARAMETER`. Use eight-byte-aligned storage when accessing
+the bytes as typed Win64 records.
+
 When combining the two read paths, retrieve the current `WM_INPUT` with
 `GetMessage` or with `PeekMessage` and `PM_REMOVE`. Read that handle with
 `GetRawInputData`, then drain the remaining records with
