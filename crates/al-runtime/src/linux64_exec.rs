@@ -125,6 +125,7 @@ const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+const ERROR_NOT_SAME_DEVICE: u32 = 17;
 const ERROR_NO_MORE_FILES: u32 = 18;
 const ERROR_HANDLE_EOF: u32 = 38;
 const ERROR_NOT_SUPPORTED: u32 = 50;
@@ -133,6 +134,7 @@ const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
+const ERROR_DIR_NOT_EMPTY: u32 = 145;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_BAD_EXE_FORMAT: u32 = 193;
 const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
@@ -164,6 +166,22 @@ const STATUS_END_OF_FILE_NT: i32 = 0xC000_0011u32 as i32;
 const STATUS_NOT_SUPPORTED_NT: i32 = 0xC000_00BBu32 as i32;
 const STATUS_NOT_A_DIRECTORY_NT: i32 = 0xC000_0103u32 as i32;
 const STATUS_UNSUCCESSFUL_NT: i32 = 0xC000_0001u32 as i32;
+const STATUS_INFO_LENGTH_MISMATCH_NT: i32 = 0xC000_0004u32 as i32;
+const STATUS_ACCESS_DENIED_NT: i32 = 0xC000_0022u32 as i32;
+const STATUS_OBJECT_NAME_COLLISION_NT: i32 = 0xC000_0035u32 as i32;
+const STATUS_OBJECT_PATH_NOT_FOUND_NT: i32 = 0xC000_003Au32 as i32;
+const STATUS_FILE_IS_A_DIRECTORY_NT: i32 = 0xC000_00BAu32 as i32;
+const STATUS_DIRECTORY_NOT_EMPTY_NT: i32 = 0xC000_0101u32 as i32;
+
+const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
+const FILE_DISPOSITION_FLAG_DELETE: u32 = 0x0000_0001;
+const FILE_INFO_RENAME: u32 = 3;
+const FILE_INFO_DISPOSITION: u32 = 4;
+const FILE_INFO_DISPOSITION_EX: u32 = 21;
+const FILE_INFO_RENAME_EX: u32 = 22;
+const NT_FILE_RENAME_INFORMATION: u32 = 10;
+const NT_FILE_POSITION_INFORMATION: u32 = 14;
+const NT_FILE_RENAME_INFORMATION_EX: u32 = 65;
 
 const WM_DESTROY: u32 = 0x0002;
 const WM_SIZE: u32 = 0x0005;
@@ -394,7 +412,7 @@ impl HleExportLookup for LinuxHleLookup<'_> {
     }
 
     fn lookup_direct_export(&self, canonical_dll: &str, symbol_name: &str) -> Option<u64> {
-        hle_target_addr_for(self.env, canonical_dll, symbol_name)
+        resolve_linux_hle_target(self.env, canonical_dll, symbol_name)
     }
 }
 
@@ -1283,11 +1301,36 @@ fn process_exit_code_if_exited(env: &LinuxExecEnv) -> Option<u32> {
 }
 
 fn io_err_to_win32(err: &std::io::Error) -> u32 {
+    if let Some(code) = err.raw_os_error() {
+        match code {
+            18 => return ERROR_NOT_SAME_DEVICE, // EXDEV
+            20 => return ERROR_DIRECTORY,       // ENOTDIR
+            21 => return ERROR_ACCESS_DENIED,   // EISDIR
+            39 => return ERROR_DIR_NOT_EMPTY,   // ENOTEMPTY
+            _ => {}
+        }
+    }
     match err.kind() {
         std::io::ErrorKind::NotFound => ERROR_FILE_NOT_FOUND,
         std::io::ErrorKind::PermissionDenied => ERROR_ACCESS_DENIED,
         std::io::ErrorKind::AlreadyExists => ERROR_ALREADY_EXISTS,
         _ => ERROR_INVALID_PARAMETER,
+    }
+}
+
+fn win32_err_to_ntstatus(err: u32) -> i32 {
+    match err {
+        0 => STATUS_SUCCESS,
+        ERROR_FILE_NOT_FOUND => STATUS_NO_SUCH_FILE_NT,
+        ERROR_PATH_NOT_FOUND => STATUS_OBJECT_PATH_NOT_FOUND_NT,
+        ERROR_ACCESS_DENIED => STATUS_ACCESS_DENIED_NT,
+        ERROR_INVALID_HANDLE => STATUS_INVALID_HANDLE_NT,
+        ERROR_NOT_SUPPORTED => STATUS_NOT_SUPPORTED_NT,
+        ERROR_INVALID_PARAMETER => STATUS_INVALID_PARAMETER_NT,
+        ERROR_DIR_NOT_EMPTY => STATUS_DIRECTORY_NOT_EMPTY_NT,
+        ERROR_ALREADY_EXISTS => STATUS_OBJECT_NAME_COLLISION_NT,
+        ERROR_DIRECTORY => STATUS_NOT_A_DIRECTORY_NT,
+        _ => STATUS_UNSUCCESSFUL_NT,
     }
 }
 
@@ -2239,7 +2282,7 @@ fn resolve_import_address_for_linux_staged(
             return Ok((*addr, false));
         }
     }
-    if let Some(target) = hle_target_addr_for(env, &canonical, sym_name) {
+    if let Some(target) = resolve_linux_hle_target(env, &canonical, sym_name) {
         if is_direct_unwind_intrinsic(sym_name) {
             return Ok((target, false));
         }
@@ -8294,7 +8337,11 @@ unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if guard.delete_on_close {
-                let _ = fs::remove_file(&guard.host_path);
+                if guard.host_path.is_dir() {
+                    let _ = fs::remove_dir(&guard.host_path);
+                } else {
+                    let _ = fs::remove_file(&guard.host_path);
+                }
             }
         }
         set_last_error(0);
@@ -9350,6 +9397,182 @@ unsafe extern "win64" fn hle_get_file_information_by_handle_ex(
     }
 }
 
+fn has_parent_or_trailing_dot_escape(raw: &str) -> bool {
+    raw.split(['\\', '/']).any(|seg| {
+        let trimmed = seg.trim_end_matches(' ');
+        trimmed == ".."
+    })
+}
+
+fn resolve_relative_rename_target(base_dir: &Path, raw_name: &str) -> Result<PathBuf, u32> {
+    if raw_name.is_empty()
+        || raw_name.contains('\0')
+        || raw_name.starts_with(['\\', '/'])
+        || has_parent_or_trailing_dot_escape(raw_name)
+    {
+        return Err(ERROR_ACCESS_DENIED);
+    }
+    let bytes = raw_name.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let mut joined = base_dir.to_path_buf();
+    for seg in raw_name.split(['\\', '/']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg.contains(':') {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        joined.push(seg);
+    }
+    if joined == base_dir {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let Some(parent) = joined.parent() else {
+        return Err(ERROR_PATH_NOT_FOUND);
+    };
+    if !parent.exists() {
+        return Err(ERROR_PATH_NOT_FOUND);
+    }
+    if let (Ok(canon_base), Ok(canon_parent)) =
+        (fs::canonicalize(base_dir), fs::canonicalize(parent))
+    {
+        if !canon_parent.starts_with(&canon_base) {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+    }
+    Ok(joined)
+}
+
+unsafe fn parse_file_rename_info(
+    in_info: *const u8,
+    buf_size: u32,
+    is_ex: bool,
+) -> Result<(bool, u64, String), (u32, i32)> {
+    const HEADER_LEN: usize = 20;
+    if (buf_size as usize) < HEADER_LEN {
+        return Err((ERROR_INVALID_PARAMETER, STATUS_INFO_LENGTH_MISMATCH_NT));
+    }
+    let header = std::slice::from_raw_parts(in_info, HEADER_LEN);
+    let replace_if_exists = if is_ex {
+        let flags = u32::from_le_bytes(header[0..4].try_into().unwrap_or([0; 4]));
+        (flags & FILE_RENAME_FLAG_REPLACE_IF_EXISTS) != 0
+    } else {
+        header[0] != 0
+    };
+    let root_directory = u64::from_le_bytes(header[8..16].try_into().unwrap_or([0; 8]));
+    let file_name_length = u32::from_le_bytes(header[16..20].try_into().unwrap_or([0; 4]));
+    if file_name_length < 2 || file_name_length % 2 != 0 {
+        return Err((ERROR_INVALID_PARAMETER, STATUS_INVALID_PARAMETER_NT));
+    }
+    let Some(end_offset) = HEADER_LEN.checked_add(file_name_length as usize) else {
+        return Err((ERROR_INVALID_PARAMETER, STATUS_INVALID_PARAMETER_NT));
+    };
+    if end_offset > buf_size as usize {
+        return Err((ERROR_INVALID_PARAMETER, STATUS_INFO_LENGTH_MISMATCH_NT));
+    }
+    let unit_count = (file_name_length / 2) as usize;
+    let name_ptr = in_info.add(HEADER_LEN);
+    let mut units = Vec::with_capacity(unit_count);
+    for i in 0..unit_count {
+        units.push(ptr::read_unaligned(name_ptr.add(i * 2).cast::<u16>()));
+    }
+    let raw_name = String::from_utf16_lossy(&units);
+    if raw_name.is_empty() || raw_name.contains('\0') {
+        return Err((ERROR_INVALID_PARAMETER, STATUS_INVALID_PARAMETER_NT));
+    }
+    Ok((replace_if_exists, root_directory, raw_name))
+}
+
+fn rename_open_file_handle(
+    env: &LinuxExecEnv,
+    h: u64,
+    entry: &Arc<Mutex<LinuxOpenFile>>,
+    replace_if_exists: bool,
+    root_directory: u64,
+    raw_name: &str,
+) -> Result<(), (u32, i32)> {
+    if raw_name.is_empty() || raw_name.contains('\0') {
+        return Err((ERROR_INVALID_PARAMETER, STATUS_INVALID_PARAMETER_NT));
+    }
+    // Resolve RootDirectory path before locking `entry` so two handles cannot deadlock.
+    let root_base_dir = if root_directory != 0 && root_directory != h {
+        let root_entry = env
+            .files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&root_directory)
+            .cloned()
+            .ok_or((ERROR_INVALID_HANDLE, STATUS_INVALID_HANDLE_NT))?;
+        let rg = root_entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(rg.host_path.clone())
+    } else {
+        None
+    };
+
+    let mut guard = entry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let src_path = guard.host_path.clone();
+    if src_path == Path::new(INVALID_GUEST_HOST_PATH) {
+        return Err((ERROR_ACCESS_DENIED, STATUS_ACCESS_DENIED_NT));
+    }
+    let src_meta = fs::symlink_metadata(&src_path).map_err(|err| {
+        let w = io_err_to_win32(&err);
+        (w, win32_err_to_ntstatus(w))
+    })?;
+
+    let dst_path = if root_directory != 0 {
+        let base_dir = root_base_dir.as_deref().unwrap_or(src_path.as_path());
+        resolve_relative_rename_target(base_dir, raw_name)
+            .map_err(|w| (w, win32_err_to_ntstatus(w)))?
+    } else {
+        if has_parent_or_trailing_dot_escape(raw_name) {
+            return Err((ERROR_ACCESS_DENIED, STATUS_ACCESS_DENIED_NT));
+        }
+        let resolved = resolve_linux_path(env, raw_name);
+        if resolved == Path::new(INVALID_GUEST_HOST_PATH) {
+            return Err((ERROR_ACCESS_DENIED, STATUS_ACCESS_DENIED_NT));
+        }
+        if !resolved.parent().is_some_and(Path::exists) {
+            return Err((ERROR_PATH_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND_NT));
+        }
+        resolved
+    };
+
+    if src_path == dst_path {
+        return Ok(());
+    }
+
+    if let Ok(dst_meta) = fs::symlink_metadata(&dst_path) {
+        if !replace_if_exists {
+            return Err((ERROR_ALREADY_EXISTS, STATUS_OBJECT_NAME_COLLISION_NT));
+        }
+        if src_meta.is_dir() && !dst_meta.is_dir() {
+            return Err((ERROR_DIRECTORY, STATUS_NOT_A_DIRECTORY_NT));
+        }
+        if !src_meta.is_dir() && dst_meta.is_dir() {
+            return Err((ERROR_ACCESS_DENIED, STATUS_FILE_IS_A_DIRECTORY_NT));
+        }
+        if src_meta.is_dir()
+            && dst_meta.is_dir()
+            && fs::read_dir(&dst_path).is_ok_and(|mut it| it.next().is_some())
+        {
+            return Err((ERROR_DIR_NOT_EMPTY, STATUS_DIRECTORY_NOT_EMPTY_NT));
+        }
+    }
+
+    fs::rename(&src_path, &dst_path).map_err(|err| {
+        let w = io_err_to_win32(&err);
+        (w, win32_err_to_ntstatus(w))
+    })?;
+    guard.host_path = dst_path;
+    Ok(())
+}
+
 unsafe extern "win64" fn hle_set_file_information_by_handle(
     h_file: *mut c_void,
     info_class: u32,
@@ -9374,6 +9597,34 @@ unsafe extern "win64" fn hle_set_file_information_by_handle(
         set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     };
+    if matches!(info_class, FILE_INFO_RENAME | FILE_INFO_RENAME_EX) {
+        let is_ex = info_class == FILE_INFO_RENAME_EX;
+        let (replace_if_exists, root_dir, raw_name) =
+            match parse_file_rename_info(in_info, buf_size, is_ex) {
+                Ok(parsed) => parsed,
+                Err((win_err, _)) => {
+                    set_last_error(win_err);
+                    return 0;
+                }
+            };
+        return match rename_open_file_handle(
+            &env,
+            h,
+            &entry,
+            replace_if_exists,
+            root_dir,
+            &raw_name,
+        ) {
+            Ok(()) => {
+                set_last_error(0);
+                1
+            }
+            Err((win_err, _)) => {
+                set_last_error(win_err);
+                0
+            }
+        };
+    }
     let mut guard = entry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -9397,10 +9648,22 @@ unsafe extern "win64" fn hle_set_file_information_by_handle(
             set_last_error(0);
             1
         }
-        4 | 21 => {
-            // FileDispositionInfo (1+ byte) / FileDispositionInfoEx (DWORD flags)
-            let buf = std::slice::from_raw_parts(in_info, buf_size as usize);
-            guard.delete_on_close = buf.first().copied().unwrap_or(0) != 0;
+        FILE_INFO_DISPOSITION => {
+            if (buf_size as usize) < 1 {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            guard.delete_on_close = ptr::read_unaligned(in_info) != 0;
+            set_last_error(0);
+            1
+        }
+        FILE_INFO_DISPOSITION_EX => {
+            if (buf_size as usize) < 4 {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            let flags = ptr::read_unaligned(in_info.cast::<u32>());
+            guard.delete_on_close = (flags & FILE_DISPOSITION_FLAG_DELETE) != 0;
             set_last_error(0);
             1
         }
@@ -11110,6 +11373,124 @@ unsafe extern "win64" fn hle_nt_write_file(
             .set_event(event as usize as u64, &env.recorder);
     }
     STATUS_SUCCESS
+}
+
+fn resolve_linux_hle_target(
+    env: &LinuxExecEnv,
+    canonical_dll: &str,
+    symbol_name: &str,
+) -> Option<u64> {
+    if canonical_dll == "ntdll.dll" && symbol_name == "NtSetInformationFile" {
+        return Some(hle_nt_set_information_file as *const () as usize as u64);
+    }
+    hle_target_addr_for(env, canonical_dll, symbol_name)
+}
+
+unsafe extern "win64" fn hle_nt_set_information_file(
+    file_handle: *mut c_void,
+    io_status_block: *mut [u64; 2],
+    file_information: *const u8,
+    length: u32,
+    file_information_class: u32,
+) -> i32 {
+    if matches!(
+        file_information_class,
+        NT_FILE_POSITION_INFORMATION | NT_FILE_RENAME_INFORMATION | NT_FILE_RENAME_INFORMATION_EX
+    ) {
+        let Some(env) = LinuxExecEnv::get_env() else {
+            return STATUS_UNSUCCESSFUL_NT;
+        };
+        let h = file_handle as usize as u64;
+        if h == 0 || h == u64::MAX {
+            env.recorder.record_hle_call(
+                "ntdll.dll",
+                "NtSetInformationFile",
+                HleCallDisposition::Handled,
+            );
+            return STATUS_INVALID_HANDLE_NT;
+        }
+        if io_status_block.is_null() || (length > 0 && file_information.is_null()) {
+            env.recorder.record_hle_call(
+                "ntdll.dll",
+                "NtSetInformationFile",
+                HleCallDisposition::Handled,
+            );
+            return STATUS_INVALID_PARAMETER_NT;
+        }
+        let entry = env
+            .files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&h)
+            .cloned();
+        if file_information_class == NT_FILE_POSITION_INFORMATION {
+            env.recorder.record_hle_call(
+                "ntdll.dll",
+                "NtSetInformationFile",
+                HleCallDisposition::Handled,
+            );
+            let status = if length < 8 || file_information.is_null() {
+                STATUS_INFO_LENGTH_MISMATCH_NT
+            } else {
+                let offset = ptr::read_unaligned(file_information.cast::<i64>());
+                if offset < 0 {
+                    STATUS_INVALID_PARAMETER_NT
+                } else if let Some(entry) = entry {
+                    let mut guard = entry
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match guard.file.seek(SeekFrom::Start(offset as u64)) {
+                        Ok(new_pos) => {
+                            guard.cursor = new_pos;
+                            STATUS_SUCCESS
+                        }
+                        Err(err) => win32_err_to_ntstatus(io_err_to_win32(&err)),
+                    }
+                } else {
+                    STATUS_INVALID_HANDLE_NT
+                }
+            };
+            *io_status_block = [status as i64 as u64, 0];
+            return status;
+        }
+        if let Some(entry) = entry {
+            env.recorder.record_hle_call(
+                "ntdll.dll",
+                "NtSetInformationFile",
+                HleCallDisposition::Handled,
+            );
+            let is_ex = file_information_class == NT_FILE_RENAME_INFORMATION_EX;
+            let status = match parse_file_rename_info(file_information, length, is_ex) {
+                Ok((replace_if_exists, root_dir, raw_name)) => {
+                    match rename_open_file_handle(
+                        &env,
+                        h,
+                        &entry,
+                        replace_if_exists,
+                        root_dir,
+                        &raw_name,
+                    ) {
+                        Ok(()) => STATUS_SUCCESS,
+                        Err((_, nts)) => nts,
+                    }
+                }
+                Err((_, nts)) => nts,
+            };
+            *io_status_block = [status as i64 as u64, 0];
+            return status;
+        }
+    }
+    let fallback: unsafe extern "win64" fn(*mut c_void, *mut [u64; 2], *const u8, u32, u32) -> i32 =
+        std::mem::transmute(
+            al_hle::win64_os_ext::uv_ext::hle_nt_set_information_file as *const () as usize,
+        );
+    fallback(
+        file_handle,
+        io_status_block,
+        file_information,
+        length,
+        file_information_class,
+    )
 }
 
 fn read_unicode_string_opt(unicode_str: *const u8) -> Option<String> {
@@ -25873,7 +26254,7 @@ pub(super) fn run_native_linux64(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
-            if let Some(target) = hle_target_addr_for(&env, dll, sym) {
+            if let Some(target) = resolve_linux_hle_target(&env, dll, sym) {
                 if is_msvcp_data_export(dll, sym) {
                     thunks.insert((dll.to_owned(), sym.to_owned()), target);
                 } else {

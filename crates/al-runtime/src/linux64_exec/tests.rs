@@ -9737,3 +9737,456 @@ fn entry601_guest_env_sanitizes_host_posix_pwd_and_defaults_user_dirs() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn build_file_rename_info_buf(flags_or_replace: u32, root_dir: u64, name: &str) -> Vec<u8> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let name_bytes = units.len() * 2;
+    let mut buf = Vec::with_capacity(20 + name_bytes);
+    buf.extend_from_slice(&flags_or_replace.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&root_dir.to_le_bytes());
+    buf.extend_from_slice(&(name_bytes as u32).to_le_bytes());
+    for u in units {
+        buf.extend_from_slice(&u.to_le_bytes());
+    }
+    buf
+}
+
+#[test]
+fn entry606_set_file_info_rename_and_disposition() {
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _teb = GuestTeb::install().expect("install GuestTeb");
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("al_entry606_rename_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::create_dir_all(dir.join("nonempty_dir")).unwrap();
+    fs::write(dir.join("nonempty_dir").join("keep.txt"), b"keep").unwrap();
+    fs::create_dir_all(dir.join("empty_dir")).unwrap();
+    fs::create_dir_all(dir.join("src_dir")).unwrap();
+    fs::write(dir.join("temp.a"), b"archive-bytes").unwrap();
+    fs::write(dir.join("existing.a"), b"old-bytes").unwrap();
+
+    let env = build_unit_test_exec_env(&dir);
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+
+    let open_path = |name: &str, access: u32, flags: u32| {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            hle_create_file_w(
+                wide.as_ptr(),
+                access,
+                7,
+                ptr::null_mut(),
+                3, // OPEN_EXISTING
+                flags,
+                ptr::null_mut(),
+            )
+        }
+    };
+
+    let h_file = open_path("temp.a", 0xC000_0000, 0x80);
+    assert_ne!(h_file, INVALID_HANDLE_VAL);
+    let h_root = open_path("sub", 0x8000_0000, FILE_FLAG_BACKUP_SEMANTICS);
+    assert_ne!(h_root, INVALID_HANDLE_VAL);
+
+    // Reject collision when ReplaceIfExists = 0.
+    let collide = build_file_rename_info_buf(0, 0, "existing.a");
+    assert_eq!(
+        unsafe {
+            hle_set_file_information_by_handle(
+                h_file,
+                FILE_INFO_RENAME,
+                collide.as_ptr(),
+                collide.len() as u32,
+            )
+        },
+        0
+    );
+    assert_eq!(get_last_error(), ERROR_ALREADY_EXISTS);
+
+    // Reject parent traversal and trailing-space dot escapes.
+    for bad in [r"..\escape.a", r".. \escape.a", r"sub\..\..\escape.a"] {
+        let bad_buf = build_file_rename_info_buf(1, 0, bad);
+        assert_eq!(
+            unsafe {
+                hle_set_file_information_by_handle(
+                    h_file,
+                    FILE_INFO_RENAME,
+                    bad_buf.as_ptr(),
+                    bad_buf.len() as u32,
+                )
+            },
+            0
+        );
+        assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+    }
+
+    // Reject short buffer and missing parent.
+    assert_eq!(
+        unsafe {
+            hle_set_file_information_by_handle(h_file, FILE_INFO_RENAME, collide.as_ptr(), 12)
+        },
+        0
+    );
+    assert_eq!(get_last_error(), ERROR_INVALID_PARAMETER);
+    let missing_parent = build_file_rename_info_buf(1, 0, r"no_such_dir\out.a");
+    assert_eq!(
+        unsafe {
+            hle_set_file_information_by_handle(
+                h_file,
+                FILE_INFO_RENAME,
+                missing_parent.as_ptr(),
+                missing_parent.len() as u32,
+            )
+        },
+        0
+    );
+    assert_eq!(get_last_error(), ERROR_PATH_NOT_FOUND);
+
+    // Reject overwriting directory with file.
+    let over_dir = build_file_rename_info_buf(1, 0, "empty_dir");
+    assert_eq!(
+        unsafe {
+            hle_set_file_information_by_handle(
+                h_file,
+                FILE_INFO_RENAME,
+                over_dir.as_ptr(),
+                over_dir.len() as u32,
+            )
+        },
+        0
+    );
+    assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+
+    // Class 3 overwrite succeeds and updates open handle path.
+    let replace = build_file_rename_info_buf(1, 0, "existing.a");
+    assert_eq!(
+        unsafe {
+            hle_set_file_information_by_handle(
+                h_file,
+                FILE_INFO_RENAME,
+                replace.as_ptr(),
+                replace.len() as u32,
+            )
+        },
+        1
+    );
+    assert!(!dir.join("temp.a").exists());
+    assert_eq!(fs::read(dir.join("existing.a")).unwrap(), b"archive-bytes");
+
+    // Self-rename is a no-op returning success.
+    assert_eq!(
+        unsafe {
+            hle_set_file_information_by_handle(
+                h_file,
+                FILE_INFO_RENAME,
+                replace.as_ptr(),
+                replace.len() as u32,
+            )
+        },
+        1
+    );
+
+    // Class 22 (FileRenameInfoEx) with RootDirectory handle-relative target and Zig flags (0x43).
+    let rel_escape = build_file_rename_info_buf(0x43, h_root as usize as u64, r"..\out.a");
+    assert_eq!(
+        unsafe {
+            hle_set_file_information_by_handle(
+                h_file,
+                FILE_INFO_RENAME_EX,
+                rel_escape.as_ptr(),
+                rel_escape.len() as u32,
+            )
+        },
+        0
+    );
+    assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+
+    let rel_ok = build_file_rename_info_buf(0x43, h_root as usize as u64, "compiler_rt.lib");
+    assert_eq!(
+        unsafe {
+            hle_set_file_information_by_handle(
+                h_file,
+                FILE_INFO_RENAME_EX,
+                rel_ok.as_ptr(),
+                rel_ok.len() as u32,
+            )
+        },
+        1
+    );
+    assert!(dir.join("sub").join("compiler_rt.lib").exists());
+    assert!(!dir.join("existing.a").exists());
+
+    // Class 22 without REPLACE_IF_EXISTS (0x42) fails on collision.
+    fs::write(dir.join("sub").join("taken.lib"), b"taken").unwrap();
+    let no_replace = build_file_rename_info_buf(0x42, h_root as usize as u64, "taken.lib");
+    assert_eq!(
+        unsafe {
+            hle_set_file_information_by_handle(
+                h_file,
+                FILE_INFO_RENAME_EX,
+                no_replace.as_ptr(),
+                no_replace.len() as u32,
+            )
+        },
+        0
+    );
+    assert_eq!(get_last_error(), ERROR_ALREADY_EXISTS);
+
+    // Directory rename over non-empty directory fails with ERROR_DIR_NOT_EMPTY.
+    let h_src_dir = open_path("src_dir", 0x8000_0000, FILE_FLAG_BACKUP_SEMANTICS);
+    assert_ne!(h_src_dir, INVALID_HANDLE_VAL);
+    let over_nonempty = build_file_rename_info_buf(1, 0, "nonempty_dir");
+    assert_eq!(
+        unsafe {
+            hle_set_file_information_by_handle(
+                h_src_dir,
+                FILE_INFO_RENAME,
+                over_nonempty.as_ptr(),
+                over_nonempty.len() as u32,
+            )
+        },
+        0
+    );
+    assert_eq!(get_last_error(), ERROR_DIR_NOT_EMPTY);
+
+    // FileDispositionInfoEx (21) must only delete when DELETE bit (0x1) is set.
+    let posix_only: u32 = 0x2;
+    assert_eq!(
+        unsafe {
+            hle_set_file_information_by_handle(
+                h_file,
+                FILE_INFO_DISPOSITION_EX,
+                (&posix_only as *const u32).cast::<u8>(),
+                4,
+            )
+        },
+        1
+    );
+    let short_disp: u8 = 1;
+    assert_eq!(
+        unsafe {
+            hle_set_file_information_by_handle(h_file, FILE_INFO_DISPOSITION_EX, &short_disp, 1)
+        },
+        0
+    );
+    assert_eq!(get_last_error(), ERROR_INVALID_PARAMETER);
+    unsafe {
+        assert_eq!(hle_close_handle(h_file), 1);
+    }
+    assert!(dir.join("sub").join("compiler_rt.lib").exists());
+
+    // Delete via FileDispositionInfoEx with DELETE | POSIX_SEMANTICS (0x3).
+    let h_del = open_path(r"sub\compiler_rt.lib", 0xC000_0000, 0x80);
+    assert_ne!(h_del, INVALID_HANDLE_VAL);
+    let del_flags: u32 = 0x3;
+    assert_eq!(
+        unsafe {
+            hle_set_file_information_by_handle(
+                h_del,
+                FILE_INFO_DISPOSITION_EX,
+                (&del_flags as *const u32).cast::<u8>(),
+                4,
+            )
+        },
+        1
+    );
+    unsafe {
+        assert_eq!(hle_close_handle(h_del), 1);
+    }
+    assert!(!dir.join("sub").join("compiler_rt.lib").exists());
+
+    // Delete empty directory on close via FileDispositionInfo (4).
+    let h_empty = open_path("empty_dir", 0x8000_0000, FILE_FLAG_BACKUP_SEMANTICS);
+    assert_ne!(h_empty, INVALID_HANDLE_VAL);
+    let del_one: u8 = 1;
+    assert_eq!(
+        unsafe { hle_set_file_information_by_handle(h_empty, FILE_INFO_DISPOSITION, &del_one, 1) },
+        1
+    );
+    unsafe {
+        assert_eq!(hle_close_handle(h_empty), 1);
+        assert_eq!(hle_close_handle(h_src_dir), 1);
+        assert_eq!(hle_close_handle(h_root), 1);
+    }
+    assert!(!dir.join("empty_dir").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn entry606_nt_set_information_file_position_and_rename() {
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _teb = GuestTeb::install().expect("install GuestTeb");
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("al_entry606_ntpos_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let env = build_unit_test_exec_env(&dir);
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+
+    assert_eq!(
+        resolve_linux_hle_target(&env, "ntdll.dll", "NtSetInformationFile"),
+        Some(hle_nt_set_information_file as *const () as usize as u64)
+    );
+
+    let wide: Vec<u16> = "out.elf".encode_utf16().chain(std::iter::once(0)).collect();
+    let h = unsafe {
+        hle_create_file_w(
+            wide.as_ptr(),
+            0xC000_0000,
+            7,
+            ptr::null_mut(),
+            2, // CREATE_ALWAYS
+            0x80,
+            ptr::null_mut(),
+        )
+    };
+    assert_ne!(h, INVALID_HANDLE_VAL);
+
+    // Write payload at offset 16 (leaving zero gap at offset 0..16, mirroring ELF section writes).
+    let mut iosb = [0u64; 2];
+    let payload = b"section-bytes";
+    let off16: i64 = 16;
+    assert_eq!(
+        unsafe {
+            hle_nt_write_file(
+                h,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                &mut iosb,
+                payload.as_ptr(),
+                payload.len() as u32,
+                &off16,
+                ptr::null(),
+            )
+        },
+        STATUS_SUCCESS
+    );
+
+    // Advance stream cursor via NtSetInformationFile(FilePositionInformation = 14) to 0 and write ELF header.
+    let seek_to_64: i64 = 64;
+    assert_eq!(
+        unsafe {
+            hle_nt_set_information_file(
+                h,
+                &mut iosb,
+                (&seek_to_64 as *const i64).cast::<u8>(),
+                8,
+                NT_FILE_POSITION_INFORMATION,
+            )
+        },
+        STATUS_SUCCESS
+    );
+    let seek_to_0: i64 = 0;
+    assert_eq!(
+        unsafe {
+            hle_nt_set_information_file(
+                h,
+                &mut iosb,
+                (&seek_to_0 as *const i64).cast::<u8>(),
+                8,
+                NT_FILE_POSITION_INFORMATION,
+            )
+        },
+        STATUS_SUCCESS
+    );
+    let elf_hdr = b"\x7FELF\x02\x01\x01\x00";
+    assert_eq!(
+        unsafe {
+            hle_nt_write_file(
+                h,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                &mut iosb,
+                elf_hdr.as_ptr(),
+                elf_hdr.len() as u32,
+                ptr::null(),
+                ptr::null(),
+            )
+        },
+        STATUS_SUCCESS
+    );
+
+    // Reject negative offset and short buffer.
+    let neg: i64 = -4;
+    assert_eq!(
+        unsafe {
+            hle_nt_set_information_file(
+                h,
+                &mut iosb,
+                (&neg as *const i64).cast::<u8>(),
+                8,
+                NT_FILE_POSITION_INFORMATION,
+            )
+        },
+        STATUS_INVALID_PARAMETER_NT
+    );
+    assert_eq!(
+        unsafe {
+            hle_nt_set_information_file(
+                h,
+                &mut iosb,
+                (&seek_to_0 as *const i64).cast::<u8>(),
+                4,
+                NT_FILE_POSITION_INFORMATION,
+            )
+        },
+        STATUS_INFO_LENGTH_MISMATCH_NT
+    );
+
+    // Rename via NtSetInformationFile(FileRenameInformationEx = 65) and verify handle path updates.
+    let ren = build_file_rename_info_buf(0x43, 0, "hello_linux");
+    assert_eq!(
+        unsafe {
+            hle_nt_set_information_file(
+                h,
+                &mut iosb,
+                ren.as_ptr(),
+                ren.len() as u32,
+                NT_FILE_RENAME_INFORMATION_EX,
+            )
+        },
+        STATUS_SUCCESS
+    );
+    unsafe {
+        assert_eq!(hle_close_handle(h), 1);
+    }
+    let data = fs::read(dir.join("hello_linux")).unwrap();
+    assert_eq!(&data[0..8], elf_hdr);
+    assert_eq!(&data[16..16 + payload.len()], payload);
+    assert!(!dir.join("out.elf").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
