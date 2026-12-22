@@ -1065,7 +1065,7 @@ pub mod guest_wasapi {
     use std::collections::VecDeque;
     use std::ffi::c_void;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::thread::JoinHandle;
     use std::time::Duration;
@@ -1184,6 +1184,30 @@ pub mod guest_wasapi {
         frames_rendered_48k: u64,
     }
 
+    type EventSignalFn = fn(u64) -> bool;
+
+    static EVENT_SIGNAL_HOOK: Mutex<Option<EventSignalFn>> = Mutex::new(None);
+
+    /// Installs the runtime callback used to signal guest Win32 event handles registered
+    /// through `IAudioClient::SetEventHandle`.
+    pub fn set_event_signal_hook(hook: Option<EventSignalFn>) {
+        *EVENT_SIGNAL_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    fn signal_guest_event(handle: usize) {
+        if handle == 0 {
+            return;
+        }
+        let hook = *EVENT_SIGNAL_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(f) = hook {
+            let _ = f(handle as u64);
+        }
+    }
+
     struct AudioClientCore {
         initialized: AtomicBool,
         started: AtomicBool,
@@ -1194,7 +1218,7 @@ pub mod guest_wasapi {
         queue: Arc<(Mutex<PumpQueue>, Condvar)>,
         injected_sink: Mutex<Option<Box<dyn AudioSink>>>,
         pump_thread: Mutex<Option<JoinHandle<()>>>,
-        event_handle: Mutex<usize>,
+        event_handle: Arc<AtomicUsize>,
     }
 
     impl AudioClientCore {
@@ -1216,7 +1240,7 @@ pub mod guest_wasapi {
                 queue: Arc::new((Mutex::new(queue), Condvar::new())),
                 injected_sink: Mutex::new(sink),
                 pump_thread: Mutex::new(None),
-                event_handle: Mutex::new(0),
+                event_handle: Arc::new(AtomicUsize::new(0)),
             })
         }
 
@@ -1244,15 +1268,17 @@ pub mod guest_wasapi {
             }
 
             let queue_arc = Arc::clone(&self.queue);
+            let event_arc = Arc::clone(&self.event_handle);
             let handle = std::thread::Builder::new()
                 .name("al-wasapi-pump".to_owned())
-                .spawn(move || run_wasapi_pump(queue_arc, sink));
+                .spawn(move || run_wasapi_pump(queue_arc, event_arc, sink));
             match handle {
                 Ok(h) => {
                     *self
                         .pump_thread
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(h);
+                    signal_guest_event(self.event_handle.load(Ordering::Acquire));
                     S_OK
                 }
                 Err(_) => {
@@ -1275,6 +1301,7 @@ pub mod guest_wasapi {
                 q.stop = true;
             }
             self.queue.1.notify_all();
+            signal_guest_event(self.event_handle.load(Ordering::Acquire));
             let thread = self
                 .pump_thread
                 .lock()
@@ -1316,20 +1343,38 @@ pub mod guest_wasapi {
         }
     }
 
-    fn run_wasapi_pump(queue: Arc<(Mutex<PumpQueue>, Condvar)>, mut sink: Box<dyn AudioSink>) {
+    fn run_wasapi_pump(
+        queue: Arc<(Mutex<PumpQueue>, Condvar)>,
+        event_handle: Arc<AtomicUsize>,
+        mut sink: Box<dyn AudioSink>,
+    ) {
         let realtime = is_realtime_audio_sink(sink.as_ref());
+        let period = Duration::from_millis(10);
         let mut chunk = Vec::with_capacity(960 * WASAPI_CHANNELS);
         loop {
             chunk.clear();
+            let mut timed_out = false;
             let should_exit = {
                 let (lock, cv) = &*queue;
                 let mut q = lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 while q.stereo_48k.is_empty() && !q.stop {
-                    q = cv
-                        .wait(q)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let ev = event_handle.load(Ordering::Acquire);
+                    if ev != 0 {
+                        let (next_q, wait_res) = cv
+                            .wait_timeout(q, period)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        q = next_q;
+                        if wait_res.timed_out() && q.stereo_48k.is_empty() && !q.stop {
+                            timed_out = true;
+                            break;
+                        }
+                    } else {
+                        q = cv
+                            .wait(q)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
                 }
                 if q.stereo_48k.is_empty() && q.stop {
                     true
@@ -1344,7 +1389,12 @@ pub mod guest_wasapi {
                 }
             };
             if should_exit {
+                signal_guest_event(event_handle.load(Ordering::Acquire));
                 break;
+            }
+            if timed_out {
+                signal_guest_event(event_handle.load(Ordering::Acquire));
+                continue;
             }
             if chunk.is_empty() {
                 continue;
@@ -1386,6 +1436,7 @@ pub mod guest_wasapi {
                     }
                 }
             }
+            signal_guest_event(event_handle.load(Ordering::Acquire));
         }
     }
 
@@ -2104,10 +2155,8 @@ pub mod guest_wasapi {
         let Some(core) = obj.client.as_ref() else {
             return E_INVALIDARG;
         };
-        *core
-            .event_handle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = event_handle as usize;
+        core.event_handle
+            .store(event_handle as usize, Ordering::Release);
         S_OK
     }
 
@@ -2333,9 +2382,9 @@ pub mod guest_wasapi {
 }
 
 pub use guest_wasapi::{
-    create_audio_client_with_sink, try_co_create_mmdevice_enumerator, CLSID_MMDEVICE_ENUMERATOR,
-    IID_IAUDIO_CLIENT, IID_IAUDIO_RENDER_CLIENT, IID_IMMDEVICE, IID_IMMDEVICE_COLLECTION,
-    IID_IMMDEVICE_ENUMERATOR, IID_IPROPERTY_STORE,
+    create_audio_client_with_sink, set_event_signal_hook, try_co_create_mmdevice_enumerator,
+    CLSID_MMDEVICE_ENUMERATOR, IID_IAUDIO_CLIENT, IID_IAUDIO_RENDER_CLIENT, IID_IMMDEVICE,
+    IID_IMMDEVICE_COLLECTION, IID_IMMDEVICE_ENUMERATOR, IID_IPROPERTY_STORE,
 };
 
 // ============================================================================
@@ -3197,6 +3246,82 @@ mod tests {
         let (rms_l, rms_r) = capture.buffered_rms();
         assert!(rms_l > 0.1 && rms_r > 0.1);
         assert!((rms_l - rms_r).abs() < 1e-4);
+    }
+
+    #[test]
+    fn guest_wasapi_signals_event_handle_on_start_period_and_stop() {
+        use crate::d3d12_com::{Guid, S_OK};
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+
+        static SIGNAL_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static LAST_HANDLE: AtomicU64 = AtomicU64::new(0);
+        fn record_signal(h: u64) -> bool {
+            LAST_HANDLE.store(h, Ordering::Release);
+            SIGNAL_COUNT.fetch_add(1, Ordering::AcqRel);
+            true
+        }
+
+        SIGNAL_COUNT.store(0, Ordering::Release);
+        LAST_HANDLE.store(0, Ordering::Release);
+        set_event_signal_hook(Some(record_signal));
+
+        type FnInit = unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            u32,
+            i64,
+            i64,
+            *const c_void,
+            *const Guid,
+        ) -> i32;
+        type FnSetEvent = unsafe extern "win64" fn(*mut c_void, *mut c_void) -> i32;
+        type FnVoidHr = unsafe extern "win64" fn(*mut c_void) -> i32;
+        type FnRelease = unsafe extern "win64" fn(*mut c_void) -> u32;
+
+        let capture = SharedCaptureSink::new(4096);
+        let client = create_audio_client_with_sink(Box::new(capture));
+        let mut wfex = [0u8; 18];
+        wfex[0..2].copy_from_slice(&1u16.to_le_bytes()); // PCM
+        wfex[2..4].copy_from_slice(&1u16.to_le_bytes()); // mono
+        wfex[4..8].copy_from_slice(&44_100u32.to_le_bytes());
+        wfex[8..12].copy_from_slice(&(44_100u32 * 2).to_le_bytes());
+        wfex[12..14].copy_from_slice(&2u16.to_le_bytes());
+        wfex[14..16].copy_from_slice(&16u16.to_le_bytes());
+        let fake_event = 0x1234_5678usize as *mut c_void;
+
+        unsafe {
+            let init: FnInit = vtbl_entry(client, 3);
+            assert_eq!(
+                init(
+                    client,
+                    0,
+                    0x0004_0000,
+                    1_000_000,
+                    100_000,
+                    wfex.as_ptr().cast(),
+                    std::ptr::null()
+                ),
+                S_OK
+            );
+            let set_event: FnSetEvent = vtbl_entry(client, 13);
+            assert_eq!(set_event(client, fake_event), S_OK);
+            let start: FnVoidHr = vtbl_entry(client, 10);
+            assert_eq!(start(client), S_OK);
+            std::thread::sleep(std::time::Duration::from_millis(35));
+            let stop: FnVoidHr = vtbl_entry(client, 11);
+            assert_eq!(stop(client), S_OK);
+            let release: FnRelease = vtbl_entry(client, 2);
+            assert_eq!(release(client), 0);
+        }
+
+        set_event_signal_hook(None);
+        assert_eq!(LAST_HANDLE.load(Ordering::Acquire), 0x1234_5678);
+        assert!(
+            SIGNAL_COUNT.load(Ordering::Acquire) >= 2,
+            "expected event signals on Start/period/Stop, got {}",
+            SIGNAL_COUNT.load(Ordering::Acquire)
+        );
     }
 
     #[test]

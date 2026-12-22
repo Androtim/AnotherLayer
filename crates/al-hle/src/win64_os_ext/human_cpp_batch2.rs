@@ -167,6 +167,117 @@ static STD_STREAMBUF_OBJ: [AtomicUsize; 16] = [
     AtomicUsize::new(0),
     AtomicUsize::new(0),
 ];
+static CERR_STREAMBUF_OBJ: [AtomicUsize; 16] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
+const MAX_STD_STREAM_WRITE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Standard output stream backed by the built-in `std::cout` / `std::cerr` singletons.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum StdStreamKind {
+    Stdout,
+    Stderr,
+}
+
+/// Returns which standard stream a `basic_streambuf<char>` pointer refers to,
+/// or `None` for custom buffers such as `std::stringstream` or `std::filebuf`.
+#[inline]
+pub fn std_streambuf_kind(sb: *const c_void) -> Option<StdStreamKind> {
+    let addr = sb as usize;
+    if addr == 0 {
+        return None;
+    }
+    if addr == STD_STREAMBUF_OBJ.as_ptr() as usize {
+        Some(StdStreamKind::Stdout)
+    } else if addr == CERR_STREAMBUF_OBJ.as_ptr() as usize {
+        Some(StdStreamKind::Stderr)
+    } else {
+        None
+    }
+}
+
+/// Returns which standard stream a `basic_ostream<char>` pointer refers to,
+/// or `None` for custom output streams.
+#[inline]
+pub fn std_ostream_kind(stream: *const c_void) -> Option<StdStreamKind> {
+    let addr = stream as usize;
+    if addr == 0 {
+        return None;
+    }
+    if addr == COUT_OBJ.as_ptr() as usize {
+        Some(StdStreamKind::Stdout)
+    } else if addr == CERR_OBJ.as_ptr() as usize {
+        Some(StdStreamKind::Stderr)
+    } else {
+        None
+    }
+}
+
+/// Writes `bytes` to host stdout or stderr and flushes immediately.
+pub fn write_std_stream_bytes(kind: StdStreamKind, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let bounded = &bytes[..bytes.len().min(MAX_STD_STREAM_WRITE_BYTES)];
+    use std::io::Write;
+    match kind {
+        StdStreamKind::Stdout => {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(bounded);
+            let _ = out.flush();
+        }
+        StdStreamKind::Stderr => {
+            let mut err = std::io::stderr().lock();
+            let _ = err.write_all(bounded);
+            let _ = err.flush();
+        }
+    }
+}
+
+/// Flushes host stdout or stderr for a standard stream singleton.
+pub fn flush_std_stream(kind: StdStreamKind) {
+    use std::io::Write;
+    match kind {
+        StdStreamKind::Stdout => {
+            let _ = std::io::stdout().flush();
+        }
+        StdStreamKind::Stderr => {
+            let _ = std::io::stderr().flush();
+        }
+    }
+}
+
+/// Writes up to `count` bytes from a guest pointer if `sb` is a standard stream buffer.
+///
+/// # Safety
+/// If `count > 0`, `buf` must be valid to read for `min(count, MAX_STD_STREAM_WRITE_BYTES)` bytes.
+pub unsafe fn try_write_std_streambuf(sb: *const c_void, buf: *const u8, count: i64) -> bool {
+    let Some(kind) = std_streambuf_kind(sb) else {
+        return false;
+    };
+    if count <= 0 || !is_valid_ptr(buf) {
+        return true;
+    }
+    let len = (count as usize).min(MAX_STD_STREAM_WRITE_BYTES);
+    let bytes = unsafe { std::slice::from_raw_parts(buf, len) };
+    write_std_stream_bytes(kind, bytes);
+    true
+}
 // MSVC x64 virtual base table for `basic_ostream<char>`:
 // offset 0 = 0 (self), offset 4 = 0x10 (offset to `basic_ios<char>` subobject).
 static OSTREAM_VBTABLE: [i32; 2] = [0, 0x10];
@@ -301,13 +412,15 @@ fn ensure_singletons() {
 
         STD_STREAMBUF_OBJ[0].store(STREAMBUF_VTABLE.as_ptr() as usize, Ordering::Release);
         STD_STREAMBUF_OBJ[13].store(LOCALE_SINGLETON.as_ptr() as usize, Ordering::Release);
+        CERR_STREAMBUF_OBJ[0].store(STREAMBUF_VTABLE.as_ptr() as usize, Ordering::Release);
+        CERR_STREAMBUF_OBJ[13].store(LOCALE_SINGLETON.as_ptr() as usize, Ordering::Release);
 
-        init_std_ostream(&COUT_OBJ);
-        init_std_ostream(&CERR_OBJ);
+        init_std_ostream(&COUT_OBJ, &STD_STREAMBUF_OBJ);
+        init_std_ostream(&CERR_OBJ, &CERR_STREAMBUF_OBJ);
     });
 }
 
-fn init_std_ostream(obj: &[AtomicUsize; 16]) {
+fn init_std_ostream(obj: &[AtomicUsize; 16], sb: &[AtomicUsize; 16]) {
     // offset 0x00: vbptr -> [0, 0x10]
     obj[0].store(OSTREAM_VBTABLE.as_ptr() as usize, Ordering::Release);
     // offset 0x10 (slot 2): `ios_base` vftable
@@ -323,7 +436,7 @@ fn init_std_ostream(obj: &[AtomicUsize; 16]) {
     // offset 0x50 (slot 10): `_Ploc`
     obj[10].store(LOCALE_SINGLETON.as_ptr() as usize, Ordering::Release);
     // offset 0x58 (slot 11): `_Mystrbuf`
-    obj[11].store(STD_STREAMBUF_OBJ.as_ptr() as usize, Ordering::Release);
+    obj[11].store(sb.as_ptr() as usize, Ordering::Release);
     // offset 0x60 (slot 12): `_Tiestr = null`
     obj[12].store(0, Ordering::Release);
     // offset 0x68 (slot 13): `_Fillch = ' '`
@@ -403,7 +516,12 @@ hcb2_abi_fn!(hle_facet_decref(_this: *mut c_void) -> *mut c_void {
     ptr::null_mut()
 });
 
-hcb2_abi_fn!(hle_sb_overflow(_this: *mut c_void, ch: i32) -> i32 {
+hcb2_abi_fn!(hle_sb_overflow(this: *mut c_void, ch: i32) -> i32 {
+    if let Some(kind) = std_streambuf_kind(this) {
+        if (0..=255).contains(&ch) {
+            write_std_stream_bytes(kind, &[ch as u8]);
+        }
+    }
     ch
 });
 
@@ -415,11 +533,15 @@ hcb2_abi_fn!(hle_sb_underflow(_this: *mut c_void) -> i32 {
     -1
 });
 
-hcb2_abi_fn!(hle_sb_xsputn(_this: *mut c_void, _buf: *const u8, count: i64) -> i64 {
+hcb2_abi_fn!(hle_sb_xsputn(this: *mut c_void, buf: *const u8, count: i64) -> i64 {
+    let _ = unsafe { try_write_std_streambuf(this, buf, count) };
     count.max(0)
 });
 
-hcb2_abi_fn!(hle_sb_sync(_this: *mut c_void) -> i32 {
+hcb2_abi_fn!(hle_sb_sync(this: *mut c_void) -> i32 {
+    if let Some(kind) = std_streambuf_kind(this) {
+        flush_std_stream(kind);
+    }
     0
 });
 
@@ -942,7 +1064,12 @@ hcb2_abi_fn!(pub hle_ostream_ins_ios_manip(
     this
 });
 
-hcb2_abi_fn!(pub hle_ostream_put(this: *mut c_void, _ch: i8) -> *mut c_void { this });
+hcb2_abi_fn!(pub hle_ostream_put(this: *mut c_void, ch: i8) -> *mut c_void {
+    if let Some(kind) = std_ostream_kind(this) {
+        write_std_stream_bytes(kind, &[ch as u8]);
+    }
+    this
+});
 
 hcb2_abi_fn!(pub hle_ostream_tellp(
     _this: *mut c_void,
@@ -956,9 +1083,16 @@ hcb2_abi_fn!(pub hle_ostream_tellp(
 
 hcb2_abi_fn!(pub hle_ostream_write(
     this: *mut c_void,
-    _buf: *const u8,
-    _count: i64,
+    buf: *const u8,
+    count: i64,
 ) -> *mut c_void {
+    if let Some(kind) = std_ostream_kind(this) {
+        if count > 0 && is_valid_ptr(buf) {
+            let len = (count as usize).min(MAX_STD_STREAM_WRITE_BYTES);
+            let bytes = unsafe { std::slice::from_raw_parts(buf, len) };
+            write_std_stream_bytes(kind, bytes);
+        }
+    }
     this
 });
 
@@ -1707,6 +1841,40 @@ mod tests {
             );
             assert_eq!(n, 4);
             assert_eq!(&out[..4], b"ABC\0");
+        }
+    }
+
+    #[test]
+    fn std_stream_singletons_distinguish_cout_cerr_and_custom_buffers() {
+        ensure_singletons();
+        let cout_ptr = COUT_OBJ.as_ptr().cast::<c_void>();
+        let cerr_ptr = CERR_OBJ.as_ptr().cast::<c_void>();
+        let cout_sb = STD_STREAMBUF_OBJ.as_ptr().cast::<c_void>();
+        let cerr_sb = CERR_STREAMBUF_OBJ.as_ptr().cast::<c_void>();
+        let mut custom_sb = [0usize; 16];
+        let custom_ptr = custom_sb.as_mut_ptr().cast::<c_void>();
+
+        assert_eq!(std_ostream_kind(cout_ptr), Some(StdStreamKind::Stdout));
+        assert_eq!(std_ostream_kind(cerr_ptr), Some(StdStreamKind::Stderr));
+        assert_eq!(std_ostream_kind(custom_ptr), None);
+        assert_eq!(std_streambuf_kind(cout_sb), Some(StdStreamKind::Stdout));
+        assert_eq!(std_streambuf_kind(cerr_sb), Some(StdStreamKind::Stderr));
+        assert_eq!(std_streambuf_kind(custom_ptr), None);
+        assert_eq!(std_streambuf_kind(ptr::null()), None);
+
+        // Distinct streambuf pointers are wired into COUT_OBJ and CERR_OBJ.
+        assert_ne!(cout_sb, cerr_sb);
+        assert_eq!(COUT_OBJ[11].load(Ordering::Acquire), cout_sb as usize);
+        assert_eq!(CERR_OBJ[11].load(Ordering::Acquire), cerr_sb as usize);
+
+        unsafe {
+            assert_eq!(hle_sb_xsputn(custom_ptr, b"skip".as_ptr(), 4), 4);
+            assert_eq!(hle_sb_xsputn(cout_sb as *mut c_void, ptr::null(), 5), 5);
+            assert_eq!(
+                hle_sb_xsputn(cout_sb as *mut c_void, b"bad".as_ptr(), -3),
+                0
+            );
+            assert_eq!(hle_sb_sync(custom_ptr), 0);
         }
     }
 }

@@ -1264,30 +1264,35 @@ msvcp_abi_fn!(pub hle_streambuf_xsgetn(_this: *mut c_void, _buf: *mut u8, _count
     0
 });
 
-msvcp_abi_fn!(pub hle_streambuf_xsputn(_this: *mut c_void, _buf: *const u8, count: i64) -> i64 {
+msvcp_abi_fn!(pub hle_streambuf_xsputn(this: *mut c_void, buf: *const u8, count: i64) -> i64 {
     let st = &default_os_ext().msvcp140_ext;
     st.record_call(
         "?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z",
         HleCallDisposition::Handled,
     );
+    let _ = unsafe { super::human_cpp_batch2::try_write_std_streambuf(this, buf, count) };
     count.max(0)
 });
 
-msvcp_abi_fn!(pub hle_streambuf_sputn(_this: *mut c_void, _buf: *const u8, count: i64) -> i64 {
+msvcp_abi_fn!(pub hle_streambuf_sputn(this: *mut c_void, buf: *const u8, count: i64) -> i64 {
     let st = &default_os_ext().msvcp140_ext;
     st.record_call(
         "?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z",
         HleCallDisposition::Handled,
     );
+    let _ = unsafe { super::human_cpp_batch2::try_write_std_streambuf(this, buf, count) };
     count.max(0)
 });
 
-msvcp_abi_fn!(pub hle_streambuf_sputc(_this: *mut c_void, ch: u8) -> i32 {
+msvcp_abi_fn!(pub hle_streambuf_sputc(this: *mut c_void, ch: u8) -> i32 {
     let st = &default_os_ext().msvcp140_ext;
     st.record_call(
         "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z",
         HleCallDisposition::Handled,
     );
+    if let Some(kind) = super::human_cpp_batch2::std_streambuf_kind(this) {
+        super::human_cpp_batch2::write_std_stream_bytes(kind, &[ch]);
+    }
     i32::from(ch)
 });
 
@@ -1982,6 +1987,25 @@ mod tests {
             hle_streambuf_getloc(sb.as_ptr().cast(), &mut loc);
             assert_ne!(loc[0], 0);
             assert_eq!(loc[0], loc[1]);
+        }
+    }
+
+    #[test]
+    fn streambuf_put_methods_skip_custom_buffers_and_guard_bounds() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let _g = ResetGuard;
+        let mut custom_sb = [0u8; 0x68];
+        let custom_ptr = custom_sb.as_mut_ptr().cast::<c_void>();
+        unsafe {
+            hle_streambuf_ctor(custom_ptr);
+            assert_eq!(hle_streambuf_xsputn(custom_ptr, b"abc".as_ptr(), 3), 3);
+            assert_eq!(hle_streambuf_sputn(custom_ptr, b"xyz".as_ptr(), 3), 3);
+            assert_eq!(hle_streambuf_sputc(custom_ptr, b'Q'), i32::from(b'Q'));
+            assert_eq!(hle_streambuf_sputn(ptr::null_mut(), ptr::null(), 10), 10);
+            assert_eq!(
+                hle_streambuf_xsputn(ptr::null_mut(), b"neg".as_ptr(), -5),
+                0
+            );
         }
     }
 }

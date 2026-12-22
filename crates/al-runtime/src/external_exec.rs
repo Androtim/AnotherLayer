@@ -1593,14 +1593,20 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
             sym_name,
             "___chkstk_ms"
                 | "__C_specific_handler"
+                | "__CxxFrameHandler"
                 | "__CxxFrameHandler3"
                 | "__CxxFrameHandler4"
                 | "__chkstk"
                 | "__current_exception"
                 | "__current_exception_context"
+                | "__intrinsic_setjmp"
+                | "__intrinsic_setjmpex"
+                | "__std_terminate"
                 | "_chkstk"
                 | "_CxxThrowException"
                 | "_purecall"
+                | "_setjmp"
+                | "longjmp"
                 | "memcmp"
                 | "memcpy"
                 | "memmove"
@@ -7196,9 +7202,15 @@ mod tests {
                     &[
                         "__current_exception_context",
                         "__current_exception",
+                        "__CxxFrameHandler",
                         "__CxxFrameHandler3",
                         "__CxxFrameHandler4",
+                        "__intrinsic_setjmp",
+                        "__intrinsic_setjmpex",
+                        "__std_terminate",
                         "_CxxThrowException",
+                        "_setjmp",
+                        "longjmp",
                     ],
                 ),
                 (

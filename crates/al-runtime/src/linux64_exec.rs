@@ -5485,6 +5485,13 @@ unsafe extern "win64" fn hle_set_event(h_event: *mut c_void) -> i32 {
     )
 }
 
+fn signal_wasapi_event_handle(handle: u64) -> bool {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return false;
+    };
+    env.threading.set_event(handle, &env.recorder)
+}
+
 unsafe extern "win64" fn hle_reset_event(h_event: *mut c_void) -> i32 {
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
@@ -25948,6 +25955,7 @@ pub(super) fn run_native_linux64(
         .xinput_ext
         .attach_linux_guest(Arc::clone(&env.audio_input_com), env.recorder.clone());
     al_hle::xaudio2_com::set_live_pump_host(spawn_xaudio2_pump);
+    al_hle::audio_wasapi::set_event_signal_hook(Some(signal_wasapi_event_handle));
     os_ext.attach_last_error_setter(Some(set_last_error));
     os_ext
         .engine_ui
