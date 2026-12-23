@@ -1348,11 +1348,28 @@ hcb2_abi_fn!(pub hle_ostream_write(
     buf: *const u8,
     count: i64,
 ) -> *mut c_void {
+    if count <= 0 || !is_valid_ptr(buf) {
+        return this;
+    }
     if let Some(kind) = std_ostream_kind(this) {
-        if count > 0 && is_valid_ptr(buf) {
-            let len = (count as usize).min(MAX_STD_STREAM_WRITE_BYTES);
-            let bytes = unsafe { std::slice::from_raw_parts(buf, len) };
-            write_std_stream_bytes(kind, bytes);
+        let len = (count as usize).min(MAX_STD_STREAM_WRITE_BYTES);
+        let bytes = unsafe { std::slice::from_raw_parts(buf, len) };
+        write_std_stream_bytes(kind, bytes);
+        return this;
+    }
+    if is_valid_mut_ptr(this) {
+        unsafe {
+            let vbtable = ptr::read_unaligned(this.cast::<*const i32>());
+            if is_valid_ptr(vbtable) {
+                let ios_off = ptr::read_unaligned(vbtable.add(1));
+                if (0..=4096).contains(&ios_off) {
+                    let ios_ptr = this.cast::<u8>().add(ios_off as usize);
+                    let sb = ptr::read_unaligned(ios_ptr.add(0x48).cast::<*mut c_void>());
+                    if is_valid_mut_ptr(sb) {
+                        let _ = super::msvcp140_ext::hle_streambuf_sputn(sb, buf, count);
+                    }
+                }
+            }
         }
     }
     this
