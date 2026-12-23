@@ -4717,7 +4717,7 @@ impl VulkanDevice {
         self.pipeline_statistics_query_enabled
     }
 
-    pub(crate) const fn supports_occlusion_query_precise(&self) -> bool {
+    pub const fn supports_occlusion_query_precise(&self) -> bool {
         self.occlusion_query_precise_enabled
     }
 

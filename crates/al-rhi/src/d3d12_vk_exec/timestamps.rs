@@ -585,64 +585,66 @@ impl D3d12VkExecutor {
     pub(super) fn reset_batch_queries_before_pass(
         &mut self,
         vk_cmd: VkCommandBuffer,
-        commands: &[D3d12ExecCommand],
+        command_lists: &[&[D3d12ExecCommand]],
         valid_bits: u32,
         scratch: &mut ResetQueryScratch,
     ) -> Result<(), AlError> {
         scratch.clear();
         let mut any_heap = false;
-        for cmd in commands {
-            match cmd {
-                D3d12ExecCommand::BeginQuery {
-                    query_heap_id,
-                    query_type,
-                    index,
-                }
-                | D3d12ExecCommand::EndQuery {
-                    query_heap_id,
-                    query_type,
-                    index,
-                } if *query_type == D3D12_QUERY_TYPE_TIMESTAMP
-                    || is_scoped_query_type(*query_type) =>
-                {
-                    if !self.query_heaps.contains_key(query_heap_id) {
-                        let ht = query_heap_type_for_query_type(*query_type);
-                        self.ensure_query_heap_capacity(
-                            *query_heap_id,
-                            ht,
-                            index.saturating_add(1),
-                        )?;
+        for &commands in command_lists {
+            for cmd in commands {
+                match cmd {
+                    D3d12ExecCommand::BeginQuery {
+                        query_heap_id,
+                        query_type,
+                        index,
                     }
-                    any_heap = true;
-                    if let Some((_, indices)) = scratch
-                        .per_heap_indices
-                        .iter_mut()
-                        .find(|(hid, _)| *hid == *query_heap_id)
+                    | D3d12ExecCommand::EndQuery {
+                        query_heap_id,
+                        query_type,
+                        index,
+                    } if *query_type == D3D12_QUERY_TYPE_TIMESTAMP
+                        || is_scoped_query_type(*query_type) =>
                     {
-                        indices.push(*index);
-                    } else {
-                        scratch
+                        if !self.query_heaps.contains_key(query_heap_id) {
+                            let ht = query_heap_type_for_query_type(*query_type);
+                            self.ensure_query_heap_capacity(
+                                *query_heap_id,
+                                ht,
+                                index.saturating_add(1),
+                            )?;
+                        }
+                        any_heap = true;
+                        if let Some((_, indices)) = scratch
                             .per_heap_indices
-                            .push((*query_heap_id, vec![*index]));
+                            .iter_mut()
+                            .find(|(hid, _)| *hid == *query_heap_id)
+                        {
+                            indices.push(*index);
+                        } else {
+                            scratch
+                                .per_heap_indices
+                                .push((*query_heap_id, vec![*index]));
+                        }
                     }
-                }
-                D3d12ExecCommand::ResolveQueryData {
-                    query_heap_id,
-                    query_type,
-                    start_index,
-                    num_queries,
-                    ..
-                } if (*query_type == D3D12_QUERY_TYPE_TIMESTAMP
-                    || is_scoped_query_type(*query_type))
-                    && *num_queries > 0 =>
-                {
-                    let end = start_index.saturating_add(*num_queries);
-                    if !self.query_heaps.contains_key(query_heap_id) {
-                        let ht = query_heap_type_for_query_type(*query_type);
-                        self.ensure_query_heap_capacity(*query_heap_id, ht, end)?;
+                    D3d12ExecCommand::ResolveQueryData {
+                        query_heap_id,
+                        query_type,
+                        start_index,
+                        num_queries,
+                        ..
+                    } if (*query_type == D3D12_QUERY_TYPE_TIMESTAMP
+                        || is_scoped_query_type(*query_type))
+                        && *num_queries > 0 =>
+                    {
+                        let end = start_index.saturating_add(*num_queries);
+                        if !self.query_heaps.contains_key(query_heap_id) {
+                            let ht = query_heap_type_for_query_type(*query_type);
+                            self.ensure_query_heap_capacity(*query_heap_id, ht, end)?;
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
         }
 

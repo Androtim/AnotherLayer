@@ -1187,6 +1187,71 @@ impl D3d12VkExecutor {
         )
     }
 
+    /// Executes multiple D3D12 command lists in a single synchronous DIRECT queue submission
+    /// (`ID3D12CommandQueue::ExecuteCommandLists`), guaranteeing strict sequential visibility
+    /// across lists and full D3D12 default pipeline/IA/RS/OM state isolation at each CL boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_command_lists(
+        &mut self,
+        resources: &[D3d12ExecResourceSpec],
+        upload_data: &[(u64, &[u8])],
+        readback_targets: &[(u64, usize)],
+        gfx_psos: &[D3d12ExecGraphicsPsoSpec],
+        cmp_psos: &[D3d12ExecComputePsoSpec],
+        command_lists: &[&[D3d12ExecCommand]],
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<D3d12ExecBatchResult, AlError> {
+        self.execute_command_lists_on_queue(
+            D3d12ExecQueueKind::Direct,
+            resources,
+            upload_data,
+            readback_targets,
+            gfx_psos,
+            cmp_psos,
+            command_lists,
+            &[],
+            &[],
+            true,
+            recorder,
+        )
+    }
+
+    /// Executes multiple D3D12 command lists on `queue_kind` in a single submission with explicit
+    /// Vulkan timeline semaphore waits/signals and optional synchronous completion (`sync_wait`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_command_lists_on_queue(
+        &mut self,
+        queue_kind: D3d12ExecQueueKind,
+        resources: &[D3d12ExecResourceSpec],
+        upload_data: &[(u64, &[u8])],
+        readback_targets: &[(u64, usize)],
+        gfx_psos: &[D3d12ExecGraphicsPsoSpec],
+        cmp_psos: &[D3d12ExecComputePsoSpec],
+        command_lists: &[&[D3d12ExecCommand]],
+        wait_fences: &[(u64, u64)],
+        signal_fences: &[(u64, u64)],
+        sync_wait: bool,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<D3d12ExecBatchResult, AlError> {
+        let slices: Vec<D3d12ExecUploadSlice<'_>> = upload_data
+            .iter()
+            .map(|&(res_id, bytes)| D3d12ExecUploadSlice::full(res_id, bytes))
+            .collect();
+        self.execute_command_lists_on_queue_slices(
+            queue_kind,
+            resources,
+            &slices,
+            readback_targets,
+            gfx_psos,
+            cmp_psos,
+            command_lists,
+            wait_fences,
+            signal_fences,
+            sync_wait,
+            recorder,
+        )
+    }
+
     /// Executes a batch on `queue_kind` (`Direct` / `Compute` / `Copy`) with partial byte-range
     /// buffer upload slices (`offset` + `bytes`), preserving untouched bytes in destination
     /// host-visible buffers without reallocating or zeroing them.
@@ -1200,6 +1265,38 @@ impl D3d12VkExecutor {
         gfx_psos: &[D3d12ExecGraphicsPsoSpec],
         cmp_psos: &[D3d12ExecComputePsoSpec],
         commands: &[D3d12ExecCommand],
+        wait_fences: &[(u64, u64)],
+        signal_fences: &[(u64, u64)],
+        sync_wait: bool,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<D3d12ExecBatchResult, AlError> {
+        self.execute_command_lists_on_queue_slices(
+            queue_kind,
+            resources,
+            upload_slices,
+            readback_targets,
+            gfx_psos,
+            cmp_psos,
+            &[commands],
+            wait_fences,
+            signal_fences,
+            sync_wait,
+            recorder,
+        )
+    }
+
+    /// Executes multiple D3D12 command lists on `queue_kind` in a single Vulkan submission with
+    /// partial byte-range buffer upload slices and strict per-CL state isolation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_command_lists_on_queue_slices<'a>(
+        &mut self,
+        queue_kind: D3d12ExecQueueKind,
+        resources: &[D3d12ExecResourceSpec],
+        upload_slices: &[D3d12ExecUploadSlice<'a>],
+        readback_targets: &[(u64, usize)],
+        gfx_psos: &[D3d12ExecGraphicsPsoSpec],
+        cmp_psos: &[D3d12ExecComputePsoSpec],
+        command_lists: &[&[D3d12ExecCommand]],
         wait_fences: &[(u64, u64)],
         signal_fences: &[(u64, u64)],
         sync_wait: bool,
@@ -1286,12 +1383,14 @@ impl D3d12VkExecutor {
                 }
             }
         }
-        scan_uav_ids(
-            commands,
-            &mut self.uav_image_ids,
-            &self.images,
-            &mut batch_uav_ids,
-        );
+        for &cl in command_lists {
+            scan_uav_ids(
+                cl,
+                &mut self.uav_image_ids,
+                &self.images,
+                &mut batch_uav_ids,
+            );
+        }
         let t_res0 = if prof_on { Some(Instant::now()) } else { None };
         for res in resources {
             self.ensure_resource(res)?;
@@ -1346,7 +1445,12 @@ impl D3d12VkExecutor {
             && !sync_wait
             && self.should_defer_for_queue(queue_kind, wait_fences)
         {
-            self.defer_unrecorded_batch(queue_kind, commands, wait_fences, signal_fences)?;
+            self.defer_unrecorded_command_lists(
+                queue_kind,
+                command_lists,
+                wait_fences,
+                signal_fences,
+            )?;
             let elapsed_ns = t0.elapsed().as_nanos() as u64;
             if let Some(prof) = self.profiler.as_mut() {
                 prof.counters.cpu_execute_batch_total_ns += elapsed_ns;
@@ -1364,7 +1468,9 @@ impl D3d12VkExecutor {
         }
 
         let mut budget = BatchDescriptorPoolBudget::default();
-        self.accumulate_descriptor_pool_budget(commands, &mut budget);
+        for &cl in command_lists {
+            self.accumulate_descriptor_pool_budget(cl, &mut budget);
+        }
         let t_dp0 = if prof_on { Some(Instant::now()) } else { None };
         let mut batch_pool_state = descriptors::BatchDescPoolState::new(
             if budget.set_count > 0 {
@@ -1378,10 +1484,10 @@ impl D3d12VkExecutor {
             prof.counters.cpu_desc_pool_create_ns += t.elapsed().as_nanos() as u64;
         }
 
-        let exec_result = self.record_and_submit(
+        let exec_result = self.record_and_submit_command_lists(
             queue_kind,
             &mut batch_pool_state,
-            commands,
+            command_lists,
             wait_fences,
             signal_fences,
         );
