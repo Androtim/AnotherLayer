@@ -1022,6 +1022,9 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         }
         ("ntdll.dll", "NtReadFile") => hle_nt_read_file as *const () as usize,
         ("ntdll.dll", "NtWriteFile") => hle_nt_write_file as *const () as usize,
+        ("ntdll.dll", "NtQueryInformationProcess") => {
+            hle_nt_query_information_process as *const () as usize
+        }
         ("ntdll.dll", "NtQueryDirectoryFile") => hle_nt_query_directory_file as *const () as usize,
         ("ntdll.dll", "NtQueryDirectoryFileEx") => {
             hle_nt_query_directory_file_ex as *const () as usize

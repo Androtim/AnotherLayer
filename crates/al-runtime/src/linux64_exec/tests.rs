@@ -1951,6 +1951,7 @@ fn forwarder_load_library_get_proc_address_and_debug_id() {
         named_pipe_names: Mutex::new(BTreeMap::new()),
         conpty_bridges: Mutex::new(BTreeMap::new()),
         conpty_children: Mutex::new(BTreeMap::new()),
+        conpty_child_threads: Mutex::new(BTreeSet::new()),
         iocp_file_keys: Mutex::new(BTreeMap::new()),
         toolhelp_snapshots: Mutex::new(BTreeMap::new()),
         stack_guarantee: AtomicU32::new(0x2000),
@@ -2421,6 +2422,7 @@ pub(super) fn xinput_catalog_fixture(
         named_pipe_names: Mutex::new(BTreeMap::new()),
         conpty_bridges: Mutex::new(BTreeMap::new()),
         conpty_children: Mutex::new(BTreeMap::new()),
+        conpty_child_threads: Mutex::new(BTreeSet::new()),
         iocp_file_keys: Mutex::new(BTreeMap::new()),
         toolhelp_snapshots: Mutex::new(BTreeMap::new()),
         stack_guarantee: AtomicU32::new(0x2000),
@@ -2975,6 +2977,7 @@ fn linux64_kernel32_rsrc_resolves_thunks_and_loads_primary_and_dll_resources() {
         named_pipe_names: Mutex::new(BTreeMap::new()),
         conpty_bridges: Mutex::new(BTreeMap::new()),
         conpty_children: Mutex::new(BTreeMap::new()),
+        conpty_child_threads: Mutex::new(BTreeSet::new()),
         iocp_file_keys: Mutex::new(BTreeMap::new()),
         toolhelp_snapshots: Mutex::new(BTreeMap::new()),
         stack_guarantee: AtomicU32::new(0x2000),
@@ -3640,6 +3643,7 @@ fn linux64_winhttp_resolves_thunks_and_invokes_offline_lifecycle() {
         named_pipe_names: Mutex::new(BTreeMap::new()),
         conpty_bridges: Mutex::new(BTreeMap::new()),
         conpty_children: Mutex::new(BTreeMap::new()),
+        conpty_child_threads: Mutex::new(BTreeSet::new()),
         iocp_file_keys: Mutex::new(BTreeMap::new()),
         toolhelp_snapshots: Mutex::new(BTreeMap::new()),
         stack_guarantee: AtomicU32::new(0x2000),
@@ -4185,6 +4189,7 @@ fn linux64_wininet_resolves_thunks_and_invokes_offline_lifecycle() {
         named_pipe_names: Mutex::new(BTreeMap::new()),
         conpty_bridges: Mutex::new(BTreeMap::new()),
         conpty_children: Mutex::new(BTreeMap::new()),
+        conpty_child_threads: Mutex::new(BTreeSet::new()),
         iocp_file_keys: Mutex::new(BTreeMap::new()),
         toolhelp_snapshots: Mutex::new(BTreeMap::new()),
         stack_guarantee: AtomicU32::new(0x2000),
@@ -4612,6 +4617,7 @@ fn linux64_secur32_and_sspicli_resolve_thunks_and_invoke_offline_lifecycle() {
         named_pipe_names: Mutex::new(BTreeMap::new()),
         conpty_bridges: Mutex::new(BTreeMap::new()),
         conpty_children: Mutex::new(BTreeMap::new()),
+        conpty_child_threads: Mutex::new(BTreeSet::new()),
         iocp_file_keys: Mutex::new(BTreeMap::new()),
         toolhelp_snapshots: Mutex::new(BTreeMap::new()),
         stack_guarantee: AtomicU32::new(0x2000),
@@ -5058,6 +5064,7 @@ fn linux64_userenv_netapi32_and_dnsapi_resolve_thunks_and_invoke_offline_lifecyc
         named_pipe_names: Mutex::new(BTreeMap::new()),
         conpty_bridges: Mutex::new(BTreeMap::new()),
         conpty_children: Mutex::new(BTreeMap::new()),
+        conpty_child_threads: Mutex::new(BTreeSet::new()),
         iocp_file_keys: Mutex::new(BTreeMap::new()),
         toolhelp_snapshots: Mutex::new(BTreeMap::new()),
         stack_guarantee: AtomicU32::new(0x2000),
@@ -5514,6 +5521,7 @@ fn linux64_catalog_resolves_and_invokes_crypt32_ext_thunks() {
         named_pipe_names: Mutex::new(BTreeMap::new()),
         conpty_bridges: Mutex::new(BTreeMap::new()),
         conpty_children: Mutex::new(BTreeMap::new()),
+        conpty_child_threads: Mutex::new(BTreeSet::new()),
         iocp_file_keys: Mutex::new(BTreeMap::new()),
         toolhelp_snapshots: Mutex::new(BTreeMap::new()),
         stack_guarantee: AtomicU32::new(0x2000),
@@ -6791,6 +6799,7 @@ fn build_unit_test_exec_env(dir: &std::path::Path) -> Arc<LinuxExecEnv> {
         named_pipe_names: Mutex::new(BTreeMap::new()),
         conpty_bridges: Mutex::new(BTreeMap::new()),
         conpty_children: Mutex::new(BTreeMap::new()),
+        conpty_child_threads: Mutex::new(BTreeSet::new()),
         iocp_file_keys: Mutex::new(BTreeMap::new()),
         toolhelp_snapshots: Mutex::new(BTreeMap::new()),
         stack_guarantee: AtomicU32::new(0x2000),
@@ -8849,6 +8858,7 @@ fn entry321_live_autoload_delayload_pdata_and_tls_lifecycle() {
         named_pipe_names: Mutex::new(BTreeMap::new()),
         conpty_bridges: Mutex::new(BTreeMap::new()),
         conpty_children: Mutex::new(BTreeMap::new()),
+        conpty_child_threads: Mutex::new(BTreeSet::new()),
         iocp_file_keys: Mutex::new(BTreeMap::new()),
         toolhelp_snapshots: Mutex::new(BTreeMap::new()),
         stack_guarantee: AtomicU32::new(0x2000),
@@ -10851,12 +10861,16 @@ fn entry624_sandboxed_createprocess_validation_and_handle_lifecycle() {
         .insert(
             h_proc,
             Arc::new(Mutex::new(ConPtyChildState {
+                pid: child.id(),
                 child: Some(child),
                 exit_code: None,
-                thread_handle: h_thr,
                 io_pump: None,
             })),
         );
+    env.conpty_child_threads
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(h_thr);
     assert_eq!(
         unsafe { hle_wait_for_single_object(h_proc as usize as *mut c_void, 5000) },
         0
@@ -10901,12 +10915,16 @@ fn entry624_sandboxed_createprocess_validation_and_handle_lifecycle() {
         .insert(
             h_proc2,
             Arc::new(Mutex::new(ConPtyChildState {
+                pid: child2.id(),
                 child: Some(child2),
                 exit_code: None,
-                thread_handle: h_thr2,
                 io_pump: None,
             })),
         );
+    env.conpty_child_threads
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(h_thr2);
     let hs = [h_proc2 as usize as *mut c_void];
     assert_eq!(
         unsafe { hle_wait_for_multiple_objects(1, hs.as_ptr(), 1, 5000) },
@@ -12824,4 +12842,116 @@ fn entry684_validate_shared_sandbox_c_root_accepts_temp_child_and_rejects_escape
 
     let _ = fs::remove_dir_all(&valid);
     let _ = fs::remove_dir_all(&wrong_prefix);
+}
+
+#[test]
+fn entry688_close_handle_keeps_child_thread_handle_valid_after_process_close() {
+    let h_proc = 0x5000_0015u64;
+    let h_thr = 0x5000_0016u64;
+    let mut children = BTreeMap::new();
+    let mut child_threads = BTreeSet::new();
+    children.insert(
+        h_proc,
+        Arc::new(Mutex::new(ConPtyChildState {
+            child: None,
+            pid: 4242,
+            exit_code: Some(0),
+            io_pump: None,
+        })),
+    );
+    child_threads.insert(h_thr);
+
+    assert!(close_conpty_child_handle(
+        &mut children,
+        &mut child_threads,
+        h_proc
+    ));
+    assert!(children.is_empty());
+    // Closing hProcess first must leave hThread valid to close once.
+    assert!(close_conpty_child_handle(
+        &mut children,
+        &mut child_threads,
+        h_thr
+    ));
+    // Double-closing either handle must return false.
+    assert!(!close_conpty_child_handle(
+        &mut children,
+        &mut child_threads,
+        h_thr
+    ));
+    assert!(!close_conpty_child_handle(
+        &mut children,
+        &mut child_threads,
+        h_proc
+    ));
+
+    // Also verify closing hThread before hProcess works cleanly.
+    let h_proc2 = 0x5000_0025u64;
+    let h_thr2 = 0x5000_0026u64;
+    children.insert(
+        h_proc2,
+        Arc::new(Mutex::new(ConPtyChildState {
+            child: None,
+            pid: 4243,
+            exit_code: Some(7),
+            io_pump: None,
+        })),
+    );
+    child_threads.insert(h_thr2);
+    assert!(close_conpty_child_handle(
+        &mut children,
+        &mut child_threads,
+        h_thr2
+    ));
+    assert!(close_conpty_child_handle(
+        &mut children,
+        &mut child_threads,
+        h_proc2
+    ));
+    assert!(children.is_empty());
+    assert!(child_threads.is_empty());
+}
+
+#[test]
+fn entry688_fill_child_process_basic_info_writes_exit_status_and_pids() {
+    let mut small = [0xAAu8; 47];
+    assert!(!fill_child_process_basic_info(&mut small, 0, 123, 456));
+
+    let mut info = [0xFFu8; 48];
+    assert!(fill_child_process_basic_info(&mut info, 0, 257070, 257056));
+    assert_eq!(i32::from_le_bytes(info[0..4].try_into().unwrap()), 0);
+    assert_eq!(u64::from_le_bytes(info[8..16].try_into().unwrap()), 0);
+    assert_eq!(u64::from_le_bytes(info[32..40].try_into().unwrap()), 257070);
+    assert_eq!(u64::from_le_bytes(info[40..48].try_into().unwrap()), 257056);
+
+    assert!(fill_child_process_basic_info(&mut info, 259, 99, 100));
+    assert_eq!(i32::from_le_bytes(info[0..4].try_into().unwrap()), 259);
+}
+
+#[test]
+fn entry688_split_win32_child_args_handles_over_1024_args_and_fails_closed() {
+    let mut cmd = String::from(r#""T:\zig.exe" clang fixtures/mingw_getsp.S"#);
+    let mut expected_count = 3usize;
+    for i in 0..320 {
+        cmd.push_str(&format!(" -Xclang -target-feature -Xclang +f{i}"));
+        expected_count += 4;
+    }
+    assert!(expected_count > 1024 && expected_count < MAX_CREATE_PROCESS_ARGS);
+    let parsed = split_win32_child_args(&cmd).expect("parse >1024 args");
+    assert_eq!(parsed.len(), expected_count);
+    assert_eq!(parsed[0], r"T:\zig.exe");
+    assert_eq!(parsed.last().map(String::as_str), Some("+f319"));
+
+    // Quote/backslash escaping matches Win32 CommandLineToArgvW conventions.
+    let quoted = split_win32_child_args(r#"app.exe "a b\"c" d\\"#).expect("parse quoted");
+    assert_eq!(quoted, vec!["app.exe", r#"a b"c"#, r"d\\"]);
+
+    // Exceeding MAX_CREATE_PROCESS_ARGS or embedding NUL fails closed.
+    let too_many = "a ".repeat(MAX_CREATE_PROCESS_ARGS + 1);
+    assert_eq!(split_win32_child_args(&too_many), Err(ERROR_ACCESS_DENIED));
+    assert_eq!(split_win32_child_args("a\0b"), Err(ERROR_ACCESS_DENIED));
+    assert_eq!(
+        split_win32_child_args(&"x".repeat(MAX_CREATE_PROCESS_STR_LEN + 1)),
+        Err(ERROR_ACCESS_DENIED)
+    );
 }

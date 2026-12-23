@@ -536,10 +536,35 @@ impl ChildIoPump {
     }
 }
 
+fn close_conpty_child_handle(
+    children: &mut BTreeMap<u64, Arc<Mutex<ConPtyChildState>>>,
+    child_threads: &mut BTreeSet<u64>,
+    h: u64,
+) -> bool {
+    if child_threads.remove(&h) {
+        return true;
+    }
+    if children.contains_key(&h) {
+        let can_remove = children.get(&h).is_some_and(|arc| {
+            Arc::strong_count(arc) > 1
+                || arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .exit_code
+                    .is_some()
+        });
+        if can_remove {
+            children.remove(&h);
+        }
+        return true;
+    }
+    false
+}
+
 struct ConPtyChildState {
     child: Option<std::process::Child>,
+    pid: u32,
     exit_code: Option<u32>,
-    thread_handle: u64,
     io_pump: Option<ChildIoPump>,
 }
 
@@ -987,6 +1012,9 @@ struct LinuxExecEnv {
     named_pipe_names: Mutex<BTreeMap<String, Arc<LinuxPipeState>>>,
     conpty_bridges: Mutex<BTreeMap<usize, ConPtyBridgeState>>,
     conpty_children: Mutex<BTreeMap<u64, Arc<Mutex<ConPtyChildState>>>>,
+    /// Tracks child primary thread handles returned alongside `conpty_children`
+    /// so closing `hProcess` before `hThread` keeps `CloseHandle(hThread)` valid.
+    conpty_child_threads: Mutex<BTreeSet<u64>>,
     iocp_file_keys: Mutex<BTreeMap<u64, (IoCompletionPortHandle, u64)>>,
     toolhelp_snapshots: Mutex<BTreeMap<u64, LinuxToolhelpSnapshot>>,
     stack_guarantee: AtomicU32,
@@ -9290,35 +9318,18 @@ unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&h);
-    {
-        let mut children = env
+    if close_conpty_child_handle(
+        &mut env
             .conpty_children
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let is_proc_handle = children.contains_key(&h);
-        let is_thread_handle = !is_proc_handle
-            && children.values().any(|c| {
-                c.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .thread_handle
-                    == h
-            });
-        if is_proc_handle || is_thread_handle {
-            if is_proc_handle {
-                let can_remove = children.get(&h).is_some_and(|arc| {
-                    Arc::strong_count(arc) > 1
-                        || arc
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .exit_code
-                            .is_some()
-                });
-                if can_remove {
-                    children.remove(&h);
-                }
-            }
-            return 1;
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        &mut env
+            .conpty_child_threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        h,
+    ) {
+        return 1;
     }
     let ok = env.threading.close_handle(h, &env.recorder)
         || al_hle::win64_os_ext::default_os_ext()
@@ -24925,11 +24936,15 @@ fn bw_hook_spawn_conpty_process(
             h_process,
             Arc::new(Mutex::new(ConPtyChildState {
                 child: Some(child),
+                pid,
                 exit_code: None,
-                thread_handle: h_thread,
                 io_pump: None,
             })),
         );
+    env.conpty_child_threads
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(h_thread);
     env.recorder.emit_event(
         SubsystemDomain::Hle,
         "hle.conpty_spawn",
@@ -25156,6 +25171,63 @@ fn resolve_strict_sandbox_path(env: &LinuxExecEnv, raw: &str) -> Option<(PathBuf
         .or_else(|| resolve_strict_sandbox_posix_path(env, raw))
 }
 
+const MAX_CREATE_PROCESS_ARGS: usize = 4096;
+
+/// Splits a Win32 `CreateProcessA/W` command line using standard backslash/quote
+/// rules without silently truncating at ConPTY's 1024-argument cap.
+/// Returns `Err(ERROR_ACCESS_DENIED)` if input exceeds `MAX_CREATE_PROCESS_STR_LEN`,
+/// contains a NUL byte, or exceeds `MAX_CREATE_PROCESS_ARGS`.
+fn split_win32_child_args(input: &str) -> Result<Vec<String>, u32> {
+    if input.len() > MAX_CREATE_PROCESS_STR_LEN || input.contains('\0') {
+        return Err(ERROR_ACCESS_DENIED);
+    }
+    let mut out = Vec::new();
+    let mut chars = input.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if out.len() >= MAX_CREATE_PROCESS_ARGS {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+        let mut arg = String::new();
+        let mut in_quotes = false;
+        let mut backslashes = 0usize;
+        for ch in chars.by_ref() {
+            if ch == '\\' {
+                backslashes += 1;
+                continue;
+            }
+            if ch == '"' {
+                for _ in 0..(backslashes / 2) {
+                    arg.push('\\');
+                }
+                if backslashes % 2 == 1 {
+                    arg.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+                backslashes = 0;
+                continue;
+            }
+            for _ in 0..backslashes {
+                arg.push('\\');
+            }
+            backslashes = 0;
+            if !in_quotes && ch.is_whitespace() {
+                break;
+            }
+            arg.push(ch);
+        }
+        for _ in 0..backslashes {
+            arg.push('\\');
+        }
+        out.push(arg);
+    }
+    Ok(out)
+}
+
 fn resolve_sandboxed_pe64_target(
     env: &LinuxExecEnv,
     app_name: Option<&str>,
@@ -25166,12 +25238,10 @@ fn resolve_sandboxed_pe64_target(
             return Err(ERROR_ACCESS_DENIED);
         }
     }
-    if let Some(cmd) = cmd_line {
-        if cmd.len() > MAX_CREATE_PROCESS_STR_LEN || cmd.contains('\0') {
-            return Err(ERROR_ACCESS_DENIED);
-        }
-    }
-    let parsed_cmd = al_hle::win64_os_ext::conpty_linux::parse_win32_command_line(None, cmd_line);
+    let parsed_cmd = match cmd_line {
+        Some(cmd) => split_win32_child_args(cmd)?,
+        None => Vec::new(),
+    };
     let (target_token, child_args) = match app_name.map(str::trim).filter(|s| !s.is_empty()) {
         Some(app) => {
             let args = if parsed_cmd.len() > 1 {
@@ -25754,11 +25824,15 @@ unsafe fn spawn_sandboxed_win64_child(
             h_process,
             Arc::new(Mutex::new(ConPtyChildState {
                 child: Some(child),
+                pid,
                 exit_code: None,
-                thread_handle: h_thread,
                 io_pump,
             })),
         );
+    env.conpty_child_threads
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(h_thread);
     env.recorder
         .record_hle_call("KERNEL32.dll", sym_name, HleCallDisposition::Handled);
     env.recorder.emit_event(
@@ -26249,6 +26323,100 @@ unsafe extern "win64" fn hle_nt_create_named_pipe_file(
         );
     }
     STATUS_SUCCESS
+}
+
+fn fill_child_process_basic_info(
+    buf: &mut [u8],
+    exit_status: u32,
+    child_pid: u32,
+    parent_pid: u32,
+) -> bool {
+    const PROCESS_BASIC_INFO_BYTES: usize = 48;
+    if buf.len() < PROCESS_BASIC_INFO_BYTES {
+        return false;
+    }
+    buf[..PROCESS_BASIC_INFO_BYTES].fill(0);
+    buf[0..4].copy_from_slice(&(exit_status as i32).to_le_bytes());
+    buf[32..40].copy_from_slice(&u64::from(child_pid).to_le_bytes());
+    buf[40..48].copy_from_slice(&u64::from(parent_pid).to_le_bytes());
+    true
+}
+
+unsafe extern "win64" fn hle_nt_query_information_process(
+    process_handle: *mut c_void,
+    process_information_class: u32,
+    process_information: *mut u8,
+    process_information_length: u32,
+    return_length: *mut u32,
+) -> i32 {
+    const PROCESS_BASIC_INFORMATION: u32 = 0;
+    const PROCESS_BASIC_INFO_BYTES: usize = 48;
+    const STATUS_INFO_LENGTH_MISMATCH_NT: i32 = 0xC000_0004u32 as i32;
+    if process_information_class == PROCESS_BASIC_INFORMATION {
+        if let Some(env) = LinuxExecEnv::get_env() {
+            let h = process_handle as usize as u64;
+            let entry = env
+                .conpty_children
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&h)
+                .cloned();
+            if let Some(child_arc) = entry {
+                env.recorder.record_hle_call(
+                    "ntdll.dll",
+                    "NtQueryInformationProcess",
+                    HleCallDisposition::Handled,
+                );
+                if !return_length.is_null() {
+                    // SAFETY: caller supplied a writable return-length pointer.
+                    unsafe { ptr::write_unaligned(return_length, PROCESS_BASIC_INFO_BYTES as u32) };
+                }
+                if process_information.is_null()
+                    || (process_information as usize) < 0x10000
+                    || (process_information_length as usize) < PROCESS_BASIC_INFO_BYTES
+                {
+                    return STATUS_INFO_LENGTH_MISMATCH_NT;
+                }
+                let (exit_code, child_pid) = {
+                    let mut st = child_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (st.poll_exit_code(), st.pid)
+                };
+                let mut info = [0u8; PROCESS_BASIC_INFO_BYTES];
+                let _ = fill_child_process_basic_info(
+                    &mut info,
+                    exit_code,
+                    child_pid,
+                    std::process::id(),
+                );
+                // SAFETY: validated non-null buffer with at least 48 bytes.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        info.as_ptr(),
+                        process_information,
+                        PROCESS_BASIC_INFO_BYTES,
+                    );
+                }
+                return STATUS_SUCCESS;
+            }
+        }
+    }
+    let fallback: unsafe extern "win64" fn(*mut c_void, u32, *mut u8, u32, *mut u32) -> i32 = unsafe {
+        std::mem::transmute(
+            al_hle::win64_os_ext::cli_batch3_ext::hle_nt_query_information_process as *const ()
+                as usize,
+        )
+    };
+    unsafe {
+        fallback(
+            process_handle,
+            process_information_class,
+            process_information,
+            process_information_length,
+            return_length,
+        )
+    }
 }
 
 fn bw_hook_get_exit_code_process(h_process: usize) -> Option<u32> {
@@ -28875,6 +29043,7 @@ pub(super) fn run_native_linux64(
         named_pipe_names: Mutex::new(BTreeMap::new()),
         conpty_bridges: Mutex::new(BTreeMap::new()),
         conpty_children: Mutex::new(BTreeMap::new()),
+        conpty_child_threads: Mutex::new(BTreeSet::new()),
         iocp_file_keys: Mutex::new(BTreeMap::new()),
         toolhelp_snapshots: Mutex::new(BTreeMap::new()),
         stack_guarantee: AtomicU32::new(0x2000),
