@@ -706,7 +706,10 @@ impl GuestVmemManager {
             section.max_size - offset
         } else {
             let aligned = align_up_checked(view_size, GUEST_PAGE_SIZE)?;
-            if offset.saturating_add(aligned) > section.max_size {
+            let end_off = offset.checked_add(aligned).ok_or_else(|| {
+                AlError::invalid_input("hle::vmem", "MapViewOfFile3 offset + view_size overflow")
+            })?;
+            if end_off > section.max_size {
                 return Err(AlError::invalid_input(
                     "hle::vmem",
                     "MapViewOfFile3 view range exceeds section maximum size",
@@ -806,7 +809,10 @@ impl GuestVmemManager {
             ));
         }
         let page_start = align_down(addr, GUEST_PAGE_SIZE);
-        let page_end = align_up_checked(addr.saturating_add(size), GUEST_PAGE_SIZE)?;
+        let raw_end = addr.checked_add(size).ok_or_else(|| {
+            AlError::invalid_input("hle::vmem", "VirtualProtect addr + size overflow")
+        })?;
+        let page_end = align_up_checked(raw_end, GUEST_PAGE_SIZE)?;
 
         let mut guard = self
             .state
@@ -978,11 +984,20 @@ impl GuestVmemManager {
             }
         }
         if let Some((backing, map_off)) = &region.mapping_backing {
-            let rel_off = map_off.saturating_add(addr - region.base) as usize;
+            let rel_off = map_off
+                .checked_add(addr - region.base)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or(GuestMemoryFault::AccessViolation {
+                    fault_va: addr,
+                    is_write: true,
+                })?;
             let mut slice = backing
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if rel_off.saturating_add(data.len()) <= slice.len() {
+            if rel_off
+                .checked_add(data.len())
+                .is_some_and(|end| end <= slice.len())
+            {
                 slice[rel_off..rel_off + data.len()].copy_from_slice(data);
                 return Ok(());
             }
@@ -1081,11 +1096,20 @@ impl GuestVmemManager {
             }
         }
         if let Some((backing, map_off)) = &region.mapping_backing {
-            let rel_off = map_off.saturating_add(addr - region.base) as usize;
+            let rel_off = map_off
+                .checked_add(addr - region.base)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or(GuestMemoryFault::AccessViolation {
+                    fault_va: addr,
+                    is_write: false,
+                })?;
             let slice = backing
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if rel_off.saturating_add(len) <= slice.len() {
+            if rel_off
+                .checked_add(len)
+                .is_some_and(|end| end <= slice.len())
+            {
                 out.copy_from_slice(&slice[rel_off..rel_off + len]);
                 return Ok(out);
             }
@@ -1578,18 +1602,22 @@ fn insert_coalesced_range(map: &mut BTreeMap<u64, u64>, start: u64, len: u64) {
     if len == 0 {
         return;
     }
+    let Some(mut new_end) = start.checked_add(len) else {
+        return;
+    };
     let mut new_start = start;
-    let mut new_end = start.saturating_add(len);
 
     if let Some((&prev_start, &prev_len)) = map.range(..=start).next_back() {
-        if prev_start.saturating_add(prev_len) == new_start {
+        if prev_start.checked_add(prev_len) == Some(new_start) {
             map.remove(&prev_start);
             new_start = prev_start;
         }
     }
     if let Some(&next_len) = map.get(&new_end) {
-        map.remove(&new_end);
-        new_end = new_end.saturating_add(next_len);
+        if let Some(merged_end) = new_end.checked_add(next_len) {
+            map.remove(&new_end);
+            new_end = merged_end;
+        }
     }
     map.insert(new_start, new_end - new_start);
 }
@@ -1806,6 +1834,12 @@ fn virtual_alloc2_locked(
             "VirtualAlloc size must be > 0",
         ));
     }
+    if (alloc_type & (MEM_RELEASE | MEM_DECOMMIT)) != 0 {
+        return Err(AlError::invalid_input(
+            "hle::vmem",
+            format!("VirtualAlloc rejects free flags in alloc_type 0x{alloc_type:x}"),
+        ));
+    }
     let has_reserve = (alloc_type & MEM_RESERVE) != 0;
     let has_commit = (alloc_type & MEM_COMMIT) != 0;
     if !has_reserve && !has_commit {
@@ -1818,7 +1852,10 @@ fn virtual_alloc2_locked(
     if !has_reserve && has_commit {
         if let Some(addr) = req_addr {
             let page_start = align_down(addr, GUEST_PAGE_SIZE);
-            let page_end = align_up_checked(addr.saturating_add(size), GUEST_PAGE_SIZE)?;
+            let raw_end = addr.checked_add(size).ok_or_else(|| {
+                AlError::invalid_input("hle::vmem", "VirtualAlloc(MEM_COMMIT) addr + size overflow")
+            })?;
+            let page_end = align_up_checked(raw_end, GUEST_PAGE_SIZE)?;
             let (_, region) = find_region_mut(&mut state.regions, page_start, page_end)?;
             if region.is_placeholder {
                 return Err(AlError::invalid_input(
@@ -2128,8 +2165,20 @@ fn virtual_free_locked(
             ));
         }
         let page_start = align_down(addr, GUEST_PAGE_SIZE);
-        let page_end = align_up_checked(addr.saturating_add(size), GUEST_PAGE_SIZE)?;
+        let raw_end = addr.checked_add(size).ok_or_else(|| {
+            AlError::invalid_input(
+                "hle::vmem",
+                "VirtualFree(MEM_DECOMMIT) addr + size overflow",
+            )
+        })?;
+        let page_end = align_up_checked(raw_end, GUEST_PAGE_SIZE)?;
         let (_, region) = find_region_mut(&mut state.regions, page_start, page_end)?;
+        if region.is_placeholder {
+            return Err(AlError::invalid_input(
+                "hle::vmem",
+                "VirtualFree(MEM_DECOMMIT) cannot decommit an unreplaced placeholder",
+            ));
+        }
         let start_idx = ((page_start - region.base) / GUEST_PAGE_SIZE) as usize;
         let end_idx = ((page_end - region.base) / GUEST_PAGE_SIZE) as usize;
         for (idx, entry) in region.pages[start_idx..end_idx].iter_mut().enumerate() {
@@ -2547,5 +2596,225 @@ mod tests {
             )
             .unwrap();
         assert_eq!(fit, win_lo);
+    }
+
+    #[test]
+    fn vmem_overflow_zero_unaligned_guard_and_query_span_hardening() {
+        let vm = GuestVmemManager::new();
+
+        // Zero-size and invalid flag combinations rejected.
+        assert_eq!(
+            vm.virtual_alloc(None, 0, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            vm.virtual_alloc(None, GUEST_PAGE_SIZE, MEM_RELEASE, PAGE_READWRITE)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            vm.virtual_alloc(None, GUEST_PAGE_SIZE, MEM_DECOMMIT, PAGE_READWRITE)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            vm.virtual_alloc(
+                None,
+                GUEST_PAGE_SIZE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_NOACCESS | PAGE_GUARD
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // Overflow rejected cleanly across alloc, protect, and decommit.
+        assert_eq!(
+            vm.virtual_alloc(
+                Some(u64::MAX - 0x1000),
+                0x4000,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            vm.virtual_protect(u64::MAX - 0x100, 0x1000, PAGE_READONLY)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            vm.virtual_free(u64::MAX - 0x100, 0x1000, MEM_DECOMMIT)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // VirtualQuery contiguous span accuracy across mixed reserved/committed/guard pages.
+        let base = vm
+            .virtual_alloc(None, GUEST_PAGE_SIZE * 4, MEM_RESERVE, PAGE_NOACCESS)
+            .unwrap();
+        vm.virtual_alloc(Some(base), GUEST_PAGE_SIZE * 2, MEM_COMMIT, PAGE_READWRITE)
+            .unwrap();
+        vm.virtual_protect(base + GUEST_PAGE_SIZE, GUEST_PAGE_SIZE, PAGE_READONLY)
+            .unwrap();
+
+        let q0 = vm.virtual_query(base).unwrap();
+        assert_eq!(q0.state, MEM_COMMIT);
+        assert_eq!(q0.protect, PAGE_READWRITE);
+        assert_eq!(q0.region_size, GUEST_PAGE_SIZE);
+
+        let q1 = vm.virtual_query(base + GUEST_PAGE_SIZE).unwrap();
+        assert_eq!(q1.state, MEM_COMMIT);
+        assert_eq!(q1.protect, PAGE_READONLY);
+        assert_eq!(q1.region_size, GUEST_PAGE_SIZE);
+
+        let q2 = vm.virtual_query(base + GUEST_PAGE_SIZE * 2).unwrap();
+        assert_eq!(q2.state, MEM_RESERVE);
+        assert_eq!(q2.region_size, GUEST_PAGE_SIZE * 2);
+
+        // One-shot PAGE_GUARD trigger.
+        vm.virtual_protect(base, GUEST_PAGE_SIZE, PAGE_READWRITE | PAGE_GUARD)
+            .unwrap();
+        let fault = vm.write_guest_bytes_fault_aware(base, b"x").unwrap_err();
+        assert_eq!(fault.exception_code(), 0x8000_0001);
+        vm.write_guest_bytes_fault_aware(base, b"ok").unwrap();
+
+        // Idempotent decommit and unaligned MEM_RELEASE rejection.
+        vm.virtual_free(base, GUEST_PAGE_SIZE * 2, MEM_DECOMMIT)
+            .unwrap();
+        vm.virtual_free(base, GUEST_PAGE_SIZE * 2, MEM_DECOMMIT)
+            .unwrap();
+        assert!(vm
+            .virtual_free(base + GUEST_PAGE_SIZE, 0, MEM_RELEASE)
+            .is_err());
+        assert_eq!(
+            vm.virtual_free(base, 0, MEM_RELEASE).unwrap(),
+            GUEST_PAGE_SIZE * 4
+        );
+        // Double release rejected.
+        assert!(vm.virtual_free(base, 0, MEM_RELEASE).is_err());
+
+        // Decommit on placeholder rejected.
+        let ph = vm
+            .virtual_alloc2(
+                None,
+                GUEST_ALLOC_GRANULARITY,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            vm.virtual_free(ph, GUEST_PAGE_SIZE, MEM_DECOMMIT)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        vm.virtual_free(ph, 0, MEM_RELEASE).unwrap();
+    }
+
+    #[test]
+    fn vmem_fuzz_1000_alloc_protect_query_decommit_release_no_leaks() {
+        let vm = GuestVmemManager::new();
+        let base_regions = vm.stats().active_regions;
+        let mut seed: u64 = 0x564D_454D_0693_1234;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+
+        let mut live: Vec<(u64, u64)> = Vec::new();
+        for _ in 0..1000 {
+            let op = next_u64() % 6;
+            match op {
+                0 => {
+                    let pages = (next_u64() % 6) + 1;
+                    let sz = pages * GUEST_PAGE_SIZE;
+                    let alloc_type = if (next_u64() & 1) == 0 {
+                        MEM_RESERVE
+                    } else {
+                        MEM_RESERVE | MEM_COMMIT
+                    };
+                    let prot = match next_u64() % 5 {
+                        0 => PAGE_READWRITE,
+                        1 => PAGE_READONLY,
+                        2 => PAGE_EXECUTE_READ,
+                        3 => PAGE_READWRITE | PAGE_GUARD,
+                        _ => PAGE_EXECUTE_READWRITE,
+                    };
+                    match vm.virtual_alloc(None, sz, alloc_type, prot) {
+                        Ok(base) => {
+                            assert_ne!(prot, PAGE_EXECUTE_READWRITE);
+                            live.push((base, sz));
+                        }
+                        Err(e) => {
+                            if prot == PAGE_EXECUTE_READWRITE {
+                                assert_eq!(e.kind(), ErrorKind::PolicyViolation);
+                            }
+                        }
+                    }
+                }
+                1 => {
+                    if let Some(&(base, sz)) = live.get((next_u64() as usize) % live.len().max(1)) {
+                        let prot = match next_u64() % 4 {
+                            0 => PAGE_READWRITE,
+                            1 => PAGE_READONLY,
+                            2 => PAGE_EXECUTE_READ,
+                            _ => PAGE_EXECUTE_READWRITE,
+                        };
+                        let _ = vm.virtual_alloc(Some(base), sz, MEM_COMMIT, prot);
+                    }
+                }
+                2 => {
+                    if let Some(&(base, sz)) = live.get((next_u64() as usize) % live.len().max(1)) {
+                        let prot = match next_u64() % 5 {
+                            0 => PAGE_READWRITE,
+                            1 => PAGE_READONLY,
+                            2 => PAGE_EXECUTE_READ,
+                            3 => PAGE_NOACCESS,
+                            _ => PAGE_EXECUTE_READWRITE,
+                        };
+                        let _ = vm.virtual_protect(base, sz, prot);
+                    }
+                }
+                3 => {
+                    if let Some(&(base, _)) = live.get((next_u64() as usize) % live.len().max(1)) {
+                        let mbi = vm.virtual_query(base).unwrap();
+                        assert!(mbi.region_size >= GUEST_PAGE_SIZE);
+                        assert!(mbi.state == MEM_COMMIT || mbi.state == MEM_RESERVE);
+                    }
+                }
+                4 => {
+                    if let Some(&(base, sz)) = live.get((next_u64() as usize) % live.len().max(1)) {
+                        let _ = vm.virtual_free(base, sz, MEM_DECOMMIT);
+                    }
+                }
+                _ => {
+                    if !live.is_empty() {
+                        let idx = (next_u64() as usize) % live.len();
+                        let (base, _) = live.swap_remove(idx);
+                        vm.virtual_free(base, 0, MEM_RELEASE).unwrap();
+                    }
+                }
+            }
+        }
+
+        for (base, _) in live {
+            vm.virtual_free(base, 0, MEM_RELEASE).unwrap();
+        }
+        let stats = vm.stats();
+        assert_eq!(stats.overlapping_regions_found, 0);
+        assert_eq!(stats.active_regions, base_regions);
     }
 }

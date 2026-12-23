@@ -185,6 +185,8 @@ struct DcompVisualState {
     offset_x: f32,
     offset_y: f32,
     offset_z: f32,
+    transform_2d: [f32; 6],
+    clip_rect: Option<[f32; 4]>,
     opacity: f32,
     visible: bool,
 }
@@ -198,6 +200,8 @@ impl Default for DcompVisualState {
             offset_x: 0.0,
             offset_y: 0.0,
             offset_z: 0.0,
+            transform_2d: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            clip_rect: None,
             opacity: 1.0,
             visible: true,
         }
@@ -242,7 +246,7 @@ impl DcompDeviceState {
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            inner.commit_count += 1;
+            inner.commit_count = inner.commit_count.saturating_add(1);
             let mut out = Vec::new();
             let target_ids: Vec<u64> = inner.targets.keys().copied().collect();
             for tid in target_ids {
@@ -462,6 +466,20 @@ macro_rules! dcomp_fn {
 
 // ---- IUnknown ----
 
+#[inline]
+fn saturating_add_ref(ref_count: &AtomicU32) -> u32 {
+    let mut cur = ref_count.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(1) else {
+            return u32::MAX;
+        };
+        match ref_count.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 unsafe fn qi_impl(this: *mut DcompComObject, riid: *const Guid, ppv: *mut *mut c_void) -> i32 {
     if !is_valid_mut_ptr(ppv) {
         return E_POINTER;
@@ -475,7 +493,7 @@ unsafe fn qi_impl(this: *mut DcompComObject, riid: *const Guid, ppv: *mut *mut c
     }
     let iid = ptr::read_unaligned(riid);
     if supports_iid(&obj.payload, &iid) {
-        obj.ref_count.fetch_add(1, Ordering::Relaxed);
+        let _ = saturating_add_ref(&obj.ref_count);
         *ppv = this.cast();
         return S_OK;
     }
@@ -507,7 +525,7 @@ unsafe fn add_ref_impl(this: *mut DcompComObject) -> u32 {
     let Some(obj) = valid_obj(this) else {
         return 0;
     };
-    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+    saturating_add_ref(&obj.ref_count)
 }
 
 unsafe fn release_impl(this: *mut DcompComObject) -> u32 {
@@ -517,6 +535,7 @@ unsafe fn release_impl(this: *mut DcompComObject) -> u32 {
     let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
     if prev == 1 {
         std::sync::atomic::fence(Ordering::Acquire);
+        ptr::write_unaligned(ptr::addr_of_mut!((*this).magic), 0);
         drop(Box::from_raw(this));
         return 0;
     }
@@ -588,14 +607,20 @@ unsafe fn dev_create_target_for_hwnd_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
+    if hwnd == 0 {
+        return E_INVALIDARG;
+    }
     let state = Arc::clone(obj.payload.state());
     let id = {
         let mut inner = state
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(next) = inner.next_id.checked_add(1) else {
+            return E_INVALIDARG;
+        };
         let id = inner.next_id;
-        inner.next_id += 1;
+        inner.next_id = next;
         inner.targets.insert(
             id,
             DcompTargetState {
@@ -626,8 +651,11 @@ unsafe fn dev_create_visual_impl(this: *mut DcompComObject, pp_visual: *mut *mut
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(next) = inner.next_id.checked_add(1) else {
+            return E_INVALIDARG;
+        };
         let id = inner.next_id;
-        inner.next_id += 1;
+        inner.next_id = next;
         inner.visuals.insert(id, DcompVisualState::default());
         id
     };
@@ -713,9 +741,16 @@ unsafe fn target_set_root_impl(this: *mut DcompComObject, p_visual: *mut DcompCo
         let Some(vobj) = valid_obj(p_visual) else {
             return E_INVALIDARG;
         };
-        let DcompPayload::Visual { id: vid, .. } = &vobj.payload else {
+        let DcompPayload::Visual {
+            state: vstate,
+            id: vid,
+        } = &vobj.payload
+        else {
             return E_INVALIDARG;
         };
+        if !Arc::ptr_eq(state, vstate) {
+            return E_INVALIDARG;
+        }
         Some(*vid)
     };
     let mut inner = state
@@ -735,6 +770,9 @@ unsafe fn target_set_root_impl(this: *mut DcompComObject, p_visual: *mut DcompCo
 // ---- Visual Methods (MSVC x64 vtable order, with overloads reversed per group) ----
 
 unsafe fn vis_set_offset_x_f32_impl(this: *mut DcompComObject, x: f32) -> i32 {
+    if !x.is_finite() {
+        return E_INVALIDARG;
+    }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
@@ -745,13 +783,17 @@ unsafe fn vis_set_offset_x_f32_impl(this: *mut DcompComObject, x: f32) -> i32 {
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(v) = inner.visuals.get_mut(id) {
-        v.offset_x = x;
-    }
+    let Some(v) = inner.visuals.get_mut(id) else {
+        return E_INVALIDARG;
+    };
+    v.offset_x = x;
     S_OK
 }
 
 unsafe fn vis_set_offset_y_f32_impl(this: *mut DcompComObject, y: f32) -> i32 {
+    if !y.is_finite() {
+        return E_INVALIDARG;
+    }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
@@ -762,13 +804,17 @@ unsafe fn vis_set_offset_y_f32_impl(this: *mut DcompComObject, y: f32) -> i32 {
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(v) = inner.visuals.get_mut(id) {
-        v.offset_y = y;
-    }
+    let Some(v) = inner.visuals.get_mut(id) else {
+        return E_INVALIDARG;
+    };
+    v.offset_y = y;
     S_OK
 }
 
 unsafe fn vis_set_offset_z_f32_impl(this: *mut DcompComObject, z: f32) -> i32 {
+    if !z.is_finite() {
+        return E_INVALIDARG;
+    }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
@@ -779,13 +825,70 @@ unsafe fn vis_set_offset_z_f32_impl(this: *mut DcompComObject, z: f32) -> i32 {
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(v) = inner.visuals.get_mut(id) {
-        v.offset_z = z;
+    let Some(v) = inner.visuals.get_mut(id) else {
+        return E_INVALIDARG;
+    };
+    v.offset_z = z;
+    S_OK
+}
+
+unsafe fn vis_set_transform_matrix_impl(
+    this: *mut DcompComObject,
+    p_matrix: *const [f32; 6],
+) -> i32 {
+    if !is_valid_ptr(p_matrix) {
+        return E_POINTER;
     }
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let DcompPayload::Visual { state, id } = &obj.payload else {
+        return E_INVALIDARG;
+    };
+    let mat = ptr::read_unaligned(p_matrix);
+    if !mat.iter().all(|c| c.is_finite()) {
+        return E_INVALIDARG;
+    }
+    let mut inner = state
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(v) = inner.visuals.get_mut(id) else {
+        return E_INVALIDARG;
+    };
+    v.transform_2d = mat;
+    S_OK
+}
+
+unsafe fn vis_set_clip_rect_impl(this: *mut DcompComObject, p_rect: *const [f32; 4]) -> i32 {
+    if !is_valid_ptr(p_rect) {
+        return E_POINTER;
+    }
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let DcompPayload::Visual { state, id } = &obj.payload else {
+        return E_INVALIDARG;
+    };
+    let rect = ptr::read_unaligned(p_rect);
+    if !rect.iter().all(|c| c.is_finite()) {
+        return E_INVALIDARG;
+    }
+    let mut inner = state
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(v) = inner.visuals.get_mut(id) else {
+        return E_INVALIDARG;
+    };
+    v.clip_rect = Some(rect);
     S_OK
 }
 
 unsafe fn vis_set_opacity_f32_impl(this: *mut DcompComObject, opacity: f32) -> i32 {
+    if !opacity.is_finite() {
+        return E_INVALIDARG;
+    }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
@@ -796,9 +899,10 @@ unsafe fn vis_set_opacity_f32_impl(this: *mut DcompComObject, opacity: f32) -> i
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(v) = inner.visuals.get_mut(id) {
-        v.opacity = opacity.clamp(0.0, 1.0);
-    }
+    let Some(v) = inner.visuals.get_mut(id) else {
+        return E_INVALIDARG;
+    };
+    v.opacity = opacity.clamp(0.0, 1.0);
     S_OK
 }
 
@@ -813,9 +917,10 @@ unsafe fn vis_set_visible_impl(this: *mut DcompComObject, visible: i32) -> i32 {
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(v) = inner.visuals.get_mut(id) {
-        v.visible = visible != 0;
-    }
+    let Some(v) = inner.visuals.get_mut(id) else {
+        return E_INVALIDARG;
+    };
+    v.visible = visible != 0;
     S_OK
 }
 
@@ -858,6 +963,29 @@ unsafe fn vis_set_content_impl(this: *mut DcompComObject, p_content: *mut c_void
     S_OK
 }
 
+fn is_descendant_or_self(
+    visuals: &BTreeMap<u64, DcompVisualState>,
+    root: u64,
+    target: u64,
+) -> bool {
+    let mut stack = vec![root];
+    let mut visited = BTreeSet::new();
+    while let Some(cur) = stack.pop() {
+        if cur == target {
+            return true;
+        }
+        if !visited.insert(cur) {
+            continue;
+        }
+        if let Some(v) = visuals.get(&cur) {
+            for &ch in &v.children {
+                stack.push(ch);
+            }
+        }
+    }
+    false
+}
+
 unsafe fn vis_add_visual_impl(
     this: *mut DcompComObject,
     p_child: *mut DcompComObject,
@@ -873,35 +1001,61 @@ unsafe fn vis_add_visual_impl(
     let Some(cobj) = valid_obj(p_child) else {
         return E_INVALIDARG;
     };
-    let DcompPayload::Visual { id: cid, .. } = &cobj.payload else {
+    let DcompPayload::Visual {
+        state: cstate,
+        id: cid,
+    } = &cobj.payload
+    else {
         return E_INVALIDARG;
     };
+    if !Arc::ptr_eq(state, cstate) {
+        return E_INVALIDARG;
+    }
+    if *cid == *id {
+        return E_INVALIDARG;
+    }
     let ref_id = if p_ref.is_null() {
         None
     } else {
         let Some(robj) = valid_obj(p_ref) else {
             return E_INVALIDARG;
         };
-        let DcompPayload::Visual { id: rid, .. } = &robj.payload else {
+        let DcompPayload::Visual {
+            state: rstate,
+            id: rid,
+        } = &robj.payload
+        else {
             return E_INVALIDARG;
         };
+        if !Arc::ptr_eq(state, rstate) {
+            return E_INVALIDARG;
+        }
         Some(*rid)
     };
     let mut inner = state
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !inner.visuals.contains_key(id) || !inner.visuals.contains_key(cid) {
+        return E_INVALIDARG;
+    }
+    // Reject if child is already parented under this visual or any other visual.
+    if inner.visuals.values().any(|vis| vis.children.contains(cid)) {
+        return E_INVALIDARG;
+    }
+    // Reject ancestor cycles (adding an ancestor of `this` as a child).
+    if is_descendant_or_self(&inner.visuals, *cid, *id) {
+        return E_INVALIDARG;
+    }
     let Some(v) = inner.visuals.get_mut(id) else {
         return E_INVALIDARG;
     };
-    v.children.retain(|&c| c != *cid);
     if let Some(rid) = ref_id {
-        if let Some(pos) = v.children.iter().position(|&c| c == rid) {
-            let insert_at = if insert_above != 0 { pos + 1 } else { pos };
-            v.children.insert(insert_at, *cid);
-        } else {
-            v.children.push(*cid);
-        }
+        let Some(pos) = v.children.iter().position(|&c| c == rid) else {
+            return E_INVALIDARG;
+        };
+        let insert_at = if insert_above != 0 { pos + 1 } else { pos };
+        v.children.insert(insert_at, *cid);
     } else if insert_above != 0 {
         v.children.push(*cid);
     } else {
@@ -922,16 +1076,27 @@ unsafe fn vis_remove_visual_impl(this: *mut DcompComObject, p_child: *mut DcompC
     let Some(cobj) = valid_obj(p_child) else {
         return E_INVALIDARG;
     };
-    let DcompPayload::Visual { id: cid, .. } = &cobj.payload else {
+    let DcompPayload::Visual {
+        state: cstate,
+        id: cid,
+    } = &cobj.payload
+    else {
         return E_INVALIDARG;
     };
+    if !Arc::ptr_eq(state, cstate) {
+        return E_INVALIDARG;
+    }
     let mut inner = state
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(v) = inner.visuals.get_mut(id) {
-        v.children.retain(|&c| c != *cid);
-    }
+    let Some(v) = inner.visuals.get_mut(id) else {
+        return E_INVALIDARG;
+    };
+    let Some(pos) = v.children.iter().position(|&c| c == *cid) else {
+        return E_INVALIDARG;
+    };
+    v.children.remove(pos);
     S_OK
 }
 
@@ -946,9 +1111,10 @@ unsafe fn vis_remove_all_visuals_impl(this: *mut DcompComObject) -> i32 {
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(v) = inner.visuals.get_mut(id) {
-        v.children.clear();
-    }
+    let Some(v) = inner.visuals.get_mut(id) else {
+        return E_INVALIDARG;
+    };
+    v.children.clear();
     S_OK
 }
 
@@ -978,6 +1144,8 @@ dcomp_fn!(tgt_set_root(this: *mut DcompComObject, vis: *mut DcompComObject) -> i
 dcomp_fn!(vis_ox_f(this: *mut DcompComObject, x: f32) -> i32 => vis_set_offset_x_f32_impl);
 dcomp_fn!(vis_oy_f(this: *mut DcompComObject, y: f32) -> i32 => vis_set_offset_y_f32_impl);
 dcomp_fn!(vis_oz_f(this: *mut DcompComObject, z: f32) -> i32 => vis_set_offset_z_f32_impl);
+dcomp_fn!(vis_xform_m(this: *mut DcompComObject, m: *const [f32; 6]) -> i32 => vis_set_transform_matrix_impl);
+dcomp_fn!(vis_clip_r(this: *mut DcompComObject, r: *const [f32; 4]) -> i32 => vis_set_clip_rect_impl);
 dcomp_fn!(vis_op_f(this: *mut DcompComObject, o: f32) -> i32 => vis_set_opacity_f32_impl);
 dcomp_fn!(vis_visible(this: *mut DcompComObject, v: i32) -> i32 => vis_set_visible_impl);
 dcomp_fn!(vis_content(this: *mut DcompComObject, c: *mut c_void) -> i32 => vis_set_content_impl);
@@ -1144,13 +1312,13 @@ static VTBL_DCOMP_VISUAL3: ComVTable<34> = ComVTable([
     ok(),                                      // 5: SetOffsetY(IDCompositionAnimation*)
     vis_oy_f as *const () as *const c_void,    // 6: SetOffsetY(float)
     ok(),                                      // 7: SetTransform(IDCompositionTransform*)
-    ok(),                                      // 8: SetTransform(const D2D_MATRIX_3X2_F&)
+    vis_xform_m as *const () as *const c_void, // 8: SetTransform(const D2D_MATRIX_3X2_F&)
     ok(),                                      // 9: SetTransformParent
     ok(),                                      // 10: SetEffect
     ok(),                                      // 11: SetBitmapInterpolationMode
     ok(),                                      // 12: SetBorderMode
     ok(),                                      // 13: SetClip(IDCompositionClip*)
-    ok(),                                      // 14: SetClip(const D2D_RECT_F&)
+    vis_clip_r as *const () as *const c_void,  // 14: SetClip(const D2D_RECT_F&)
     vis_content as *const () as *const c_void, // 15: SetContent
     vis_add as *const () as *const c_void,     // 16: AddVisual
     vis_rem as *const () as *const c_void,     // 17: RemoveVisual
@@ -1334,6 +1502,330 @@ mod tests {
             unsafe {
                 assert!(valid_obj(bad).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn dcomp_tree_cycles_duplicates_ordering_cross_device_and_props() {
+        let mut dev1_raw: *mut c_void = ptr::null_mut();
+        let mut dev2_raw: *mut c_void = ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                hle_dcomposition_create_device(
+                    ptr::null_mut(),
+                    (&IID_IDCOMPOSITION_DEVICE as *const Guid).cast(),
+                    &mut dev1_raw,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                hle_dcomposition_create_device(
+                    ptr::null_mut(),
+                    (&IID_IDCOMPOSITION_DEVICE as *const Guid).cast(),
+                    &mut dev2_raw,
+                ),
+                S_OK
+            );
+            let dev1 = dev1_raw.cast::<DcompComObject>();
+            let dev2 = dev2_raw.cast::<DcompComObject>();
+
+            // Null hwnd rejected.
+            let mut bad_tgt: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_target_for_hwnd_impl(dev1, 0, 1, &mut bad_tgt),
+                E_INVALIDARG
+            );
+            assert!(bad_tgt.is_null());
+
+            let mut tgt_raw: *mut c_void = ptr::null_mut();
+            let mut a_raw: *mut c_void = ptr::null_mut();
+            let mut b_raw: *mut c_void = ptr::null_mut();
+            let mut c_raw: *mut c_void = ptr::null_mut();
+            let mut d_raw: *mut c_void = ptr::null_mut();
+            let mut foreign_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_target_for_hwnd_impl(dev1, 0x2002, 1, &mut tgt_raw),
+                S_OK
+            );
+            assert_eq!(dev_create_visual_impl(dev1, &mut a_raw), S_OK);
+            assert_eq!(dev_create_visual_impl(dev1, &mut b_raw), S_OK);
+            assert_eq!(dev_create_visual_impl(dev1, &mut c_raw), S_OK);
+            assert_eq!(dev_create_visual_impl(dev1, &mut d_raw), S_OK);
+            assert_eq!(dev_create_visual_impl(dev2, &mut foreign_raw), S_OK);
+
+            let tgt = tgt_raw.cast::<DcompComObject>();
+            let a = a_raw.cast::<DcompComObject>();
+            let b = b_raw.cast::<DcompComObject>();
+            let c = c_raw.cast::<DcompComObject>();
+            let d = d_raw.cast::<DcompComObject>();
+            let foreign = foreign_raw.cast::<DcompComObject>();
+
+            // Cross-device target root / add / remove rejected.
+            assert_eq!(target_set_root_impl(tgt, foreign), E_INVALIDARG);
+            assert_eq!(
+                vis_add_visual_impl(a, foreign, 1, ptr::null_mut()),
+                E_INVALIDARG
+            );
+            assert_eq!(vis_add_visual_impl(a, b, 1, foreign), E_INVALIDARG);
+            assert_eq!(vis_remove_visual_impl(a, foreign), E_INVALIDARG);
+
+            // Self-parent rejected.
+            assert_eq!(vis_add_visual_impl(a, a, 1, ptr::null_mut()), E_INVALIDARG);
+
+            // Ordering with insert_above and reference_visual:
+            // Add B to A -> [B]
+            assert_eq!(vis_add_visual_impl(a, b, 1, ptr::null_mut()), S_OK);
+            // Duplicate child rejected.
+            assert_eq!(vis_add_visual_impl(a, b, 1, ptr::null_mut()), E_INVALIDARG);
+            // Missing reference visual rejected.
+            assert_eq!(vis_add_visual_impl(a, c, 1, d), E_INVALIDARG);
+            // Add C below B -> [C, B]
+            assert_eq!(vis_add_visual_impl(a, c, 0, b), S_OK);
+            // Add D above C -> [C, D, B]
+            assert_eq!(vis_add_visual_impl(a, d, 1, c), S_OK);
+            let a_id = match &(*a).payload {
+                DcompPayload::Visual { id, .. } => *id,
+                _ => unreachable!(),
+            };
+            let b_id = match &(*b).payload {
+                DcompPayload::Visual { id, .. } => *id,
+                _ => unreachable!(),
+            };
+            let c_id = match &(*c).payload {
+                DcompPayload::Visual { id, .. } => *id,
+                _ => unreachable!(),
+            };
+            let d_id = match &(*d).payload {
+                DcompPayload::Visual { id, .. } => *id,
+                _ => unreachable!(),
+            };
+            {
+                let inner = (*a)
+                    .payload
+                    .state()
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                assert_eq!(inner.visuals[&a_id].children, vec![c_id, d_id, b_id]);
+            }
+
+            // Cannot re-parent a child already parented under A into B.
+            assert_eq!(vis_add_visual_impl(b, c, 1, ptr::null_mut()), E_INVALIDARG);
+            // Ancestor cycle rejected: B cannot add A as a child.
+            assert_eq!(vis_add_visual_impl(b, a, 1, ptr::null_mut()), E_INVALIDARG);
+
+            // Remove non-child fails with E_INVALIDARG.
+            assert_eq!(vis_remove_visual_impl(b, d), E_INVALIDARG);
+            assert_eq!(vis_remove_visual_impl(a, d), S_OK);
+            assert_eq!(vis_remove_visual_impl(a, d), E_INVALIDARG);
+
+            // Property setters: offsets, transform, clip, opacity, finite validation.
+            assert_eq!(vis_set_offset_x_f32_impl(a, f32::NAN), E_INVALIDARG);
+            assert_eq!(vis_set_offset_y_f32_impl(a, f32::INFINITY), E_INVALIDARG);
+            assert_eq!(
+                vis_set_offset_z_f32_impl(a, f32::NEG_INFINITY),
+                E_INVALIDARG
+            );
+            assert_eq!(vis_set_opacity_f32_impl(a, f32::NAN), E_INVALIDARG);
+            assert_eq!(vis_set_offset_x_f32_impl(a, 12.5), S_OK);
+            assert_eq!(vis_set_offset_y_f32_impl(a, -4.0), S_OK);
+            assert_eq!(vis_set_transform_matrix_impl(a, ptr::null()), E_POINTER);
+            let bad_mat = [1.0f32, f32::NAN, 0.0, 1.0, 0.0, 0.0];
+            assert_eq!(vis_set_transform_matrix_impl(a, &bad_mat), E_INVALIDARG);
+            let good_mat = [1.0f32, 0.0, 0.0, 1.0, 10.0, 20.0];
+            assert_eq!(vis_set_transform_matrix_impl(a, &good_mat), S_OK);
+            assert_eq!(vis_set_clip_rect_impl(a, ptr::null()), E_POINTER);
+            let bad_rect = [0.0f32, 0.0, f32::INFINITY, 100.0];
+            assert_eq!(vis_set_clip_rect_impl(a, &bad_rect), E_INVALIDARG);
+            let good_rect = [0.0f32, 0.0, 640.0, 480.0];
+            assert_eq!(vis_set_clip_rect_impl(a, &good_rect), S_OK);
+
+            // Atomic commit batching: pending_root does not become committed_root until Commit.
+            assert_eq!(target_set_root_impl(tgt, a), S_OK);
+            let tgt_id = match &(*tgt).payload {
+                DcompPayload::Target { id, .. } => *id,
+                _ => unreachable!(),
+            };
+            {
+                let inner = (*dev1)
+                    .payload
+                    .state()
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                assert_eq!(inner.targets[&tgt_id].pending_root, Some(a_id));
+                assert_eq!(inner.targets[&tgt_id].committed_root, None);
+            }
+            assert_eq!(dev_commit_impl(dev1), S_OK);
+            {
+                let inner = (*dev1)
+                    .payload
+                    .state()
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                assert_eq!(inner.targets[&tgt_id].committed_root, Some(a_id));
+                assert_eq!(inner.commit_count, 1);
+            }
+
+            // RemoveAllVisuals clears remaining children cleanly.
+            assert_eq!(vis_remove_all_visuals_impl(a), S_OK);
+            assert_eq!(vis_set_content_impl(a, ptr::null_mut()), S_OK);
+
+            // Keep Arc weak handle to confirm zero leaked references after releasing all COM objects.
+            let weak_dev1 = Arc::downgrade((*dev1).payload.state());
+            let weak_dev2 = Arc::downgrade((*dev2).payload.state());
+
+            assert_eq!(release_impl(foreign), 0);
+            assert_eq!(release_impl(d), 0);
+            assert_eq!(release_impl(c), 0);
+            assert_eq!(release_impl(b), 0);
+            assert_eq!(release_impl(a), 0);
+            assert_eq!(release_impl(tgt), 0);
+            assert_eq!(release_impl(dev2), 0);
+            assert_eq!(release_impl(dev1), 0);
+
+            assert!(weak_dev1.upgrade().is_none(), "dev1 state leaked");
+            assert!(weak_dev2.upgrade().is_none(), "dev2 state leaked");
+        }
+    }
+
+    #[test]
+    fn dcomp_fuzz_1000_visual_tree_and_com_no_panics_no_leaks() {
+        let mut seed: u64 = 0xD0C0_0693_CAFE_BABE;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+
+        let mut dev_raw: *mut c_void = ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                hle_dcomposition_create_device2(
+                    ptr::null_mut(),
+                    (&IID_IDCOMPOSITION_DESKTOP_DEVICE as *const Guid).cast(),
+                    &mut dev_raw,
+                ),
+                S_OK
+            );
+            let dev = dev_raw.cast::<DcompComObject>();
+            let weak_state = Arc::downgrade((*dev).payload.state());
+            let mut tgt_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_target_for_hwnd_impl(dev, 0x6930, 1, &mut tgt_raw),
+                S_OK
+            );
+            let tgt = tgt_raw.cast::<DcompComObject>();
+
+            let mut visuals: Vec<*mut DcompComObject> = Vec::new();
+            for _ in 0..8 {
+                let mut v_raw: *mut c_void = ptr::null_mut();
+                assert_eq!(dev_create_visual_impl(dev, &mut v_raw), S_OK);
+                visuals.push(v_raw.cast());
+            }
+
+            for _ in 0..1000 {
+                let op = next_u64() % 11;
+                let i = (next_u64() as usize) % visuals.len();
+                let j = (next_u64() as usize) % visuals.len();
+                let k = (next_u64() as usize) % visuals.len();
+                match op {
+                    0 => {
+                        let ref_p = if (next_u64() & 1) == 0 {
+                            ptr::null_mut()
+                        } else {
+                            visuals[k]
+                        };
+                        let above = (next_u64() & 1) as i32;
+                        let _ = vis_add_visual_impl(visuals[i], visuals[j], above, ref_p);
+                    }
+                    1 => {
+                        let _ = vis_remove_visual_impl(visuals[i], visuals[j]);
+                    }
+                    2 => {
+                        let _ = vis_remove_all_visuals_impl(visuals[i]);
+                    }
+                    3 => {
+                        let root = if (next_u64() % 4) == 0 {
+                            ptr::null_mut()
+                        } else {
+                            visuals[i]
+                        };
+                        let _ = target_set_root_impl(tgt, root);
+                    }
+                    4 => {
+                        assert_eq!(dev_commit_impl(dev), S_OK);
+                    }
+                    5 => {
+                        let val = if (next_u64() % 16) == 0 {
+                            f32::NAN
+                        } else {
+                            ((next_u64() % 200) as f32) - 100.0
+                        };
+                        let _ = vis_set_offset_x_f32_impl(visuals[i], val);
+                        let _ = vis_set_offset_y_f32_impl(visuals[i], val);
+                    }
+                    6 => {
+                        let mat = [1.0f32, 0.0, 0.0, 1.0, (i as f32) * 2.0, (j as f32) * 3.0];
+                        let p = if (next_u64() % 16) == 0 {
+                            ptr::null()
+                        } else {
+                            &mat as *const [f32; 6]
+                        };
+                        let _ = vis_set_transform_matrix_impl(visuals[i], p);
+                    }
+                    7 => {
+                        let rect = [0.0f32, 0.0, 1280.0, 720.0];
+                        let p = if (next_u64() % 16) == 0 {
+                            ptr::null()
+                        } else {
+                            &rect as *const [f32; 4]
+                        };
+                        let _ = vis_set_clip_rect_impl(visuals[i], p);
+                    }
+                    8 => {
+                        let op_v = ((next_u64() % 150) as f32) / 100.0;
+                        let _ = vis_set_opacity_f32_impl(visuals[i], op_v);
+                    }
+                    9 => {
+                        let _ = vis_set_visible_impl(visuals[i], (next_u64() & 1) as i32);
+                    }
+                    _ => {
+                        let mut dev3: *mut c_void = ptr::null_mut();
+                        if qi_impl(dev, &IID_IDCOMPOSITION_DEVICE3, &mut dev3) == S_OK {
+                            assert_eq!(release_impl(dev3.cast()), 0);
+                        }
+                    }
+                }
+            }
+
+            // Final invariant: no cycle anywhere in the visual graph.
+            {
+                let inner = (*dev)
+                    .payload
+                    .state()
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut seen_parent = BTreeSet::new();
+                for vis in inner.visuals.values() {
+                    for &ch in &vis.children {
+                        assert!(
+                            seen_parent.insert(ch),
+                            "visual {ch} appeared under multiple parents"
+                        );
+                    }
+                }
+            }
+
+            for v in visuals {
+                assert_eq!(release_impl(v), 0);
+            }
+            assert_eq!(release_impl(tgt), 0);
+            assert_eq!(release_impl(dev), 0);
+            assert!(weak_state.upgrade().is_none(), "dcomp state leaked in fuzz");
         }
     }
 }
