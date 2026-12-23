@@ -714,6 +714,15 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
             "kernel32.dll" | "kernelbase.dll",
             "WaitForMultipleObjects" | "WaitForMultipleObjectsEx",
         ) => hle_wait_for_multiple_objects as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "RegisterWaitForSingleObject") => {
+            hle_register_wait_for_single_object as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "UnregisterWait") => {
+            hle_unregister_wait as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "UnregisterWaitEx") => {
+            hle_unregister_wait_ex as *const () as usize
+        }
         ("kernel32.dll" | "kernelbase.dll", "InitializeSRWLock")
         | ("ntdll.dll", "RtlInitializeSRWLock") => hle_initialize_srw_lock as *const () as usize,
         ("kernel32.dll" | "kernelbase.dll", "AcquireSRWLockExclusive")

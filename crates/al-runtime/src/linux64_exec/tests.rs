@@ -1937,6 +1937,9 @@ fn forwarder_load_library_get_proc_address_and_debug_id() {
         mapped_views: Mutex::new(BTreeMap::new()),
         crt_fds: Mutex::new(BTreeMap::new()),
         crt_streams: Mutex::new(BTreeMap::new()),
+        crt_stdin: Mutex::new(CrtStdinState::default()),
+        next_wait_reg: AtomicU64::new(0x7800_0001),
+        wait_regs: Mutex::new(BTreeMap::new()),
         next_crt_fd: AtomicI32::new(3),
         next_luid_seq: AtomicU64::new(1),
         heap_allocs: (0..HEAP_ALLOC_SHARDS)
@@ -2404,6 +2407,9 @@ pub(super) fn xinput_catalog_fixture(
         mapped_views: Mutex::new(BTreeMap::new()),
         crt_fds: Mutex::new(BTreeMap::new()),
         crt_streams: Mutex::new(BTreeMap::new()),
+        crt_stdin: Mutex::new(CrtStdinState::default()),
+        next_wait_reg: AtomicU64::new(0x7800_0001),
+        wait_regs: Mutex::new(BTreeMap::new()),
         next_crt_fd: AtomicI32::new(3),
         next_luid_seq: AtomicU64::new(1),
         heap_allocs: (0..HEAP_ALLOC_SHARDS)
@@ -2955,6 +2961,9 @@ fn linux64_kernel32_rsrc_resolves_thunks_and_loads_primary_and_dll_resources() {
         mapped_views: Mutex::new(BTreeMap::new()),
         crt_fds: Mutex::new(BTreeMap::new()),
         crt_streams: Mutex::new(BTreeMap::new()),
+        crt_stdin: Mutex::new(CrtStdinState::default()),
+        next_wait_reg: AtomicU64::new(0x7800_0001),
+        wait_regs: Mutex::new(BTreeMap::new()),
         next_crt_fd: AtomicI32::new(3),
         next_luid_seq: AtomicU64::new(1),
         heap_allocs: (0..HEAP_ALLOC_SHARDS)
@@ -3617,6 +3626,9 @@ fn linux64_winhttp_resolves_thunks_and_invokes_offline_lifecycle() {
         mapped_views: Mutex::new(BTreeMap::new()),
         crt_fds: Mutex::new(BTreeMap::new()),
         crt_streams: Mutex::new(BTreeMap::new()),
+        crt_stdin: Mutex::new(CrtStdinState::default()),
+        next_wait_reg: AtomicU64::new(0x7800_0001),
+        wait_regs: Mutex::new(BTreeMap::new()),
         next_crt_fd: AtomicI32::new(3),
         next_luid_seq: AtomicU64::new(1),
         heap_allocs: (0..HEAP_ALLOC_SHARDS)
@@ -4159,6 +4171,9 @@ fn linux64_wininet_resolves_thunks_and_invokes_offline_lifecycle() {
         mapped_views: Mutex::new(BTreeMap::new()),
         crt_fds: Mutex::new(BTreeMap::new()),
         crt_streams: Mutex::new(BTreeMap::new()),
+        crt_stdin: Mutex::new(CrtStdinState::default()),
+        next_wait_reg: AtomicU64::new(0x7800_0001),
+        wait_regs: Mutex::new(BTreeMap::new()),
         next_crt_fd: AtomicI32::new(3),
         next_luid_seq: AtomicU64::new(1),
         heap_allocs: (0..HEAP_ALLOC_SHARDS)
@@ -4583,6 +4598,9 @@ fn linux64_secur32_and_sspicli_resolve_thunks_and_invoke_offline_lifecycle() {
         mapped_views: Mutex::new(BTreeMap::new()),
         crt_fds: Mutex::new(BTreeMap::new()),
         crt_streams: Mutex::new(BTreeMap::new()),
+        crt_stdin: Mutex::new(CrtStdinState::default()),
+        next_wait_reg: AtomicU64::new(0x7800_0001),
+        wait_regs: Mutex::new(BTreeMap::new()),
         next_crt_fd: AtomicI32::new(3),
         next_luid_seq: AtomicU64::new(1),
         heap_allocs: (0..HEAP_ALLOC_SHARDS)
@@ -5026,6 +5044,9 @@ fn linux64_userenv_netapi32_and_dnsapi_resolve_thunks_and_invoke_offline_lifecyc
         mapped_views: Mutex::new(BTreeMap::new()),
         crt_fds: Mutex::new(BTreeMap::new()),
         crt_streams: Mutex::new(BTreeMap::new()),
+        crt_stdin: Mutex::new(CrtStdinState::default()),
+        next_wait_reg: AtomicU64::new(0x7800_0001),
+        wait_regs: Mutex::new(BTreeMap::new()),
         next_crt_fd: AtomicI32::new(3),
         next_luid_seq: AtomicU64::new(1),
         heap_allocs: (0..HEAP_ALLOC_SHARDS)
@@ -5479,6 +5500,9 @@ fn linux64_catalog_resolves_and_invokes_crypt32_ext_thunks() {
         mapped_views: Mutex::new(BTreeMap::new()),
         crt_fds: Mutex::new(BTreeMap::new()),
         crt_streams: Mutex::new(BTreeMap::new()),
+        crt_stdin: Mutex::new(CrtStdinState::default()),
+        next_wait_reg: AtomicU64::new(0x7800_0001),
+        wait_regs: Mutex::new(BTreeMap::new()),
         next_crt_fd: AtomicI32::new(3),
         next_luid_seq: AtomicU64::new(1),
         heap_allocs: (0..HEAP_ALLOC_SHARDS)
@@ -6753,6 +6777,9 @@ fn build_unit_test_exec_env(dir: &std::path::Path) -> Arc<LinuxExecEnv> {
         mapped_views: Mutex::new(BTreeMap::new()),
         crt_fds: Mutex::new(BTreeMap::new()),
         crt_streams: Mutex::new(BTreeMap::new()),
+        crt_stdin: Mutex::new(CrtStdinState::default()),
+        next_wait_reg: AtomicU64::new(0x7800_0001),
+        wait_regs: Mutex::new(BTreeMap::new()),
         next_crt_fd: AtomicI32::new(3),
         next_luid_seq: AtomicU64::new(1),
         heap_allocs: (0..HEAP_ALLOC_SHARDS)
@@ -8808,6 +8835,9 @@ fn entry321_live_autoload_delayload_pdata_and_tls_lifecycle() {
         mapped_views: Mutex::new(BTreeMap::new()),
         crt_fds: Mutex::new(BTreeMap::new()),
         crt_streams: Mutex::new(BTreeMap::new()),
+        crt_stdin: Mutex::new(CrtStdinState::default()),
+        next_wait_reg: AtomicU64::new(0x7800_0001),
+        wait_regs: Mutex::new(BTreeMap::new()),
         next_crt_fd: AtomicI32::new(3),
         next_luid_seq: AtomicU64::new(1),
         heap_allocs: (0..HEAP_ALLOC_SHARDS)
@@ -11566,6 +11596,188 @@ fn entry641_move_file_with_progress_w_routed_and_replaces_in_place() {
     assert_eq!(get_last_error(), 0);
     assert!(!tmp_path.exists());
     assert_eq!(fs::read(&dst_path).unwrap(), b"updated-archive-bytes");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crt_stdin_state_reads_ungetc_eof_interrupted_and_error() {
+    struct MockReader {
+        chunks: VecDeque<std::io::Result<Vec<u8>>>,
+    }
+    impl Read for MockReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.chunks.pop_front() {
+                Some(Ok(data)) => {
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    if n < data.len() {
+                        self.chunks.push_front(Ok(data[n..].to_vec()));
+                    }
+                    Ok(n)
+                }
+                Some(Err(e)) => Err(e),
+                None => Ok(0),
+            }
+        }
+    }
+
+    let state = Mutex::new(CrtStdinState::default());
+    let mut reader = MockReader {
+        chunks: VecDeque::from([
+            Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+            Ok(b"hello".to_vec()),
+            Ok(b"!".to_vec()),
+        ]),
+    };
+
+    // Reads through Interrupted and returns the first positive chunk without blocking.
+    let mut buf = [0u8; 16];
+    assert_eq!(read_crt_stdin_from(&state, &mut reader, &mut buf), 5);
+    assert_eq!(&buf[..5], b"hello");
+    assert!(!state.lock().unwrap().eof);
+
+    // LIFO ungetc bytes are drained before hitting the underlying reader again.
+    state.lock().unwrap().unget_buf.extend_from_slice(b"XY");
+    let mut small = [0u8; 3];
+    assert_eq!(read_crt_stdin_from(&state, &mut reader, &mut small), 3);
+    assert_eq!(&small, b"YX!");
+    assert!(!state.lock().unwrap().eof);
+
+    // Empty read sets EOF and latches it.
+    assert_eq!(read_crt_stdin_from(&state, &mut reader, &mut buf), 0);
+    assert!(state.lock().unwrap().eof);
+    assert!(!state.lock().unwrap().err);
+
+    // Error sets err flag cleanly.
+    let err_state = Mutex::new(CrtStdinState::default());
+    let mut err_reader = MockReader {
+        chunks: VecDeque::from([Err(std::io::Error::other("boom"))]),
+    };
+    assert_eq!(
+        read_crt_stdin_from(&err_state, &mut err_reader, &mut buf),
+        0
+    );
+    assert!(err_state.lock().unwrap().err);
+    assert!(!err_state.lock().unwrap().eof);
+}
+
+#[test]
+fn register_wait_for_single_object_signals_timeout_and_unregister_ex() {
+    use std::sync::atomic::{AtomicU32, AtomicU8};
+
+    struct WaitCtx {
+        calls: AtomicU32,
+        last_fired: AtomicU8,
+    }
+    unsafe extern "win64" fn wait_cb(ctx: *mut c_void, timer_or_wait_fired: u8) {
+        let state = &*(ctx.cast::<WaitCtx>());
+        state
+            .last_fired
+            .store(timer_or_wait_fired, Ordering::Release);
+        state.calls.fetch_add(1, Ordering::AcqRel);
+    }
+
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _teb = GuestTeb::install().expect("install GuestTeb");
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("al_entry650_reg_wait_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let env = build_unit_test_exec_env(&dir);
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+
+    for dll in ["kernel32.dll", "kernelbase.dll"] {
+        assert_eq!(
+            resolve_linux_hle_target(&env, dll, "RegisterWaitForSingleObject"),
+            Some(hle_register_wait_for_single_object as *const () as usize as u64)
+        );
+        assert_eq!(
+            resolve_linux_hle_target(&env, dll, "UnregisterWait"),
+            Some(hle_unregister_wait as *const () as usize as u64)
+        );
+        assert_eq!(
+            resolve_linux_hle_target(&env, dll, "UnregisterWaitEx"),
+            Some(hle_unregister_wait_ex as *const () as usize as u64)
+        );
+    }
+
+    // Signaled event invokes callback with timer_or_wait_fired = 0 (WT_EXECUTEONLYONCE = 0x8).
+    let ev_sig = env.threading.create_event(true, false, &env.recorder);
+    let ctx_sig = WaitCtx {
+        calls: AtomicU32::new(0),
+        last_fired: AtomicU8::new(0xFF),
+    };
+    let mut wh_sig: *mut c_void = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            hle_register_wait_for_single_object(
+                &mut wh_sig,
+                ev_sig as usize as *mut c_void,
+                wait_cb as *const () as *const c_void,
+                (&raw const ctx_sig).cast_mut().cast(),
+                u32::MAX,
+                0x0000_0008,
+            )
+        },
+        1
+    );
+    assert!(!wh_sig.is_null());
+    assert!(env.threading.set_event(ev_sig, &env.recorder));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ctx_sig.calls.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(ctx_sig.calls.load(Ordering::Acquire), 1);
+    assert_eq!(ctx_sig.last_fired.load(Ordering::Acquire), 0);
+    assert_eq!(
+        unsafe { hle_unregister_wait_ex(wh_sig, usize::MAX as *mut c_void) },
+        1
+    );
+
+    // Unsignaled event with short timeout invokes callback with timer_or_wait_fired = 1.
+    let ev_to = env.threading.create_event(true, false, &env.recorder);
+    let ctx_to = WaitCtx {
+        calls: AtomicU32::new(0),
+        last_fired: AtomicU8::new(0xFF),
+    };
+    let mut wh_to: *mut c_void = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            hle_register_wait_for_single_object(
+                &mut wh_to,
+                ev_to as usize as *mut c_void,
+                wait_cb as *const () as *const c_void,
+                (&raw const ctx_to).cast_mut().cast(),
+                30,
+                0x0000_0008,
+            )
+        },
+        1
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ctx_to.calls.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(ctx_to.calls.load(Ordering::Acquire), 1);
+    assert_eq!(ctx_to.last_fired.load(Ordering::Acquire), 1);
+    assert_eq!(unsafe { hle_unregister_wait(wh_to) }, 1);
+    assert_eq!(unsafe { hle_unregister_wait(wh_to) }, 0);
+    assert_eq!(get_last_error(), ERROR_INVALID_HANDLE);
 
     let _ = fs::remove_dir_all(&dir);
 }

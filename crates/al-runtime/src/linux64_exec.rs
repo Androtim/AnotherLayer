@@ -434,6 +434,19 @@ struct CrtStreamState {
     err: bool,
 }
 
+#[derive(Default)]
+struct CrtStdinState {
+    unget_buf: Vec<u8>,
+    eof: bool,
+    err: bool,
+}
+
+struct RegisteredWaitState {
+    cancelled: AtomicBool,
+    done: Mutex<bool>,
+    done_cv: Condvar,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct CrtStat64 {
@@ -962,6 +975,9 @@ struct LinuxExecEnv {
     mapped_views: Mutex<BTreeMap<u64, LinuxMappedView>>,
     crt_fds: Mutex<BTreeMap<i32, CrtFdEntry>>,
     crt_streams: Mutex<BTreeMap<usize, CrtStreamState>>,
+    crt_stdin: Mutex<CrtStdinState>,
+    next_wait_reg: AtomicU64,
+    wait_regs: Mutex<BTreeMap<u64, Arc<RegisteredWaitState>>>,
     next_crt_fd: AtomicI32,
     next_luid_seq: AtomicU64,
     heap_allocs: Vec<Mutex<BTreeMap<usize, HeapAllocEntry>>>,
@@ -6337,6 +6353,270 @@ unsafe extern "win64" fn hle_cancel_waitable_timer(timer: *mut c_void) -> i32 {
         env.threading
             .cancel_waitable_timer(timer as usize as u64, &env.recorder),
     )
+}
+
+fn wait_single_object_once(env: &LinuxExecEnv, h: u64, timeout_ms: u32) -> u32 {
+    if env
+        .terminated_thread_exit_codes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&h)
+    {
+        return 0;
+    }
+    let conpty_child = env
+        .conpty_children
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h)
+        .cloned();
+    if let Some(child_state) = conpty_child {
+        let deadline = if timeout_ms == u32::MAX {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_millis(u64::from(timeout_ms)))
+        };
+        loop {
+            let done = child_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .poll_exit_code()
+                != 259;
+            if done {
+                return 0;
+            }
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    return WAIT_TIMEOUT_ERR;
+                }
+            }
+            if env.guest_exited.load(Ordering::Acquire) || env.input_runtime.output_closed() {
+                return WAIT_FAILED;
+            }
+            let sleep_ms = match deadline {
+                Some(dl) => dl
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .clamp(1, 10) as u64,
+                None => 10,
+            };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
+        }
+    }
+    env.threading
+        .wait_for_single_object(h, timeout_ms, &env.recorder)
+}
+
+unsafe extern "win64" fn hle_register_wait_for_single_object(
+    ph_new_wait_object: *mut *mut c_void,
+    object: *mut c_void,
+    callback: *const c_void,
+    context: *mut c_void,
+    dw_milliseconds: u32,
+    dw_flags: u32,
+) -> i32 {
+    const WT_EXECUTEONLYONCE: u32 = 0x0000_0008;
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder.record_hle_call(
+        "KERNEL32.dll",
+        "RegisterWaitForSingleObject",
+        HleCallDisposition::Handled,
+    );
+    if ph_new_wait_object.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    ptr::write_unaligned(ph_new_wait_object, ptr::null_mut());
+    let obj_h = object as usize as u64;
+    if object.is_null() || obj_h == u64::MAX {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if callback.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let wait_h = env.next_wait_reg.fetch_add(1, Ordering::Relaxed);
+    let state = Arc::new(RegisteredWaitState {
+        cancelled: AtomicBool::new(false),
+        done: Mutex::new(false),
+        done_cv: Condvar::new(),
+    });
+    env.wait_regs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(wait_h, Arc::clone(&state));
+    let env_c = Arc::clone(&env);
+    let state_c = Arc::clone(&state);
+    let cb_addr = callback as usize;
+    let ctx_addr = context as usize;
+    let only_once = (dw_flags & WT_EXECUTEONLYONCE) != 0;
+    let spawned = std::thread::Builder::new()
+        .name("al-reg-wait".to_owned())
+        .spawn(move || {
+            let finish = || {
+                let mut done = state_c
+                    .done
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *done = true;
+                state_c.done_cv.notify_all();
+            };
+            let _teb = match GuestTeb::install_with_context(
+                Some(Arc::clone(&env_c.peb)),
+                env_c.tls_template.as_ref(),
+            ) {
+                Ok(t) => t,
+                Err(_) => {
+                    finish();
+                    return;
+                }
+            };
+            let _guest_thread = GuestThreadGuard::enter(&env_c.input_runtime, false);
+            let dll_tls: Vec<(GuestStaticTlsTemplate, Vec<u64>, u64)> = env_c
+                .dll_tls_templates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            for (tmpl, _, _) in &dll_tls {
+                unsafe { install_dll_tls_slot_for_current_thread(tmpl) };
+            }
+            let cb_fn: unsafe extern "win64" fn(*mut c_void, u8) =
+                unsafe { std::mem::transmute(cb_addr) };
+            'outer: loop {
+                let deadline = if dw_milliseconds == u32::MAX {
+                    None
+                } else {
+                    Some(Instant::now() + Duration::from_millis(u64::from(dw_milliseconds)))
+                };
+                let timer_fired = loop {
+                    if state_c.cancelled.load(Ordering::Acquire)
+                        || env_c.guest_exited.load(Ordering::Acquire)
+                        || env_c.input_runtime.output_closed()
+                    {
+                        break 'outer;
+                    }
+                    let slice_ms = match deadline {
+                        Some(dl) => {
+                            let rem = dl.saturating_duration_since(Instant::now()).as_millis();
+                            if rem == 0 {
+                                break true;
+                            }
+                            rem.min(20) as u32
+                        }
+                        None => 20,
+                    };
+                    let rc = wait_single_object_once(&env_c, obj_h, slice_ms);
+                    match rc {
+                        0 => break false,
+                        WAIT_TIMEOUT_ERR => {
+                            if let Some(dl) = deadline {
+                                if Instant::now() >= dl {
+                                    break true;
+                                }
+                            }
+                        }
+                        _ => break 'outer,
+                    }
+                };
+                if state_c.cancelled.load(Ordering::Acquire)
+                    || env_c.guest_exited.load(Ordering::Acquire)
+                    || env_c.input_runtime.output_closed()
+                {
+                    break;
+                }
+                unsafe {
+                    cb_fn(ctx_addr as *mut c_void, u8::from(timer_fired));
+                }
+                if only_once {
+                    break;
+                }
+            }
+            finish();
+        });
+    if spawned.is_err() {
+        env.wait_regs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&wait_h);
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    ptr::write_unaligned(ph_new_wait_object, wait_h as usize as *mut c_void);
+    set_last_error(0);
+    1
+}
+
+fn unregister_wait_common(
+    wait_handle: *mut c_void,
+    completion_event: *mut c_void,
+    sym: &str,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder
+        .record_hle_call("KERNEL32.dll", sym, HleCallDisposition::Handled);
+    if wait_handle.is_null() {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    let state_opt = env
+        .wait_regs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(wait_handle as usize as u64));
+    let Some(state) = state_opt else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    state.cancelled.store(true, Ordering::Release);
+    let ev_h = completion_event as usize as u64;
+    if ev_h == u64::MAX {
+        let mut done = state
+            .done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*done {
+            done = state
+                .done_cv
+                .wait(done)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    } else if ev_h != 0 {
+        let env_c = Arc::clone(&env);
+        let state_c = Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("al-reg-wait-done".to_owned())
+            .spawn(move || {
+                let mut done = state_c
+                    .done
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !*done {
+                    done = state_c
+                        .done_cv
+                        .wait(done)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                let _ = env_c.threading.set_event(ev_h, &env_c.recorder);
+            });
+    }
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_unregister_wait(wait_handle: *mut c_void) -> i32 {
+    unregister_wait_common(wait_handle, ptr::null_mut(), "UnregisterWait")
+}
+
+unsafe extern "win64" fn hle_unregister_wait_ex(
+    wait_handle: *mut c_void,
+    completion_event: *mut c_void,
+) -> i32 {
+    unregister_wait_common(wait_handle, completion_event, "UnregisterWaitEx")
 }
 
 unsafe extern "win64" fn hle_wait_for_single_object(handle: *mut c_void, timeout_ms: u32) -> u32 {
@@ -21436,12 +21716,72 @@ unsafe fn write_crt_stream(stream: *mut c_void, bytes: &[u8]) -> bool {
     }
 }
 
+fn read_crt_stdin_from(
+    state: &Mutex<CrtStdinState>,
+    reader: &mut impl Read,
+    dst: &mut [u8],
+) -> usize {
+    if dst.is_empty() {
+        return 0;
+    }
+    let mut read_len = 0usize;
+    {
+        let mut st = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while read_len < dst.len() {
+            if let Some(b) = st.unget_buf.pop() {
+                dst[read_len] = b;
+                read_len += 1;
+            } else {
+                break;
+            }
+        }
+        if read_len == dst.len() || st.eof || st.err {
+            return read_len;
+        }
+    }
+    loop {
+        match reader.read(&mut dst[read_len..]) {
+            Ok(0) => {
+                state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .eof = true;
+                break;
+            }
+            Ok(n) => {
+                read_len += n;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .err = true;
+                break;
+            }
+        }
+    }
+    read_len
+}
+
+fn read_crt_stdin_bytes(env: &LinuxExecEnv, dst: &mut [u8]) -> usize {
+    let mut stdin = std::io::stdin();
+    read_crt_stdin_from(&env.crt_stdin, &mut stdin, dst)
+}
+
 unsafe fn read_crt_stream(env: &LinuxExecEnv, stream: *mut c_void, dst: &mut [u8]) -> usize {
     if dst.is_empty() {
         return 0;
     }
-    if crt_stream_std_fd(env, stream).is_some() {
-        return 0;
+    if let Some(std_fd) = crt_stream_std_fd(env, stream) {
+        return if std_fd == 0 {
+            read_crt_stdin_bytes(env, dst)
+        } else {
+            0
+        };
     }
     let (mut read_len, fd) = {
         let mut streams = env
@@ -22240,6 +22580,15 @@ unsafe extern "win64" fn hle_crt_ungetc(ch: i32, stream: *mut c_void) -> i32 {
     let Some(env) = LinuxExecEnv::get_env() else {
         return -1;
     };
+    if crt_stream_std_fd(&env, stream) == Some(0) {
+        let mut st = env
+            .crt_stdin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.unget_buf.push(ch as u8);
+        st.eof = false;
+        return ch & 0xFF;
+    }
     let mut streams = env
         .crt_streams
         .lock()
@@ -22308,6 +22657,17 @@ unsafe extern "win64" fn hle_crt_ungetwc(wc: u16, stream: *mut c_void) -> u16 {
     };
     let mut buf = [0u8; 4];
     let bytes = ch.encode_utf8(&mut buf).as_bytes();
+    if crt_stream_std_fd(&env, stream) == Some(0) {
+        let mut st = env
+            .crt_stdin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &b in bytes.iter().rev() {
+            st.unget_buf.push(b);
+        }
+        st.eof = false;
+        return wc;
+    }
     let mut streams = env
         .crt_streams
         .lock()
@@ -22498,15 +22858,28 @@ unsafe extern "win64" fn hle_crt_write(fd: i32, buf: *const u8, count: u32) -> i
 }
 
 unsafe extern "win64" fn hle_crt_read(fd: i32, buf: *mut u8, count: u32) -> i32 {
-    if fd == 0 {
-        return 0;
-    }
     if buf.is_null() {
         return -1;
     }
     let Some(env) = LinuxExecEnv::get_env() else {
         return -1;
     };
+    if fd == 0 {
+        let dst = std::slice::from_raw_parts_mut(buf, count as usize);
+        let n = read_crt_stdin_bytes(&env, dst);
+        let is_err = n == 0
+            && env
+                .crt_stdin
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .err;
+        return if is_err {
+            set_crt_errno(&env, 22);
+            -1
+        } else {
+            n as i32
+        };
+    }
     let Some(file_arc) = env
         .crt_fds
         .lock()
@@ -23557,8 +23930,17 @@ fn crt_hook_stream_tell(stream: *mut c_void) -> Result<i64, i32> {
 
 fn crt_hook_stream_eof(stream: *mut c_void) -> Option<i32> {
     let env = LinuxExecEnv::get_env()?;
-    if crt_stream_std_fd(&env, stream).is_some() {
-        return Some(0);
+    if let Some(std_fd) = crt_stream_std_fd(&env, stream) {
+        return if std_fd == 0 {
+            Some(i32::from(
+                env.crt_stdin
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .eof,
+            ))
+        } else {
+            Some(0)
+        };
     }
     let res = env
         .crt_streams
@@ -23571,8 +23953,17 @@ fn crt_hook_stream_eof(stream: *mut c_void) -> Option<i32> {
 
 fn crt_hook_stream_error(stream: *mut c_void) -> Option<i32> {
     let env = LinuxExecEnv::get_env()?;
-    if crt_stream_std_fd(&env, stream).is_some() {
-        return Some(0);
+    if let Some(std_fd) = crt_stream_std_fd(&env, stream) {
+        return if std_fd == 0 {
+            Some(i32::from(
+                env.crt_stdin
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .err,
+            ))
+        } else {
+            Some(0)
+        };
     }
     let res = env
         .crt_streams
@@ -23590,8 +23981,24 @@ fn crt_hook_stream_read_byte(
     let Some(env) = LinuxExecEnv::get_env() else {
         return CrtReadByte::UnknownStream;
     };
-    if crt_stream_std_fd(&env, stream).is_some() {
-        return CrtReadByte::Eof;
+    if let Some(std_fd) = crt_stream_std_fd(&env, stream) {
+        if std_fd != 0 {
+            return CrtReadByte::Eof;
+        }
+        let mut b = [0u8; 1];
+        if read_crt_stdin_bytes(&env, &mut b) == 1 {
+            return CrtReadByte::Byte(b[0]);
+        }
+        let is_err = env
+            .crt_stdin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .err;
+        return if is_err {
+            CrtReadByte::Error
+        } else {
+            CrtReadByte::Eof
+        };
     }
     let known = env
         .crt_streams
@@ -26224,6 +26631,15 @@ fn ucrt_hook_clearerr_stream(stream: *mut c_void) {
     let Some(env) = LinuxExecEnv::get_env() else {
         return;
     };
+    if crt_stream_std_fd(&env, stream) == Some(0) {
+        let mut st = env
+            .crt_stdin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.eof = false;
+        st.err = false;
+        return;
+    }
     if let Some(st) = env
         .crt_streams
         .lock()
@@ -27637,6 +28053,9 @@ pub(super) fn run_native_linux64(
         mapped_views: Mutex::new(BTreeMap::new()),
         crt_fds: Mutex::new(BTreeMap::new()),
         crt_streams: Mutex::new(BTreeMap::new()),
+        crt_stdin: Mutex::new(CrtStdinState::default()),
+        next_wait_reg: AtomicU64::new(0x7800_0001),
+        wait_regs: Mutex::new(BTreeMap::new()),
         next_crt_fd: AtomicI32::new(3),
         next_luid_seq: AtomicU64::new(1),
         heap_allocs: (0..HEAP_ALLOC_SHARDS)
