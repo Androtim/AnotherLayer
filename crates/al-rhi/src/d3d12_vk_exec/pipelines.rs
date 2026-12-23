@@ -643,6 +643,294 @@ pub(super) fn patch_spirv_dual_source_outputs(words: &[u32]) -> std::borrow::Cow
     std::borrow::Cow::Owned(out)
 }
 
+/// Rewrites vertex shaders that read `BuiltIn::InstanceIndex` (`43`) without
+/// `BuiltIn::BaseInstance` (`4425`) so that loads produce `InstanceIndex - BaseInstance`.
+///
+/// D3D12 defines `SV_InstanceID` as zero-based relative to `StartInstanceLocation`, whereas
+/// Vulkan's `InstanceIndex` includes `firstInstance`. When `shaderDrawParameters` is enabled,
+/// subtracting `BaseInstance` aligns translated HLSL/DXBC/DXIL vertex shaders with D3D12
+/// semantics.
+///
+/// Returns `Cow::Borrowed(words)` unchanged when the module is not a vertex shader, does not
+/// use `BuiltIn::InstanceIndex`, or already references `BuiltIn::BaseInstance`.
+pub(super) fn patch_spirv_vertex_instance_id_base_subtract(
+    words: &[u32],
+) -> std::borrow::Cow<'_, [u32]> {
+    const SPV_MAGIC: u32 = 0x0723_0203;
+    const OP_EXTENSION: u16 = 10;
+    const OP_ENTRY_POINT: u16 = 15;
+    const OP_CAPABILITY: u16 = 17;
+    const OP_TYPE_INT: u16 = 21;
+    const OP_TYPE_POINTER: u16 = 32;
+    const OP_VARIABLE: u16 = 59;
+    const OP_LOAD: u16 = 61;
+    const OP_DECORATE: u16 = 71;
+    const OP_ISUB: u16 = 130;
+
+    const EXEC_MODEL_VERTEX: u32 = 0;
+    const STORAGE_CLASS_INPUT: u32 = 1;
+    const DEC_BUILTIN: u32 = 11;
+    const BUILTIN_INSTANCE_INDEX: u32 = 43;
+    const BUILTIN_BASE_INSTANCE: u32 = 4425;
+    const CAP_DRAW_PARAMETERS: u32 = 4427;
+    const EXT_DRAW_PARAMS_NAME: &str = "SPV_KHR_shader_draw_parameters";
+
+    if words.len() < 5 || words[0] != SPV_MAGIC {
+        return std::borrow::Cow::Borrowed(words);
+    }
+    let spv_version = words[1];
+    let mut next_id = words[3];
+
+    let mut is_vertex = false;
+    let mut has_draw_params_cap = false;
+    let mut has_draw_params_ext = false;
+    let mut has_base_instance = false;
+    let mut last_cap_end: Option<usize> = None;
+    let mut inst_index_var: Option<u32> = None;
+    let mut inst_index_dec_end: Option<usize> = None;
+    let mut int32_types: BTreeSet<u32> = BTreeSet::new();
+    let mut input_ptr_pointee: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut input_var_ptr_ty: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut inst_load_count = 0usize;
+
+    let mut idx = 5usize;
+    while idx < words.len() {
+        let word0 = words[idx];
+        let wc = (word0 >> 16) as usize;
+        let op = (word0 & 0xFFFF) as u16;
+        if wc == 0 || wc > words.len() - idx {
+            return std::borrow::Cow::Borrowed(words);
+        }
+        match op {
+            OP_CAPABILITY if wc == 2 => {
+                if words[idx + 1] == CAP_DRAW_PARAMETERS {
+                    has_draw_params_cap = true;
+                }
+                last_cap_end = Some(idx + wc);
+            }
+            OP_EXTENSION if wc >= 2 => {
+                let mut bytes = Vec::with_capacity((wc - 1) * 4);
+                for &w in &words[idx + 1..idx + wc] {
+                    let le = w.to_le_bytes();
+                    let mut done = false;
+                    for b in le {
+                        if b == 0 {
+                            done = true;
+                            break;
+                        }
+                        bytes.push(b);
+                    }
+                    if done {
+                        break;
+                    }
+                }
+                if bytes.as_slice() == EXT_DRAW_PARAMS_NAME.as_bytes() {
+                    has_draw_params_ext = true;
+                }
+            }
+            OP_ENTRY_POINT if wc >= 2 && words[idx + 1] == EXEC_MODEL_VERTEX => {
+                is_vertex = true;
+            }
+            OP_DECORATE if wc == 4 && words[idx + 2] == DEC_BUILTIN => {
+                if words[idx + 3] == BUILTIN_INSTANCE_INDEX && inst_index_var.is_none() {
+                    inst_index_var = Some(words[idx + 1]);
+                    inst_index_dec_end = Some(idx + wc);
+                } else if words[idx + 3] == BUILTIN_BASE_INSTANCE {
+                    has_base_instance = true;
+                }
+            }
+            OP_TYPE_INT if wc == 4 && words[idx + 2] == 32 => {
+                int32_types.insert(words[idx + 1]);
+            }
+            OP_TYPE_POINTER if wc == 4 && words[idx + 2] == STORAGE_CLASS_INPUT => {
+                input_ptr_pointee.insert(words[idx + 1], words[idx + 3]);
+            }
+            OP_VARIABLE if wc >= 4 && words[idx + 3] == STORAGE_CLASS_INPUT => {
+                input_var_ptr_ty.insert(words[idx + 2], words[idx + 1]);
+            }
+            _ => {}
+        }
+        idx += wc;
+    }
+
+    if !is_vertex || has_base_instance {
+        return std::borrow::Cow::Borrowed(words);
+    }
+    let Some(inst_var_id) = inst_index_var else {
+        return std::borrow::Cow::Borrowed(words);
+    };
+    let Some(&inst_ptr_ty) = input_var_ptr_ty.get(&inst_var_id) else {
+        return std::borrow::Cow::Borrowed(words);
+    };
+    let Some(&inst_scalar_ty) = input_ptr_pointee.get(&inst_ptr_ty) else {
+        return std::borrow::Cow::Borrowed(words);
+    };
+    if !int32_types.contains(&inst_scalar_ty) {
+        return std::borrow::Cow::Borrowed(words);
+    }
+
+    // Confirm at least one OpLoad reads the InstanceIndex variable.
+    idx = 5;
+    while idx < words.len() {
+        let word0 = words[idx];
+        let wc = (word0 >> 16) as usize;
+        let op = (word0 & 0xFFFF) as u16;
+        if op == OP_LOAD
+            && wc >= 4
+            && words[idx + 1] == inst_scalar_ty
+            && words[idx + 3] == inst_var_id
+        {
+            inst_load_count += 1;
+        }
+        idx += wc;
+    }
+    if inst_load_count == 0 {
+        return std::borrow::Cow::Borrowed(words);
+    }
+
+    let need_ext = spv_version < 0x0001_0300 && !has_draw_params_ext;
+    let ext_words: Vec<u32> = if need_ext {
+        let mut bytes = EXT_DRAW_PARAMS_NAME.as_bytes().to_vec();
+        bytes.push(0);
+        while bytes.len() % 4 != 0 {
+            bytes.push(0);
+        }
+        let mut ew = Vec::with_capacity(1 + bytes.len() / 4);
+        ew.push((((1 + bytes.len() / 4) as u32) << 16) | u32::from(OP_EXTENSION));
+        for chunk in bytes.chunks_exact(4) {
+            ew.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        ew
+    } else {
+        Vec::new()
+    };
+
+    let base_var_id = next_id;
+    next_id = match next_id.checked_add(1) {
+        Some(n) => n,
+        None => return std::borrow::Cow::Borrowed(words),
+    };
+
+    let mut out = Vec::with_capacity(words.len() + 16 + inst_load_count * 8);
+    out.extend_from_slice(&words[..5]);
+
+    let cap_insert_at = last_cap_end.unwrap_or(5);
+    let dec_insert_at = inst_index_dec_end.unwrap_or(0);
+    let mut inserted_cap = has_draw_params_cap && !need_ext;
+    let mut inserted_dec = false;
+    let mut inserted_var = false;
+
+    if !inserted_cap && cap_insert_at == 5 {
+        if !has_draw_params_cap {
+            out.extend_from_slice(&[(2u32 << 16) | u32::from(OP_CAPABILITY), CAP_DRAW_PARAMETERS]);
+        }
+        if need_ext {
+            out.extend_from_slice(&ext_words);
+        }
+        inserted_cap = true;
+    }
+
+    idx = 5;
+    while idx < words.len() {
+        let word0 = words[idx];
+        let wc = (word0 >> 16) as usize;
+        let op = (word0 & 0xFFFF) as u16;
+        let end = idx + wc;
+
+        if op == OP_ENTRY_POINT && wc >= 2 && words[idx + 1] == EXEC_MODEL_VERTEX {
+            // Append %base_var_id to the vertex entry point interface list.
+            let new_word0 = (((wc + 1) as u32) << 16) | u32::from(OP_ENTRY_POINT);
+            out.push(new_word0);
+            out.extend_from_slice(&words[idx + 1..end]);
+            out.push(base_var_id);
+        } else if op == OP_LOAD
+            && wc >= 4
+            && words[idx + 1] == inst_scalar_ty
+            && words[idx + 3] == inst_var_id
+        {
+            let res_id = words[idx + 2];
+            let raw_id = next_id;
+            let Some(n1) = next_id.checked_add(1) else {
+                return std::borrow::Cow::Borrowed(words);
+            };
+            let base_load_id = n1;
+            let Some(n2) = n1.checked_add(1) else {
+                return std::borrow::Cow::Borrowed(words);
+            };
+            next_id = n2;
+
+            // %raw_id = OpLoad %inst_scalar_ty %inst_var_id [operands...]
+            out.push(word0);
+            out.push(inst_scalar_ty);
+            out.push(raw_id);
+            out.extend_from_slice(&words[idx + 3..end]);
+
+            // %base_load_id = OpLoad %inst_scalar_ty %base_var_id
+            out.extend_from_slice(&[
+                (4u32 << 16) | u32::from(OP_LOAD),
+                inst_scalar_ty,
+                base_load_id,
+                base_var_id,
+            ]);
+
+            // %res_id = OpISub %inst_scalar_ty %raw_id %base_load_id
+            out.extend_from_slice(&[
+                (5u32 << 16) | u32::from(OP_ISUB),
+                inst_scalar_ty,
+                res_id,
+                raw_id,
+                base_load_id,
+            ]);
+        } else {
+            out.extend_from_slice(&words[idx..end]);
+        }
+
+        if !inserted_cap && end == cap_insert_at {
+            if !has_draw_params_cap {
+                out.extend_from_slice(&[
+                    (2u32 << 16) | u32::from(OP_CAPABILITY),
+                    CAP_DRAW_PARAMETERS,
+                ]);
+            }
+            if need_ext {
+                out.extend_from_slice(&ext_words);
+            }
+            inserted_cap = true;
+        }
+        if !inserted_dec && end == dec_insert_at {
+            out.extend_from_slice(&[
+                (4u32 << 16) | u32::from(OP_DECORATE),
+                base_var_id,
+                DEC_BUILTIN,
+                BUILTIN_BASE_INSTANCE,
+            ]);
+            inserted_dec = true;
+        }
+        if !inserted_var
+            && op == OP_VARIABLE
+            && wc >= 4
+            && words[idx + 2] == inst_var_id
+            && words[idx + 3] == STORAGE_CLASS_INPUT
+        {
+            out.extend_from_slice(&[
+                (4u32 << 16) | u32::from(OP_VARIABLE),
+                inst_ptr_ty,
+                base_var_id,
+                STORAGE_CLASS_INPUT,
+            ]);
+            inserted_var = true;
+        }
+
+        idx = end;
+    }
+
+    if !inserted_cap || !inserted_dec || !inserted_var {
+        return std::borrow::Cow::Borrowed(words);
+    }
+    out[3] = next_id;
+    std::borrow::Cow::Owned(out)
+}
+
 /// SPIR-V `SpecId` used by `al-shader` for `RenderTargetGetSampleCount` and
 /// `RenderTargetGetSamplePosition` (`OpSpecConstant` of 32-bit `u32`, default `1`).
 pub(super) const MSAA_SAMPLE_COUNT_SPEC_ID: u32 = 0;
@@ -1796,7 +2084,12 @@ impl D3d12VkExecutor {
                     (dfns.destroy_pipeline_layout)(dev, lay.pipe_layout, ptr::null());
                     (this.fns.destroy_descriptor_set_layout)(dev, lay.set_layout, ptr::null());
                 };
-                let vs_words = layout.remap_spirv(&spec.vs_spirv);
+                let vs_remapped = layout.remap_spirv(&spec.vs_spirv);
+                let vs_words = if self.vk_dev.supports_shader_draw_parameters() {
+                    patch_spirv_vertex_instance_id_base_subtract(&vs_remapped)
+                } else {
+                    std::borrow::Cow::Borrowed(vs_remapped.as_ref())
+                };
                 let vs = match self.create_shader_module(&vs_words) {
                     Ok(m) => m,
                     Err(err) => {
@@ -2304,5 +2597,46 @@ impl D3d12VkExecutor {
             sample_count,
             None,
         )
+    }
+}
+
+#[cfg(test)]
+mod instance_id_patch_tests {
+    use super::patch_spirv_vertex_instance_id_base_subtract;
+    use al_shader::{compile_hlsl_to_spirv, validate_spirv, HlslCompileOptions};
+    use std::borrow::Cow;
+
+    #[test]
+    fn patches_vertex_instance_id_to_subtract_base_instance_and_is_idempotent() {
+        let vs_hlsl = r#"
+            float4 main(uint iid : SV_InstanceID) : SV_Position {
+                return float4(float(iid), 0.0, 0.5, 1.0);
+            }
+        "#;
+        let compiled = compile_hlsl_to_spirv(
+            vs_hlsl,
+            &HlslCompileOptions {
+                source_name: "iid_patch_test.hlsl",
+                entry_point: "main",
+                target: "vs_5_0",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .expect("compile vs_5_0");
+        validate_spirv(&compiled.spirv.words).expect("pre-patch valid");
+
+        let patched = patch_spirv_vertex_instance_id_base_subtract(&compiled.spirv.words);
+        assert!(
+            matches!(patched, Cow::Owned(_)),
+            "expected VS with SV_InstanceID to be patched"
+        );
+        validate_spirv(&patched).expect("post-patch valid");
+
+        let second = patch_spirv_vertex_instance_id_base_subtract(&patched);
+        assert!(
+            matches!(second, Cow::Borrowed(_)),
+            "expected second patch pass to be a no-op"
+        );
     }
 }

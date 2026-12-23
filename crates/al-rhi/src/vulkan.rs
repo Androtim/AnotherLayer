@@ -2972,6 +2972,7 @@ pub struct VulkanDevice {
     shader_stencil_export_enabled: bool,
     vertex_attribute_divisor_enabled: bool,
     vertex_attribute_zero_divisor_enabled: bool,
+    shader_draw_parameters_enabled: bool,
     depth_bias_clamp_enabled: bool,
     wide_lines_enabled: bool,
     shader_float16_enabled: bool,
@@ -3107,6 +3108,7 @@ struct InitializedDevice {
     shader_stencil_export_enabled: bool,
     vertex_attribute_divisor_enabled: bool,
     vertex_attribute_zero_divisor_enabled: bool,
+    shader_draw_parameters_enabled: bool,
     depth_bias_clamp_enabled: bool,
     wide_lines_enabled: bool,
     shader_float16_enabled: bool,
@@ -3308,6 +3310,7 @@ impl VulkanDevice {
             shader_stencil_export_enabled,
             vertex_attribute_divisor_enabled,
             vertex_attribute_zero_divisor_enabled,
+            shader_draw_parameters_enabled,
             depth_bias_clamp_enabled,
             wide_lines_enabled,
             shader_float16_enabled,
@@ -3430,6 +3433,7 @@ impl VulkanDevice {
             shader_stencil_export_enabled,
             vertex_attribute_divisor_enabled,
             vertex_attribute_zero_divisor_enabled,
+            shader_draw_parameters_enabled,
             depth_bias_clamp_enabled,
             wide_lines_enabled,
             shader_float16_enabled,
@@ -3887,6 +3891,7 @@ impl VulkanDevice {
         vk11_enable.uniform_and_storage_buffer_16bit_access =
             vk11_avail.uniform_and_storage_buffer_16bit_access;
         vk11_enable.multiview = vk11_avail.multiview;
+        vk11_enable.shader_draw_parameters = vk11_avail.shader_draw_parameters;
         if vk11_enable.multiview != 0 {
             vk11_enable.multiview_geometry_shader = vk11_avail.multiview_geometry_shader;
             vk11_enable.multiview_tessellation_shader = vk11_avail.multiview_tessellation_shader;
@@ -3957,6 +3962,7 @@ impl VulkanDevice {
         let shader_output_viewport_index_enabled = vk12_enable.shader_output_viewport_index != 0;
         let shader_output_layer_enabled = vk12_enable.shader_output_layer != 0;
         let multiview_enabled = vk11_enable.multiview != 0;
+        let shader_draw_parameters_enabled = vk11_enable.shader_draw_parameters != 0;
         let multiview_geometry_shader_enabled = vk11_enable.multiview_geometry_shader != 0;
         let multiview_tessellation_shader_enabled = vk11_enable.multiview_tessellation_shader != 0;
         let multiview_mesh_shader_enabled = mesh_enable.multiview_mesh_shader != 0;
@@ -4139,6 +4145,7 @@ impl VulkanDevice {
             shader_stencil_export_enabled,
             vertex_attribute_divisor_enabled,
             vertex_attribute_zero_divisor_enabled,
+            shader_draw_parameters_enabled,
             depth_bias_clamp_enabled,
             wide_lines_enabled,
             shader_float16_enabled,
@@ -4331,6 +4338,11 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_vertex_attribute_zero_divisor(&self) -> bool {
         self.vertex_attribute_zero_divisor_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_shader_draw_parameters(&self) -> bool {
+        self.shader_draw_parameters_enabled
     }
 
     #[must_use]
