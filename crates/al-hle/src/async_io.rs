@@ -342,7 +342,11 @@ impl AsyncIoManager {
         };
 
         // Per Win32 spec, an existing completion port cannot be passed with INVALID_HANDLE_VALUE.
-        if existing_port.is_some() && valid_fh.is_none() {
+        // Callers passing `file_handle: None` with `existing_port: Some(...)` have already
+        // validated a non-VFS handle externally (e.g. Winsock socket or named pipe in al-runtime).
+        if existing_port.is_some()
+            && matches!(file_handle, Some(fh) if fh.0 == INVALID_HANDLE_VALUE)
+        {
             return Err(AlError::invalid_input(
                 "hle::async_io",
                 format!(
@@ -1601,11 +1605,13 @@ mod tests {
             MAX_IOCP_CONCURRENCY as u32
         );
 
-        // Passing existing_port without valid file_handle must fail with ERROR_INVALID_PARAMETER
-        let err = mgr
-            .create_io_completion_port(&vfs, None, Some(p_default), 0, 0, &rec)
-            .unwrap_err();
-        assert!(err.message().contains(&ERROR_INVALID_PARAMETER.to_string()));
+        // Passing existing_port with `file_handle: None` validates and reuses the open port
+        // for externally-validated non-VFS handles (Winsock sockets / named pipes in al-runtime).
+        let reused = mgr
+            .create_io_completion_port(&vfs, None, Some(p_default), 0x1234, 0, &rec)
+            .unwrap();
+        assert_eq!(reused, p_default);
+        // Passing existing_port with explicit INVALID_HANDLE_VALUE must fail with ERROR_INVALID_PARAMETER.
         let err2 = mgr
             .create_io_completion_port(
                 &vfs,
