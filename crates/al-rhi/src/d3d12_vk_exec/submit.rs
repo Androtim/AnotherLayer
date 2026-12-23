@@ -4858,114 +4858,216 @@ impl D3d12VkExecutor {
                             ProfSpanKind::Compute { pso_id: *pso_id },
                         );
                     }
-                    srv_ids_scratch.clear();
-                    for_each_srv_texture_id(bindings, |id| srv_ids_scratch.push(id));
-                    uav_ids_scratch.clear();
-                    for_each_storage_image_id(bindings, |id| uav_ids_scratch.push(id));
-                    for id in srv_ids_scratch.iter().chain(uav_ids_scratch.iter()) {
-                        self.flush_pending_clears_for_id(
+                    // Route pure `[Dispatch]` signatures (D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)
+                    // directly to GPU vkCmdDispatchIndirect so device-local GPU-written indirect
+                    // argument buffers work without CPU map/readback.
+                    if args.as_slice() == [D3d12ExecIndirectArg::Dispatch] {
+                        let prepared = self.prepare_dispatch_indirect_counted(
                             vk_cmd,
-                            queue_kind,
-                            *id,
-                            &mut pending_qfots,
-                            &mut pending_rtv_clears,
-                            &mut pending_dsv_clears,
+                            batch_pool,
+                            *arg_buf_id,
+                            *arg_offset,
+                            *count_buf_id,
+                            *count_offset,
+                            *max_count,
+                            *stride,
                             &mut vk_barriers,
-                            &mut wrote_gpu_work,
-                        );
-                    }
-                    let mut batch = TranslatedBarrierBatch::default();
-                    for &rid in uav_ids_scratch.iter() {
-                        self.queue_image_transition_into_batch(
-                            &mut batch,
-                            &mut pending_qfots,
-                            rid,
-                            super::ffi::VK_IMAGE_LAYOUT_GENERAL,
-                            Some(VkPipelineStageFlags2::COMPUTE_SHADER_BIT),
-                            Some(
-                                VkAccessFlags2::SHADER_READ_BIT | VkAccessFlags2::SHADER_WRITE_BIT,
-                            ),
-                            queue_kind,
-                        );
-                    }
-                    for &rid in srv_ids_scratch.iter() {
-                        if uav_ids_scratch.contains(&rid) {
-                            continue;
+                        )?;
+                        if count_buf_id.is_some_and(|id| id != 0) && prepared.is_some() {
+                            last_cmp_pipe = VK_NULL_HANDLE;
+                            last_cmp_dset = (VK_NULL_HANDLE, VK_NULL_HANDLE);
+                            last_cmp_dset_key = None;
                         }
-                        let Some(is_depth) = self.images.get(&rid).map(|i| i.is_depth) else {
-                            continue;
-                        };
-                        let target_layout = if is_depth {
-                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                        } else {
-                            super::ffi::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                        };
-                        self.queue_image_transition_into_batch(
-                            &mut batch,
-                            &mut pending_qfots,
-                            rid,
-                            target_layout,
-                            Some(VkPipelineStageFlags2::COMPUTE_SHADER_BIT),
-                            Some(VkAccessFlags2::SHADER_READ_BIT),
-                            queue_kind,
+                        if let Some((indirect_vk, indirect_base, count, eff_stride)) = prepared {
+                            srv_ids_scratch.clear();
+                            for_each_srv_texture_id(bindings, |id| srv_ids_scratch.push(id));
+                            uav_ids_scratch.clear();
+                            for_each_storage_image_id(bindings, |id| uav_ids_scratch.push(id));
+                            for id in srv_ids_scratch.iter().chain(uav_ids_scratch.iter()) {
+                                self.flush_pending_clears_for_id(
+                                    vk_cmd,
+                                    queue_kind,
+                                    *id,
+                                    &mut pending_qfots,
+                                    &mut pending_rtv_clears,
+                                    &mut pending_dsv_clears,
+                                    &mut vk_barriers,
+                                    &mut wrote_gpu_work,
+                                );
+                            }
+                            let pred_buf_id = cur_predication.map(|(id, _, _)| id);
+                            let indirect_barrier_id = if count_buf_id.is_some_and(|id| id != 0) {
+                                None
+                            } else {
+                                Some(*arg_buf_id)
+                            };
+                            self.bind_compute_pso_and_descriptors(
+                                vk_cmd,
+                                queue_kind,
+                                batch_pool,
+                                *pso_id,
+                                bindings,
+                                indirect_barrier_id,
+                                pred_buf_id,
+                                &mut pending_qfots,
+                                &mut last_cmp_pipe,
+                                &mut last_cmp_dset,
+                                &mut last_cmp_dset_key,
+                                &mut desc_scratch,
+                                &mut dset_cache,
+                                &mut srv_ids_scratch,
+                                &mut uav_ids_scratch,
+                                &mut buf_hazards_scratch,
+                                &mut vk_barriers,
+                            )?;
+                            self.flush_deferred_pipeline_stats_for_dispatch(
+                                vk_cmd,
+                                pre_reset_unused,
+                                &mut deferred_occlusion_begins,
+                                &mut active_occlusion_queries,
+                            );
+                            let pred_active =
+                                self.begin_conditional_rendering_if_active(vk_cmd, cur_predication);
+                            for i in 0..count {
+                                let off = indirect_base + u64::from(i) * u64::from(eff_stride);
+                                unsafe {
+                                    (self.fns.cmd_dispatch_indirect)(vk_cmd, indirect_vk, off);
+                                }
+                            }
+                            if let Some(end_cr) = pred_active {
+                                unsafe { end_cr(vk_cmd) };
+                            }
+                            self.mark_compute_uav_writes(bindings);
+                            if let Some(cid) = count_buf_id.filter(|&id| id != 0) {
+                                let indirect_read_stage =
+                                    (VkPipelineStageFlags2::COMPUTE_SHADER_BIT
+                                        | VkPipelineStageFlags2::DRAW_INDIRECT_BIT)
+                                        .0;
+                                self.mark_buffer_read_stage2(*arg_buf_id, indirect_read_stage);
+                                self.mark_buffer_read_stage2(cid, indirect_read_stage);
+                            }
+                            compute_dispatches += 1;
+                            wrote_gpu_work = true;
+                        }
+                        if let Some(pr) = prof_rec.as_mut() {
+                            pr.end_span(self.fns.cmd_write_timestamp, vk_cmd);
+                        }
+                    } else {
+                        srv_ids_scratch.clear();
+                        for_each_srv_texture_id(bindings, |id| srv_ids_scratch.push(id));
+                        uav_ids_scratch.clear();
+                        for_each_storage_image_id(bindings, |id| uav_ids_scratch.push(id));
+                        for id in srv_ids_scratch.iter().chain(uav_ids_scratch.iter()) {
+                            self.flush_pending_clears_for_id(
+                                vk_cmd,
+                                queue_kind,
+                                *id,
+                                &mut pending_qfots,
+                                &mut pending_rtv_clears,
+                                &mut pending_dsv_clears,
+                                &mut vk_barriers,
+                                &mut wrote_gpu_work,
+                            );
+                        }
+                        let mut batch = TranslatedBarrierBatch::default();
+                        for &rid in uav_ids_scratch.iter() {
+                            self.queue_image_transition_into_batch(
+                                &mut batch,
+                                &mut pending_qfots,
+                                rid,
+                                super::ffi::VK_IMAGE_LAYOUT_GENERAL,
+                                Some(VkPipelineStageFlags2::COMPUTE_SHADER_BIT),
+                                Some(
+                                    VkAccessFlags2::SHADER_READ_BIT
+                                        | VkAccessFlags2::SHADER_WRITE_BIT,
+                                ),
+                                queue_kind,
+                            );
+                        }
+                        for &rid in srv_ids_scratch.iter() {
+                            if uav_ids_scratch.contains(&rid) {
+                                continue;
+                            }
+                            let Some(is_depth) = self.images.get(&rid).map(|i| i.is_depth) else {
+                                continue;
+                            };
+                            let target_layout = if is_depth {
+                                VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                            } else {
+                                super::ffi::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                            };
+                            self.queue_image_transition_into_batch(
+                                &mut batch,
+                                &mut pending_qfots,
+                                rid,
+                                target_layout,
+                                Some(VkPipelineStageFlags2::COMPUTE_SHADER_BIT),
+                                Some(VkAccessFlags2::SHADER_READ_BIT),
+                                queue_kind,
+                            );
+                        }
+                        buf_hazards_scratch.clear();
+                        for_each_srv_and_uav_buffer_ids(bindings, |id, is_uav| {
+                            buf_hazards_scratch.push((id, is_uav));
+                        });
+                        for &(id, is_uav) in buf_hazards_scratch.iter() {
+                            let dst_access = if is_uav {
+                                VkAccessFlags2::SHADER_READ_BIT | VkAccessFlags2::SHADER_WRITE_BIT
+                            } else {
+                                VkAccessFlags2::SHADER_READ_BIT | VkAccessFlags2::UNIFORM_READ_BIT
+                            };
+                            self.queue_buffer_hazard_into_batch(
+                                &mut batch,
+                                id,
+                                VkPipelineStageFlags2::COMPUTE_SHADER_BIT,
+                                dst_access,
+                            );
+                        }
+                        if !batch.is_empty() {
+                            self.flush_barrier_batch(
+                                vk_cmd,
+                                queue_kind,
+                                &mut batch,
+                                &mut vk_barriers,
+                            );
+                        }
+                        last_cmp_dset_key = None;
+                        self.flush_deferred_pipeline_stats_for_dispatch(
+                            vk_cmd,
+                            pre_reset_unused,
+                            &mut deferred_occlusion_begins,
+                            &mut active_occlusion_queries,
                         );
-                    }
-                    buf_hazards_scratch.clear();
-                    for_each_srv_and_uav_buffer_ids(bindings, |id, is_uav| {
-                        buf_hazards_scratch.push((id, is_uav));
-                    });
-                    for &(id, is_uav) in buf_hazards_scratch.iter() {
-                        let dst_access = if is_uav {
-                            VkAccessFlags2::SHADER_READ_BIT | VkAccessFlags2::SHADER_WRITE_BIT
-                        } else {
-                            VkAccessFlags2::SHADER_READ_BIT | VkAccessFlags2::UNIFORM_READ_BIT
-                        };
-                        self.queue_buffer_hazard_into_batch(
-                            &mut batch,
-                            id,
-                            VkPipelineStageFlags2::COMPUTE_SHADER_BIT,
-                            dst_access,
-                        );
-                    }
-                    if !batch.is_empty() {
-                        self.flush_barrier_batch(vk_cmd, queue_kind, &mut batch, &mut vk_barriers);
-                    }
-                    last_cmp_dset_key = None;
-                    self.flush_deferred_pipeline_stats_for_dispatch(
-                        vk_cmd,
-                        pre_reset_unused,
-                        &mut deferred_occlusion_begins,
-                        &mut active_occlusion_queries,
-                    );
-                    let pred_active =
-                        self.begin_conditional_rendering_if_active(vk_cmd, cur_predication);
-                    let emitted = self.record_execute_indirect_compute(
-                        vk_cmd,
-                        batch_pool,
-                        *pso_id,
-                        bindings,
-                        args,
-                        *arg_buf_id,
-                        *arg_offset,
-                        *count_buf_id,
-                        *count_offset,
-                        *max_count,
-                        *stride,
-                        &mut desc_scratch,
-                        &mut dset_cache,
-                        &mut last_cmp_pipe,
-                        &mut last_cmp_dset,
-                    )?;
-                    if let Some(end_cr) = pred_active {
-                        unsafe { end_cr(vk_cmd) };
-                    }
-                    self.mark_compute_uav_writes(bindings);
-                    if let Some(pr) = prof_rec.as_mut() {
-                        pr.end_span(self.fns.cmd_write_timestamp, vk_cmd);
-                    }
-                    compute_dispatches += emitted;
-                    if emitted > 0 {
-                        wrote_gpu_work = true;
+                        let pred_active =
+                            self.begin_conditional_rendering_if_active(vk_cmd, cur_predication);
+                        let emitted = self.record_execute_indirect_compute(
+                            vk_cmd,
+                            batch_pool,
+                            *pso_id,
+                            bindings,
+                            args,
+                            *arg_buf_id,
+                            *arg_offset,
+                            *count_buf_id,
+                            *count_offset,
+                            *max_count,
+                            *stride,
+                            &mut desc_scratch,
+                            &mut dset_cache,
+                            &mut last_cmp_pipe,
+                            &mut last_cmp_dset,
+                        )?;
+                        if let Some(end_cr) = pred_active {
+                            unsafe { end_cr(vk_cmd) };
+                        }
+                        self.mark_compute_uav_writes(bindings);
+                        if let Some(pr) = prof_rec.as_mut() {
+                            pr.end_span(self.fns.cmd_write_timestamp, vk_cmd);
+                        }
+                        compute_dispatches += emitted;
+                        if emitted > 0 {
+                            wrote_gpu_work = true;
+                        }
                     }
                 }
                 D3d12ExecCommand::BuildRaytracingAs {
