@@ -11,23 +11,27 @@
 //!   `WindowsIsStringEmpty`, `WindowsStringHasEmbeddedNull`
 //! - `ucrtbase.dll` / `msvcrt.dll`: `_lock_locales`, `_unlock_locales`, `__strncnt`
 //! - `kernel32.dll` / `kernelbase.dll`: `GetDiskFreeSpaceExA`,
-//!   `WaitForThreadpoolWaitCallbacks`, and canonical API-set forwards for
+//!   `WaitForThreadpoolWaitCallbacks`, canonical API-set forwards for
 //!   `CreateProcessAsUserW`, `LoadStringW`, `PathFileExistsW`,
-//!   `PathFindFileNameW`, and `PathIsSameRootW`
+//!   `PathFindFileNameW`, and `PathIsSameRootW`, and the five
+//!   `ext-ms-win-uiacore-l1-1-{0,1}.dll` forwards to `engine_ui_sys`
+//! - `shcore.dll`: `CommandLineToArgvW` (from `api-ms-win-shcore-obsolete-l1-1-0.dll`)
+//!   forwarded to `shell32`
 //! - `gdi32.dll`: `GetCharABCWidthsW`, `GetOutlineTextMetricsW`
 //! - `user32.dll`: `EnableScrollBar`, `InvertRect`, `ScrollDC`,
 //!   `ScrollWindowEx`, `SendNotifyMessageW`
 //! - `oleaut32.dll`: ordinals `#6` (`SysFreeString`), `#9` (`VariantClear`),
-//!   and `#411` (`SafeArrayCreateVector`) forwarding to `crate::oleaut32_com`
+//!   `#26` (`SafeArrayPutElement`), and `#411` (`SafeArrayCreateVector`)
+//!   forwarding to `crate::oleaut32_com`
 //! - `shell32.dll`: ordinal `#102` (`SHCoCreateInstance`)
 //!
 //! Built with Rust `std` only: zero external crates, zero host leaks, and
 //! zero GPU dependencies.
 
 use super::{
-    cli_batch17_ext, default_os_ext, gui_apps_batch2, gui_apps_batch6, human_cpp_batch5,
-    read_cstr_bounded, shell32, shlwapi_ext, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, E_NOINTERFACE,
-    E_NOTIMPL, E_POINTER, S_FALSE, S_OK,
+    cli_batch17_ext, default_os_ext, engine_ui_sys, gui_apps_batch2, gui_apps_batch6,
+    human_cpp_batch5, read_cstr_bounded, shell32, shlwapi_ext, ERROR_INVALID_PARAMETER,
+    ERROR_SUCCESS, E_NOINTERFACE, E_NOTIMPL, E_POINTER, S_FALSE, S_OK,
 };
 use crate::resolver::ImportResolution;
 use std::cell::RefCell;
@@ -43,6 +47,7 @@ const KERNEL32_DLL: &str = "kernel32.dll";
 const KERNELBASE_DLL: &str = "kernelbase.dll";
 const MSVCRT_DLL: &str = "msvcrt.dll";
 const OLEAUT32_DLL: &str = "oleaut32.dll";
+const SHCORE_DLL: &str = "shcore.dll";
 const SHELL32_DLL: &str = "shell32.dll";
 const UCRTBASE_DLL: &str = "ucrtbase.dll";
 const USER32_DLL: &str = "user32.dll";
@@ -643,6 +648,14 @@ pub fn classify_export(canonical_dll: &str, sym_name: &str) -> Option<ImportReso
         )
         | (SHELL32_DLL, "#102")
         | (
+            KERNEL32_DLL | KERNELBASE_DLL,
+            "UiaHostProviderFromHwnd"
+            | "UiaReturnRawElementProvider"
+            | "UiaGetReservedMixedAttributeValue"
+            | "UiaGetReservedNotSupportedValue"
+            | "UiaRaiseAutomationEvent",
+        )
+        | (
             USER32_DLL,
             "EnableScrollBar" | "InvertRect" | "ScrollDC" | "ScrollWindowEx" | "SendNotifyMessageW",
         ) => Some(ImportResolution::HleStubbed),
@@ -707,6 +720,21 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         (KERNEL32_DLL | KERNELBASE_DLL, "PathIsSameRootW") => {
             return human_cpp_batch5::lookup_export("shlwapi.dll", "PathIsSameRootW");
         }
+        // ext-ms-win-uiacore-l1-1-{0,1}.dll (canonicalized to kernel32.dll)
+        (
+            KERNEL32_DLL | KERNELBASE_DLL,
+            "UiaHostProviderFromHwnd"
+            | "UiaReturnRawElementProvider"
+            | "UiaGetReservedMixedAttributeValue"
+            | "UiaGetReservedNotSupportedValue"
+            | "UiaRaiseAutomationEvent",
+        ) => {
+            return engine_ui_sys::lookup_export("uiautomationcore.dll", sym_name);
+        }
+        // shcore.dll (from api-ms-win-shcore-obsolete-l1-1-0.dll)
+        (SHCORE_DLL, "CommandLineToArgvW") => {
+            return shell32::lookup_export(SHELL32_DLL, "CommandLineToArgvW");
+        }
         // gdi32.dll
         (GDI32_DLL, "GetCharABCWidthsW") => hle_get_char_abc_widths_w as *const () as usize,
         (GDI32_DLL, "GetOutlineTextMetricsW") => {
@@ -719,12 +747,16 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         (USER32_DLL, "ScrollWindowEx") => hle_scroll_window_ex as *const () as usize,
         (USER32_DLL, "SendNotifyMessageW") => hle_send_notify_message_w as *const () as usize,
         // oleaut32.dll ordinal forwards verified against Win64 SDK / Wine spec:
-        // #6 = SysFreeString, #9 = VariantClear, #411 = SafeArrayCreateVector
+        // #6 = SysFreeString, #9 = VariantClear, #26 = SafeArrayPutElement,
+        // #411 = SafeArrayCreateVector
         (OLEAUT32_DLL, "#6") => {
             return crate::oleaut32_com::lookup_export("SysFreeString");
         }
         (OLEAUT32_DLL, "#9") => {
             return crate::oleaut32_com::lookup_export("VariantClear");
+        }
+        (OLEAUT32_DLL, "#26") => {
+            return crate::oleaut32_com::lookup_export("SafeArrayPutElement");
         }
         (OLEAUT32_DLL, "#411") => {
             return crate::oleaut32_com::lookup_export("SafeArrayCreateVector");
@@ -853,6 +885,36 @@ mod tests {
                 ImportResolution::HleImplemented,
             ),
             (
+                "kernel32.dll",
+                "UiaHostProviderFromHwnd",
+                ImportResolution::HleStubbed,
+            ),
+            (
+                "kernel32.dll",
+                "UiaReturnRawElementProvider",
+                ImportResolution::HleStubbed,
+            ),
+            (
+                "kernel32.dll",
+                "UiaGetReservedMixedAttributeValue",
+                ImportResolution::HleStubbed,
+            ),
+            (
+                "kernel32.dll",
+                "UiaGetReservedNotSupportedValue",
+                ImportResolution::HleStubbed,
+            ),
+            (
+                "kernel32.dll",
+                "UiaRaiseAutomationEvent",
+                ImportResolution::HleStubbed,
+            ),
+            (
+                "shcore.dll",
+                "CommandLineToArgvW",
+                ImportResolution::HleImplemented,
+            ),
+            (
                 "gdi32.dll",
                 "GetCharABCWidthsW",
                 ImportResolution::HleImplemented,
@@ -877,6 +939,7 @@ mod tests {
             ),
             ("oleaut32.dll", "#6", ImportResolution::HleImplemented),
             ("oleaut32.dll", "#9", ImportResolution::HleImplemented),
+            ("oleaut32.dll", "#26", ImportResolution::HleImplemented),
             ("oleaut32.dll", "#411", ImportResolution::HleImplemented),
             ("shell32.dll", "#102", ImportResolution::HleStubbed),
         ] {
