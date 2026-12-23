@@ -1,21 +1,21 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-23T00:05:00Z",
+  "updated_at": "2026-12-23T00:35:00Z",
   "default_channel": "alpha",
   "latest": {
     "core": {
       "version": "Build 4",
       "tag": "build-4",
       "release_url": "https://github.com/Androtim/AnotherLayer/releases/tag/build-4",
-      "notes": "Public Alpha Build 4 (local preview, pending release): beats Native DX12 at 4K across all 5 LayerBench v0.4.1 presets (Entry #595: 106.1% to 180.0%, 99.61% exact pixels / 69.21 dB PSNR on 4K Heavy RT Full, 102/102 checks), +17.4% 1440p traversal CPU speedup (Entry #600, low-res tuning ongoing), real unmodified Windows apps on Linux without Wine or Proton (FFmpeg n9.1, ImageMagick, CPython 3.13, Zig 0.17.1 self-host, Typst, Ruff, Biome, 7-Zip, Ninja, FLAC, cwebp/dwebp, yq, Pandoc 3.15, SQLite, zstd, oxipng, age, NASM, Fossil, DuckDB, Neovide, LOVE 2D), live RTX 4060 Ti + Lavapipe GPU verification (#604-#637), and 18 verified GPUs across NVIDIA, AMD, and Intel Arc. Zero external crates.",
+      "notes": "Public Alpha Build 4: beats Native DX12 at 4K across all 5 LayerBench v0.4.1 presets (Entry #595: 106.1% to 180.0%, 99.61% exact pixels / 69.21 dB PSNR on 4K Heavy RT Full, 102/102 checks), +17.4% 1440p traversal CPU speedup (Entry #600, low-res tuning ongoing), real unmodified Windows apps on Linux without Wine or Proton (FFmpeg n9.1, ImageMagick, CPython 3.13, Zig 0.17.1 self-host, Typst, Ruff, Biome, 7-Zip, Ninja, FLAC, cwebp/dwebp, yq, Pandoc 3.15, SQLite, zstd, oxipng, age, NASM, Fossil, DuckDB, Neovide, LOVE 2D), live RTX 4060 Ti + Lavapipe GPU verification (#604-#637), and 18 verified GPUs across NVIDIA, AMD, and Intel Arc. Zero external crates.",
       "assets": {
         "windows": {
           "url": "https://github.com/Androtim/AnotherLayer/releases/download/build-4/AnotherLayer-Build-4-windows-x64.zip",
-          "sha256": "7372676acd1bec789e9df0cf684135954943e8fac84973fbc475dd4c47892b77"
+          "sha256": "422c002cece1eeb082fd0db30458aeac9e529ffa4a28cc08b6d4d41990ec63f8"
         },
         "linux": {
           "url": "https://github.com/Androtim/AnotherLayer/releases/download/build-4/AnotherLayer-Build-4-linux-x64.tar.gz",
-          "sha256": "fd84f603d67dda35f05538507b642924d07bbbb711cfb9b8421449165280c17a"
+          "sha256": "cf004c2aac5153b18ff0a816da28706619c97ba3417afeda3cd4dbe1b2a0a613"
         }
       }
     },
@@ -57,11 +57,11 @@
         "assets": {
           "windows": {
             "url": "https://github.com/Androtim/AnotherLayer/releases/download/build-4/AnotherLayer-Build-4-windows-x64.zip",
-            "sha256": "7372676acd1bec789e9df0cf684135954943e8fac84973fbc475dd4c47892b77"
+            "sha256": "422c002cece1eeb082fd0db30458aeac9e529ffa4a28cc08b6d4d41990ec63f8"
           },
           "linux": {
             "url": "https://github.com/Androtim/AnotherLayer/releases/download/build-4/AnotherLayer-Build-4-linux-x64.tar.gz",
-            "sha256": "fd84f603d67dda35f05538507b642924d07bbbb711cfb9b8421449165280c17a"
+            "sha256": "cf004c2aac5153b18ff0a816da28706619c97ba3417afeda3cd4dbe1b2a0a613"
           }
         }
       },
@@ -94,10 +94,10 @@
   },
   "banners": [
     {
-      "id": "build-4-release-preview-2026-12",
+      "id": "build-4-release-2026-12",
       "enabled": true,
       "severity": "info",
-      "title": "Build 4 Public Alpha Ready & Launcher v0.1.6",
+      "title": "Build 4 Public Alpha Out Now & Launcher v0.1.6",
       "message": "AnotherLayer Build 4 delivers faster 4K graphics across all 5 LayerBench presets (106.1% to 180.0% of native DX12) and unmodified Windows apps on Linux (FFmpeg, ImageMagick, CPython 3.13, Zig, Typst, 7-Zip, Pandoc, SQLite, DuckDB). Update to Launcher v0.1.6 for 1-click installs and direct CDN SHA-256 verification.",
       "cta_label": "Get Launcher v0.1.6",
       "cta_url": "https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.6-alpha.1",
