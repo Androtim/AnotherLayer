@@ -43,6 +43,7 @@ pub mod cli_batch21_ext;
 pub mod cli_batch22_ext;
 pub mod cli_batch23_ext;
 pub mod cli_batch24_ext;
+pub mod cli_batch25_ext;
 pub mod cli_batch2_ext;
 pub mod cli_batch3_ext;
 pub mod cli_batch4_ext;
@@ -1685,6 +1686,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             .or_else(|| cli_batch22_ext::classify_export(&canonical, name))
             .or_else(|| cli_batch23_ext::classify_export(&canonical, name))
             .or_else(|| cli_batch24_ext::classify_export(&canonical, name))
+            .or_else(|| cli_batch25_ext::classify_export(&canonical, name))
             .or_else(|| msvcp140_ext::classify_export(&canonical, name))
             .or_else(|| gui_apps_ext::classify_export(&canonical, name))
             .or_else(|| gui_apps_batch2::classify_export(&canonical, name))
@@ -1786,6 +1788,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| cli_batch15_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch23_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch24_ext::lookup_export(&canonical, sym_name))
+            .or_else(|| cli_batch25_ext::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_ext::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch5::lookup_export(&canonical, sym_name))
@@ -1826,6 +1829,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| cli_batch22_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| cli_batch23_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| cli_batch24_ext::lookup_export(&canonical, sym_name))
+                .or_else(|| cli_batch25_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch3::lookup_export(&canonical, sym_name))
@@ -2099,6 +2103,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         }
         "msvcp140.dll" => cli_batch7_ext::lookup_export(&canonical, sym_name)
             .or_else(|| cli_batch24_ext::lookup_export(&canonical, sym_name))
+            .or_else(|| cli_batch25_ext::lookup_export(&canonical, sym_name))
             .or_else(|| msvcp140_ext::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch3::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch9::lookup_export(&canonical, sym_name))

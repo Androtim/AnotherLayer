@@ -849,7 +849,8 @@ b2_abi_fn!(pub hle_get_long_path_name_a(
     if cch_buffer < needed || !is_valid_mut_ptr(lpsz_long_path) {
         return needed;
     }
-    ptr::copy_nonoverlapping(lpsz_short_path, lpsz_long_path, len);
+    // Win32 explicitly permits in-place conversion (`lpsz_short_path == lpsz_long_path`).
+    ptr::copy(lpsz_short_path, lpsz_long_path, len);
     *lpsz_long_path.add(len) = 0;
     len as u32
 });
