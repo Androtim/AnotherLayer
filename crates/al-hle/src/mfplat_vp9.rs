@@ -14,6 +14,7 @@ use tables::*;
 
 const MAX_FRAME_WIDTH: u32 = 8192;
 const MAX_FRAME_HEIGHT: u32 = 8192;
+const MAX_FRAME_PIXELS: u64 = 4096 * 4096;
 const MAX_TILE_WIDTH_B64: usize = 64;
 const MIN_TILE_WIDTH_B64: usize = 4;
 const INTERP_EXTEND: i32 = 4;
@@ -293,7 +294,7 @@ impl<'a> BoolDecoder<'a> {
             bits_left: 0,
             range: 255,
             value: first,
-            max_bits: (data.len() as i64) * 8 - 8,
+            max_bits: (data.len() as i64).saturating_mul(8).saturating_sub(8),
         };
         let _marker = dec.read_bool(128);
         Ok(dec)
@@ -1126,7 +1127,14 @@ impl Vp9Decoder {
         br.trailing_bits()?;
 
         let comp_start = br.byte_pos();
-        if comp_start + header_size_in_bytes > data.len() {
+        let tile_start = comp_start
+            .checked_add(header_size_in_bytes)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+        if tile_start > data.len() {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
+        let tile_data = &data[tile_start..];
+        if tile_data.is_empty() {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
 
@@ -1138,14 +1146,13 @@ impl Vp9Decoder {
         self.counts.clear();
 
         // Parse compressed header.
-        let mut hdr_bc = BoolDecoder::new(&data[comp_start..comp_start + header_size_in_bytes])?;
+        let mut hdr_bc = BoolDecoder::new(&data[comp_start..tile_start])?;
         self.read_compressed_header(&mut hdr_bc);
 
         // Allocate/zero per-frame buffers.
         self.alloc_frame_buffers();
 
         // Decode tiles.
-        let tile_data = &data[comp_start + header_size_in_bytes..];
         self.decode_tiles(tile_data)?;
 
         // Refresh probabilities (Section 6.1.2).
@@ -1169,7 +1176,10 @@ impl Vp9Decoder {
         }
 
         // Persist segmentation map (Section 8.1 step 3).
-        if self.segmentation_enabled && self.segmentation_update_map {
+        if self.segmentation_enabled
+            && self.segmentation_update_map
+            && self.prev_segment_ids.len() == self.segment_ids.len()
+        {
             self.prev_segment_ids.copy_from_slice(&self.segment_ids);
         }
 
@@ -1226,7 +1236,12 @@ impl Vp9Decoder {
     fn read_frame_size(&self, br: &mut BitReader<'_>) -> Result<(u32, u32), i32> {
         let w = br.f(16)? + 1;
         let h = br.f(16)? + 1;
-        if w > MAX_FRAME_WIDTH || h > MAX_FRAME_HEIGHT {
+        if w == 0
+            || h == 0
+            || w > MAX_FRAME_WIDTH
+            || h > MAX_FRAME_HEIGHT
+            || u64::from(w).saturating_mul(u64::from(h)) > MAX_FRAME_PIXELS
+        {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
         Ok((w, h))
@@ -1279,7 +1294,10 @@ impl Vp9Decoder {
 
         let mi_total = self.mi_rows * self.mi_cols;
         let size_changed = !self.has_decoded_frame || w != self.prev_width || h != self.prev_height;
-        if size_changed {
+        if size_changed
+            || self.prev_segment_ids.len() != mi_total
+            || self.segment_ids.len() != mi_total
+        {
             self.prev_segment_ids = vec![0u8; mi_total];
             self.segment_ids = vec![0u8; mi_total];
         }
@@ -1664,7 +1682,7 @@ impl Vp9Decoder {
                         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
                     }
                     let sz = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
-                    if 4 + sz > data.len() {
+                    if sz > data.len() - 4 {
                         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
                     }
                     let sl = &data[4..4 + sz];
@@ -2798,8 +2816,8 @@ impl Vp9Decoder {
         if mv_joint == MV_JOINT_HNZVZ || mv_joint == MV_JOINT_HNZVNZ {
             diff[1] = self.read_mv_component(bc, 1);
         }
-        self.mv[ref_list][0] = self.best_mv[ref_list][0] + diff[0];
-        self.mv[ref_list][1] = self.best_mv[ref_list][1] + diff[1];
+        self.mv[ref_list][0] = self.best_mv[ref_list][0].saturating_add(diff[0]);
+        self.mv[ref_list][1] = self.best_mv[ref_list][1].saturating_add(diff[1]);
     }
 
     fn read_mv_component(&mut self, bc: &mut BoolDecoder<'_>, comp: usize) -> i32 {
@@ -3338,8 +3356,11 @@ impl Vp9Decoder {
         let spel_right = spel_left - SUBPEL_SHIFTS;
         let spel_top = (INTERP_EXTEND + ((bh * 8) >> sub)) << SUBPEL_BITS;
         let spel_bot = spel_top - SUBPEL_SHIFTS;
-        let fw = self.frame_width as i32;
-        let fh = self.frame_height as i32;
+        let fw = i64::from(self.frame_width);
+        let fh = i64::from(self.frame_height);
+        if fw <= 0 || fh <= 0 || self.block_interp_filter >= SUBPEL_FILTERS.len() {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         let filt = &SUBPEL_FILTERS[self.block_interp_filter];
 
         for (rl, dst_pred) in preds.iter_mut().enumerate().take(n_refs) {
@@ -3349,45 +3370,63 @@ impl Vp9Decoder {
                 [
                     round_mv_comp_q4(
                         self.block_mvs[rl][0][0]
-                            + self.block_mvs[rl][1][0]
-                            + self.block_mvs[rl][2][0]
-                            + self.block_mvs[rl][3][0],
+                            .saturating_add(self.block_mvs[rl][1][0])
+                            .saturating_add(self.block_mvs[rl][2][0])
+                            .saturating_add(self.block_mvs[rl][3][0]),
                     ),
                     round_mv_comp_q4(
                         self.block_mvs[rl][0][1]
-                            + self.block_mvs[rl][1][1]
-                            + self.block_mvs[rl][2][1]
-                            + self.block_mvs[rl][3][1],
+                            .saturating_add(self.block_mvs[rl][1][1])
+                            .saturating_add(self.block_mvs[rl][2][1])
+                            .saturating_add(self.block_mvs[rl][3][1]),
                     ),
                 ]
             };
             let clamped = [
-                clip3(mb_top - spel_top, mb_bot + spel_bot, (2 * mv[0]) >> sub),
+                clip3(
+                    mb_top - spel_top,
+                    mb_bot + spel_bot,
+                    (mv[0].saturating_mul(2)) >> sub,
+                ),
                 clip3(
                     mb_left - spel_left,
                     mb_right + spel_right,
-                    (2 * mv[1]) >> sub,
+                    (mv[1].saturating_mul(2)) >> sub,
                 ),
             ];
-            let ref_idx = self.ref_frame_idx[self.ref_frame[rl] - LAST_FRAME];
+            let Some(ref_slot_offset) = self.ref_frame[rl].checked_sub(LAST_FRAME) else {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            };
+            if ref_slot_offset >= self.ref_frame_idx.len() {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
+            let ref_idx = self.ref_frame_idx[ref_slot_offset];
             let slot = self.refs[ref_idx]
                 .as_ref()
                 .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
-            if slot.bit_depth != bd {
+            if slot.bit_depth != bd || slot.width == 0 || slot.height == 0 {
                 return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
             }
-            let rw = slot.width as i32;
-            let rh = slot.height as i32;
+            let rw = i64::from(slot.width);
+            let rh = i64::from(slot.height);
+            // VP9 Spec Section 6.2.4 valid reference scaling range: [1/16, 2]
+            if rw > fw.saturating_mul(16)
+                || rh > fh.saturating_mul(16)
+                || fw > rw.saturating_mul(2)
+                || fh > rh.saturating_mul(2)
+            {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
             let x_scale = (rw << REF_SCALE_SHIFT) / fw;
             let y_scale = (rh << REF_SCALE_SHIFT) / fh;
-            let base_x = ((x as i32) * x_scale) >> REF_SCALE_SHIFT;
-            let base_y = ((y as i32) * y_scale) >> REF_SCALE_SHIFT;
-            let luma_x = (x as i32) << sub;
-            let luma_y = (y as i32) << sub;
-            let frac_x = ((16 * luma_x * x_scale) >> REF_SCALE_SHIFT) & SUBPEL_MASK;
-            let frac_y = ((16 * luma_y * y_scale) >> REF_SCALE_SHIFT) & SUBPEL_MASK;
-            let dx = ((clamped[1] * x_scale) >> REF_SCALE_SHIFT) + frac_x;
-            let dy = ((clamped[0] * y_scale) >> REF_SCALE_SHIFT) + frac_y;
+            let base_x = ((x as i64) * x_scale) >> REF_SCALE_SHIFT;
+            let base_y = ((y as i64) * y_scale) >> REF_SCALE_SHIFT;
+            let luma_x = (x as i64) << sub;
+            let luma_y = (y as i64) << sub;
+            let frac_x = ((16 * luma_x * x_scale) >> REF_SCALE_SHIFT) & i64::from(SUBPEL_MASK);
+            let frac_y = ((16 * luma_y * y_scale) >> REF_SCALE_SHIFT) & i64::from(SUBPEL_MASK);
+            let dx = ((i64::from(clamped[1]) * x_scale) >> REF_SCALE_SHIFT) + frac_x;
+            let dy = ((i64::from(clamped[0]) * y_scale) >> REF_SCALE_SHIFT) + frac_y;
             let step_x = (16 * x_scale) >> REF_SCALE_SHIFT;
             let step_y = (16 * y_scale) >> REF_SCALE_SHIFT;
             let start_x = (base_x << SUBPEL_BITS) + dx;
@@ -3398,26 +3437,39 @@ impl Vp9Decoder {
                 1 => &slot.u,
                 _ => &slot.v,
             };
-            let ref_w = (rw + sub as i32) >> sub;
-            let ref_h = (rh + sub as i32) >> sub;
+            let ref_w = ((rw + sub as i64) >> sub) as i32;
+            let ref_h = ((rh + sub as i64) >> sub) as i32;
+            if ref_w <= 0
+                || ref_h <= 0
+                || ref_plane.len() < (ref_h as usize).saturating_mul(ref_w as usize)
+            {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
             let last_x = ref_w - 1;
             let last_y = ref_h - 1;
-            let inter_h = (((h as i32 - 1) * step_y + 15) >> 4) + 8;
+            let inter_h = (((h as i64 - 1) * step_y + 15) >> 4) + 8;
+            if !(8..=2048).contains(&inter_h) {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
+            let inter_h = inter_h as i32;
 
             let mut intermediate = vec![0u16; (inter_h as usize) * w];
-            let base_iy = start_y >> 4;
+            let base_iy =
+                (start_y >> 4).clamp(i64::from(i32::MIN + 1024), i64::from(i32::MAX - 1024)) as i32;
             for r in 0..inter_h {
                 let ry = clip3(0, last_y, base_iy + r - 3) as usize * ref_w as usize;
                 let row_dst = (r as usize) * w;
                 for c in 0..w {
-                    let p = start_x + step_x * c as i32;
+                    let p = start_x + step_x * c as i64;
                     let phase = (p & 15) as usize;
+                    let px_q0 =
+                        (p >> 4).clamp(i64::from(i32::MIN + 16), i64::from(i32::MAX - 16)) as i32;
                     if phase == 0 {
-                        let rx = clip3(0, last_x, p >> 4) as usize;
+                        let rx = clip3(0, last_x, px_q0) as usize;
                         intermediate[row_dst + c] = ref_plane[ry + rx];
                     } else {
                         let taps = &filt[phase];
-                        let px = (p >> 4) - 3;
+                        let px = px_q0 - 3;
                         let mut s = 0i32;
                         for (t, &tap) in taps.iter().enumerate() {
                             let rx = clip3(0, last_x, px + t as i32) as usize;
@@ -3431,7 +3483,7 @@ impl Vp9Decoder {
             let mut pred = vec![0u16; h * w];
             let fy = start_y & 15;
             for r in 0..h {
-                let p = fy + step_y * r as i32;
+                let p = fy + step_y * r as i64;
                 let phase = (p & 15) as usize;
                 let row_base = (p >> 4) as usize;
                 let dst = r * w;

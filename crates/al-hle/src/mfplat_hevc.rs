@@ -267,11 +267,14 @@ impl<'a> HevcBitReader<'a> {
 
     pub fn read_se(&mut self) -> Result<i32, i32> {
         let code = self.read_ue()?;
+        if code == u32::MAX {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         let mag = code.div_ceil(2) as i32;
         if code & 1 != 0 {
             Ok(mag)
         } else {
-            Ok(-mag)
+            mag.checked_neg().ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
         }
     }
 
@@ -731,6 +734,9 @@ fn parse_scaling_list_data(br: &mut HevcBitReader<'_>) -> Result<ScalingLists, i
                 let coef_num = (1usize << (4 + (size_id << 1))).min(64);
                 if size_id > 1 {
                     let dc_minus8 = br.read_se()?;
+                    if !(-7..=247).contains(&dc_minus8) {
+                        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                    }
                     next_coef = dc_minus8 + 8;
                     if size_id == 2 {
                         sl.dc_16x16[matrix_id] = next_coef;
@@ -740,7 +746,10 @@ fn parse_scaling_list_data(br: &mut HevcBitReader<'_>) -> Result<ScalingLists, i
                 }
                 for (i, &pos8) in scan8.iter().enumerate().take(coef_num) {
                     let delta = br.read_se()?;
-                    next_coef = (next_coef + delta + 256) % 256;
+                    if !(-128..=127).contains(&delta) {
+                        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                    }
+                    next_coef = (next_coef + delta + 256).rem_euclid(256);
                     if size_id == 0 {
                         let (x, y) = tables::SCAN_DIAG_4X4[i];
                         sl.list_4x4[matrix_id][y * 4 + x] = next_coef;
@@ -837,16 +846,24 @@ fn parse_short_term_rps(
         } else {
             0
         };
-        let ref_rps_idx = idx
-            .checked_sub(delta_idx_minus1 + 1)
+        let ref_rps_idx = delta_idx_minus1
+            .checked_add(1)
+            .and_then(|d| idx.checked_sub(d))
             .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         let ref_rps = prev
             .get(ref_rps_idx)
             .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         let delta_rps_sign = br.read_bit()? as i32;
-        let abs_delta_rps_minus1 = br.read_ue()? as i32;
+        let abs_delta_rps_minus1_u32 = br.read_ue()?;
+        if abs_delta_rps_minus1_u32 > 32767 {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
+        let abs_delta_rps_minus1 = abs_delta_rps_minus1_u32 as i32;
         let delta_rps = (1 - 2 * delta_rps_sign) * (abs_delta_rps_minus1 + 1);
         let num_delta_pocs = ref_rps.num_delta_pocs();
+        if num_delta_pocs > 16 {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         let mut used_flags = vec![false; num_delta_pocs + 1];
         let mut use_delta = vec![false; num_delta_pocs + 1];
         for j in 0..=num_delta_pocs {
@@ -857,7 +874,9 @@ fn parse_short_term_rps(
         let mut delta_poc_s0 = Vec::new();
         let mut used_s0 = Vec::new();
         for j in (0..ref_rps.num_positive_pics).rev() {
-            let d_poc = ref_rps.delta_poc_s1[j] + delta_rps;
+            let d_poc = ref_rps.delta_poc_s1[j]
+                .checked_add(delta_rps)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
             if d_poc < 0 && use_delta[ref_rps.num_negative_pics + j] {
                 delta_poc_s0.push(d_poc);
                 used_s0.push(used_flags[ref_rps.num_negative_pics + j]);
@@ -868,7 +887,9 @@ fn parse_short_term_rps(
             used_s0.push(used_flags[num_delta_pocs]);
         }
         for j in 0..ref_rps.num_negative_pics {
-            let d_poc = ref_rps.delta_poc_s0[j] + delta_rps;
+            let d_poc = ref_rps.delta_poc_s0[j]
+                .checked_add(delta_rps)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
             if d_poc < 0 && use_delta[j] {
                 delta_poc_s0.push(d_poc);
                 used_s0.push(used_flags[j]);
@@ -878,7 +899,9 @@ fn parse_short_term_rps(
         let mut delta_poc_s1 = Vec::new();
         let mut used_s1 = Vec::new();
         for j in (0..ref_rps.num_negative_pics).rev() {
-            let d_poc = ref_rps.delta_poc_s0[j] + delta_rps;
+            let d_poc = ref_rps.delta_poc_s0[j]
+                .checked_add(delta_rps)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
             if d_poc > 0 && use_delta[j] {
                 delta_poc_s1.push(d_poc);
                 used_s1.push(used_flags[j]);
@@ -889,11 +912,16 @@ fn parse_short_term_rps(
             used_s1.push(used_flags[num_delta_pocs]);
         }
         for j in 0..ref_rps.num_positive_pics {
-            let d_poc = ref_rps.delta_poc_s1[j] + delta_rps;
+            let d_poc = ref_rps.delta_poc_s1[j]
+                .checked_add(delta_rps)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
             if d_poc > 0 && use_delta[ref_rps.num_negative_pics + j] {
                 delta_poc_s1.push(d_poc);
                 used_s1.push(used_flags[ref_rps.num_negative_pics + j]);
             }
+        }
+        if delta_poc_s0.len().saturating_add(delta_poc_s1.len()) > 16 {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
 
         Ok(ShortTermRps {
@@ -907,15 +935,20 @@ fn parse_short_term_rps(
     } else {
         let num_neg = br.read_ue()? as usize;
         let num_pos = br.read_ue()? as usize;
-        if num_neg > 16 || num_pos > 16 {
+        if num_neg > 16 || num_pos > 16 || num_neg + num_pos > 16 {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
         let mut delta_poc_s0 = Vec::with_capacity(num_neg);
         let mut used_s0 = Vec::with_capacity(num_neg);
         let mut prev_dp = 0i32;
         for _ in 0..num_neg {
-            let delta_m1 = br.read_ue()? as i32;
-            prev_dp -= delta_m1 + 1;
+            let delta_m1 = br.read_ue()?;
+            if delta_m1 > 32767 {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
+            prev_dp = prev_dp
+                .checked_sub(delta_m1 as i32 + 1)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
             let used = br.read_bool()?;
             delta_poc_s0.push(prev_dp);
             used_s0.push(used);
@@ -924,8 +957,13 @@ fn parse_short_term_rps(
         let mut used_s1 = Vec::with_capacity(num_pos);
         let mut prev_dp = 0i32;
         for _ in 0..num_pos {
-            let delta_m1 = br.read_ue()? as i32;
-            prev_dp += delta_m1 + 1;
+            let delta_m1 = br.read_ue()?;
+            if delta_m1 > 32767 {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
+            prev_dp = prev_dp
+                .checked_add(delta_m1 as i32 + 1)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
             let used = br.read_bool()?;
             delta_poc_s1.push(prev_dp);
             used_s1.push(used);
@@ -1033,10 +1071,11 @@ impl Sps {
         let _nesting = br.read_bit()?;
         let (general_profile_idc, _level) =
             parse_profile_tier_level(&mut br, true, max_sub_layers_minus1)?;
-        let sps_id = br.read_ue()? as u8;
-        if sps_id as usize >= MAX_SPS_COUNT {
+        let raw_sps_id = br.read_ue()?;
+        if raw_sps_id as usize >= MAX_SPS_COUNT {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
+        let sps_id = raw_sps_id as u8;
         let chroma_format_idc = br.read_ue()?;
         if chroma_format_idc == 3 {
             let _ = br.read_bit()?;
@@ -1070,7 +1109,11 @@ impl Sps {
         }
         let bit_depth_luma = (bit_depth_luma_minus8 + 8) as u8;
         let bit_depth_chroma = (bit_depth_chroma_minus8 + 8) as u8;
-        let log2_max_poc_lsb = (br.read_ue()? + 4) as u8;
+        let log2_max_poc_lsb_m4 = br.read_ue()?;
+        if log2_max_poc_lsb_m4 > 12 {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
+        let log2_max_poc_lsb = (log2_max_poc_lsb_m4 + 4) as u8;
         let sub_layer_ordering = br.read_bool()?;
         let start = if sub_layer_ordering {
             0
@@ -1085,16 +1128,42 @@ impl Sps {
             max_num_reorder_pics = br.read_ue()?;
             max_latency_increase_plus1 = br.read_ue()?;
         }
-        let log2_min_cb_size = (br.read_ue()? + 3) as u8;
-        let log2_diff_max_min_cb = br.read_ue()? as u8;
+        if max_dec_pic_buffering_minus1 > 15 {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
+        let log2_min_cb_m3 = br.read_ue()?;
+        let log2_diff_max_min_cb_u32 = br.read_ue()?;
+        if log2_min_cb_m3 > 3 || log2_diff_max_min_cb_u32 > 3 {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
+        let log2_min_cb_size = (log2_min_cb_m3 + 3) as u8;
+        let log2_diff_max_min_cb = log2_diff_max_min_cb_u32 as u8;
         let log2_ctb_size = log2_min_cb_size + log2_diff_max_min_cb;
         if !(4..=6).contains(&log2_ctb_size) {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
-        let log2_min_tb_size = (br.read_ue()? + 2) as u8;
-        let log2_diff_max_min_tb = br.read_ue()? as u8;
+        let min_cb_mask = (1u32 << log2_min_cb_size) - 1;
+        if (pic_width & min_cb_mask) != 0 || (pic_height & min_cb_mask) != 0 {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
+        let crop_x = wl.saturating_add(wr).saturating_mul(2);
+        let crop_y = wt.saturating_add(wb).saturating_mul(2);
+        if crop_x >= pic_width || crop_y >= pic_height {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
+        let log2_min_tb_m2 = br.read_ue()?;
+        let log2_diff_max_min_tb_u32 = br.read_ue()?;
+        if log2_min_tb_m2 > 3 || log2_diff_max_min_tb_u32 > 3 {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
+        let log2_min_tb_size = (log2_min_tb_m2 + 2) as u8;
+        let log2_diff_max_min_tb = log2_diff_max_min_tb_u32 as u8;
         let log2_max_tb_size = log2_min_tb_size + log2_diff_max_min_tb;
-        if !(2..=5).contains(&log2_max_tb_size) || log2_min_tb_size < 2 {
+        if !(2..=5).contains(&log2_max_tb_size)
+            || log2_min_tb_size < 2
+            || log2_min_tb_size >= log2_min_cb_size
+            || log2_max_tb_size > log2_ctb_size
+        {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
         let max_depth_inter = br.read_ue()? as u8;
@@ -1213,8 +1282,14 @@ impl Sps {
 
     pub fn cropped_dimensions(&self) -> (u32, u32) {
         // 4:2:0 => SubWidthC = 2, SubHeightC = 2.
-        let crop_x = (self.conf_win_left_offset + self.conf_win_right_offset) * 2;
-        let crop_y = (self.conf_win_top_offset + self.conf_win_bottom_offset) * 2;
+        let crop_x = self
+            .conf_win_left_offset
+            .saturating_add(self.conf_win_right_offset)
+            .saturating_mul(2);
+        let crop_y = self
+            .conf_win_top_offset
+            .saturating_add(self.conf_win_bottom_offset)
+            .saturating_mul(2);
         (
             self.pic_width_in_luma_samples.saturating_sub(crop_x),
             self.pic_height_in_luma_samples.saturating_sub(crop_y),
@@ -1281,11 +1356,13 @@ pub struct Pps {
 impl Pps {
     pub fn parse(rbsp: &[u8]) -> Result<Self, i32> {
         let mut br = HevcBitReader::new(rbsp);
-        let pps_id = br.read_ue()? as u8;
-        let sps_id = br.read_ue()? as u8;
-        if pps_id as usize >= MAX_PPS_COUNT || sps_id as usize >= MAX_SPS_COUNT {
+        let raw_pps_id = br.read_ue()?;
+        let raw_sps_id = br.read_ue()?;
+        if raw_pps_id as usize >= MAX_PPS_COUNT || raw_sps_id as usize >= MAX_SPS_COUNT {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
+        let pps_id = raw_pps_id as u8;
+        let sps_id = raw_sps_id as u8;
         let dependent_slice_segments_enabled = br.read_bool()?;
         let output_flag_present = br.read_bool()?;
         let num_extra_slice_header_bits = br.read_bits(3)? as u8;
@@ -1294,6 +1371,9 @@ impl Pps {
         let num_ref_idx_l0_default_active_minus1 = br.read_ue()?;
         let num_ref_idx_l1_default_active_minus1 = br.read_ue()?;
         let init_qp_minus26 = br.read_se()?;
+        if !(-38..=25).contains(&init_qp_minus26) {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         let constrained_intra_pred = br.read_bool()?;
         let transform_skip_enabled = br.read_bool()?;
         let cu_qp_delta_enabled = br.read_bool()?;
@@ -1319,13 +1399,24 @@ impl Pps {
         if tiles_enabled {
             num_tile_cols_m1 = br.read_ue()? as usize;
             num_tile_rows_m1 = br.read_ue()? as usize;
+            if num_tile_cols_m1 > 255 || num_tile_rows_m1 > 255 {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
             uniform_spacing = br.read_bool()?;
             if !uniform_spacing {
                 for _ in 0..num_tile_cols_m1 {
-                    col_widths.push(br.read_ue()? as usize + 1);
+                    let w = br.read_ue()? as usize;
+                    if w > 256 {
+                        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                    }
+                    col_widths.push(w + 1);
                 }
                 for _ in 0..num_tile_rows_m1 {
-                    row_heights.push(br.read_ue()? as usize + 1);
+                    let h = br.read_ue()? as usize;
+                    if h > 256 {
+                        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                    }
+                    row_heights.push(h + 1);
                 }
             }
             loop_filter_across_tiles_enabled = br.read_bool()?;
@@ -1349,7 +1440,11 @@ impl Pps {
             None
         };
         let lists_modification_present = br.read_bool()?;
-        let log2_parallel_merge_level = (br.read_ue()? + 2) as u8;
+        let log2_pm_m2 = br.read_ue()?;
+        if log2_pm_m2 > 4 {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
+        let log2_parallel_merge_level = (log2_pm_m2 + 2) as u8;
         let slice_segment_header_extension_present = br.read_bool()?;
 
         Ok(Self {
@@ -1451,18 +1546,20 @@ fn parse_pred_weight_list(
     for i in 0..n {
         if luma_flag[i] {
             let delta_lw = br.read_se()?;
-            wl.luma_weight[i] = default_lw + delta_lw;
+            wl.luma_weight[i] = default_lw.saturating_add(delta_lw);
             wl.luma_offset[i] = br.read_se()?.clamp(-128, 127) << wp_shift_y;
         }
         if chroma_flag[i] {
             for j in 0..2 {
                 let delta_cw = br.read_se()?;
                 let delta_co = br.read_se()?;
-                let cw = default_cw + delta_cw;
+                let cw = default_cw.saturating_add(delta_cw);
                 wl.chroma_weight[i][j] = cw;
                 // ITU-T H.265 Eq. (7-56) with Main/Main10 wp_offset_bd_shift_c.
-                wl.chroma_offset[i][j] =
-                    (128 + delta_co - ((128 * cw) >> chroma_wd)).clamp(-128, 127) << wp_shift_c;
+                let co_term = (128i64 + i64::from(delta_co)
+                    - ((128i64 * i64::from(cw)) >> chroma_wd))
+                    .clamp(-128, 127) as i32;
+                wl.chroma_offset[i][j] = co_term << wp_shift_c;
             }
         }
     }
@@ -1479,7 +1576,7 @@ fn parse_pred_weight_table(
 ) -> Result<PredWeightTable, i32> {
     let luma_wd = (br.read_ue()? as i32).clamp(0, 7);
     let delta_chroma_wd = br.read_se()?;
-    let chroma_wd = (luma_wd + delta_chroma_wd).clamp(0, 7);
+    let chroma_wd = luma_wd.saturating_add(delta_chroma_wd).clamp(0, 7);
     let l0 = parse_pred_weight_list(br, num_ref_l0, luma_wd, chroma_wd, bit_depth_y, bit_depth_c)?;
     let l1 = if slice_type == SLICE_TYPE_B {
         parse_pred_weight_list(br, num_ref_l1, luma_wd, chroma_wd, bit_depth_y, bit_depth_c)?
@@ -1569,7 +1666,11 @@ impl SliceHeader {
         } else {
             false
         };
-        let pps_id = br.read_ue()? as u8;
+        let raw_pps_id = br.read_ue()?;
+        if raw_pps_id as usize >= MAX_PPS_COUNT {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
+        let pps_id = raw_pps_id as u8;
         let pps = pps_map
             .get(&pps_id)
             .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
@@ -1594,6 +1695,9 @@ impl SliceHeader {
         } else {
             0
         };
+        if slice_segment_address >= pic_size_in_ctbs {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
 
         let mut out = if dependent {
             let prev = prev_indep.ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
@@ -1685,7 +1789,9 @@ impl SliceHeader {
                         0
                     };
                     let num_lt_pics = br.read_ue()? as usize;
-                    let total_lt = num_lt_sps + num_lt_pics;
+                    let total_lt = num_lt_sps
+                        .checked_add(num_lt_pics)
+                        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
                     if total_lt > 32 {
                         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
                     }
@@ -1740,16 +1846,17 @@ impl SliceHeader {
                 out.sao_chroma_flag = br.read_bool()?;
             }
             if slice_type == SLICE_TYPE_P || slice_type == SLICE_TYPE_B {
-                let mut num_l0 = pps.num_ref_idx_l0_default_active_minus1 as usize + 1;
+                let mut num_l0 =
+                    (pps.num_ref_idx_l0_default_active_minus1 as usize).saturating_add(1);
                 let mut num_l1 = if slice_type == SLICE_TYPE_B {
-                    pps.num_ref_idx_l1_default_active_minus1 as usize + 1
+                    (pps.num_ref_idx_l1_default_active_minus1 as usize).saturating_add(1)
                 } else {
                     0
                 };
                 if br.read_bool()? {
-                    num_l0 = br.read_ue()? as usize + 1;
+                    num_l0 = (br.read_ue()? as usize).saturating_add(1);
                     if slice_type == SLICE_TYPE_B {
-                        num_l1 = br.read_ue()? as usize + 1;
+                        num_l1 = (br.read_ue()? as usize).saturating_add(1);
                     }
                 }
                 out.num_ref_idx_l0_active = num_l0.clamp(1, 15);
@@ -1812,7 +1919,10 @@ impl SliceHeader {
                 out.max_num_merge_cand = 5usize.saturating_sub(five_minus).clamp(1, 5);
             }
             let slice_qp_delta = br.read_se()?;
-            out.slice_qp_y = 26 + pps.init_qp_minus26 + slice_qp_delta;
+            out.slice_qp_y = 26i32
+                .saturating_add(pps.init_qp_minus26)
+                .saturating_add(slice_qp_delta)
+                .clamp(-12, 51);
             if pps.slice_chroma_qp_offsets_present {
                 out.slice_cb_qp_offset = br.read_se()?;
                 out.slice_cr_qp_offset = br.read_se()?;
@@ -1840,18 +1950,27 @@ impl SliceHeader {
 
         if pps.tiles_enabled || pps.entropy_coding_sync_enabled {
             let num_entry_points = br.read_ue()? as usize;
+            if num_entry_points > 4096 {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
             if num_entry_points > 0 {
                 let offset_len_minus1 = br.read_ue()?;
+                if offset_len_minus1 > 31 {
+                    return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                }
                 let bits = offset_len_minus1 + 1;
                 for _ in 0..num_entry_points {
                     out.entry_point_offsets
-                        .push(br.read_bits(bits)? as usize + 1);
+                        .push((br.read_bits(bits)? as usize).saturating_add(1));
                 }
             }
         }
         if pps.slice_segment_header_extension_present {
             let ext_len = br.read_ue()? as usize;
-            br.skip_bits(ext_len * 8)?;
+            let ext_bits = ext_len
+                .checked_mul(8)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+            br.skip_bits(ext_bits)?;
         }
         br.byte_align_skip()?;
         out.data_byte_offset = br.bit_pos() >> 3;
@@ -1979,27 +2098,27 @@ enum PartMode {
 /// Scales a motion vector using ITU-T H.265 Eq. (8-174)..(8-181).
 #[inline]
 fn scale_mv(mv: Mv, cur_poc: i32, cur_ref_poc: i32, col_poc: i32, col_ref_poc: i32) -> Mv {
-    let td = (col_poc - col_ref_poc).clamp(-128, 127);
-    let tb = (cur_poc - cur_ref_poc).clamp(-128, 127);
+    let td = col_poc.saturating_sub(col_ref_poc).clamp(-128, 127);
+    let tb = cur_poc.saturating_sub(cur_ref_poc).clamp(-128, 127);
     if td == 0 || td == tb {
         return mv;
     }
     let tx = (16384 + (td.abs() >> 1)) / td;
-    let dist_scale = ((tb * tx + 32) >> 6).clamp(-4096, 4095);
-    let sx = dist_scale * mv.x;
-    let sy = dist_scale * mv.y;
+    let dist_scale = i64::from(((tb * tx + 32) >> 6).clamp(-4096, 4095));
+    let sx = dist_scale * i64::from(mv.x);
+    let sy = dist_scale * i64::from(mv.y);
     let rx = (if sx >= 0 {
         (sx + 127) >> 8
     } else {
         -((-sx + 127) >> 8)
     })
-    .clamp(-32768, 32767);
+    .clamp(-32768, 32767) as i32;
     let ry = (if sy >= 0 {
         (sy + 127) >> 8
     } else {
         -((-sy + 127) >> 8)
     })
-    .clamp(-32768, 32767);
+    .clamp(-32768, 32767) as i32;
     Mv { x: rx, y: ry }
 }
 
@@ -2120,15 +2239,15 @@ impl HevcPicture {
                     *slot = i * ctbs_h / num_rows;
                 }
             } else {
-                let mut x = 0;
+                let mut x = 0usize;
                 for i in 0..pps.num_tile_columns_minus1 {
-                    x += pps.col_widths.get(i).copied().unwrap_or(1);
+                    x = x.saturating_add(pps.col_widths.get(i).copied().unwrap_or(1));
                     col_bd[i + 1] = x.min(ctbs_w);
                 }
                 col_bd[num_cols] = ctbs_w;
-                let mut y = 0;
+                let mut y = 0usize;
                 for i in 0..pps.num_tile_rows_minus1 {
-                    y += pps.row_heights.get(i).copied().unwrap_or(1);
+                    y = y.saturating_add(pps.row_heights.get(i).copied().unwrap_or(1));
                     row_bd[i + 1] = y.min(ctbs_h);
                 }
                 row_bd[num_rows] = ctbs_h;
@@ -4336,13 +4455,13 @@ impl HevcDecoder {
             let lsb = sh.poc_lsb as i32;
             let prev_lsb = self.prev_poc_lsb as i32;
             let msb = if lsb < prev_lsb && (prev_lsb - lsb) >= max_poc_lsb / 2 {
-                self.prev_poc_msb + max_poc_lsb
+                self.prev_poc_msb.wrapping_add(max_poc_lsb)
             } else if lsb > prev_lsb && (lsb - prev_lsb) > max_poc_lsb / 2 {
-                self.prev_poc_msb - max_poc_lsb
+                self.prev_poc_msb.wrapping_sub(max_poc_lsb)
             } else {
                 self.prev_poc_msb
             };
-            (msb, msb + lsb)
+            (msb, msb.wrapping_add(lsb))
         };
         if no_rasl_output || hdr.updates_prev_poc() {
             self.prev_poc_msb = poc_msb;
@@ -4537,6 +4656,9 @@ impl HevcDecoder {
                     &self.pps_map,
                     self.last_indep_sh.as_ref(),
                 )?;
+                if sh.data_byte_offset >= rbsp.len() {
+                    return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                }
                 if sh.first_slice_segment_in_pic {
                     self.finalize_current_pic();
                 }
@@ -4544,17 +4666,31 @@ impl HevcDecoder {
                 let pps = self.pps_map[&sh.pps_id].clone();
                 if sh.first_slice_segment_in_pic {
                     self.current_max_reorder = sps.max_num_reorder_pics as usize;
-                    self.current_max_buffering = (sps.max_dec_pic_buffering_minus1 as usize) + 1;
+                    self.current_max_buffering =
+                        (sps.max_dec_pic_buffering_minus1 as usize).min(15) + 1;
                     let (poc_msb, poc) = self.derive_poc(&sps, &sh);
                     self.first_pic_decoded = true;
                     self.build_ref_lists(&sps, &sh, poc, poc_msb);
                     self.current_pic = Some(HevcPicture::new(&sps, &pps, &sh, poc));
-                } else if !sh.dependent_slice_segment {
-                    // Non-first independent slice segment in same picture: rebuild ref lists.
-                    let poc = self.current_pic.as_ref().map(|p| p.poc).unwrap_or(0);
-                    let max_poc_lsb = 1i32 << sps.log2_max_pic_order_cnt_lsb;
-                    let poc_msb = poc & !(max_poc_lsb - 1);
-                    self.build_ref_lists(&sps, &sh, poc, poc_msb);
+                } else {
+                    let Some(pic) = self.current_pic.as_ref() else {
+                        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                    };
+                    if pic.width != sps.pic_width_in_luma_samples as usize
+                        || pic.height != sps.pic_height_in_luma_samples as usize
+                        || pic.log2_ctb_size != sps.log2_ctb_size
+                        || pic.bit_depth_y != sps.bit_depth_luma
+                        || pic.bit_depth_c != sps.bit_depth_chroma
+                    {
+                        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                    }
+                    if !sh.dependent_slice_segment {
+                        // Non-first independent slice segment in same picture: rebuild ref lists.
+                        let poc = pic.poc;
+                        let max_poc_lsb = 1i32 << sps.log2_max_pic_order_cnt_lsb;
+                        let poc_msb = poc & !(max_poc_lsb - 1);
+                        self.build_ref_lists(&sps, &sh, poc, poc_msb);
+                    }
                 }
                 if !sh.dependent_slice_segment {
                     self.last_indep_sh = Some(sh.clone());

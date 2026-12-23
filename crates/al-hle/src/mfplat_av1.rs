@@ -44,6 +44,8 @@ const MAX_AV1_HEIGHT: u32 = 4096;
 const MAX_TILE_COLS: usize = 64;
 const MAX_TILE_ROWS: usize = 64;
 const MAX_MP4_BOX_DEPTH: usize = 16;
+const MAX_OBUS_PER_TU: usize = 65_536;
+const MAX_PENDING_TILE_BYTES: usize = 64 * 1024 * 1024;
 
 // ---- OBU types (AV1 Spec Section 6.2.2) ----
 pub const OBU_SEQUENCE_HEADER: u8 = 1;
@@ -719,6 +721,9 @@ pub struct Av1Obu<'a> {
 pub fn parse_obus(mut data: &[u8]) -> Result<Vec<Av1Obu<'_>>, i32> {
     let mut out = Vec::new();
     while !data.is_empty() {
+        if out.len() >= MAX_OBUS_PER_TU {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         let header = data[0];
         if (header & 0x80) != 0 {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
@@ -881,7 +886,10 @@ pub fn parse_mp4_av1_frames(data: &[u8]) -> Result<(Av1Av1CConfig, Vec<Vec<u8>>)
                     buf[pos + 14],
                     buf[pos + 15],
                 ]);
-                (16usize, sz64 as usize)
+                let Ok(total_sz) = usize::try_from(sz64) else {
+                    break;
+                };
+                (16usize, total_sz)
             } else if sz32 == 0 {
                 (8usize, buf.len() - pos)
             } else {
@@ -1717,7 +1725,13 @@ impl Av1FrameHeader {
             }
         }
 
-        if frame_width > MAX_AV1_WIDTH || frame_height > MAX_AV1_HEIGHT {
+        if frame_width == 0
+            || upscaled_width == 0
+            || frame_height == 0
+            || frame_width > MAX_AV1_WIDTH
+            || upscaled_width > MAX_AV1_WIDTH
+            || frame_height > MAX_AV1_HEIGHT
+        {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
 
@@ -1838,11 +1852,21 @@ impl Av1FrameHeader {
             mi_row_starts.push(mi_rows);
             tile_rows_log2 = tile_log2(1, mi_row_starts.len() - 1);
         }
-        let tile_cols = mi_col_starts.len() - 1;
-        let tile_rows = mi_row_starts.len() - 1;
+        let tile_cols = mi_col_starts.len().saturating_sub(1);
+        let tile_rows = mi_row_starts.len().saturating_sub(1);
+        if tile_cols == 0
+            || tile_rows == 0
+            || tile_cols > MAX_TILE_COLS
+            || tile_rows > MAX_TILE_ROWS
+        {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         let (context_update_tile_id, tile_size_bytes) = if tile_cols_log2 > 0 || tile_rows_log2 > 0
         {
             let tid = br.read_bits((tile_rows_log2 + tile_cols_log2) as u32)? as usize;
+            if tid >= tile_cols * tile_rows {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
             let tsb = br.read_bits(2)? as usize + 1;
             (tid, tsb)
         } else {
@@ -3409,6 +3433,8 @@ impl Av1Decoder {
                 OBU_SEQUENCE_HEADER => {
                     let new_seq = Av1SequenceHeader::parse(obu.payload)?;
                     self.seq = Some(new_seq);
+                    pending_hdr = None;
+                    pending_tiles.clear();
                 }
                 OBU_FRAME_HEADER | OBU_REDUNDANT_FRAME_HEADER => {
                     if obu.obu_type == OBU_REDUNDANT_FRAME_HEADER && pending_hdr.is_some() {
@@ -3430,20 +3456,23 @@ impl Av1Decoder {
                     }
                 }
                 OBU_TILE_GROUP => {
-                    if pending_hdr.is_none() {
+                    let Some(hdr) = pending_hdr.as_ref() else {
                         continue;
-                    }
-                    let hdr = pending_hdr.as_ref().unwrap();
+                    };
                     let num_tiles = hdr.tile_cols * hdr.tile_rows;
                     let (_, _, is_last, body) = parse_tile_group_header(obu.payload, num_tiles)?;
+                    if pending_tiles.len().saturating_add(body.len()) > MAX_PENDING_TILE_BYTES {
+                        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                    }
                     pending_tiles.extend_from_slice(body);
                     if is_last {
                         let (frame_opt, slot) = {
                             let seq = self.seq.as_ref().ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
                             decode_frame_tiles(seq, hdr, &self.refs, &pending_tiles)?
                         };
-                        let hdr_clone = pending_hdr.take().unwrap();
-                        self.update_reference_frames(&hdr_clone, slot);
+                        if let Some(hdr_clone) = pending_hdr.take() {
+                            self.update_reference_frames(&hdr_clone, slot);
+                        }
                         if let Some(frame) = frame_opt {
                             frames.push(frame);
                         }
@@ -3676,12 +3705,18 @@ fn parse_tile_group_header(
             floor_log2(num_tiles as u32) + if num_tiles.is_power_of_two() { 0 } else { 1 };
         let s = br.read_bits(tile_bits)? as usize;
         let e = br.read_bits(tile_bits)? as usize;
+        if s > e || e >= num_tiles {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         (s, e)
     } else {
         (0, num_tiles - 1)
     };
     br.byte_align()?;
     let off = br.byte_pos();
+    if off > data.len() {
+        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+    }
     let is_last = tg_end + 1 >= num_tiles;
     Ok((tg_start, tg_end, is_last, &data[off..]))
 }
@@ -3692,12 +3727,18 @@ fn decode_frame_tiles(
     refs: &RefFrameStore,
     tile_data: &[u8],
 ) -> Result<(Option<DecodedVideoFrame>, RefFrameSlot), i32> {
+    if tile_data.is_empty() {
+        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+    }
     let mut st = FrameState::new(hdr, seq.bit_depth);
     // Load previous segment_ids from primary_ref_frame when available (Section 7.2)
     if hdr.primary_ref_frame < 7 {
         let slot_idx = hdr.ref_frame_idx[hdr.primary_ref_frame] as usize;
         if let Some(slot) = refs.slots[slot_idx].as_ref() {
-            if slot.mi_cols == hdr.mi_cols && slot.mi_rows == hdr.mi_rows {
+            if slot.mi_cols == hdr.mi_cols
+                && slot.mi_rows == hdr.mi_rows
+                && slot.saved_segment_ids.len() == st.prev_segment_ids.len()
+            {
                 st.prev_segment_ids.copy_from_slice(&slot.saved_segment_ids);
             }
         }
@@ -3735,7 +3776,7 @@ fn decode_frame_tiles(
             tile_data.len().saturating_sub(pos)
         } else {
             let b = hdr.tile_size_bytes;
-            if pos + b > tile_data.len() {
+            if !(1..=4).contains(&b) || pos.saturating_add(b) > tile_data.len() {
                 return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
             }
             let mut v = 0usize;
@@ -3743,7 +3784,7 @@ fn decode_frame_tiles(
                 v |= usize::from(tile_data[pos + i]) << (i * 8);
             }
             pos += b;
-            v + 1
+            v.checked_add(1).ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?
         };
         if pos.saturating_add(sz) > tile_data.len() {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
