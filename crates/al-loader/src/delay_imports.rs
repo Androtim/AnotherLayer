@@ -30,6 +30,12 @@ pub const MAX_DELAY_IMPORT_DESCRIPTORS: usize = 4096;
 /// Safety cap on the number of delay-load INT thunks parsed per DLL.
 pub const MAX_DELAY_THUNKS_PER_DLL: usize = 65_536;
 
+/// Safety cap on total delay-load import entries across all descriptors in one image.
+pub const MAX_TOTAL_DELAY_IMPORT_ENTRIES: usize = 262_144;
+
+/// Safety cap on total decoded delay-load DLL/symbol string bytes across one image.
+pub const MAX_TOTAL_DELAY_NAME_BYTES: usize = 16 * 1024 * 1024;
+
 /// Safety cap on a NUL-terminated DLL or symbol name byte length.
 pub const MAX_DELAY_NAME_BYTES: usize = 4096;
 
@@ -343,6 +349,8 @@ fn parse_delay_imports_with_backing(
 
     let mut descriptors = Vec::new();
     let mut visited_desc_rvas: BTreeSet<u32> = BTreeSet::new();
+    let mut total_entries = 0usize;
+    let mut total_name_bytes = 0usize;
     let mut terminated = false;
 
     for idx in 0..MAX_DELAY_IMPORT_DESCRIPTORS {
@@ -420,9 +428,18 @@ fn parse_delay_imports_with_backing(
 
         let dll_name =
             backing.read_c_string_rva(name_rva, MAX_DELAY_NAME_BYTES, "delay-import DLL name")?;
+        charge_delay_name_bytes(&mut total_name_bytes, dll_name.len())?;
 
         let entries = if int_rva != 0 {
-            parse_delay_int_entries64(backing, int_rva, iat_rva, uses_rva, image_base)?
+            parse_delay_int_entries64(
+                backing,
+                int_rva,
+                iat_rva,
+                uses_rva,
+                image_base,
+                &mut total_entries,
+                &mut total_name_bytes,
+            )?
         } else {
             Vec::new()
         };
@@ -452,12 +469,49 @@ fn parse_delay_imports_with_backing(
     Ok(descriptors)
 }
 
+fn charge_delay_entry_budget(total_entries: &mut usize) -> Result<(), LoaderError> {
+    let next = total_entries.checked_add(1).ok_or_else(|| {
+        AlError::parse("pe64::delay_imports", "delay-import entry count overflow")
+    })?;
+    if next > MAX_TOTAL_DELAY_IMPORT_ENTRIES {
+        return Err(AlError::parse(
+            "pe64::delay_imports",
+            format!(
+                "total delay-import entries exceed safety cap ({MAX_TOTAL_DELAY_IMPORT_ENTRIES})"
+            ),
+        ));
+    }
+    *total_entries = next;
+    Ok(())
+}
+
+fn charge_delay_name_bytes(total_name_bytes: &mut usize, len: usize) -> Result<(), LoaderError> {
+    let next = total_name_bytes.checked_add(len).ok_or_else(|| {
+        AlError::parse(
+            "pe64::delay_imports",
+            "delay-import string byte count overflow",
+        )
+    })?;
+    if next > MAX_TOTAL_DELAY_NAME_BYTES {
+        return Err(AlError::parse(
+            "pe64::delay_imports",
+            format!(
+                "total delay-import string bytes exceed safety cap ({MAX_TOTAL_DELAY_NAME_BYTES})"
+            ),
+        ));
+    }
+    *total_name_bytes = next;
+    Ok(())
+}
+
 fn parse_delay_int_entries64(
     backing: ImageBacking<'_, '_>,
     int_rva: u32,
     iat_rva: u32,
     uses_rva: bool,
     image_base: u64,
+    total_entries: &mut usize,
+    total_name_bytes: &mut usize,
 ) -> Result<Vec<DelayImportEntry>, LoaderError> {
     let mut entries = Vec::new();
     let mut visited_thunk_rvas: BTreeSet<u32> = BTreeSet::new();
@@ -555,6 +609,7 @@ fn parse_delay_int_entries64(
                 MAX_DELAY_NAME_BYTES,
                 "delay-import symbol name",
             )?;
+            charge_delay_name_bytes(total_name_bytes, name.len())?;
             ImportSymbol::ByName { hint, name }
         };
 
@@ -566,6 +621,7 @@ fn parse_delay_int_entries64(
             })?
         };
 
+        charge_delay_entry_budget(total_entries)?;
         entries.push(DelayImportEntry {
             slot_index,
             iat_rva: entry_iat_rva,

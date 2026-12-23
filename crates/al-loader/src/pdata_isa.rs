@@ -194,7 +194,13 @@ pub fn parse_runtime_functions(
         ));
     }
 
-    let mut funcs = Vec::with_capacity(count);
+    let mut funcs = Vec::new();
+    funcs.try_reserve_exact(count).map_err(|_| {
+        AlError::parse(
+            "pe64::pdata",
+            format!("failed to reserve {count} RUNTIME_FUNCTION entries"),
+        )
+    })?;
     for idx in 0..count {
         let off = base_off + idx * RUNTIME_FUNCTION_SIZE;
         let begin_rva = read_u32(bytes, off)?;
@@ -764,7 +770,10 @@ pub fn rewrite_amd_isa_in_mapped_image(
                     let stub_end = stub_off.checked_add(stub_bytes.len());
                     let site_end = rva.checked_add(len);
                     if let (Some(stub_end), Some(site_end)) = (stub_end, site_end) {
-                        if stub_end <= mapped_image.len() && site_end <= mapped_image.len() {
+                        if stub_end <= mapped_image.len()
+                            && site_end <= mapped_image.len()
+                            && !ranges_overlap(stub_off, stub_end, rva, site_end)
+                        {
                             if len >= 5 {
                                 // Direct CALL rel32 from site.rva + 5 -> stub_rva
                                 let next_ip = i64::from(site.rva) + 5;
@@ -801,37 +810,46 @@ pub fn rewrite_amd_isa_in_mapped_image(
                                         - (i64::from(relay_rva) + 7);
                                     let short_disp =
                                         i64::from(relay_rva) - (i64::from(site.rva) + 2);
-                                    if let (Ok(call_rel32), Ok(back_rel8), Ok(short_rel8)) = (
-                                        i32::try_from(call_disp),
-                                        i8::try_from(back_disp),
-                                        i8::try_from(short_disp),
-                                    ) {
-                                        mapped_image[stub_off..stub_end]
-                                            .copy_from_slice(&stub_bytes);
-                                        let mut relay_bytes = [0u8; 7];
-                                        relay_bytes[0] = 0xE8;
-                                        relay_bytes[1..5]
-                                            .copy_from_slice(&call_rel32.to_le_bytes());
-                                        relay_bytes[5] = 0xEB;
-                                        relay_bytes[6] = back_rel8 as u8;
-                                        mapped_image[relay_off..relay_off + 7]
-                                            .copy_from_slice(&relay_bytes);
+                                    let relay_end = relay_off.saturating_add(7);
+                                    if !ranges_overlap(relay_off, relay_end, stub_off, stub_end) {
+                                        if let (Ok(call_rel32), Ok(back_rel8), Ok(short_rel8)) = (
+                                            i32::try_from(call_disp),
+                                            i8::try_from(back_disp),
+                                            i8::try_from(short_disp),
+                                        ) {
+                                            mapped_image[stub_off..stub_end]
+                                                .copy_from_slice(&stub_bytes);
+                                            let mut relay_bytes = [0u8; 7];
+                                            relay_bytes[0] = 0xE8;
+                                            relay_bytes[1..5]
+                                                .copy_from_slice(&call_rel32.to_le_bytes());
+                                            relay_bytes[5] = 0xEB;
+                                            relay_bytes[6] = back_rel8 as u8;
+                                            mapped_image[relay_off..relay_end]
+                                                .copy_from_slice(&relay_bytes);
 
-                                        let mut patch = vec![0xEB, short_rel8 as u8];
-                                        patch.resize(len, 0x90);
-                                        mapped_image[rva..site_end].copy_from_slice(&patch);
-                                        trampoline_cursor_rva = u32::try_from(stub_bytes.len())
-                                            .ok()
-                                            .and_then(|n| stub_rva.checked_add(n))
-                                            .and_then(align_up_16_checked);
-                                        (
-                                            RewriteStrategy::ShortJumpRelayTrampoline {
-                                                relay_rva,
-                                                stub_rva,
-                                            },
-                                            patch,
-                                            true,
-                                        )
+                                            let mut patch = vec![0xEB, short_rel8 as u8];
+                                            patch.resize(len, 0x90);
+                                            mapped_image[rva..site_end].copy_from_slice(&patch);
+                                            trampoline_cursor_rva = u32::try_from(stub_bytes.len())
+                                                .ok()
+                                                .and_then(|n| stub_rva.checked_add(n))
+                                                .and_then(align_up_16_checked);
+                                            (
+                                                RewriteStrategy::ShortJumpRelayTrampoline {
+                                                    relay_rva,
+                                                    stub_rva,
+                                                },
+                                                patch,
+                                                true,
+                                            )
+                                        } else {
+                                            (
+                                                RewriteStrategy::TrampolineDescriptorOnly,
+                                                Vec::new(),
+                                                false,
+                                            )
+                                        }
                                     } else {
                                         (
                                             RewriteStrategy::TrampolineDescriptorOnly,
@@ -890,6 +908,10 @@ pub fn rewrite_amd_isa_in_mapped_image(
     }
 
     Ok(plan)
+}
+
+const fn ranges_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
+    a_start < b_end && b_start < a_end
 }
 
 fn align_up_16_checked(v: u32) -> Option<u32> {
@@ -1124,6 +1146,7 @@ fn decode_x64_instruction(bytes: &[u8]) -> DecodedInsn {
     let mut pos = 0usize;
     let mut has_66 = false;
     let mut has_67 = false;
+    let mut has_f0 = false;
     let mut has_f2 = false;
     let mut has_f3 = false;
 
@@ -1132,9 +1155,10 @@ fn decode_x64_instruction(bytes: &[u8]) -> DecodedInsn {
         match bytes[pos] {
             0x66 => has_66 = true,
             0x67 => has_67 = true,
+            0xF0 => has_f0 = true,
             0xF2 => has_f2 = true,
             0xF3 => has_f3 = true,
-            0xF0 | 0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 => {}
+            0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 => {}
             _ => break,
         }
         pos += 1;
@@ -1142,19 +1166,23 @@ fn decode_x64_instruction(bytes: &[u8]) -> DecodedInsn {
 
     // VEX / EVEX handling (AMD64 / Intel 64-bit mode)
     if let Some(&b) = bytes.get(pos) {
-        if b == 0xC5 {
-            // 2-byte VEX: C5 p1 opcode ...
-            return decode_vex_or_evex(bytes, pos + 2, 1, has_67);
-        }
-        if b == 0xC4 {
-            // 3-byte VEX: C4 p1 p2 opcode ...
-            let Some(&p1) = bytes.get(pos + 1) else {
+        if matches!(b, 0xC5 | 0xC4 | 0x62) {
+            // Spec: mandatory legacy prefixes (66/F2/F3) and LOCK (F0) are invalid before VEX/EVEX.
+            if has_66 || has_f2 || has_f3 || has_f0 {
                 return fallback_1(bytes);
-            };
-            let map = p1 & 0x1F;
-            return decode_vex_or_evex(bytes, pos + 3, map, has_67);
-        }
-        if b == 0x62 {
+            }
+            if b == 0xC5 {
+                // 2-byte VEX: C5 p1 opcode ...
+                return decode_vex_or_evex(bytes, pos + 2, 1, has_67);
+            }
+            if b == 0xC4 {
+                // 3-byte VEX: C4 p1 p2 opcode ...
+                let Some(&p1) = bytes.get(pos + 1) else {
+                    return fallback_1(bytes);
+                };
+                let map = p1 & 0x1F;
+                return decode_vex_or_evex(bytes, pos + 3, map, has_67);
+            }
             // 4-byte EVEX: 62 p1 p2 p3 opcode ...
             let Some(&p1) = bytes.get(pos + 1) else {
                 return fallback_1(bytes);

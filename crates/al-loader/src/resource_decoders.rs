@@ -2548,7 +2548,7 @@ pub fn decode_bitmap(data: &[u8]) -> Result<DecodedBitmap, AlError> {
         )
     })?;
 
-    let mut out = vec![0u8; rgba_len];
+    let mut out = crate::try_alloc_zeroed(rgba_len, "pe64::bitmap", "decoded RGBA8 bitmap")?;
     let w = width as usize;
     let h = height as usize;
 

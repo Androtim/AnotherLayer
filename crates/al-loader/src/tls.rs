@@ -482,7 +482,7 @@ pub fn parse_static_tls(
             } else {
                 None
             };
-            let mut buf = vec![0u8; template_len];
+            let mut buf = crate::try_alloc_zeroed(template_len, "pe64::tls", "TLS template")?;
             if let Some(slice) = raw_slice {
                 buf[..slice.len()].copy_from_slice(slice);
             }

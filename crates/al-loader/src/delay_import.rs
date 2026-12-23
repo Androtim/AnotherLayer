@@ -10,9 +10,10 @@
 use al_core::AlError;
 
 use crate::{
-    apiset::canonical_module_name, parse_thunk_table64, read_c_string, read_u32, rva_raw_remaining,
-    DataDirectory, ImportSymbol, OptionalHeader64, SectionHeader,
-    IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, IMAGE_ORDINAL_FLAG64, IMPORT_ORDINAL_RESERVED_MASK64,
+    apiset::canonical_module_name, charge_import_name_bytes, charge_import_symbol_budget,
+    parse_thunk_table64, read_c_string, read_u32, rva_raw_remaining, DataDirectory, ImportSymbol,
+    OptionalHeader64, SectionHeader, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, IMAGE_ORDINAL_FLAG64,
+    IMPORT_ORDINAL_RESERVED_MASK64,
 };
 
 const DELAY_IMPORT_DESCRIPTOR_SIZE: usize = 32;
@@ -133,6 +134,8 @@ pub fn parse_delay_imports(
     let mut desc_off = base_desc_off;
 
     let mut descriptors = Vec::new();
+    let mut total_symbols = 0usize;
+    let mut total_name_bytes = 0usize;
     let mut terminated = false;
     for idx in 0..MAX_DELAY_IMPORT_DESCRIPTORS {
         let byte_off = idx
@@ -202,13 +205,22 @@ pub fn parse_delay_imports(
             ));
         }
         let dll_name = read_section_c_string(bytes, sections, name_rva, "DLL name")?;
+        charge_import_name_bytes(&mut total_name_bytes, dll_name.len(), "pe64.delay_import")?;
         let canonical_dll_name = canonical_module_name(&dll_name);
 
         // Spec: Delay-load `pIAT` holds helper-thunk VAs, never Hint/Name RVAs, so only
         // parse the Import Name Table (`int_rva`). Legacy VA descriptors (`!uses_rva`)
         // store 64-bit VAs in the INT that must be rebased by subtracting `image_base`.
         let symbols = if int_rva != 0 {
-            parse_delay_int_table64(bytes, sections, int_rva, uses_rva, optional.image_base)?
+            parse_delay_int_table64(
+                bytes,
+                sections,
+                int_rva,
+                uses_rva,
+                optional.image_base,
+                &mut total_symbols,
+                &mut total_name_bytes,
+            )?
         } else {
             Vec::new()
         };
@@ -253,9 +265,11 @@ fn parse_delay_int_table64(
     table_rva: u32,
     uses_rva: bool,
     image_base: u64,
+    total_symbols: &mut usize,
+    total_name_bytes: &mut usize,
 ) -> Result<Vec<ImportSymbol>, AlError> {
     if uses_rva {
-        return parse_thunk_table64(bytes, sections, table_rva);
+        return parse_thunk_table64(bytes, sections, table_rva, total_symbols, total_name_bytes);
     }
     let (base_thunk_off, sec_remaining) =
         rva_raw_remaining(sections, table_rva).ok_or_else(|| {
@@ -293,6 +307,7 @@ fn parse_delay_int_table64(
                     format!("delay-import ordinal entry 0x{entry:016x} has non-zero reserved bits"),
                 ));
             }
+            charge_import_symbol_budget(total_symbols, "pe64.delay_import")?;
             symbols.push(ImportSymbol::ByOrdinal((entry & 0xFFFF) as u16));
         } else {
             let delta = entry.checked_sub(image_base).ok_or_else(|| {
@@ -341,6 +356,8 @@ fn parse_delay_int_table64(
                 )
             })?;
             let name = read_c_string(&bytes[..bounded_end], name_off)?;
+            charge_import_name_bytes(total_name_bytes, name.len(), "pe64.delay_import")?;
+            charge_import_symbol_budget(total_symbols, "pe64.delay_import")?;
             symbols.push(ImportSymbol::ByName { hint, name });
         }
         thunk_off = thunk_end;

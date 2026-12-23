@@ -178,6 +178,8 @@ pub const IMPORT_DESCRIPTOR_SIZE: usize = 20;
 const MAX_DATA_DIRECTORIES: usize = 16;
 const MAX_IMPORT_DESCRIPTORS: usize = 4096;
 const MAX_THUNKS_PER_DLL: usize = 65_536;
+pub(crate) const MAX_TOTAL_IMPORT_SYMBOLS: usize = 262_144;
+pub(crate) const MAX_TOTAL_IMPORT_NAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PE_C_STRING_BYTES: usize = 4096;
 
 /// Parsed COFF file header (`IMAGE_FILE_HEADER`).
@@ -326,9 +328,10 @@ impl Pe64Image {
 
         let e_lfanew = read_u32(bytes, DOS_LFANEW_OFFSET)?;
         let nt_offset = e_lfanew as usize;
-        if nt_offset < DOS_HEADER_SIZE
-            || nt_offset.saturating_add(4 + COFF_HEADER_SIZE) > bytes.len()
-        {
+        let nt_min_end = nt_offset
+            .checked_add(4 + COFF_HEADER_SIZE)
+            .ok_or_else(|| AlError::parse("pe64", "e_lfanew offset overflow"))?;
+        if nt_offset < DOS_HEADER_SIZE || nt_min_end > bytes.len() {
             return Err(AlError::parse(
                 "pe64",
                 format!("e_lfanew out of bounds: 0x{e_lfanew:08x}"),
@@ -362,7 +365,10 @@ impl Pe64Image {
                 format!("optional header too small for PE32+: {opt_size} bytes"),
             ));
         }
-        if opt_offset.saturating_add(opt_size) > bytes.len() {
+        let opt_end = opt_offset
+            .checked_add(opt_size)
+            .ok_or_else(|| AlError::parse("pe64", "optional header offset overflow"))?;
+        if opt_end > bytes.len() {
             return Err(AlError::parse(
                 "pe64",
                 "optional header extends past end of buffer",
@@ -419,7 +425,10 @@ impl Pe64Image {
         let sec_table_bytes = sec_count
             .checked_mul(SECTION_HEADER_SIZE)
             .ok_or_else(|| AlError::parse("pe64", "section table size overflow"))?;
-        if sec_table_offset.saturating_add(sec_table_bytes) > bytes.len() {
+        let sec_table_end = sec_table_offset
+            .checked_add(sec_table_bytes)
+            .ok_or_else(|| AlError::parse("pe64", "section table offset overflow"))?;
+        if sec_table_end > bytes.len() {
             return Err(AlError::parse(
                 "pe64",
                 "section table extends past end of buffer",
@@ -720,7 +729,7 @@ impl Pe64Image {
             }
         }
 
-        let mut mapped = vec![0u8; image_len];
+        let mut mapped = try_alloc_zeroed(image_len, "pe64", "mapped image buffer")?;
         let hdr_copy = (self.optional.size_of_headers as usize)
             .min(bytes.len())
             .min(image_len);
@@ -833,6 +842,8 @@ fn parse_imports(
     let mut desc_off = base_desc_off;
 
     let mut entries = Vec::new();
+    let mut total_symbols = 0usize;
+    let mut total_name_bytes = 0usize;
     let mut terminated = false;
     for _ in 0..MAX_IMPORT_DESCRIPTORS {
         let desc_end = desc_off
@@ -870,6 +881,7 @@ fn parse_imports(
             .ok_or_else(|| AlError::parse("pe64", "import DLL name offset overflow"))?
             .min(bytes.len());
         let dll_name = read_c_string(&bytes[..dll_name_end], dll_name_off)?;
+        charge_import_name_bytes(&mut total_name_bytes, dll_name.len(), "pe64")?;
 
         let thunk_table_rva = if original_first_thunk_rva != 0 {
             original_first_thunk_rva
@@ -878,7 +890,13 @@ fn parse_imports(
         };
 
         let symbols = if thunk_table_rva != 0 {
-            parse_thunk_table64(bytes, sections, thunk_table_rva)?
+            parse_thunk_table64(
+                bytes,
+                sections,
+                thunk_table_rva,
+                &mut total_symbols,
+                &mut total_name_bytes,
+            )?
         } else {
             Vec::new()
         };
@@ -905,10 +923,65 @@ fn parse_imports(
     Ok(entries)
 }
 
+pub(crate) fn charge_import_symbol_budget(
+    total_symbols: &mut usize,
+    context: &'static str,
+) -> Result<(), AlError> {
+    let next = total_symbols
+        .checked_add(1)
+        .ok_or_else(|| AlError::parse(context, "total import symbol count overflow"))?;
+    if next > MAX_TOTAL_IMPORT_SYMBOLS {
+        return Err(AlError::parse(
+            context,
+            format!("total imported symbols exceed safety cap ({MAX_TOTAL_IMPORT_SYMBOLS})"),
+        ));
+    }
+    *total_symbols = next;
+    Ok(())
+}
+
+pub(crate) fn charge_import_name_bytes(
+    total_name_bytes: &mut usize,
+    len: usize,
+    context: &'static str,
+) -> Result<(), AlError> {
+    let next = total_name_bytes
+        .checked_add(len)
+        .ok_or_else(|| AlError::parse(context, "total import string byte count overflow"))?;
+    if next > MAX_TOTAL_IMPORT_NAME_BYTES {
+        return Err(AlError::parse(
+            context,
+            format!(
+                "total imported string bytes exceed safety cap ({MAX_TOTAL_IMPORT_NAME_BYTES})"
+            ),
+        ));
+    }
+    *total_name_bytes = next;
+    Ok(())
+}
+
+pub(crate) fn try_alloc_zeroed(
+    len: usize,
+    context: &'static str,
+    label: &str,
+) -> Result<Vec<u8>, AlError> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| {
+        AlError::parse(
+            context,
+            format!("failed to allocate {len} bytes for {label}"),
+        )
+    })?;
+    buf.resize(len, 0);
+    Ok(buf)
+}
+
 pub(crate) fn parse_thunk_table64(
     bytes: &[u8],
     sections: &[SectionHeader],
     table_rva: u32,
+    total_symbols: &mut usize,
+    total_name_bytes: &mut usize,
 ) -> Result<Vec<ImportSymbol>, AlError> {
     let (base_thunk_off, sec_remaining) =
         rva_raw_remaining(sections, table_rva).ok_or_else(|| {
@@ -949,6 +1022,7 @@ pub(crate) fn parse_thunk_table64(
                 ));
             }
             let ordinal = (entry & 0xFFFF) as u16;
+            charge_import_symbol_budget(total_symbols, "pe64")?;
             symbols.push(ImportSymbol::ByOrdinal(ordinal));
         } else {
             // Spec: PE32+ Import Lookup Table entries without bit 63 set store a 31-bit RVA
@@ -986,6 +1060,8 @@ pub(crate) fn parse_thunk_table64(
                 .checked_add(2)
                 .ok_or_else(|| AlError::parse("pe64", "import hint/name offset overflow"))?;
             let name = read_c_string(&bytes[..hint_end], name_off)?;
+            charge_import_name_bytes(total_name_bytes, name.len(), "pe64")?;
+            charge_import_symbol_budget(total_symbols, "pe64")?;
             symbols.push(ImportSymbol::ByName { hint, name });
         }
         thunk_off = thunk_end;

@@ -72,6 +72,9 @@ pub const MAX_EXPORT_FORWARD_DEPTH: usize = 16;
 /// Safety cap on exported symbol, DLL, and forwarder string lengths.
 pub const MAX_EXPORT_NAME_BYTES: usize = 4096;
 
+/// Safety cap on total decoded export DLL, symbol, and forwarder string bytes in one directory.
+pub const MAX_TOTAL_EXPORT_NAME_BYTES: usize = 16 * 1024 * 1024;
+
 /// Recognized PE Debug Directory entry types (`IMAGE_DEBUG_DIRECTORY.Type`).
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#debug-type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -892,15 +895,18 @@ fn parse_export_directory_with_backing(
         ));
     }
 
+    let mut total_name_bytes = 0usize;
     let dll_name = if name_rva == 0 {
         String::new()
     } else {
-        backing.read_c_string_rva(
+        let name = backing.read_c_string_rva(
             name_rva,
             MAX_EXPORT_NAME_BYTES,
             "pe64::exports",
             "export DLL name",
-        )?
+        )?;
+        charge_export_name_bytes(&mut total_name_bytes, name.len())?;
+        name
     };
 
     let mut eat = Vec::new();
@@ -968,6 +974,7 @@ fn parse_export_directory_with_backing(
                 "pe64::exports",
                 "export symbol name",
             )?;
+            charge_export_name_bytes(&mut total_name_bytes, sym_name.len())?;
             let eat_idx = usize::from(read_u16_checked(ords_slice, idx * 2)?);
             if eat_idx >= eat.len() {
                 return Err(AlError::parse(
@@ -1018,6 +1025,7 @@ fn parse_export_directory_with_backing(
                 "pe64::exports",
                 "export forwarder string",
             )?;
+            charge_export_name_bytes(&mut total_name_bytes, fwd_str.len())?;
             let (dll, symbol) = parse_forwarder_string(&fwd_str)?;
             ExportTarget::Forwarded { dll, symbol }
         } else {
@@ -1178,6 +1186,20 @@ where
         return Some(initial_dir);
     }
     None
+}
+
+fn charge_export_name_bytes(total_name_bytes: &mut usize, len: usize) -> Result<(), AlError> {
+    let next = total_name_bytes
+        .checked_add(len)
+        .ok_or_else(|| AlError::parse("pe64::exports", "export string byte count overflow"))?;
+    if next > MAX_TOTAL_EXPORT_NAME_BYTES {
+        return Err(AlError::parse(
+            "pe64::exports",
+            format!("total export string bytes exceed safety cap ({MAX_TOTAL_EXPORT_NAME_BYTES})"),
+        ));
+    }
+    *total_name_bytes = next;
+    Ok(())
 }
 
 fn read_bounded_utf8_c_string(

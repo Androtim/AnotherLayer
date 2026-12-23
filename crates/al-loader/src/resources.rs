@@ -36,6 +36,9 @@ pub const MAX_RESOURCE_ENTRIES: usize = 4096;
 /// Maximum UTF-16 code units permitted in a single `IMAGE_RESOURCE_DIR_STRING_U`.
 pub const MAX_RESOURCE_STRING_UNITS: usize = 4096;
 
+/// Maximum cumulative UTF-16 code units decoded across all directory names in one traversal.
+pub const MAX_RESOURCE_TOTAL_STRING_UNITS: usize = 262_144;
+
 /// Maximum UTF-8 manifest payload size accepted by [`extract_manifest_utf8`] (4 MiB).
 pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
@@ -830,6 +833,12 @@ pub fn parse_manifest_info(xml: &str) -> Result<ApplicationManifestInfo, AlError
                     }
                 }
             }
+            if depth == 0 {
+                return Err(AlError::parse(
+                    "pe64::manifest",
+                    format!("unexpected closing XML tag </{local}> at depth 0"),
+                ));
+            }
             depth = depth.saturating_sub(1);
         } else {
             let self_closing = inside.ends_with('/');
@@ -1105,7 +1114,7 @@ fn find_resource_with_backing(
     let Some(rsrc) = backing.rsrc_slice(rsrc_rva, rsrc_size)? else {
         return Ok(None);
     };
-    let mut budget = 0usize;
+    let mut budget = ResourceTraversalBudget::default();
     let mut ancestors = Vec::with_capacity(MAX_RESOURCE_TREE_DEPTH);
 
     let type_entries = parse_directory_entries(rsrc, 0, 0, &ancestors, &mut budget)?;
@@ -1160,7 +1169,7 @@ fn list_resource_types_with_backing(
     let Some(rsrc) = backing.rsrc_slice(rsrc_rva, rsrc_size)? else {
         return Ok(Vec::new());
     };
-    let mut budget = 0usize;
+    let mut budget = ResourceTraversalBudget::default();
     let ancestors = Vec::new();
     let entries = parse_directory_entries(rsrc, 0, 0, &ancestors, &mut budget)?;
     let mut out = Vec::with_capacity(entries.len());
@@ -1193,7 +1202,7 @@ fn list_resources_with_backing(
     let Some(rsrc) = backing.rsrc_slice(rsrc_rva, rsrc_size)? else {
         return Ok(Vec::new());
     };
-    let mut budget = 0usize;
+    let mut budget = ResourceTraversalBudget::default();
     let mut ancestors = Vec::with_capacity(MAX_RESOURCE_TREE_DEPTH);
     let mut out = Vec::new();
 
@@ -1261,7 +1270,7 @@ fn list_resources_of_type_with_backing(
     let Some(rsrc) = backing.rsrc_slice(rsrc_rva, rsrc_size)? else {
         return Ok(Vec::new());
     };
-    let mut budget = 0usize;
+    let mut budget = ResourceTraversalBudget::default();
     let mut ancestors = Vec::with_capacity(MAX_RESOURCE_TREE_DEPTH);
     let mut out = Vec::new();
 
@@ -1402,7 +1411,7 @@ fn first_resource_of_type_with_backing(
     let Some(rsrc) = backing.rsrc_slice(rsrc_rva, rsrc_size)? else {
         return Ok(None);
     };
-    let mut budget = 0usize;
+    let mut budget = ResourceTraversalBudget::default();
     let mut ancestors = Vec::with_capacity(MAX_RESOURCE_TREE_DEPTH);
     let type_entries = parse_directory_entries(rsrc, 0, 0, &ancestors, &mut budget)?;
     let target = ResourceId::Id(res_type_id);
@@ -1464,12 +1473,18 @@ fn select_language_entry(entries: &[ResourceDataEntry], lang_id: u16) -> Option<
     entries.iter().copied().find(|e| e.language == lang_id)
 }
 
+#[derive(Default)]
+struct ResourceTraversalBudget {
+    entries: usize,
+    string_units: usize,
+}
+
 fn parse_directory_entries(
     rsrc: &[u8],
     dir_off: usize,
     depth: usize,
     ancestors: &[usize],
-    budget: &mut usize,
+    budget: &mut ResourceTraversalBudget,
 ) -> Result<Vec<RawDirEntry>, AlError> {
     if depth >= MAX_RESOURCE_TREE_DEPTH {
         return Err(AlError::parse(
@@ -1506,10 +1521,11 @@ fn parse_directory_entries(
         ));
     }
 
-    *budget = budget
+    budget.entries = budget
+        .entries
         .checked_add(count)
         .ok_or_else(|| AlError::parse("pe64::resources", "resource entry budget overflow"))?;
-    if *budget > MAX_RESOURCE_ENTRIES {
+    if budget.entries > MAX_RESOURCE_ENTRIES {
         return Err(AlError::parse(
             "pe64::resources",
             format!("total visited resource entries exceed cap ({MAX_RESOURCE_ENTRIES})"),
@@ -1540,7 +1556,11 @@ fn parse_directory_entries(
 
         let id = if (name_or_id & IMAGE_RESOURCE_NAME_IS_STRING) != 0 {
             let str_off = (name_or_id & RESOURCE_OFFSET_MASK) as usize;
-            ResourceId::Name(read_dir_string_u16(rsrc, str_off)?)
+            ResourceId::Name(read_dir_string_u16(
+                rsrc,
+                str_off,
+                &mut budget.string_units,
+            )?)
         } else {
             ResourceId::Id(name_or_id)
         };
@@ -1572,7 +1592,7 @@ fn parse_language_leaf(
     backing: ImageBacking<'_>,
     lang_entry: &RawDirEntry,
     ancestors: &[usize],
-    budget: &mut usize,
+    budget: &mut ResourceTraversalBudget,
 ) -> Result<ResourceDataEntry, AlError> {
     if lang_entry.is_dir {
         // Check nested directories to report cycles or depth-cap violations accurately.
@@ -1639,13 +1659,28 @@ fn parse_language_leaf(
     })
 }
 
-fn read_dir_string_u16(rsrc: &[u8], offset: usize) -> Result<String, AlError> {
+fn read_dir_string_u16(
+    rsrc: &[u8],
+    offset: usize,
+    total_units: &mut usize,
+) -> Result<String, AlError> {
     let len_units = read_u16_checked(rsrc, offset)? as usize;
     if len_units > MAX_RESOURCE_STRING_UNITS {
         return Err(AlError::parse(
             "pe64::resources",
             format!(
                 "resource name string length {len_units} exceeds cap ({MAX_RESOURCE_STRING_UNITS})"
+            ),
+        ));
+    }
+    let next_total = total_units
+        .checked_add(len_units)
+        .ok_or_else(|| AlError::parse("pe64::resources", "resource string budget overflow"))?;
+    if next_total > MAX_RESOURCE_TOTAL_STRING_UNITS {
+        return Err(AlError::parse(
+            "pe64::resources",
+            format!(
+                "total resource name string units exceed cap ({MAX_RESOURCE_TOTAL_STRING_UNITS})"
             ),
         ));
     }
@@ -1664,6 +1699,7 @@ fn read_dir_string_u16(rsrc: &[u8], offset: usize) -> Result<String, AlError> {
             format!("IMAGE_RESOURCE_DIR_STRING_U at 0x{offset:x} extends past .rsrc bounds"),
         ));
     }
+    *total_units = next_total;
     let mut units = Vec::with_capacity(len_units);
     for idx in 0..len_units {
         units.push(read_u16_checked(rsrc, chars_start + idx * 2)?);
