@@ -55,7 +55,7 @@ Built `al-run` on WSL (`CARGO_TARGET_DIR=/mnt/d/AnotherLayer-cache/target-wsl-sl
 | `--version` | `0` (`ExitProcess`) | `212` / `0` | `0` | `144.15 ms` | `3.55.0 2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985 (64-bit)` |
 | `test.db '.read setup.sql'` (tables, FK, index, WAL, txn, `JOIN`/`GROUP BY`, `JSON1`, `FTS5`, `PRAGMA integrity_check`) | `0` (`ExitProcess`) | `14269` / `0` | `0` | `289.36 ms` | `WAL=wal`, `Ada\|2\|108\|London`, `Grace\|1\|310\|Arlington`, `FTS5=AnotherLayer Runtime`, `INTEGRITY=ok` (`test.db` = `36,864` B) |
 | `test.db '.output dump.sql' .dump` | `0` (`ExitProcess`) | `8090` / `0` | `0` | `259.19 ms` | `dump.sql` (`2,823` B, SHA-256 `0c48e0ee1b70f03dcd06d6d6f269b9557e193d85971e7165d3f38675bc80a020`) |
-| `test_reload.db '.dbconfig defensive off' '.read dump.sql'` | `0` (`ExitProcess`) | `7352` / `0` | `0` | `197.16 ms` | Reloaded `sqlite_schema` including `FTS5` virtual table (needed because SQLite 3.55.0 `.dump` emits `PRAGMA writable_schema=ON`) |
+| `test_reload.db '.dbconfig defensive off' '.read dump.sql'` | `0` (`ExitProcess`) | `7352` / `0` | `0` | `197.16 ms` | Imported `sqlite_schema` including `FTS5` virtual table (needed because SQLite 3.55.0 `.dump` emits `PRAGMA writable_schema=ON`) |
 | `test_reload.db '.read verify.sql'` | `0` (`ExitProcess`) | `9930` / `0` | `0` | `197.37 ms` | Exact query parity: `Ada\|2\|108\|London`, `Grace\|1\|310\|Arlington`, `FTS5=AnotherLayer Runtime`, `INTEGRITY=ok` |
 | `test_reload.db '.output dump_reload.sql' .dump` | `0` (`ExitProcess`) | `7864` / `0` | `0` | `198.83 ms` | Byte-exact match with `dump.sql` (`diff -u` empty, SHA-256 `0c48e0ee1b70f03dcd06d6d6f269b9557e193d85971e7165d3f38675bc80a020`) |
 

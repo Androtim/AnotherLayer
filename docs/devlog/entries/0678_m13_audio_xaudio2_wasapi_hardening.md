@@ -2,7 +2,7 @@
 
 ## Summary
 
-Audited and hardened the built-from-scratch `XAudio2` (`crates/al-hle/src/xaudio2_com.rs`) and `WASAPI` (`crates/al-hle/src/audio_wasapi.rs`) audio paths for M13 game and application compatibility.
+Audited and hardened the built-from-scratch `XAudio2` (`crates/al-hle/src/xaudio2_com.rs`) and `WASAPI` (`crates/al-hle/src/audio_wasapi.rs`) audio paths for M13 interactive and multimedia application compatibility.
 
 ### XAudio2 (`crates/al-hle/src/xaudio2_com.rs`)
 
