@@ -629,11 +629,11 @@ where
     (u0 + (u1 - u0) * fy, v0 + (v1 - v0) * fy)
 }
 
-fn alloc_rgb_output(
+fn validate_output_params(
     width: u32,
     height: u32,
     dst_fmt: VideoPixelFormat,
-) -> Result<(usize, usize, Vec<u8>), VideoColorError> {
+) -> Result<(usize, usize, usize), VideoColorError> {
     if width == 0 || height == 0 {
         return Err(VideoColorError::InvalidDimensions);
     }
@@ -651,7 +651,7 @@ fn alloc_rgb_output(
         .checked_mul(h)
         .and_then(|px| px.checked_mul(bpp))
         .ok_or(VideoColorError::InvalidDimensions)?;
-    Ok((w, h, vec![0u8; len]))
+    Ok((w, h, len))
 }
 
 #[inline]
@@ -670,7 +670,7 @@ pub fn convert_p01x_to_rgb(
     dst_fmt: VideoPixelFormat,
     opts: ColorConvertOptions,
 ) -> Result<Vec<u8>, VideoColorError> {
-    let (w, h, mut out) = alloc_rgb_output(width, height, dst_fmt)?;
+    let (w, h, out_len) = validate_output_params(width, height, dst_fmt)?;
     let cw = w.div_ceil(2);
     let ch = h.div_ceil(2);
     let min_y_row = w.checked_mul(2).ok_or(VideoColorError::InvalidDimensions)?;
@@ -691,6 +691,7 @@ pub fn convert_p01x_to_rgb(
     if src.len() < total_needed {
         return Err(VideoColorError::BufferTooSmall);
     }
+    let mut out = vec![0u8; out_len];
 
     let shift = if is_p010 { 6u32 } else { 0u32 };
     for y in 0..h {
@@ -730,7 +731,7 @@ pub fn convert_nv12_to_rgb(
     dst_fmt: VideoPixelFormat,
     opts: ColorConvertOptions,
 ) -> Result<Vec<u8>, VideoColorError> {
-    let (w, h, mut out) = alloc_rgb_output(width, height, dst_fmt)?;
+    let (w, h, out_len) = validate_output_params(width, height, dst_fmt)?;
     let cw = w.div_ceil(2);
     let ch = h.div_ceil(2);
     let (abs_stride, bottom_up) = resolve_stride(src_stride, w)?;
@@ -750,6 +751,7 @@ pub fn convert_nv12_to_rgb(
     if src.len() < total_needed {
         return Err(VideoColorError::BufferTooSmall);
     }
+    let mut out = vec![0u8; out_len];
 
     for y in 0..h {
         let y_row_off = resolve_row_offset(0, y, h, abs_stride, bottom_up);
@@ -789,7 +791,7 @@ pub fn convert_packed_422_to_rgb(
     dst_fmt: VideoPixelFormat,
     opts: ColorConvertOptions,
 ) -> Result<Vec<u8>, VideoColorError> {
-    let (w, h, mut out) = alloc_rgb_output(width, height, dst_fmt)?;
+    let (w, h, out_len) = validate_output_params(width, height, dst_fmt)?;
     let macro_cols = w.div_ceil(2);
     let min_row = macro_cols
         .checked_mul(4)
@@ -801,6 +803,7 @@ pub fn convert_packed_422_to_rgb(
     if src.len() < total_needed {
         return Err(VideoColorError::BufferTooSmall);
     }
+    let mut out = vec![0u8; out_len];
 
     let read_pair = |row_off: usize, cx: usize| -> (u8, u8, u8, u8) {
         let off = row_off + cx * 4;
@@ -852,11 +855,7 @@ pub fn convert_planar_420_to_rgb(
     dst_fmt: VideoPixelFormat,
     opts: ColorConvertOptions,
 ) -> Result<Vec<u8>, VideoColorError> {
-    let w = width as usize;
-    let h = height as usize;
-    if w == 0 || h == 0 {
-        return Err(VideoColorError::InvalidDimensions);
-    }
+    let (w, h, out_len) = validate_output_params(width, height, dst_fmt)?;
     let cw = w.div_ceil(2);
     let ch = h.div_ceil(2);
     let (y_abs_stride, bottom_up) = resolve_stride(src_stride, w)?;
@@ -890,24 +889,29 @@ pub fn convert_planar_420_to_rgb(
             &src[y_len + uv_len..y_len + uv_len * 2],
         )
     };
-    let y_signed = if bottom_up {
-        -(y_abs_stride as i32)
-    } else {
-        y_abs_stride as i32
-    };
-    let uv_signed = if bottom_up {
-        -(uv_abs_stride as i32)
-    } else {
-        uv_abs_stride as i32
-    };
-    convert_planar_420_planes_to_rgb(
-        y_plane, u_plane, v_plane, width, height, y_signed, uv_signed, uv_signed, dst_fmt, opts,
+    convert_planar_420_planes_impl(
+        y_plane,
+        u_plane,
+        v_plane,
+        w,
+        h,
+        cw,
+        ch,
+        out_len,
+        y_abs_stride,
+        bottom_up,
+        uv_abs_stride,
+        bottom_up,
+        uv_abs_stride,
+        bottom_up,
+        dst_fmt,
+        opts,
     )
 }
 
 /// Converts separate planar 4:2:0 `(Y, U, V)` planes with explicit signed row strides
 /// to `RGB32`, `ARGB32`, `ABGR32` (`RGBA8`), or `RGBA16F`.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn convert_planar_420_planes_to_rgb(
     y_plane: &[u8],
     u_plane: &[u8],
@@ -920,18 +924,50 @@ pub fn convert_planar_420_planes_to_rgb(
     dst_fmt: VideoPixelFormat,
     opts: ColorConvertOptions,
 ) -> Result<Vec<u8>, VideoColorError> {
-    let (w, h, mut out) = alloc_rgb_output(width, height, dst_fmt)?;
+    let (w, h, out_len) = validate_output_params(width, height, dst_fmt)?;
     let cw = w.div_ceil(2);
     let ch = h.div_ceil(2);
     let (y_abs, y_bu) = resolve_stride(y_stride, w)?;
     let (u_abs, u_bu) = resolve_stride(u_stride, cw)?;
     let (v_abs, v_bu) = resolve_stride(v_stride, cw)?;
-    if y_plane.len() < y_abs.saturating_mul(h)
-        || u_plane.len() < u_abs.saturating_mul(ch)
-        || v_plane.len() < v_abs.saturating_mul(ch)
-    {
+    let y_needed = y_abs
+        .checked_mul(h)
+        .ok_or(VideoColorError::BufferTooSmall)?;
+    let u_needed = u_abs
+        .checked_mul(ch)
+        .ok_or(VideoColorError::BufferTooSmall)?;
+    let v_needed = v_abs
+        .checked_mul(ch)
+        .ok_or(VideoColorError::BufferTooSmall)?;
+    if y_plane.len() < y_needed || u_plane.len() < u_needed || v_plane.len() < v_needed {
         return Err(VideoColorError::BufferTooSmall);
     }
+    convert_planar_420_planes_impl(
+        y_plane, u_plane, v_plane, w, h, cw, ch, out_len, y_abs, y_bu, u_abs, u_bu, v_abs, v_bu,
+        dst_fmt, opts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_planar_420_planes_impl(
+    y_plane: &[u8],
+    u_plane: &[u8],
+    v_plane: &[u8],
+    w: usize,
+    h: usize,
+    cw: usize,
+    ch: usize,
+    out_len: usize,
+    y_abs: usize,
+    y_bu: bool,
+    u_abs: usize,
+    u_bu: bool,
+    v_abs: usize,
+    v_bu: bool,
+    dst_fmt: VideoPixelFormat,
+    opts: ColorConvertOptions,
+) -> Result<Vec<u8>, VideoColorError> {
+    let mut out = vec![0u8; out_len];
 
     for y in 0..h {
         let y_row_off = resolve_row_offset(0, y, h, y_abs, y_bu);
@@ -970,7 +1006,7 @@ pub fn convert_ayuv_to_rgb(
     dst_fmt: VideoPixelFormat,
     opts: ColorConvertOptions,
 ) -> Result<Vec<u8>, VideoColorError> {
-    let (w, h, mut out) = alloc_rgb_output(width, height, dst_fmt)?;
+    let (w, h, out_len) = validate_output_params(width, height, dst_fmt)?;
     let min_row = w.checked_mul(4).ok_or(VideoColorError::InvalidDimensions)?;
     let (abs_stride, bottom_up) = resolve_stride(src_stride, min_row)?;
     let total_needed = abs_stride
@@ -979,6 +1015,7 @@ pub fn convert_ayuv_to_rgb(
     if src.len() < total_needed {
         return Err(VideoColorError::BufferTooSmall);
     }
+    let mut out = vec![0u8; out_len];
 
     for y in 0..h {
         let row_off = resolve_row_offset(0, y, h, abs_stride, bottom_up);
@@ -1603,5 +1640,214 @@ mod tests {
             ),
             Err(VideoColorError::InvalidDimensions)
         );
+    }
+
+    #[test]
+    fn edge_cases_i32_min_stride_0x0_1x1_odd_truncated_and_overflow() {
+        let all_yuv = [
+            VideoPixelFormat::Nv12,
+            VideoPixelFormat::P010,
+            VideoPixelFormat::P016,
+            VideoPixelFormat::Yuy2,
+            VideoPixelFormat::Uyvy,
+            VideoPixelFormat::I420,
+            VideoPixelFormat::Iyuv,
+            VideoPixelFormat::Yv12,
+            VideoPixelFormat::Ayuv,
+        ];
+        let all_rgb = [
+            VideoPixelFormat::Rgb32,
+            VideoPixelFormat::Argb32,
+            VideoPixelFormat::Abgr32,
+            VideoPixelFormat::Rgba16F,
+        ];
+        let opts = ColorConvertOptions::default();
+
+        // 0x0, 0x4, 4x0, and max-dimension overflow rejected without OOM or panic.
+        for &src_fmt in &all_yuv {
+            for (w, h) in [(0, 0), (0, 4), (4, 0)] {
+                assert_eq!(
+                    convert_video_frame(
+                        &[0u8; 64],
+                        w,
+                        h,
+                        src_fmt,
+                        0,
+                        VideoPixelFormat::Abgr32,
+                        opts
+                    ),
+                    Err(VideoColorError::InvalidDimensions)
+                );
+            }
+            // Huge dimensions with tiny input must reject before allocating output.
+            assert!(convert_video_frame(
+                &[0u8; 4],
+                100_000,
+                100_000,
+                src_fmt,
+                0,
+                VideoPixelFormat::Rgba16F,
+                opts
+            )
+            .is_err());
+            assert!(convert_video_frame(
+                &[0u8; 4],
+                u32::MAX,
+                2,
+                src_fmt,
+                0,
+                VideoPixelFormat::Abgr32,
+                opts
+            )
+            .is_err());
+            // i32::MIN stride must never panic on negation or overflow.
+            assert_eq!(
+                convert_video_frame(
+                    &[0u8; 64],
+                    4,
+                    4,
+                    src_fmt,
+                    i32::MIN,
+                    VideoPixelFormat::Abgr32,
+                    opts
+                ),
+                Err(VideoColorError::BufferTooSmall)
+            );
+            // 1x1 and odd dimensions (3x5, 5x3) succeed across all formats & outputs.
+            for (w, h) in [(1u32, 1u32), (3, 5), (5, 3)] {
+                let needed = src_fmt.frame_byte_size_with_stride(w, h, 0).unwrap();
+                let src = vec![128u8; needed];
+                for &dst_fmt in &all_rgb {
+                    let bpp = if dst_fmt == VideoPixelFormat::Rgba16F {
+                        8
+                    } else {
+                        4
+                    };
+                    let out = convert_video_frame(&src, w, h, src_fmt, 0, dst_fmt, opts).unwrap();
+                    assert_eq!(out.len(), (w as usize) * (h as usize) * bpp);
+                }
+                // Truncated by 1 byte must return BufferTooSmall cleanly.
+                if needed > 0 {
+                    assert_eq!(
+                        convert_video_frame(
+                            &src[..needed - 1],
+                            w,
+                            h,
+                            src_fmt,
+                            0,
+                            VideoPixelFormat::Abgr32,
+                            opts
+                        ),
+                        Err(VideoColorError::BufferTooSmall)
+                    );
+                }
+            }
+        }
+
+        // Separate planar API with i32::MIN strides must reject cleanly.
+        assert_eq!(
+            convert_planar_420_planes_to_rgb(
+                &[0u8; 16],
+                &[0u8; 4],
+                &[0u8; 4],
+                4,
+                4,
+                i32::MIN,
+                i32::MIN,
+                i32::MIN,
+                VideoPixelFormat::Abgr32,
+                opts,
+            ),
+            Err(VideoColorError::BufferTooSmall)
+        );
+
+        // f16 helper handles NaN/Inf/subnormals/extremes without panics.
+        for val in [
+            f32::NAN,
+            -f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            f32::MIN,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            0.0,
+            -0.0,
+        ] {
+            let bits = f32_to_f16_bits(val);
+            let _ = f16_bits_to_f32(bits);
+        }
+    }
+
+    #[test]
+    fn video_color_malformed_fuzz_1000_iterations_no_panic() {
+        let all_formats = [
+            VideoPixelFormat::Nv12,
+            VideoPixelFormat::P010,
+            VideoPixelFormat::P016,
+            VideoPixelFormat::Yuy2,
+            VideoPixelFormat::Uyvy,
+            VideoPixelFormat::I420,
+            VideoPixelFormat::Iyuv,
+            VideoPixelFormat::Yv12,
+            VideoPixelFormat::Ayuv,
+            VideoPixelFormat::Rgb32,
+            VideoPixelFormat::Argb32,
+            VideoPixelFormat::Abgr32,
+            VideoPixelFormat::Rgba16F,
+        ];
+        let matrices = [YuvMatrix::Bt601, YuvMatrix::Bt709, YuvMatrix::Bt2020];
+        let ranges = [NominalRange::Limited, NominalRange::Full];
+        let upsamples = [ChromaUpsample::Bilinear, ChromaUpsample::Nearest];
+
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for _ in 0..1_000usize {
+            let src_fmt = all_formats[(next_u64() as usize) % all_formats.len()];
+            let dst_fmt = all_formats[(next_u64() as usize) % all_formats.len()];
+            let opts = ColorConvertOptions {
+                matrix: matrices[(next_u64() as usize) % matrices.len()],
+                range: ranges[(next_u64() as usize) % ranges.len()],
+                upsample: upsamples[(next_u64() as usize) % upsamples.len()],
+                output_linear: (next_u64() & 1) != 0,
+            };
+            let w = match (next_u64() as usize) % 10 {
+                0 => 0,
+                1 => u32::MAX,
+                2 => 65_536,
+                _ => ((next_u64() as u32) % 19) + 1,
+            };
+            let h = match (next_u64() as usize) % 10 {
+                0 => 0,
+                1 => u32::MAX,
+                2 => 65_536,
+                _ => ((next_u64() as u32) % 19) + 1,
+            };
+            let stride = match (next_u64() as usize) % 8 {
+                0 => 0,
+                1 => i32::MIN,
+                2 => i32::MAX,
+                3 => -1,
+                _ => ((next_u64() as i32) % 128) - 64,
+            };
+            let buf_len = (next_u64() as usize) % 1024;
+            let mut src = vec![0u8; buf_len];
+            for b in &mut src {
+                *b = next_u64() as u8;
+            }
+            let _ = src_fmt.frame_byte_size_with_stride(w, h, stride);
+            let _ = convert_video_frame(&src, w, h, src_fmt, stride, dst_fmt, opts);
+            let _ = convert_planar_420_planes_to_rgb(
+                &src, &src, &src, w, h, stride, stride, stride, dst_fmt, opts,
+            );
+            let fval = f32::from_bits(next_u64() as u32);
+            let _ = f32_to_f16_bits(fval);
+        }
     }
 }

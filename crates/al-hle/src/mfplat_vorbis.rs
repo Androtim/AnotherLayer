@@ -171,7 +171,9 @@ pub fn vorbis_lookup1_values(entries: usize, dimensions: usize) -> usize {
 /// Vorbis I `low_neighbor(v, x)` helper (Section 9.2.4).
 #[must_use]
 pub fn vorbis_low_neighbor(v: &[i32], x: usize) -> usize {
-    let target = v[x];
+    let Some(&target) = v.get(x) else {
+        return 0;
+    };
     let mut best_idx = 0usize;
     let mut best_val = i32::MIN;
     for (i, &val) in v.iter().enumerate().take(x) {
@@ -186,7 +188,9 @@ pub fn vorbis_low_neighbor(v: &[i32], x: usize) -> usize {
 /// Vorbis I `high_neighbor(v, x)` helper (Section 9.2.5).
 #[must_use]
 pub fn vorbis_high_neighbor(v: &[i32], x: usize) -> usize {
-    let target = v[x];
+    let Some(&target) = v.get(x) else {
+        return 0;
+    };
     let mut best_idx = 0usize;
     let mut best_val = i32::MAX;
     for (i, &val) in v.iter().enumerate().take(x) {
@@ -201,52 +205,59 @@ pub fn vorbis_high_neighbor(v: &[i32], x: usize) -> usize {
 /// Vorbis I `render_point(x0, y0, x1, y1, x)` helper (Section 9.2.6).
 #[must_use]
 pub fn vorbis_render_point(x0: i32, y0: i32, x1: i32, y1: i32, x: i32) -> i32 {
-    let dy = y1 - y0;
-    let adx = x1 - x0;
+    let adx = i64::from(x1) - i64::from(x0);
     if adx == 0 {
         return y0;
     }
+    let dy = i64::from(y1) - i64::from(y0);
     let ady = dy.abs();
-    let err = i64::from(ady) * i64::from(x - x0);
-    let off = (err / i64::from(adx)) as i32;
-    if dy < 0 {
-        y0 - off
+    let err = ady.saturating_mul(i64::from(x) - i64::from(x0));
+    let off = if err == i64::MIN && adx == -1 {
+        i64::MAX
     } else {
-        y0 + off
-    }
+        err / adx
+    };
+    let res = if dy < 0 {
+        i64::from(y0).saturating_sub(off)
+    } else {
+        i64::from(y0).saturating_add(off)
+    };
+    res.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 /// Vorbis I `render_line(x0, y0, x1, y1, v)` helper (Section 9.2.7), clamped safely to `v.len()`.
 pub fn vorbis_render_line(x0: i32, y0: i32, x1: i32, y1: i32, v: &mut [i32]) {
-    if x1 <= x0 || v.is_empty() {
-        if x0 >= 0 && (x0 as usize) < v.len() {
-            v[x0 as usize] = y0;
+    let x0_i64 = i64::from(x0);
+    let x1_i64 = i64::from(x1);
+    if x1_i64 <= x0_i64 || v.is_empty() {
+        if x0_i64 >= 0 && (x0_i64 as usize) < v.len() {
+            v[x0_i64 as usize] = y0;
         }
         return;
     }
-    let dy = y1 - y0;
-    let adx = x1 - x0;
+    let dy = i64::from(y1) - i64::from(y0);
+    let adx = x1_i64 - x0_i64;
     let ady_total = dy.abs();
     let base = dy / adx;
     let sy = if dy < 0 { base - 1 } else { base + 1 };
     let ady = ady_total - base.abs() * adx;
 
-    let mut err = 0i32;
-    let mut y = y0;
-    if x0 >= 0 && (x0 as usize) < v.len() {
-        v[x0 as usize] = y;
+    let mut err = 0i64;
+    let mut y = i64::from(y0);
+    if x0_i64 >= 0 && (x0_i64 as usize) < v.len() {
+        v[x0_i64 as usize] = y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
     }
-    let limit = x1.min(v.len() as i32);
-    for x in (x0 + 1)..limit {
+    let limit = x1_i64.min(v.len() as i64);
+    for x in (x0_i64 + 1)..limit {
         err += ady;
         if err >= adx {
             err -= adx;
-            y += sy;
+            y = y.saturating_add(sy);
         } else {
-            y += base;
+            y = y.saturating_add(base);
         }
         if x >= 0 {
-            v[x as usize] = y;
+            v[x as usize] = y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         }
     }
 }
@@ -273,7 +284,9 @@ impl<'a> VorbisBitReader<'a> {
         if self.byte_pos >= self.data.len() {
             0
         } else {
-            (self.data.len() - self.byte_pos) * 8 - usize::from(self.bit_pos)
+            (self.data.len() - self.byte_pos)
+                .saturating_mul(8)
+                .saturating_sub(usize::from(self.bit_pos))
         }
     }
 
@@ -332,12 +345,22 @@ impl<'a> VorbisBitReader<'a> {
     }
 
     fn read_bytes(&mut self, len: usize) -> Result<Vec<u8>, i32> {
-        if len * 8 > self.remaining_bits() {
+        if len
+            .checked_mul(8)
+            .map_or(true, |bits| bits > self.remaining_bits())
+        {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
         if self.bit_pos == 0 {
-            let end = self.byte_pos + len;
-            let slice = self.data[self.byte_pos..end].to_vec();
+            let end = self
+                .byte_pos
+                .checked_add(len)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+            let slice = self
+                .data
+                .get(self.byte_pos..end)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?
+                .to_vec();
             self.byte_pos = end;
             return Ok(slice);
         }
@@ -548,7 +571,10 @@ impl VorbisCodebook {
             if lookup_values > MAX_CODEBOOK_QUANT_VALUES {
                 return Err(E_OUTOFMEMORY);
             }
-            if (lookup_values * (value_bits as usize)) > br.remaining_bits() {
+            if lookup_values
+                .checked_mul(value_bits as usize)
+                .map_or(true, |bits| bits > br.remaining_bits())
+            {
                 return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
             }
             multiplicands.reserve(lookup_values);
@@ -577,7 +603,7 @@ impl VorbisCodebook {
         }
         let mut idx = 0usize;
         loop {
-            match self.nodes[idx] {
+            match *self.nodes.get(idx)? {
                 HuffNode::Leaf(sym) => return Some(sym),
                 HuffNode::Empty => return None,
                 HuffNode::Branch { left, right, .. } => {
@@ -615,7 +641,8 @@ impl VorbisCodebook {
                 let lv = self.quant.lookup_values as u64;
                 for slot in out.iter_mut() {
                     let mult_idx = ((entry as u64 / index_divisor) % lv) as usize;
-                    let mult = f64::from(self.quant.multiplicands[mult_idx]);
+                    let mult =
+                        f64::from(self.quant.multiplicands.get(mult_idx).copied().unwrap_or(0));
                     let val = mult * self.quant.delta_value + self.quant.minimum_value + last;
                     if self.quant.sequence_p {
                         last = val;
@@ -831,17 +858,17 @@ impl Floor1 {
         let mult = i32::from(self.multiplier);
         let mut hx = 0i32;
         let mut lx = 0i32;
-        let mut ly = final_y[0] * mult;
+        let mut ly = final_y[0].saturating_mul(mult);
         for &idx in &self.sorted_indices[1..] {
             if step2_flag[idx] {
-                let hy = final_y[idx] * mult;
+                let hy = final_y[idx].saturating_mul(mult);
                 hx = self.x_list[idx];
                 vorbis_render_line(lx, ly, hx, hy, &mut curve);
                 lx = hx;
                 ly = hy;
             }
         }
-        if (hx as usize) < n2 {
+        if hx >= 0 && (hx as usize) < n2 {
             vorbis_render_line(hx, ly, n2 as i32, ly, &mut curve);
         }
         Some(curve)
@@ -1543,7 +1570,11 @@ pub fn unpack_vorbis_headers_blob(blob: &[u8]) -> Result<VorbisHeaderPackets, i3
                             blob[p1_end + 2],
                             blob[p1_end + 3],
                         ]) as usize;
-                        if p1_end.checked_add(4 + l2) == Some(blob.len()) {
+                        if 4usize
+                            .checked_add(l2)
+                            .and_then(|rest| p1_end.checked_add(rest))
+                            == Some(blob.len())
+                        {
                             let p0 = blob[4..p0_end].to_vec();
                             let p1 = blob[p0_end + 4..p1_end].to_vec();
                             let p2 = blob[p1_end + 4..].to_vec();
@@ -1625,7 +1656,9 @@ fn radix2_fft(re: &mut [f64], im: &mut [f64]) {
 #[must_use]
 pub fn vorbis_imdct(spec: &[f64]) -> Vec<f64> {
     let m = spec.len(); // N / 2
-    let n = m * 2;
+    let Some(n) = m.checked_mul(2) else {
+        return Vec::new();
+    };
     if n < 8 || !n.is_power_of_two() {
         return vec![0.0; n];
     }
@@ -1907,7 +1940,8 @@ impl VorbisDecoder {
         let cur_skip = if n > prev_n { n / 4 - prev_n / 4 } else { 0 };
         let overlap_len = prev_n.min(n) / 2;
 
-        let mut interleaved = vec![0.0f64; out_frames * channels];
+        let out_len = out_frames.checked_mul(channels).ok_or(E_OUTOFMEMORY)?;
+        let mut interleaved = vec![0.0f64; out_len];
         for ch in 0..channels {
             let prev_r = &self.prev_right[ch];
             let cur_l = &time_channels[ch][..n2];
@@ -1932,6 +1966,11 @@ impl VorbisDecoder {
 
             self.prev_right[ch].clear();
             self.prev_right[ch].extend_from_slice(&time_channels[ch][n2..n]);
+        }
+        for s in &mut interleaved {
+            if !s.is_finite() {
+                *s = 0.0;
+            }
         }
         self.prev_n = n;
 
@@ -2006,8 +2045,15 @@ pub fn decode_ogg_vorbis_sample(
 ) -> Result<(Vec<u8>, i64, i64, usize), i32> {
     let smp = samples.get(cursor).ok_or(MF_E_END_OF_STREAM)?;
     if out_fmt == VorbisOutputFormat::NativeVorbis {
+        let end = smp
+            .offset
+            .checked_add(smp.size)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+        let bytes = packet_arena
+            .get(smp.offset..end)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         return Ok((
-            packet_arena[smp.offset..smp.offset + smp.size].to_vec(),
+            bytes.to_vec(),
             smp.timestamp_100ns,
             smp.duration_100ns,
             cursor + 1,
@@ -2021,7 +2067,14 @@ pub fn decode_ogg_vorbis_sample(
         let mut dec = VorbisDecoder::new(headers.clone());
         if cursor > 0 {
             let pre = &samples[cursor - 1];
-            let _ = dec.decode_packet_f64(&packet_arena[pre.offset..pre.offset + pre.size])?;
+            let pre_end = pre
+                .offset
+                .checked_add(pre.size)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+            let pre_bytes = packet_arena
+                .get(pre.offset..pre_end)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+            let _ = dec.decode_packet_f64(pre_bytes)?;
         }
         *decoder_cache = Some((cursor, dec));
     }
@@ -2031,8 +2084,14 @@ pub fn decode_ogg_vorbis_sample(
     let mut idx = cursor;
     loop {
         let cur = samples.get(idx).ok_or(MF_E_END_OF_STREAM)?;
-        let mut f64_pcm =
-            dec.decode_packet_f64(&packet_arena[cur.offset..cur.offset + cur.size])?;
+        let cur_end = cur
+            .offset
+            .checked_add(cur.size)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+        let cur_bytes = packet_arena
+            .get(cur.offset..cur_end)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+        let mut f64_pcm = dec.decode_packet_f64(cur_bytes)?;
         if f64_pcm.is_empty() {
             if idx + 1 < samples.len() {
                 idx += 1;
@@ -2041,8 +2100,12 @@ pub fn decode_ogg_vorbis_sample(
             *expected = idx + 1;
             return Err(MF_E_END_OF_STREAM);
         }
-        if cur.sample_count > 0 && f64_pcm.len() > cur.sample_count * channels {
-            f64_pcm.truncate(cur.sample_count * channels);
+        if cur.sample_count > 0 {
+            if let Some(max_len) = cur.sample_count.checked_mul(channels) {
+                if f64_pcm.len() > max_len {
+                    f64_pcm.truncate(max_len);
+                }
+            }
         }
         *expected = idx + 1;
         return Ok((
@@ -2535,5 +2598,191 @@ pub(crate) mod tests {
         assert!(dec.decode_packet_f64(&[0x01]).is_err()); // packet type 1
                                                           // Truncated audio packet after mode byte returns cleanly without panic
         let _ = dec.decode_packet_f64(&[0x00, 0x01]);
+    }
+
+    #[test]
+    fn vorbis_edge_cases_neighbors_render_headers_and_sample_bounds() {
+        // Out-of-bounds neighbor lookups return 0 cleanly.
+        assert_eq!(vorbis_low_neighbor(&[], 0), 0);
+        assert_eq!(vorbis_low_neighbor(&[0, 64], 10), 0);
+        assert_eq!(vorbis_high_neighbor(&[], 0), 0);
+        assert_eq!(vorbis_high_neighbor(&[0, 64], 10), 0);
+
+        // Extreme i32 values in render_point and render_line do not overflow or panic.
+        let _ = vorbis_render_point(i32::MIN, i32::MIN, i32::MAX, i32::MAX, 0);
+        let _ = vorbis_render_point(i32::MAX, i32::MAX, i32::MIN, i32::MIN, i32::MIN);
+        let mut curve = [0i32; 8];
+        vorbis_render_line(0, i32::MIN, 7, i32::MAX, &mut curve);
+        vorbis_render_line(i32::MIN, 0, i32::MAX, 10, &mut curve);
+        vorbis_render_line(5, 10, 5, 20, &mut []);
+
+        // Non-power-of-two / tiny IMDCT lengths return cleanly.
+        assert!(vorbis_imdct(&[]).is_empty());
+        assert_eq!(vorbis_imdct(&[1.0; 3]).len(), 6);
+
+        // Identification header rejections.
+        let (mut id, cmt, setup) = build_test_vorbis_headers(2, 44_100, 6, 8, true);
+        id[7] = 1; // version != 0
+        assert_eq!(
+            parse_vorbis_id_header(&id),
+            Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+        );
+        id[7] = 0;
+        id[11] = 0; // channels == 0
+        assert_eq!(
+            parse_vorbis_id_header(&id),
+            Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+        );
+        id[11] = 9; // channels > MAX_VORBIS_CHANNELS
+        assert_eq!(
+            parse_vorbis_id_header(&id),
+            Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+        );
+        id[11] = 2;
+        id[12..16].copy_from_slice(&0u32.to_le_bytes()); // sample_rate == 0
+        assert_eq!(
+            parse_vorbis_id_header(&id),
+            Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+        );
+
+        // Comment header huge vendor_len and comment_count rejections.
+        let mut bad_cmt = b"\x03vorbis".to_vec();
+        bad_cmt.extend_from_slice(&u32::MAX.to_le_bytes());
+        bad_cmt.extend_from_slice(&[0u8; 8]);
+        assert_eq!(
+            parse_vorbis_comment_header(&bad_cmt),
+            Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+        );
+        let mut huge_cnt = b"\x03vorbis".to_vec();
+        huge_cnt.extend_from_slice(&0u32.to_le_bytes());
+        huge_cnt.extend_from_slice(&u32::MAX.to_le_bytes());
+        huge_cnt.extend_from_slice(&[0u8; 8]);
+        assert_eq!(parse_vorbis_comment_header(&huge_cnt), Err(E_OUTOFMEMORY));
+
+        // unpack_vorbis_headers_blob edge cases.
+        assert_eq!(
+            unpack_vorbis_headers_blob(&[]),
+            Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+        );
+        let mut bad_u32_blob = Vec::new();
+        bad_u32_blob.extend_from_slice(&1u32.to_le_bytes());
+        bad_u32_blob.push(0);
+        bad_u32_blob.extend_from_slice(&1u32.to_le_bytes());
+        bad_u32_blob.push(0);
+        bad_u32_blob.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            unpack_vorbis_headers_blob(&bad_u32_blob),
+            Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+        );
+
+        // decode_ogg_vorbis_sample bounds checks (overflow & out-of-range slice).
+        let (good_id, good_cmt, good_setup) = build_test_vorbis_headers(2, 44_100, 6, 8, true);
+        let hdrs = Arc::new(VorbisHeaders::parse(&good_id, &good_cmt, &good_setup).unwrap());
+        let bad_samples = [VorbisSampleIndex {
+            offset: usize::MAX - 2,
+            size: 16,
+            start_sample: 0,
+            sample_count: 64,
+            timestamp_100ns: 0,
+            duration_100ns: 1000,
+        }];
+        let mut cache = None;
+        assert_eq!(
+            decode_ogg_vorbis_sample(
+                &hdrs,
+                &[0u8; 8],
+                &bad_samples,
+                0,
+                VorbisOutputFormat::NativeVorbis,
+                &mut cache,
+            ),
+            Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+        );
+        assert_eq!(
+            decode_ogg_vorbis_sample(
+                &hdrs,
+                &[0u8; 8],
+                &bad_samples,
+                0,
+                VorbisOutputFormat::Pcm16,
+                &mut cache,
+            ),
+            Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+        );
+
+        // encode_vorbis_pcm_f64 sanitizes NaN / Inf to 0.
+        let encoded_i16 = encode_vorbis_pcm_f64(
+            &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.5],
+            VorbisOutputFormat::Pcm16,
+        );
+        assert_eq!(&encoded_i16[0..6], &[0, 0, 0, 0, 0, 0]);
+        let encoded_f32 = encode_vorbis_pcm_f64(
+            &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY],
+            VorbisOutputFormat::Float32,
+        );
+        assert_eq!(encoded_f32, vec![0u8; 12]);
+
+        let _ = (cmt, setup);
+    }
+
+    #[test]
+    fn vorbis_malformed_fuzz_1000_iterations_no_panic() {
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let (base_id, base_cmt, base_setup) = build_test_vorbis_headers(2, 44_100, 6, 8, true);
+        let valid_hdrs = Arc::new(VorbisHeaders::parse(&base_id, &base_cmt, &base_setup).unwrap());
+        let base_pkt = build_test_vorbis_audio_packet(true, false, true, 2, false);
+        let mut dec = VorbisDecoder::new(valid_hdrs.clone());
+
+        for i in 0..1_000usize {
+            let mut buf = vec![0u8; (next_u64() as usize) % 96];
+            for b in &mut buf {
+                *b = next_u64() as u8;
+            }
+
+            let _ = parse_vorbis_id_header(&buf);
+            let _ = parse_vorbis_comment_header(&buf);
+            let _ = unpack_vorbis_headers_blob(&buf);
+            let _ = VorbisHeaders::parse(&base_id, &base_cmt, &buf);
+
+            // Also mutate copies of the valid setup header and packet.
+            let mut mut_setup = base_setup.clone();
+            let flips = 1 + ((next_u64() as usize) % 4);
+            for _ in 0..flips {
+                let idx = (next_u64() as usize) % mut_setup.len();
+                mut_setup[idx] ^= next_u64() as u8;
+            }
+            if i % 3 == 0 && mut_setup.len() > 8 {
+                let trunc = (next_u64() as usize) % mut_setup.len();
+                mut_setup.truncate(trunc);
+            }
+            let _ = VorbisHeaders::parse(&base_id, &base_cmt, &mut_setup);
+
+            let mut mut_pkt = if i % 2 == 0 {
+                base_pkt.clone()
+            } else {
+                buf.clone()
+            };
+            if !mut_pkt.is_empty() {
+                let idx = (next_u64() as usize) % mut_pkt.len();
+                mut_pkt[idx] ^= next_u64() as u8;
+            }
+            let _ = valid_hdrs.packet_blocksize(&mut_pkt);
+            if let Ok(samples) = dec.decode_packet_f64(&mut_pkt) {
+                assert!(
+                    samples.iter().all(|s| s.is_finite()),
+                    "non-finite sample at iteration {i}"
+                );
+            }
+            if i % 16 == 0 {
+                dec.reset();
+            }
+        }
     }
 }
