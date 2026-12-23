@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AnotherLayer: Milestone &amp; Hardware Summary (Rev 3.9)</title>
+  <title>AnotherLayer: Milestone &amp; Hardware Summary (Rev 4.0)</title>
   <style>
     :root {
       --bg: #FAF9F6;
@@ -591,40 +591,40 @@
         </div>
       </div>
 
-      <!-- Build 3 / Build 4 Prep Column -->
+      <!-- Build 4 Alpha Column -->
       <div class="ms-card build2">
         <div>
           <div class="ms-head">
-            <h2>Build 3 Alpha &amp; Next Steps</h2>
-            <span class="status-pill blue">In Progress</span>
+            <h2>Build 4 Alpha &amp; Next Steps</h2>
+            <span class="status-pill blue">Public Alpha</span>
           </div>
           <ul class="ms-list">
             <li>
               <strong>Faster than native DX12 at 4K</strong>
-              Leads native Windows DirectX 12 across every LayerBench 4K preset with matching visuals.
+              Leads native Windows DX12 at 4K across all 5 LayerBench presets (106% to 180%) with 99.61% exact pixels.
             </li>
             <li>
-              <strong>Real 3D engines &amp; Linux apps</strong>
-              Runs Godot 4.8, Microsoft samples, and a growing wave of Windows desktop apps on Linux.
+              <strong>Real Windows software on Linux</strong>
+              Runs unmodified FFmpeg, ImageMagick, CPython 3.13, Zig, Typst, 7-Zip, Pandoc, SQLite, DuckDB, and more.
             </li>
             <li>
-              <strong>Easy updates &amp; community testing</strong>
-              AnotherLayer Launcher handles 1-click installs, updates, and simple hardware reports.
+              <strong>Still honest about alpha gaps</strong>
+              Everyday desktop apps remain work-in-progress; CPU-bound 1440p streaming improved +17.4% (#600), tuning continues.
             </li>
           </ul>
         </div>
         <div class="ms-kpi-row">
           <div class="kpi-box blue">
-            <div class="kpi-val">4K Lead</div>
-            <div class="kpi-lbl">All 5 Presets</div>
+            <div class="kpi-val">106-180%</div>
+            <div class="kpi-lbl">4K vs Native DX12</div>
           </div>
           <div class="kpi-box blue">
-            <div class="kpi-val">3 Vendors</div>
+            <div class="kpi-val">18 GPUs</div>
             <div class="kpi-lbl">NVIDIA, AMD &amp; Intel</div>
           </div>
           <div class="kpi-box blue">
-            <div class="kpi-val">Zero Leaks</div>
-            <div class="kpi-lbl">30-Min Stress Test</div>
+            <div class="kpi-val">+17.4%</div>
+            <div class="kpi-lbl">1440p CPU Pass</div>
           </div>
         </div>
       </div>
@@ -636,7 +636,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 3.9 · Public Alpha Summary · Dec 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 4.0 · Build 4 Public Alpha · Dec 2026</span>
       <span>Source-Available (AnotherLayer LICENSE v1.0) · LayerBench: MIT / Apache-2.0</span>
     </div>
   </section>
@@ -786,37 +786,37 @@
         </div>
 
         <svg viewBox="0 0 440 315" fill="none" aria-label="Native DX12 vs AnotherLayer Vulkan 1.4 4K FPS comparison">
-          <text x="4" y="20" font-size="11.5" font-weight="800" fill="#1E3A8A">LayerBench 4K · AnotherLayer vs Native DX12</text>
+          <text x="4" y="20" font-size="11.5" font-weight="800" fill="#1E3A8A">LayerBench 4K (Entry #595) · vs Native DX12</text>
 
           <!-- Standard 4K RT Off -->
           <text x="4" y="54" font-size="10.8" font-weight="700" fill="#111827">Std Off</text>
           <rect x="76" y="41" width="202" height="13" rx="3.5" fill="#2563EB"/>
-          <rect x="76" y="41" width="115" height="13" rx="3.5" fill="#94A3B8" opacity="0.6"/>
-          <text x="286" y="52" font-size="10.2" font-weight="700" fill="#111827">709 vs 405 FPS (175%)</text>
+          <rect x="76" y="41" width="112" height="13" rx="3.5" fill="#94A3B8" opacity="0.6"/>
+          <text x="286" y="52" font-size="10.2" font-weight="700" fill="#111827">707 vs 393 FPS (180%)</text>
 
           <!-- Standard 4K RT Full -->
           <text x="4" y="88" font-size="10.8" font-weight="700" fill="#111827">Std Full</text>
-          <rect x="76" y="75" width="128" height="13" rx="3.5" fill="#2563EB"/>
-          <rect x="76" y="75" width="104" height="13" rx="3.5" fill="#94A3B8" opacity="0.6"/>
-          <text x="286" y="86" font-size="10.2" font-weight="700" fill="#111827">439 vs 359 FPS (122%)</text>
+          <rect x="76" y="75" width="122" height="13" rx="3.5" fill="#2563EB"/>
+          <rect x="76" y="75" width="96" height="13" rx="3.5" fill="#94A3B8" opacity="0.6"/>
+          <text x="286" y="86" font-size="10.2" font-weight="700" fill="#111827">428 vs 336 FPS (127%)</text>
 
           <!-- Heavy 4K RT Off -->
           <text x="4" y="122" font-size="10.8" font-weight="700" fill="#111827">Hvy Off</text>
           <rect x="76" y="109" width="160" height="13" rx="3.5" fill="#0D9488"/>
-          <rect x="76" y="109" width="124" height="13" rx="3.5" fill="#94A3B8" opacity="0.6"/>
-          <text x="286" y="120" font-size="10.2" font-weight="700" fill="#111827">104 vs 81 FPS (129%)</text>
+          <rect x="76" y="109" width="116" height="13" rx="3.5" fill="#94A3B8" opacity="0.6"/>
+          <text x="286" y="120" font-size="10.2" font-weight="700" fill="#111827">108 vs 78 FPS (138%)</text>
 
           <!-- Heavy 4K RT Full -->
           <text x="4" y="156" font-size="10.8" font-weight="700" fill="#111827">Hvy Full</text>
           <rect x="76" y="143" width="160" height="13" rx="3.5" fill="#0D9488"/>
-          <rect x="76" y="143" width="152" height="13" rx="3.5" fill="#94A3B8" opacity="0.6"/>
-          <text x="286" y="154" font-size="10.2" font-weight="700" fill="#111827">76 vs 72 FPS (105%)</text>
+          <rect x="76" y="143" width="151" height="13" rx="3.5" fill="#94A3B8" opacity="0.6"/>
+          <text x="286" y="154" font-size="10.2" font-weight="700" fill="#111827">77 vs 72 FPS (106%)</text>
 
           <!-- Extreme 4K RT Full -->
           <text x="4" y="190" font-size="10.8" font-weight="700" fill="#111827">Ext Full</text>
           <rect x="76" y="177" width="160" height="13" rx="3.5" fill="#10B981"/>
-          <rect x="76" y="177" width="144" height="13" rx="3.5" fill="#94A3B8" opacity="0.6"/>
-          <text x="286" y="188" font-size="10.2" font-weight="700" fill="#111827">19.7 vs 17.7 FPS (111%)</text>
+          <rect x="76" y="177" width="143" height="13" rx="3.5" fill="#94A3B8" opacity="0.6"/>
+          <text x="286" y="188" font-size="10.2" font-weight="700" fill="#111827">19.8 vs 17.7 FPS (112%)</text>
 
           <!-- Legend -->
           <rect x="4" y="218" width="12" height="10" rx="2" fill="#2563EB"/>
@@ -826,8 +826,8 @@
 
           <!-- Visual Parity Pill -->
           <rect x="4" y="250" width="432" height="52" rx="8" fill="#EFF6FF" stroke="#BFDBFE"/>
-          <text x="220" y="272" text-anchor="middle" font-size="12" font-weight="800" fill="#1E3A8A">Visual Match Verified Against Native DX12</text>
-          <text x="220" y="290" text-anchor="middle" font-size="10.2" font-weight="600" fill="#3B82F6">Same lighting, shadows, and reflections with faster 4K frame times</text>
+          <text x="220" y="272" text-anchor="middle" font-size="12" font-weight="800" fill="#1E3A8A">99.61% Exact Pixels · 69.21 dB PSNR vs DX12</text>
+          <text x="220" y="290" text-anchor="middle" font-size="10.2" font-weight="600" fill="#3B82F6">102/102 checks · 1440p CPU streaming +17.4% (#600), tuning ongoing</text>
         </svg>
 
         <div class="soak-note">
@@ -838,7 +838,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 3.9 · Hardware Verification · Dec 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 4.0 · Hardware Verification · Dec 2026</span>
       <span>Targets: Windows &amp; Linux x86-64 · Vulkan 1.4</span>
     </div>
   </section>
@@ -975,7 +975,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 3.9 · Community &amp; Credits · Dec 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 4.0 · Community &amp; Credits · Dec 2026</span>
       <span>anotherlayer.dev · Full logs at github.com/Androtim/AnotherLayer</span>
     </div>
   </section>

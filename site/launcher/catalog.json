@@ -1,13 +1,23 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-20T11:25:00Z",
+  "updated_at": "2026-12-23T00:05:00Z",
   "default_channel": "alpha",
   "latest": {
     "core": {
-      "version": "Build 3",
-      "tag": "build-3",
-      "release_url": "https://github.com/Androtim/AnotherLayer/releases/tag/build-3",
-      "notes": "Public Alpha Build 3: M14 complete, bit-exact H.264 High, Opus, lossy WebP, Linux keyboard & 3D parity. Build 4 prep on main (debbf06, Entries #260-#362) has reached 18 verified GPUs, 332 live pixel-verified Linux Win64 desktop GUI apps (plus 1,090 CLI tools and 2,474 unique HLE exports), Standard 4K 708.75 FPS (175.1% of native DX12) and Heavy 4K 75.68 FPS (105.0%), Extreme 4K VRAM headroom fix, and 95,000+ deterministic fuzz cases."
+      "version": "Build 4",
+      "tag": "build-4",
+      "release_url": "https://github.com/Androtim/AnotherLayer/releases/tag/build-4",
+      "notes": "Public Alpha Build 4 (local preview, pending release): beats Native DX12 at 4K across all 5 LayerBench v0.4.1 presets (Entry #595: 106.1% to 180.0%, 99.61% exact pixels / 69.21 dB PSNR on 4K Heavy RT Full, 102/102 checks), +17.4% 1440p traversal CPU speedup (Entry #600, low-res tuning ongoing), real unmodified Windows apps on Linux without Wine or Proton (FFmpeg n9.1, ImageMagick, CPython 3.13, Zig 0.17.1 self-host, Typst, Ruff, Biome, 7-Zip, Ninja, FLAC, cwebp/dwebp, yq, Pandoc 3.15, SQLite, zstd, oxipng, age, NASM, Fossil, DuckDB, Neovide, LOVE 2D), live RTX 4060 Ti + Lavapipe GPU verification (#604-#637), and 18 verified GPUs across NVIDIA, AMD, and Intel Arc. Zero external crates.",
+      "assets": {
+        "windows": {
+          "url": "https://github.com/Androtim/AnotherLayer/releases/download/build-4/AnotherLayer-Build-4-windows-x64.zip",
+          "sha256": "7372676acd1bec789e9df0cf684135954943e8fac84973fbc475dd4c47892b77"
+        },
+        "linux": {
+          "url": "https://github.com/Androtim/AnotherLayer/releases/download/build-4/AnotherLayer-Build-4-linux-x64.tar.gz",
+          "sha256": "fd84f603d67dda35f05538507b642924d07bbbb711cfb9b8421449165280c17a"
+        }
+      }
     },
     "launcher": {
       "version": "0.1.6-alpha.1",
@@ -40,10 +50,20 @@
     "beta": null,
     "alpha": {
       "core": {
-        "version": "Build 3",
-        "tag": "build-3",
-        "release_url": "https://github.com/Androtim/AnotherLayer/releases/tag/build-3",
-        "notes": "Public Alpha Build 3: M14 complete, bit-exact H.264 High, Opus, lossy WebP, Linux keyboard & 3D parity."
+        "version": "Build 4",
+        "tag": "build-4",
+        "release_url": "https://github.com/Androtim/AnotherLayer/releases/tag/build-4",
+        "notes": "Public Alpha Build 4: faster 4K graphics across all 5 LayerBench v0.4.1 presets (106.1% to 180.0% of native DX12, 99.61% exact pixels), +17.4% 1440p traversal CPU speedup, and unmodified real Windows apps on Linux (FFmpeg, ImageMagick, CPython 3.13, Zig, Typst, 7-Zip, Pandoc, SQLite, DuckDB, and more).",
+        "assets": {
+          "windows": {
+            "url": "https://github.com/Androtim/AnotherLayer/releases/download/build-4/AnotherLayer-Build-4-windows-x64.zip",
+            "sha256": "7372676acd1bec789e9df0cf684135954943e8fac84973fbc475dd4c47892b77"
+          },
+          "linux": {
+            "url": "https://github.com/Androtim/AnotherLayer/releases/download/build-4/AnotherLayer-Build-4-linux-x64.tar.gz",
+            "sha256": "fd84f603d67dda35f05538507b642924d07bbbb711cfb9b8421449165280c17a"
+          }
+        }
       },
       "launcher": {
         "version": "0.1.6-alpha.1",
@@ -74,11 +94,11 @@
   },
   "banners": [
     {
-      "id": "launcher-v016-upgrade-2026-12",
+      "id": "build-4-release-preview-2026-12",
       "enabled": true,
       "severity": "info",
-      "title": "Launcher v0.1.6 Out Now (332+ Linux GUI Apps & Build 4 Prep)",
-      "message": "Update to v0.1.6 for direct CDN installs (zero GitHub API 403 errors), 1-click self-updates with auto-install, Release Channels, and selective .zip report bundles while Build 4 prep reaches 332+ live Linux GUI apps and 18 verified GPUs.",
+      "title": "Build 4 Public Alpha Ready & Launcher v0.1.6",
+      "message": "AnotherLayer Build 4 delivers faster 4K graphics across all 5 LayerBench presets (106.1% to 180.0% of native DX12) and unmodified Windows apps on Linux (FFmpeg, ImageMagick, CPython 3.13, Zig, Typst, 7-Zip, Pandoc, SQLite, DuckDB). Update to Launcher v0.1.6 for 1-click installs and direct CDN SHA-256 verification.",
       "cta_label": "Get Launcher v0.1.6",
       "cta_url": "https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.6-alpha.1",
       "dismissible": true,

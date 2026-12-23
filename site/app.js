@@ -52,37 +52,49 @@
     });
   }
 
-  // Showcase View Switchers (RTX 4060 Ti LayerBench v0.4.1 verified numbers)
+  // Showcase View Switchers (RTX 4060 Ti LayerBench v0.4.1 verified Entry #595 & #600 numbers)
   var views = {
-    'std-off-331': {
+    'all-4k-595': {
+      src: './assets/layerbench-v04-heavy.jpg',
+      alt: 'LayerBench Heavy Citadel 4K scene rendered inside AnotherLayer on RTX 4060 Ti',
+      heroCaption: 'Heavy Citadel 4K render: 99.61% exact pixels and 69.21 dB PSNR vs native Windows DirectX 12.',
+      benchCaption: 'Heavy Citadel 4K render: 99.61% exact pixels and 69.21 dB PSNR vs native Windows DirectX 12.'
+    },
+    'std-off-595': {
       src: './assets/layerbench-4k.png',
       alt: 'LayerBench Standard 4K scene rendered inside AnotherLayer on RTX 4060 Ti',
       heroCaption: 'Standard scene without ray tracing. Visual output matches native Windows DirectX 12.',
-      benchCaption: 'Standard scene without ray tracing. Visual output matches native Windows DirectX 12.'
+      benchCaption: 'Standard 4K RT Off (Entry #595): 706.82 FPS vs 392.69 FPS native DX12 (180.0%).'
     },
-    'std-full-331': {
+    'std-full-595': {
       src: './assets/lb041-4k-hud-spvopt.jpg',
       alt: 'LayerBench Standard 4K scene with full ray tracing rendered inside AnotherLayer',
       heroCaption: 'Standard scene with full ray tracing enabled.',
-      benchCaption: 'Standard scene with full ray tracing enabled. Matches native Windows visuals.'
+      benchCaption: 'Standard 4K RT Full (Entry #595): 427.50 FPS vs 335.51 FPS native DX12 (127.4%).'
     },
-    'heavy-off-331': {
+    'heavy-off-595': {
       src: './assets/lb041-heavy-4k-dcc.jpg',
       alt: 'LayerBench Heavy Citadel 4K scene without ray tracing',
       heroCaption: 'Heavy Citadel stress scene without ray tracing.',
-      benchCaption: 'Heavy Citadel stress scene without ray tracing.'
+      benchCaption: 'Heavy 4K RT Off (Entry #595): 107.88 FPS vs 78.20 FPS native DX12 (138.0%).'
     },
-    'heavy-full-331': {
+    'heavy-full-595': {
       src: './assets/layerbench-v04-heavy.jpg',
       alt: 'LayerBench Heavy Citadel 4K scene with full ray tracing',
       heroCaption: 'Heavy Citadel 3D stress scene running inside AnotherLayer with ray-traced shadows, reflections, and fog.',
-      benchCaption: 'Heavy Citadel stress scene with full ray tracing enabled.'
+      benchCaption: 'Heavy 4K RT Full (Entry #595): 76.67 FPS vs 72.29 FPS native DX12 (106.1%), 99.61% exact pixels.'
     },
-    'extreme-full-331': {
+    'extreme-full-595': {
       src: './assets/layerbench-v04-hud.jpg',
       alt: 'LayerBench Extreme 4K stress scene with full ray tracing',
       heroCaption: 'Extreme 4K stress scene with full ray tracing and heavy GPU memory load.',
-      benchCaption: 'Extreme stress scene with full ray tracing and heavy GPU memory load.'
+      benchCaption: 'Extreme 4K RT Full (Entry #595): 19.84 FPS vs 17.74 FPS native DX12 (111.8%).'
+    },
+    'cpu-1440-600': {
+      src: './assets/layerbench-v04-hud.jpg',
+      alt: 'LayerBench 1440p traversal streaming CPU optimization showcase',
+      heroCaption: '1440p traversal streaming CPU pass improved +17.4% warm avg FPS in Entry #600.',
+      benchCaption: 'Entry #600 cut CPU command-recording overhead on 1440p traversal streaming. Further low-res tuning is ongoing.'
     },
     'v04-heavy': {
       src: './assets/layerbench-v04-heavy.jpg',
@@ -169,7 +181,278 @@
     };
   });
 
+  var entry595FullTable = [
+    { res: 'Std RT Off (4K)', al: '706.82 FPS', dx12: '392.69 FPS', pct: '180.0%' },
+    { res: 'Std RT Full (4K)', al: '427.50 FPS', dx12: '335.51 FPS', pct: '127.4%' },
+    { res: 'Heavy RT Off (4K)', al: '107.88 FPS', dx12: '78.20 FPS', pct: '138.0%' },
+    { res: 'Heavy RT Full (4K)', al: '76.67 FPS', dx12: '72.29 FPS', pct: '106.1%' },
+    { res: 'Extreme RT Full (4K)', al: '19.84 FPS', dx12: '17.74 FPS', pct: '111.8%' }
+  ];
+
+  var entry600CpuTable = [
+    { res: 'Cold Avg', al: '5,878.4 FPS', dx12: '4,774.9 FPS', pct: '+23.1%' },
+    { res: 'Warm Avg', al: '6,782.6 FPS', dx12: '5,775.6 FPS', pct: '+17.4%' },
+    { res: 'Warm 1% Low', al: '1,553.3 FPS', dx12: '1,277.4 FPS', pct: '+21.6%' },
+    { res: 'Warm 0.1% Low', al: '697.5 FPS', dx12: '587.7 FPS', pct: '+18.7%' },
+    { res: 'Total Wall Time', al: '611.91 ms', dx12: '721.85 ms', pct: '-15.2%' }
+  ];
+
   var benchCharts = {
+    'all-4k-595': {
+      title: 'All 5 Presets at 4K (Entry #595)',
+      badge: '106% to 180% vs DX12',
+      badgeClass: 'bench-badge bench-badge-emerald',
+      sub: 'Higher FPS is faster. All 5 presets passed 102/102 checks on RTX 4060 Ti.',
+      legend: [
+        { cls: 'swatch-cobalt', label: 'AnotherLayer (Vulkan 1.4)' },
+        { cls: 'swatch-slate', label: 'Native Windows DX12' }
+      ],
+      note: 'Std and Heavy/Extreme bars use separate scales. Heavy RT Full matches native DX12 at 99.61% exact pixels (69.21 dB PSNR). CPU-bound 1440p traversal improved +17.4% in Entry #600; tuning is ongoing.',
+      tableHeaders: ['Preset (4K)', 'AnotherLayer', 'Native DX12', 'Share'],
+      fullTable: entry595FullTable,
+      methodNote: 'Measured on Windows 11 with an NVIDIA RTX 4060 Ti (8 GB) and LayerBench v0.4.1 (Entry #595, 102/102 checks, 0 errors, 0 leaks). Native DX12 baselines are carried from Entry #519/#568. Heavy RT Full 4K PNG matches Entries #391/#465/#519/#568 byte-for-byte (SHA-256 c158f2b9..., 99.61% exact pixels, 69.21 dB PSNR).',
+      rows: [
+        {
+          res: 'Std Off',
+          dims: '4K \u00B7 1.12 ms',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 100.0, val: '706.82 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 55.6, val: '392.69 FPS' }
+          ],
+          delta: '180.0%',
+          deltaNeutral: false,
+          meta: '1% low 676.68 FPS'
+        },
+        {
+          res: 'Std Full',
+          dims: '4K \u00B7 2.00 ms',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 60.5, val: '427.50 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 47.5, val: '335.51 FPS' }
+          ],
+          delta: '127.4%',
+          deltaNeutral: false,
+          meta: '1% low 393.25 FPS'
+        },
+        {
+          res: 'Heavy Off',
+          dims: '4K \u00B7 8.41 ms',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 100.0, val: '107.88 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 72.5, val: '78.20 FPS' }
+          ],
+          delta: '138.0%',
+          deltaNeutral: false,
+          meta: '1% low 104.78 FPS'
+        },
+        {
+          res: 'Heavy Full',
+          dims: '4K \u00B7 12.19 ms',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 71.1, val: '76.67 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 67.0, val: '72.29 FPS' }
+          ],
+          delta: '106.1%',
+          deltaNeutral: false,
+          meta: '1% low 74.90 FPS'
+        },
+        {
+          res: 'Extreme Full',
+          dims: '4K \u00B7 47.75 ms',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 18.4, val: '19.84 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 16.4, val: '17.74 FPS' }
+          ],
+          delta: '111.8%',
+          deltaNeutral: false,
+          meta: '1% low 19.57 FPS'
+        }
+      ]
+    },
+    'std-off-595': {
+      title: 'Standard 4K (RT Off)',
+      badge: '180.0% at 4K',
+      badgeClass: 'bench-badge bench-badge-emerald',
+      sub: 'Entry #595 on RTX 4060 Ti. 102/102 checks passed with 0 errors and 0 leaks.',
+      legend: [
+        { cls: 'swatch-cobalt', label: 'AnotherLayer (Vulkan 1.4)' },
+        { cls: 'swatch-slate', label: 'Native Windows DX12' }
+      ],
+      note: '4K GPU time: 1.12 ms vs 2.33 ms native DirectX 12. VRAM: 461.3 MiB. SSIM: 0.9819.',
+      tableHeaders: ['Preset (4K)', 'AnotherLayer', 'Native DX12', 'Share'],
+      fullTable: entry595FullTable,
+      methodNote: 'Standard RT Off cold-cache first pass ran at 713.70 FPS (1% low 690.04); warm pass ran at 706.82 FPS (1% low 676.68, max 1.48 ms). CPU-bound low-res scenes are still being optimized.',
+      rows: [
+        {
+          res: '4K Avg',
+          dims: '3840 x 2160',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 100.0, val: '706.82 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 55.6, val: '392.69 FPS' }
+          ],
+          delta: '180.0%',
+          deltaNeutral: false,
+          meta: '1% low 676.68 FPS \u00B7 max 1.48 ms'
+        }
+      ]
+    },
+    'std-full-595': {
+      title: 'Standard 4K (RT Full)',
+      badge: '127.4% at 4K',
+      badgeClass: 'bench-badge bench-badge-emerald',
+      sub: 'Full ray tracing enabled. Entry #595 on RTX 4060 Ti (102/102 checks).',
+      legend: [
+        { cls: 'swatch-cobalt', label: 'AnotherLayer (Vulkan 1.4)' },
+        { cls: 'swatch-slate', label: 'Native Windows DX12' }
+      ],
+      note: '4K GPU time: 2.00 ms vs 2.82 ms native DirectX 12. VRAM: 461.3 MiB. SSIM: 0.9415.',
+      tableHeaders: ['Preset (4K)', 'AnotherLayer', 'Native DX12', 'Share'],
+      fullTable: entry595FullTable,
+      methodNote: 'Warm shader and pipeline caches hit 156/156 shaders (0 misses, 0 errors).',
+      rows: [
+        {
+          res: '4K Avg',
+          dims: '3840 x 2160',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 100.0, val: '427.50 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 78.5, val: '335.51 FPS' }
+          ],
+          delta: '127.4%',
+          deltaNeutral: false,
+          meta: '1% low 393.25 FPS \u00B7 max 2.54 ms'
+        }
+      ]
+    },
+    'heavy-off-595': {
+      title: 'Heavy Citadel 4K (RT Off)',
+      badge: '138.0% at 4K',
+      badgeClass: 'bench-badge bench-badge-emerald',
+      sub: 'Heavy geometry stress scene without ray tracing (Entry #595, 102/102 checks).',
+      legend: [
+        { cls: 'swatch-cobalt', label: 'AnotherLayer (Vulkan 1.4)' },
+        { cls: 'swatch-slate', label: 'Native Windows DX12' }
+      ],
+      note: '4K GPU time: 8.41 ms vs 11.88 ms native DirectX 12. VRAM: 5,906.6 MiB. SSIM: 0.2096.',
+      tableHeaders: ['Preset (4K)', 'AnotherLayer', 'Native DX12', 'Share'],
+      fullTable: entry595FullTable,
+      methodNote: 'First-pass Heavy RT Off finished cleanly at 107.88 FPS (1% low 104.78, max 9.54 ms) with zero frame hitches.',
+      rows: [
+        {
+          res: '4K Avg',
+          dims: '3840 x 2160',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 100.0, val: '107.88 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 72.5, val: '78.20 FPS' }
+          ],
+          delta: '138.0%',
+          deltaNeutral: false,
+          meta: '1% low 104.78 FPS \u00B7 max 9.54 ms'
+        }
+      ]
+    },
+    'heavy-full-595': {
+      title: 'Heavy Citadel 4K (RT Full)',
+      badge: '106.1% at 4K',
+      badgeClass: 'bench-badge bench-badge-emerald',
+      sub: 'Heavy geometry with full ray tracing. Byte-exact pixel match with Entries #391/#465/#519/#568.',
+      legend: [
+        { cls: 'swatch-cobalt', label: 'AnotherLayer (Vulkan 1.4)' },
+        { cls: 'swatch-slate', label: 'Native Windows DX12' }
+      ],
+      note: '4K GPU time: 12.19 ms vs 13.16 ms native DX12. 99.61% exact pixels, 69.21 dB PSNR vs native DX12.',
+      tableHeaders: ['Preset (4K)', 'AnotherLayer', 'Native DX12', 'Share'],
+      fullTable: entry595FullTable,
+      methodNote: '4K Heavy RT Full PNG (18,281,720 B, SHA-256 c158f2b9...) matches Native DX12 with MAE 0.0024/255, 99.61% exact pixels, 99.96% within +/-1, and 69.21 dB PSNR (SSIM 0.2051 vs 0.2051).',
+      rows: [
+        {
+          res: '4K Avg',
+          dims: '3840 x 2160',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 100.0, val: '76.67 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 94.3, val: '72.29 FPS' }
+          ],
+          delta: '106.1%',
+          deltaNeutral: false,
+          meta: '1% low 74.90 FPS \u00B7 5,906.6 MiB VRAM'
+        }
+      ]
+    },
+    'extreme-full-595': {
+      title: 'Extreme 4K (RT Full)',
+      badge: '111.8% at 4K',
+      badgeClass: 'bench-badge bench-badge-emerald',
+      sub: 'Maximum stress scene with full ray tracing and 6.2 GB VRAM load (Entry #595, 102/102 checks).',
+      legend: [
+        { cls: 'swatch-cobalt', label: 'AnotherLayer (Vulkan 1.4)' },
+        { cls: 'swatch-slate', label: 'Native Windows DX12' }
+      ],
+      note: '4K GPU time: 47.75 ms vs 54.26 ms native DirectX 12. VRAM: 6,226.9 MiB. SSIM: 0.2097.',
+      tableHeaders: ['Preset (4K)', 'AnotherLayer', 'Native DX12', 'Share'],
+      fullTable: entry595FullTable,
+      methodNote: 'Native 4K render time exceeds 33.3 ms on both Vulkan (47.75 ms) and DX12 (54.26 ms). Zero leaks, zero corrupt evictions, 102/102 checks passed.',
+      rows: [
+        {
+          res: '4K Avg',
+          dims: '3840 x 2160',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 100.0, val: '19.84 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 89.4, val: '17.74 FPS' }
+          ],
+          delta: '111.8%',
+          deltaNeutral: false,
+          meta: '1% low 19.57 FPS \u00B7 max 51.10 ms'
+        }
+      ]
+    },
+    'cpu-1440-600': {
+      title: '1440p Traversal CPU Pass (Entry #600)',
+      badge: '+17.4% Warm Avg',
+      badgeClass: 'bench-badge bench-badge-emerald',
+      sub: 'Low-resolution CPU-bound streaming optimization (3-run means, RTX 4060 Ti). Work is ongoing.',
+      legend: [
+        { cls: 'swatch-cobalt', label: 'After Entry #600' },
+        { cls: 'swatch-slate', label: 'Before Entry #600' }
+      ],
+      note: 'Cut total wall time from 721.85 ms to 611.91 ms (-15.2%) with identical GPU work and exact 4K Heavy RT Full hash parity.',
+      tableHeaders: ['1440p Metric', 'After #600', 'Before #600', 'Change'],
+      fullTable: entry600CpuTable,
+      methodNote: 'Same-session 3-run means on LayerBench v0.4.1 (--traversal --headless --width 2560 --height 1440 --frames 300). CPU-bound workloads can still trail native DX12 in short bursts while further recording and submission tuning continues.',
+      rows: [
+        {
+          res: 'Cold Avg',
+          dims: '2560 x 1440',
+          tracks: [
+            { tag: 'After', cls: 'bar-cobalt', pct: 86.7, val: '5,878.4 FPS' },
+            { tag: 'Before', cls: 'bar-slate', pct: 70.4, val: '4,774.9 FPS' }
+          ],
+          delta: '123.1%',
+          deltaNeutral: false,
+          meta: '+23.1% vs before #600'
+        },
+        {
+          res: 'Warm Avg',
+          dims: '2560 x 1440',
+          tracks: [
+            { tag: 'After', cls: 'bar-cobalt', pct: 100.0, val: '6,782.6 FPS' },
+            { tag: 'Before', cls: 'bar-slate', pct: 85.2, val: '5,775.6 FPS' }
+          ],
+          delta: '117.4%',
+          deltaNeutral: false,
+          meta: 'Peak 6,986.4 FPS (+17.4%)'
+        },
+        {
+          res: 'Warm 1% Low',
+          dims: '2560 x 1440',
+          tracks: [
+            { tag: 'After', cls: 'bar-cobalt', pct: 22.9, val: '1,553.3 FPS' },
+            { tag: 'Before', cls: 'bar-slate', pct: 18.8, val: '1,277.4 FPS' }
+          ],
+          delta: '121.6%',
+          deltaNeutral: false,
+          meta: 'Peak 1,697.2 FPS (+21.6%)'
+        }
+      ]
+    },
     'std-off-331': {
       title: 'Standard (RT Off)',
       badge: '175.1% at 4K',
@@ -654,7 +937,8 @@
       var tbl = el('table', 'res-table');
       var thead = el('thead');
       var hr = el('tr');
-      ['Res', 'AnotherLayer', 'Native DX12', 'Share'].forEach(function (h) {
+      var tblHeaders = chart.tableHeaders || ['Res', 'AnotherLayer', 'Native DX12', 'Share'];
+      tblHeaders.forEach(function (h) {
         hr.appendChild(el('th', '', h));
       });
       thead.appendChild(hr);
@@ -726,10 +1010,10 @@
     if (requestedBench && benchCharts[requestedBench]) {
       setShowcaseView('bench', requestedBench);
     } else {
-      renderBenchChart('std-off-331');
+      renderBenchChart('all-4k-595');
     }
   } catch (e) {
-    renderBenchChart('std-off-331');
+    renderBenchChart('all-4k-595');
   }
 
   // Copy CLI Commands

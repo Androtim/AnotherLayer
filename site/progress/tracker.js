@@ -2876,11 +2876,11 @@
 
     const eyebrow = document.getElementById("hero-eyebrow");
     const heroTitle = document.getElementById("hero-title");
-    eyebrow.textContent = "Public Alpha \u00B7 Build 3";
+    eyebrow.textContent = "Public Alpha \u00B7 Build 4";
     heroTitle.textContent = `${brand} - Public Alpha`;
 
     document.getElementById("hero-week-note").textContent =
-      "Build 3 and Launcher v0.1.6 are live while Build 4 is in progress. Recent work brings smoother 4K memory handling, better shader support, and many more Windows desktop apps running natively on Linux.";
+      "Build 4 (Public Alpha, local preview) brings faster 4K graphics across all 5 LayerBench presets (106.1% to 180.0% of native DX12, Entry #595), a +17.4% CPU-bound streaming speedup (Entry #600), and real unmodified Windows apps running on Linux without Wine or Proton (FFmpeg, ImageMagick, CPython 3.13, Zig, Typst, 7-Zip, Pandoc, SQLite, DuckDB, and more).";
 
     document.getElementById("roadmap-title").textContent = "Project Roadmap";
     applyLegalMetadata();

@@ -1,0 +1,411 @@
+{
+  "schema_version": 1,
+  "display_name": "AnotherLayer",
+  "working_name": "AnotherLayer",
+  "release_name": "AnotherLayer",
+  "beta_series": "Build 1, Build 2, ...",
+  "first_beta_release": "AnotherLayer Build 1",
+  "beta_milestone": "M9",
+  "current_stage": "Build 4 Public Alpha (Local Preview) - Faster 4K Graphics, Real Windows Apps on Linux, 18 Verified GPUs",
+  "status_note": "AnotherLayer Build 4 (Public Alpha, local preview pending release & deploy) builds on Build 3 and Launcher v0.1.6-alpha.1 with zero external crates in Cargo.lock. On RTX 4060 Ti with LayerBench v0.4.1 (Entry #595), all 5 4K presets pass 102/102 checks and beat Native DX12 (Std RT Off 706.82 FPS / 180.0%, Std RT Full 427.50 / 127.4%, Heavy RT Off 107.88 / 138.0%, Heavy RT Full 76.67 / 106.1%, Extreme RT Full 19.84 / 111.8%), with verified 99.61% exact pixels and 69.21 dB PSNR vs Native DX12 on 4K Heavy RT Full (byte-exact PNG match across Entries #391/#465/#519/#568/#595). CPU-bound 1440p traversal streaming improved +17.4% warm avg FPS (5,775.6 -> 6,782.6 FPS, Entry #600), with low-resolution tuning ongoing. Unmodified real Windows apps verified on Linux (no Wine/Proton) now include FFmpeg n9.1 (100% imports, H.264+AAC MP4/PNG/FLAC), ImageMagick 7.1.2 (OpenMP), CPython 3.13, Zig 0.17.1 (self-hosted Win64 hello_win.exe), Typst, Ruff, Biome, 7-Zip, Ninja, FLAC, cwebp/dwebp, yq, Pandoc 3.15 (250 MB Haskell, 516/516 imports, exit 0), SQLite 3.55, zstd, oxipng, age, NASM, Fossil, DuckDB, Neovide, and LOVE 2D, plus live RTX 4060 Ti + Lavapipe GPU verification (#604-#637) and 18 verified GPUs across NVIDIA, AMD, and Intel Arc.",
+  "plain_status_note": "AnotherLayer Build 4 (Public Alpha, ready for local preview) brings faster 4K graphics, smoother streaming, and unmodified real Windows apps running directly on Linux without Wine or Proton (including FFmpeg, ImageMagick, CPython 3.13, Zig, Typst, 7-Zip, Pandoc, SQLite, DuckDB, and more). In our latest RTX 4060 Ti LayerBench v0.4.1 benchmark (Entry #595), Build 4 beats native DirectX 12 at 4K in every preset (106.1% to 180.0%) while matching native visuals (99.61% exact pixels on Heavy RT Full). CPU-bound low-resolution scenes improved 17.4% in Entry #600 and are still being tuned. Many everyday Windows desktop apps are still work-in-progress.",
+  "repo_visibility": "public",
+  "contact_email": "contact@anotherlayer.dev",
+  "planned_public_domain": "anotherlayer.dev",
+  "hosting_provider": "Cloudflare Pages (Cloudflare, Inc., 101 Townsend St, San Francisco, CA 94107, USA)",
+  "brand_transition_rule": "Official project name is AnotherLayer; public alpha releases are named AnotherLayer Build 1, Build 2, Build 3, etc. starting at M9.",
+  "verification_rigs": [
+    {
+      "id": "rig1-nvidia",
+      "label": "NVIDIA RTX 4060 Ti 8 GB / i7-13700F",
+      "os": "Windows (64-bit)",
+      "backends": ["Vulkan 1.4.357", "DirectX 12"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: Build 1 Done + Build 2 Stage 2 Live (102/102 Checks + Heavy Citadel 2.28M Tris / 33 ExecuteIndirect / 80% Live VRAM)",
+      "m4_4k_parity_status": "pass",
+      "m4_4k_parity_label": "4K RT OFF/ON: Passed (SSIM 1.000000)",
+      "m4_rayquery_note": "Verified across M0-M11 & M14 + Build 2 on RTX 4060 Ti (host_dx_passthrough=false): LayerBench v0.4.1 --auto passes 9/9 suites & 102/102 checks in 8,106.08-9,046.53 ms (exit_code=0, SSIM=0.9996, 0 HLE errors, rows_lost=0), Heavy 4K matches and beats Native DX12 both with VRAM target off (71.45-75.9 FPS vs native 67.5 FPS) and under 80% VRAM streaming (65.9-71.8 FPS, 61.8-65.1 FPS 1% low vs native 65.7 FPS) via spv_opt.rs, 36x-37x faster CPU readbacks, 4 MiB fence-gated slabs (-29% straggler memory -> entry178), VkQueryPool GPU timestamps (52.9 us Fifo vs 200.1 us CPU wall -> entry172), ALSC -m14.182 cache refresh (entry182), and VK_EXT_memory_priority, 26 unmodified MIT MS DX12 apps, 26 verified bgfx captures, Godot 4.8 Forward+ GI/particles with restored sub-rect ClearDepthStencilView shadows (38.99-39.20 dB, SSIM 0.9956) + M14 wrap-up scene (MAE 0.1745/255, 48.91 dB, SSIM 0.998404) + live Editor (2560x1411, 46 PSOs), SDL3 v3.4.22 & wgpu-native v29.0.1.1 (MAE=0.0), 128 unique live unmodified Win64 binaries natively on Linux with 0 Wine/Proton (Entries #124-#185), pure-Rust Media Foundation (WAV/G.711/ADPCM/FLAC/MP3/Vorbis I; MP4/Y4M/MKV/WebM/Ogg/AVI; IMFSinkWriter/IMFTransform) & WIC images (BMP/TGA/PNG/JPEG/GIF), opt-in plugins/ ABI v1 loader, 7-crate CPU fuzz hardening suites, and 30-min 6-cycle soak (+0.0000 MiB/min).",
+      "test_runs": [
+        {
+          "id": "m8_entry42_heavy_v04",
+          "label": "Build 2 Heavy Citadel (2.28M Tris, 33 ExecuteIndirect, 80% VRAM) & 102/102 Conformance",
+          "quickLabel": "Build 2 Heavy 102/102",
+          "quick": true,
+          "stage": "Build 2 Stage 2",
+          "path": "traces/m8-entry42-heavy-v04-hardware.json",
+          "desc": "Entry #42 Build 2 hardware verification running external LayerBench.exe v0.4.0 under AnotherLayer (host_dx_passthrough=false) on RTX 4060 Ti: passes all 9/9 suites & 102/102 checks (exit_code=0, 0 HLE errors, rows_lost=0, SSIM=0.9996), presents 45 live 1920x1080 Win32 Mailbox frames in Heavy Adaptive mode (2.28M tris/frame across 33 ExecuteIndirect batches ramping smoothly to 5569/6965 MiB = 80.0% live VRAM, 0 leaks), and delivers 79-87% of Native DX12 Heavy performance at 1080p (151.3 vs 173.6 FPS), 1440p (100.0 vs 126.0 FPS), and 4K (51.7 vs 62.3 FPS) with identical 4-decimal SSIM."
+        },
+        {
+          "id": "m8_entry41_windowed_exec",
+          "label": "M8 Live Interactive Windowed External PE64 & 720p–4K Matrix (LayerBench.exe)",
+          "quickLabel": "M8 Live Windowed PE64",
+          "quick": true,
+          "stage": "Stage 9 (M8)",
+          "path": "traces/m8-entry41-windowed-exec-hardware.json",
+          "desc": "Stage 9 (M8 Entry #41, Build 1 Alpha Finale) live interactive windowed external PE64 execution (al-run --exec LayerBench.exe --guest-args \"--interactive\" --max-frames 60 --capture) and 720p–4K Native vs AnotherLayer matrix on RTX 4060 Ti: renders 60 live Win32 VK_KHR_win32_surface Mailbox frames (1280x720, 921,600 non-black capture px, exit_code=0, 0 HLE/Vulkan errors, 0 COM leaks), re-passes 8/8 suites & 86/86 checks under host_dx_passthrough=false, and completes 720p/1080p/1440p/4K RT OFF & RT ON parity (4K 351.6 FPS RT OFF / 297.0 FPS RT ON, SSIM=0.9819 / 0.9415)."
+        },
+        {
+          "id": "m8_dxgi_vk_window",
+          "label": "M8 Live OS DXGI->Vulkan 1.4 Window + SM6 DXIL + Placed Heap + Timeline Sync",
+          "quickLabel": "M8 DXGI Window",
+          "quick": true,
+          "stage": "Stage 9 (M8)",
+          "path": "traces/m8-dxgi-vk-window-hardware.json",
+          "desc": "Stage 9 (M8 Block AG / Entry #40) live OS windowed swapchain, SM6 DXIL LLVM bitcode -> SPIR-V 1.5, placed/aliased heap, and cross-queue timeline semaphore proof (al-run --self-test-dxgi-window) on RTX 4060 Ti: drives IDXGIFactory4::CreateSwapChainForHwnd, GetBuffer, ResizeBuffers (incl. 0x0 minimize survival and 1280x720->960x540->1280x720 recreates), and Present directly onto Win32 VK_KHR_win32_surface (Mailbox, 68 presented / 70 COM presents), lowers SM6 DXIL VS+PS bitcode into SPIR-V 1.5 cached in ALSC v2, aliases Buffer+Texture2D on a VkDeviceMemory CreateHeap, and synchronizes COPY->DIRECT uploads via VK_KHR_timeline_semaphore (69/69 signaled & completed, 217,026 foreground px rendered, 0 validation/runtime errors, 0 leaks, rows_lost=0)."
+        },
+        {
+          "id": "m8_external_pe64_exec",
+          "label": "M8 Live External PE64 Execution (al-run --exec LayerBench.exe)",
+          "quickLabel": "M8 External PE64",
+          "quick": true,
+          "stage": "Stage 9 (M8)",
+          "path": "traces/m8-external-pe64-exec-hardware.json",
+          "desc": "Stage 9 (M8 Blocks AE–AG) external compiled PE64 full-HLE execution (al-run --exec LayerBench.exe, host_dx_passthrough=false) on RTX 4060 Ti: maps 9 W^X sections from a real 1.56 MB executable with 1,022 relocations, 2 static .tls callbacks, 1,389 .pdata SEH functions, api-ms-win-* resolution, and Hybrid HLE + Audited Win64 binding (0 unresolved across 10 DLLs / 200 symbols), passing all 8/8 suites & 86/86 edge-case checks (exit_code=0, 1,357 HLE + 1,369,407 host calls, SSIM=0.9996, 4K=348.6 FPS / SSIM=0.9819, rows_lost=0)."
+        },
+        {
+          "id": "m8_full_com_dxbc",
+          "label": "M8 Full COM + DXBC Shader Bridge (D3D12 + XAudio2 + GameInput #1)",
+          "quickLabel": "M8 Full COM+DXBC",
+          "quick": true,
+          "stage": "Stage 9 (M8)",
+          "path": "traces/m8-full-com-dxbc-hardware.json",
+          "desc": "Stage 9 (M8 Block AD) unified Win64 PE64 COM + DXBC bridge (al-run --self-test-full-com) on RTX 4060 Ti: parses & lowers SM5.0 DXBC VS+PS containers into SPIR-V 1.5 cached in ALSC v2 (4 lowered, 2 miss -> 2 warm hits), drives D3D12 (15/15 COM objs, SSIM=0.999908, 789 us GPU), XAudio2 (48 kHz 480 samples, rms=0.2611, 0 underruns), and GameInput Ordinal #1 (5/5 AudioInput COM objs) cleanly with 0 leaks, 0 W^X violations, and rows_lost=0."
+        },
+        {
+          "id": "m8_d3d12_com",
+          "label": "M8 Live Guest D3D12 & DXGI COM VTable Bridge -> Vulkan 1.4",
+          "quickLabel": "M8 D3D12 COM",
+          "quick": true,
+          "stage": "Stage 9 (M8)",
+          "path": "traces/m8-d3d12-com-hardware.json",
+          "desc": "Stage 9 (M8 Block AC) live Win64 PE64 D3D12 & DXGI COM vtable bridge (al-run --self-test-d3d12-com) on RTX 4060 Ti: assembled x86-64 guest machine code calls CreateDXGIFactory2/D3D12CreateDevice/D3D12SerializeRootSignature via IAT and dispatches IDXGIFactory4, IDXGIAdapter3 (live QueryVideoMemoryInfo), IDXGISwapChain3 (ResizeBuffers 640x360->1280x720 + Present), ID3D12Device, CommandQueue, CommandAllocator, GraphicsCommandList, DescriptorHeap, Resource (Map+rep movsb+GPUVA), RootSignature, PSO, and Fence via real lpVtbl indirect calls into Vulkan 1.4.357 Wave32 (exit_code=0, 14 COM objects released 0 leaks, SSIM=0.999908, 0.989 ms, 0 validation errors, 0 W^X violations, rows_lost=0)."
+        },
+        {
+          "id": "m8_pe64_boot",
+          "label": "M8 Native PE64 Boot-to-GPU + ASLR + API-Set + Delay-Load + TLS",
+          "quickLabel": "M8 PE64 Boot",
+          "quick": true,
+          "stage": "Stage 9 (M8)",
+          "path": "traces/m8-pe64-boot-hardware.json",
+          "desc": "Stage 9 (M8) full Win64 PE64 Boot-to-GPU self-test (al-run --self-test-pe64) on RTX 4060 Ti: maps an 8-section binary (.text/.rdata/.data/.idata/.didat/.pdata/.tls/.reloc) at OS ASLR base 0x000001e5a4740000 with 4 relocations, resolves api-ms-win-* virtual contracts, runs pre-entry .tls callback #1, verifies .pdata binary search unwind, executes native Win64 machine code (exit_code=0, PID, GetSystemInfo, QPC, BCryptGenRandom OS CSPRNG, User32 HWND, D3D12CreateDevice/Queue/Fence, XAudio2Create, GameInputCreate #1), lazily patches .didat delay imports after W^X lock (0 W^X violations, 0 unresolved imports, 0 leaks), and drives live Vulkan 1.4.357 1280x720 3D rendering (SSIM 0.999908, 253 us GPU) + 800 spatial audio frames + 4 XInput slots (rows_lost=0)."
+        },
+        {
+          "id": "m8_swapchain_present",
+          "label": "M8 Live OS Window & Vulkan Swapchain Presenter (Resize + 3-In-Flight)",
+          "quickLabel": "M8 Live Window",
+          "quick": true,
+          "stage": "Stage 9 (M8)",
+          "path": "traces/m8-swapchain-present-hardware.json",
+          "desc": "Stage 9 (M8) pure-std live OS window & Vulkan VK_KHR_swapchain presenter (--m8-swapchain-present + al-run --demo-window) on RTX 4060 Ti: Win32 VK_KHR_win32_surface (with Linux XCB / headless fallback), 3-in-flight frame synchronization, Mailbox/Fifo present negotiation, and real OS resize recovery (1280x720 -> 960x540 -> 1280x720, 2 recreates). Presents 75 live frames (60 steady-state paced at 60.00 AVG FPS, 1% Low 59.25, 0.271% jitter, 171.5 us mean GPU, 921,600 non-black px, 0 leaks)."
+        },
+        {
+          "id": "m8_upscaler",
+          "label": "M8 2-Pass Compute 1440p->4K Quality Upscaler + RCAS Sharpening",
+          "quickLabel": "M8 4K Upscaler",
+          "quick": true,
+          "stage": "Stage 9 (M8)",
+          "path": "traces/m8-upscaler-hardware.json",
+          "desc": "Stage 9 (M8) zero-dependency Vulkan 1.4 2-pass compute spatial upscaler on RTX 4060 Ti: renders the full 4-pass RT ON PBR+Volumetric+TAA scene at 2560x1440 (67% Quality) and runs Pass 1 (12-tap EASU Edge-Aware Lanczos-2 with [min4, max4] anti-ringing clamp, 0.318 ms) + Pass 2 (5-tap RCAS contrast-adaptive sharpening at 0.25 with [min5, max5] clamp, 0.162 ms) to 3840x2160 4K. Achieves 512.46 AVG FPS (1.951 ms, 1% Low 224.27) vs Native 4K 320.25 AVG FPS (3.123 ms, 1% Low 179.63) = 1.60x speedup (+60.0% FPS) at SSIM=0.997150, PSNR=43.34 dB, MAD=0.11, and 0 NaN/Inf."
+        },
+        {
+          "id": "m8_perf_matrix",
+          "label": "M8 1080p / 1440p / 4K RT OFF & RT ON Performance Matrix + Zero-Alloc FrameArena",
+          "quickLabel": "M8 Perf Matrix",
+          "quick": true,
+          "stage": "Stage 9 (M8)",
+          "path": "traces/m8-perf-matrix-hardware.json",
+          "desc": "Stage 9 (M8) Kickoff on RTX 4060 Ti: signal-driven DeviceCapabilityProfile + AdaptivePipelinePlan (sg=32->Wave32, ubo_align=64B, push=256B, overlap_dedicated_queue, tex_align=1024B slab_4kib, hardware_ray_query) driving a repeatable 6-cell Vulkan 1.4 benchmark (120f/cell): 1080p RT OFF 1,450.28 FPS / RT ON 1,167.07 FPS, 1440p RT OFF 881.74 FPS / RT ON 711.90 FPS, 4K RT OFF 394.93 FPS / RT ON 319.94 FPS (1% Low 175.47, 3.126 ms GPU, 7,120.0 MiB headroom, 15,711 arch RT hits), paired with lock-free 3-slot FrameArena (5,000f x 500 draws = 2.5M draws, 0 steady-state heap reallocations, 4.04 us/frame)."
+        },
+        {
+          "id": "m7_full_stack",
+          "label": "M7 Capstone Full-Stack 120-Frame GPU + Audio + Pacing + HLE",
+          "quickLabel": "M7 Full-Stack",
+          "quick": true,
+          "stage": "Stage 8 (M7)",
+          "path": "traces/m7-full-stack-hardware.json",
+          "desc": "Stage 8 (M7) Capstone on RTX 4060 Ti (1280x720 x 120 continuous frames): 4-pass Vulkan 1.4 pipeline (512x512 directional shadow + dynamic 10-instance TLAS rebuild -> Halton-jittered G-buffer + motion vectors with live DRS [0.50..1.00]->1.00 & 0 reallocs -> VK_KHR_ray_query shadows + off-screen arch reflections + volumetric light-shaft fog -> 3x3 YCoCg TAA + ACES HDR, gpu p50=560 us / p99=881 us) synchronized with 48 kHz 4-voice SpatialAudioEngine (96,000/96,000 frames, 0 underruns/clip/NaN), FramePacer (60.00 FPS, 1%=59.37, 0.1%=59.19, jitter=0.26%), AsyncShaderCompilerPool (32/0, 0 stalls), MemoryGrowthWatchdog Healthy (+0.0000 MiB/min), and Winsock/VEH/TLS/FLS checks."
+        },
+        {
+          "id": "m7_meshlet_lod",
+          "label": "M7 GPU Meshlet Cluster Culling + Auto-LOD & Indirect Compaction",
+          "quickLabel": "M7 Meshlet + LOD",
+          "quick": true,
+          "stage": "Stage 8 (M7)",
+          "path": "traces/m7-meshlet-lod-hardware.json",
+          "desc": "Vulkan 1.4 1280x720 compute-to-graphics meshlet pipeline on RTX 4060 Ti: 42 placed 3D spheres/tori/pillars across near/mid/far/off-frustum planes (2,772 authored / 920 active-LOD meshlets) -> compute distance LOD selection + 6-plane frustum + normal-cone backface culling & vkCmdDrawIndexedIndirectCount compaction (158 frustum + 277 backface culled -> 485 drawn, 22,008 -> 5,374 tris = 75.58% savings vs LOD0 / 48.68% vs active LOD, SSIM 1.000000 with 0 diff px, 0 NaN/Inf, 1,111 us GPU)."
+        },
+        {
+          "id": "m7_rt_hybrid",
+          "label": "M7 Hardware RT Shadows + 1-Bounce Off-Screen Reflections Hybrid PBR",
+          "quickLabel": "M7 RT Hybrid",
+          "quick": true,
+          "stage": "Stage 8 (M7)",
+          "path": "traces/m7-rt-hybrid-hardware.json",
+          "desc": "Vulkan 1.4 VK_KHR_acceleration_structure + VK_KHR_ray_query 1280x720 hybrid pipeline on RTX 4060 Ti: raster G-buffer + 4 BLAS / 10 TLAS instances tracing hardware OpRayQueryInitializeKHR sun shadow rays (67,279 shadowed px == oracle, 1.41x contrast) and 1-bounce RT reflections (167,811 hit px) capturing 15,143 off-screen overhead arch reflection pixels invisible to primary camera/SSR (0 primary px, SSIM 0.999950 vs CPU oracle, 0 NaN/Inf, 759 us GPU)."
+        },
+        {
+          "id": "m7_volumetric_ssr",
+          "label": "M7 Volumetric Light-Shaft Fog & Screen-Space Reflections (SSR)",
+          "quickLabel": "M7 Volumetric + SSR",
+          "quick": true,
+          "stage": "Stage 8 (M7)",
+          "path": "traces/m7-volumetric-ssr-hardware.json",
+          "desc": "3-pass Vulkan 1.4 1280x720 atmospheric & reflective pipeline on RTX 4060 Ti: wet stone floor + 6 glowing monoliths + 8 AABB shadow occluders -> 64-step compute view-space SSR (105,947 hit pixels, Fresnel + roughness fade) -> 32-step exponential height fog with Henyey-Greenstein light shafts (2.00x contrast) + ACES composite (SSIM 0.999825 vs CPU oracle, 0 NaN/Inf, 0 inv, 4,574 us GPU)."
+        },
+        {
+          "id": "m6_taa_ibl",
+          "label": "M6 16-Frame Halton TAA + Cubemap IBL Reflections",
+          "quickLabel": "M6 TAA + IBL",
+          "quick": true,
+          "stage": "Stage 7 (M6)",
+          "path": "traces/m6-taa-ibl-hardware.json",
+          "desc": "Multi-pass Vulkan 1.4 pipeline on RTX 4060 Ti across 16 Halton-jittered 1280x720 frames: procedural sunset skybox dome + 5-mip 64x64 RGBA16F IBL cubemap reflections + reflective metallic/roughness PBR geometry & RG16F per-pixel motion vectors -> compute TAA resolve with 3x3 YCoCg variance/AABB neighborhood clamping (SSIM 0.995364 vs 4xSSAA, -38.12% edge aliasing variance, 57,170 motion px max 7.42 px, 0 wake ghosts, 0 NaN/Inf, 3,135 us GPU)."
+        },
+        {
+          "id": "m6_skinning_particles",
+          "label": "M6 Compute Skeletal Skinning & GPU Particle Indirect Draw",
+          "quickLabel": "M6 Skinning + Particles",
+          "quick": true,
+          "stage": "Stage 7 (M6)",
+          "path": "traces/m6-skinning-particles-hardware.json",
+          "desc": "Multi-pass Vulkan 1.4 pipeline on RTX 4060 Ti across 30 animated frames: 16-bone 4-weight compute skeletal skinning (2,688 vertices, max_pos_err=0.00000036, max_normal_err=0.00000018, 0 OOB bones) + 4,096-particle ping-pong GPU physics simulation & atomic compaction into GPU-written VkDrawIndirectCommand (3,520 live drawn, 648 floor bounces, 1,886 respawns) -> 1280x720 lit render (SSIM 0.999999 vs CPU reference, 0 NaN/Inf, 0 inversions, 2,492 us GPU)."
+        },
+        {
+          "id": "m6_tiled_ssao",
+          "label": "M6 Compute 16x16 Tiled 64-Light Culling & Bilateral SSAO",
+          "quickLabel": "M6 Tiled + SSAO",
+          "quick": true,
+          "stage": "Stage 7 (M6)",
+          "path": "traces/m6-tiled-ssao-hardware.json",
+          "desc": "7-pass Vulkan 1.4 pipeline on RTX 4060 Ti: 1280x720 Geometry + D32_SFLOAT Depth Pre-Pass -> 80x45 Compute 16x16 Tiled Light Culling across 64 dynamic colored point lights (avg 4.185 lights/tile, max 32, 236 empty tiles) -> 16-sample Hemisphere SSAO + H/V Edge-Preserving Bilateral Blur (2.59x crevice contrast, 0.0000 edge bleed) -> Tiled Final Composite (SSIM 1.000000 vs brute-force 64-light ref, 0 diff px, 0 NaN/Inf, 1,957 us GPU)."
+        },
+        {
+          "id": "m6_gpu_cull_hiz",
+          "label": "M6 GPU Frustum + Hi-Z Depth Pyramid Occlusion Culling",
+          "quickLabel": "M6 GPU Cull + Hi-Z",
+          "quick": true,
+          "stage": "Stage 7 (M6)",
+          "path": "traces/m6-gpu-cull-hiz-hardware.json",
+          "desc": "4-pass Vulkan 1.4 pipeline on RTX 4060 Ti: 1280x720 D32_SFLOAT occluder depth pre-pass -> 11-mip R32_SFLOAT conservative max Hi-Z pyramid -> compute 6-plane frustum + Hi-Z occlusion culling & atomic compaction across 288 instances -> vkCmdDrawIndexedIndirect (103 frustum culled, 89 Hi-Z occluded, 96 drawn, SSIM 1.000000 vs unculled, 0 diff px, 613 us GPU)."
+        },
+        {
+          "id": "m6_csm_indirect",
+          "label": "M6 2-Cascade Soft CSM Shadows (3x3 PCF) & Indirect Compute",
+          "quickLabel": "M6 CSM + Indirect",
+          "quick": true,
+          "stage": "Stage 7 (M6)",
+          "path": "traces/m6-csm-indirect-hardware.json",
+          "desc": "4-pass Vulkan 1.4 pipeline on RTX 4060 Ti: Compute Pre-Clamp ([999,999,999,1,1] -> [64,1,1]) + vkCmdDispatchIndirect ({4,1,1}, proof=256/256, canary=0x43534d32) -> 512x512 Near & Far D32_SFLOAT Shadow Cascades -> 1280x720 3x3 PCF Lit Scene (near_sh=23,994 px, far_sh=12,285 px, 3,993 soft edges, 3.22x contrast, SSIM 0.999991, 0 inversions, 1,382 us GPU)."
+        },
+        {
+          "id": "m6_wave_ballot",
+          "label": "M6 RDNA2 Subgroup Ballot & Wave Reductions",
+          "quickLabel": "M6 Wave Ballot",
+          "quick": true,
+          "stage": "Stage 7 (M6)",
+          "path": "traces/m6-wave-ballot-hardware.json",
+          "desc": "64-lane RDNA2 compute dispatch verifying OpGroupNonUniformBallot + OpGroupNonUniformBallotBitCount (sg0=0xcf9f3e7c cnt=22, sg1=0x7cf9f3e7 cnt=23) and OpGroupNonUniformFAdd (sum=44.0 / 47.6, max_abs_diff=0.000004) on RTX 4060 Ti with 0 mismatches."
+        },
+        {
+          "id": "m6_hdr_drs",
+          "label": "M6 60-Frame RGBA16F HDR Bloom, ACES & Zero-Realloc DRS",
+          "quickLabel": "M6 HDR + DRS",
+          "quick": true,
+          "stage": "Stage 7 (M6)",
+          "path": "traces/m6-hdr-drs-hardware.json",
+          "desc": "60 continuous Vulkan 1.4 frames through 4 live passes (RGBA16F HDR 3D -> Bright-Pass + Horiz Bloom -> Vert Bloom -> ACES Filmic + Bilinear DRS Upscale) stepping 100% -> ~73% -> 50% -> 100% with 0 image reallocations, peak luma 6.506, 7,334.20x bloom halo contrast, SSIM 0.999990, and p50=122 us."
+        },
+        {
+          "id": "m6_shader_pool",
+          "label": "M6 180-Frame Async Shader Pool & Crash Bundle",
+          "quickLabel": "M6 Shader Pool",
+          "quick": true,
+          "stage": "Stage 7 (M6)",
+          "path": "traces/m6-async-shader-pool-hardware.json",
+          "desc": "180 continuous 1280x720 frames while 32 distinct RDNA2 shaders compile across 4 background worker threads (16 dedup hits, 10.55x ALSC warm speedup, 22 live PSOs, p99=264 us, SSIM 0.999871, sanitized crash bundle)."
+        },
+        {
+          "id": "m6_async",
+          "label": "M6 120s Async Compute + Mip Streamer Endurance",
+          "quickLabel": "M6 120s Async",
+          "quick": true,
+          "stage": "Stage 7 (M6)",
+          "path": "traces/m6-async-endurance-hardware.json",
+          "defaultTick": 25,
+          "desc": "Live 120-second (7,241-frame) RTX 4060 Ti Async Compute (QF=2) + MipStreamManager endurance run: dynamic mip eviction and 2/2 full mip0 recoveries under +1,600 MiB external surges."
+        }
+      ],
+      "runtime_fps_status": "in_progress",
+      "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
+    },
+    {
+      "id": "rig2-amd-rx6600",
+      "label": "AMD Radeon RX 6600 8 GB (@arthurvanl)",
+      "os": "Linux Wayland (Mesa RADV, Vulkan 1.4.363)",
+      "backends": ["Vulkan 1.4.363 (Mesa RADV)"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: 30-Min Soak (6/6 Recoveries, Healthy)",
+      "m4_4k_parity_status": "pass",
+      "m4_4k_parity_label": "4K RT ON: Passed (SSIM 1.000000)",
+      "m4_rayquery_note": "Contributed by @arthurvanl on Linux Wayland Mesa RADV (Vulkan 1.4.363): 4K RT ON SSIM 1.000000, 3D depth pipeline SSIM 0.999866, --m5-render-graph SSIM 0.999995 (4.56x shadow contrast), all-crates al-e2e 3-frame pass, Wave64 subgroup_size_control=true, VALU ULP<=1, 30-min soak 6/6 recoveries (+0.0285 MiB/min OLS Healthy), vendor_align=4096 B, PRs #8–#14, #16–#18, #20–#23",
+      "runtime_fps_status": "in_progress",
+      "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
+    },
+    {
+      "id": "rig3-nvidia-rtx4070-linux",
+      "label": "NVIDIA RTX 4070 12 GB (@Duty188)",
+      "os": "Nobara Linux 44",
+      "backends": ["Vulkan"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: 30-Min Soak (6/6 Recoveries, +0.0000 MiB/min Healthy, PR #19)",
+      "m4_rayquery_note": "Contributed by @Duty188 on Nobara Linux 44 (NVIDIA RTX 4070 12 GB, Vulkan): adaptive live-budget external surge scaling for --m5-30min-soak (PR #19), D3D12-to-Vulkan parity (PR #26), SM5 GS instancing, DXIL ResBind/structured SRV/UAV counter, RDNA2 do-while loop, full XInput capabilities, Wayland focus-loss key release, horizontal Wayland scroll, Linux evdev + Win64 XInput controller rumble, XInputGetKeystroke (PR #71), buffered Win64 console input queue (PR #72), relative Wayland mouse input + opt-in pointer lock + stale-swapchain title/close fix (PR #74), and the full Linux keyboard and text input stack (PRs #75, #76, #77: Wayland, X11/XCB, XWayland, runtime dlopen XKB, US/German/French layouts, dead keys, AltGr, repeat, focus loss, and TranslateMessage Unicode input), verified across 5-min & 30-min endurance soaks (6/6 recoveries, +0.0000 MiB/min OLS Healthy) and parallel al-rhi Vulkan test diagnosis",
+      "runtime_fps_status": "in_progress",
+      "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
+    },
+    {
+      "id": "rig4-nvidia-rtx5090",
+      "label": "NVIDIA RTX 5090 32 GB (Community Tester)",
+      "os": "Windows 11 x64 (Driver 621.47)",
+      "backends": ["Vulkan"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: 30-Min Soak (6/6 Recoveries, +0.0000 MiB/min Healthy)",
+      "m4_rayquery_note": "Verified on Windows 11 x64 (NVIDIA RTX 5090 32 GB, driver 621.47, commit 516c98c, Community Tester): 30-min soak PASS (6/6 recoveries, steady_ols=+0.0000 MiB/min, watchdog=Healthy, rows_lost=0)",
+      "runtime_fps_status": "in_progress",
+      "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
+    },
+    {
+      "id": "rig5-nvidia-rtx3060-linux",
+      "label": "NVIDIA RTX 3060 12 GB (@chemoc)",
+      "os": "CachyOS Linux (Driver 620.85.02)",
+      "backends": ["Vulkan 1.4.357"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: 30-Min Soak (6/6 Recoveries, +0.0000 MiB/min Healthy)",
+      "m4_rayquery_note": "Contributed by @chemoc on CachyOS Linux (NVIDIA GeForce RTX 3060 12 GB, driver 620.85.02, Vulkan 1.4.357): 30-min soak PASS (6/6 recoveries, peak 8,106.31 MiB, 100 evictions, steady_ols=+0.0000 MiB/min, watchdog=Healthy, rows_lost=0) plus Linux M2 GPU bring-up D3D12 fallback fix",
+      "runtime_fps_status": "in_progress",
+      "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
+    },
+    {
+      "id": "rig6-nvidia-rtx3070-win",
+      "label": "NVIDIA RTX 3070 8 GB (NERO) / Ryzen 5 3600",
+      "os": "Windows 11 Pro 25H2 (Driver 621.47)",
+      "backends": ["Vulkan 1.4.357", "DirectX 12 (SM 6.7 / DXR 3)"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: 30-Min Soak (6/6) + 600f Live Window (60.00 FPS) + Compat READY",
+      "m4_rayquery_note": "Verified by NERO on Windows 11 Pro 25H2 + AMD Ryzen 5 3600 (6C/12T) + NVIDIA GeForce RTX 3070 8 GB (driver 621.47, Vulkan 1.4.357, D3D12 SM 6.7 / DXR Tier 3): --compat-report READY (WASAPI 48 kHz + xinput1_4.dll 1 slot), --demo-window 600 live frames (60.00 FPS, 1% Low 56.41, 1.89% jitter, 299.1 us GPU), and full 30-min --m5-30min-soak PASS (1,800.00s, 6/6 recoveries, peak 5,815.11 MiB under +1,856 MiB surges, min headroom 1,065.52 MiB, steady_ols=+0.0000 MiB/min Healthy, 181 4 KiB pool hits saving 11.12 MiB, 0 OOM, rows_lost=0 -> traces/m5-soak-nero-rtx3070.json)",
+      "runtime_fps_status": "in_progress",
+      "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
+    },
+    {
+      "id": "rig7-nvidia-rtx5090-smkog",
+      "label": "NVIDIA RTX 5090 FE 32 GB (smkog) / Ryzen 9 9950X3D",
+      "os": "Windows 11 (Driver 616.92)",
+      "backends": ["Vulkan 1.4.351", "DirectX 12 (SM 6.7)"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: 30-Min Soak (6/6) + 600f Live Window (60.00 FPS) + Compat READY",
+      "m4_rayquery_note": "Verified by smkog on Windows 11 + AMD Ryzen 9 9950X3D + NVIDIA GeForce RTX 5090 FE 32 GB (driver 616.92, Vulkan 1.4.351, D3D12 SM 6.7): --compat-report READY (31,419 MiB budget, WASAPI 48 kHz, xinput1_4.dll), --demo-window 600 live frames (60.00 FPS, 1% Low 59.41, 0.222% jitter, 406.8 us GPU), and full 30-min --m5-30min-soak PASS (1,800.00s, 6/6 recoveries, peak 26,309.93 MiB under +8,064 MiB surges, min headroom 3,344.71 MiB, steady_ols=+0.0000 MiB/min Healthy, 181 4 KiB pool hits saving 10.61 MiB, 0 OOM, rows_lost=0 -> traces/m5-soak-smkog-rtx5090.json)",
+      "runtime_fps_status": "in_progress",
+      "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
+    },
+    {
+      "id": "rig13-nvidia-rtx5080-elbiggus",
+      "label": "NVIDIA RTX 5080 16 GB (@ElBiggus)",
+      "os": "Windows x64 (Vulkan 1.4.357)",
+      "backends": ["Vulkan 1.4.357", "DirectX 12"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: LayerBench 102/102 (Std 4K 1,398.0 / Hvy 4K 175.9 FPS) + 30-Min Soak (6/6)",
+      "m4_rayquery_note": "First verified NVIDIA GeForce RTX 5080 16 GB (Blackwell, 0x10de:0x2c02, budget=15,209.0 MiB) by @ElBiggus: --quick-test READY (10.5 us mean GPU, 60.00 FPS, 0.331% jitter, rows_lost=0), full 30-min --m5-30min-soak PASS (1,800.0s, 6/6 recoveries, peak 11,643.68 MiB, steady_ols=+0.0000 MiB/min Healthy, 0 OOM, 0 device-lost), and LayerBench v0.4.1 102/102 PASS in Standard (1,398.0 FPS at 4K) and Heavy full-RT (175.9 FPS at 4K, Issue #4).",
+      "runtime_fps_status": "pass",
+      "runtime_fps_label": "RTX 5080 16 GB Verified (Std 4K 1,398.0 / Hvy 4K 175.9 FPS)"
+    },
+    {
+      "id": "rig14-nvidia-rtx5080-stricttimerjl",
+      "label": "NVIDIA RTX 5080 16 GB (stricttimerjl)",
+      "os": "Windows x64 (Vulkan 1.4.341)",
+      "backends": ["Vulkan 1.4.341", "DirectX 12"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: LayerBench 102/102 (Std 4K 1,057.2 / Ext 4K 48.6 FPS) + 30-Min Soak (6/6)",
+      "m4_rayquery_note": "Second independent NVIDIA GeForce RTX 5080 16 GB (Blackwell, 0x10de:0x2c02, budget=15,209.0 MiB) by stricttimerjl: --quick-test READY (10.2 us mean GPU, 60.00 FPS, 0.196% jitter, rows_lost=0), full 30-min --m5-30min-soak PASS (1,800.0s, 6/6 recoveries, peak 11,361.29 MiB, steady_ols=+0.0000 MiB/min Healthy, 0 OOM), LayerBench v0.4.1 Standard 102/102 PASS (1,057.2 FPS at 4K), and Extreme full-RT 85%-VRAM 102/102 PASS (48.6 FPS at 4K).",
+      "runtime_fps_status": "pass",
+      "runtime_fps_label": "RTX 5080 16 GB Verified (Std 4K 1,057.2 / Ext 4K 48.6 FPS)"
+    },
+    {
+      "id": "rig15-nvidia-rtx5070ti-dude01",
+      "label": "NVIDIA RTX 5070 Ti 16 GB (Dude01) / Ryzen 9800X3D",
+      "os": "Windows x64 (Vulkan 1.4.357)",
+      "backends": ["Vulkan 1.4.357", "DirectX 12"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: LayerBench 102/102 (Std 4K 843.0 / Ext 4K 35.7 FPS) + 30-Min Soak (6/6)",
+      "m4_rayquery_note": "First verified NVIDIA GeForce RTX 5070 Ti 16 GB (Blackwell, 0x10de:0x2c05, Ryzen 9800X3D, budget=15,227.0 MiB) by Dude01: --quick-test READY (12.3 us mean GPU, 60.00 FPS, 0.165% jitter, rows_lost=0), full 30-min --m5-30min-soak PASS (1,800.0s, 6/6 recoveries, peak 12,410.80 MiB, steady_ols=+0.0000 MiB/min Healthy, 0 OOM), LayerBench v0.4.1 Standard (843.0 FPS at 4K) & Extreme full-RT (35.7 FPS at 4K) 102/102 PASS.",
+      "runtime_fps_status": "pass",
+      "runtime_fps_label": "RTX 5070 Ti 16 GB Verified (Std 4K 843.0 / Ext 4K 35.7 FPS)"
+    },
+    {
+      "id": "rig8-amd-rx6800-win",
+      "label": "AMD Radeon RX 6800 16 GB (Windows 11, vl4d) / Ryzen 9 7900X",
+      "os": "Windows 11 (Driver 32.0.21045.29003)",
+      "backends": ["Vulkan 1.4.315 (Native Wave64)", "DirectX 12 (SM 6.7 / DXR 2)"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: Native Wave64 + 30-Min Soak (6/6) + 1,959f Live Window + Compat READY",
+      "m4_rayquery_note": "Verified by vl4d on Windows 11 + AMD Ryzen 9 7900X (64 GB RAM) + AMD Radeon RX 6800 16 GB (vendor=0x1002, device=0x73bf, driver 32.0.21045.29003, Vulkan 1.4.315, D3D12 SM 6.7 / DXR Tier 2): --compat-report READY (automatic native Wave64 subgroup=64, ubo_align=16B, slab_4kib, hardware_ray_query, WASAPI 48 kHz, xinput1_4.dll), --demo-window 1,959 live frames (63.0 us mean GPU, 0 errors, clean_shutdown=true), and full 30-min --m5-30min-soak PASS (1,800.0s, 31 samples, 6/6 recoveries, budget 15,569.21 MiB, baseline 9,336.77 MiB, peak 12,700.89 MiB under +3,968.0 MiB surges, min headroom 1,931.52 MiB, 162 pool evictions, 181 4 KiB pool hits saving 11.12 MiB, 1,459 timeline fences, steady_ols=+0.0000 MiB/min Healthy, 0 OOM, 0 device-lost, rows_lost=0 -> progress/traces/m5-soak-vl4d-rx6800.json)",
+      "runtime_fps_status": "in_progress",
+      "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
+    },
+    {
+      "id": "rig9-nvidia-rtx3070-laptop-praisser",
+      "label": "NVIDIA RTX 3070 Laptop GPU 8 GB (Praisser) / Ryzen 7 6800H",
+      "os": "Windows 11 (16 GB RAM)",
+      "backends": ["Vulkan 1.4.357", "DirectX 12 (SM 6.7 / DXR 3)"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: 30-Min Soak (6/6, +0.0000 MiB/min Healthy) + Compat READY",
+      "m4_rayquery_note": "Verified by Praisser on Windows 11 + AMD Ryzen 7 6800H (16 GB RAM) + NVIDIA GeForce RTX 3070 Laptop GPU 8 GB (vendor=0x10de, device=0x24dd, Vulkan 1.4.357, D3D12 SM 6.7 / DXR Tier 3): --compat-report READY (Wave32, hardware_ray_query, 7,250.0 MiB VRAM budget, WASAPI 48 kHz, xinput1_4.dll 1 slot) and full 30-min --m5-30min-soak PASS (1,800.0s, 31 samples, 6/6 recoveries, live_budget=7,250.0 MiB, baseline=4,366.61 MiB, peak=6,268.40 MiB under +1,920.0 MiB surges, min_headroom=864.68 MiB, peak_pressure=0.465, 106 evictions, 181 4 KiB pool hits saving 11.12 MiB, 1,311 timeline fences, steady_ols=+0.0000 MiB/min Healthy, 0 OOM, 0 device-lost, rows_lost=0 -> progress/traces/m5-soak-praisser-rtx3070-laptop.json)",
+      "runtime_fps_status": "in_progress",
+      "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
+    },
+    {
+      "id": "rig10-nvidia-rtx2060-laptop-rogueanubis",
+      "label": "NVIDIA RTX 2060 Laptop 6 GB (RogueAnubis / @ftgwgames)",
+      "os": "Windows 11 (64-bit)",
+      "backends": ["Vulkan", "DirectX 12"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: First 6 GB Turing Pass (LayerBench v0.3 86/86 + v0.4 102/102 + 60.00 FPS Window)",
+      "m4_rayquery_note": "Verified by RogueAnubis (@ftgwgames) on Windows 11 (first 6 GB Turing pass, NVIDIA GeForce RTX 2060 Laptop 6 GB, 5.19 GB VRAM budget): LayerBench v0.3.0 (86/86), LayerBench v0.4.0 (102/102), LayerBench v0.4.0 --torture (102/102 checks PASS, SSIM 0.9996), AnotherLayer Build 1 --quick-test (READY, 60.00 FPS live Win32 window, 0.373% jitter), and LayerBench v0.4.0 --heavy --auto (9/9 suites, 102/102 checks PASS, 80.5% adaptive VRAM 4.0/5.0 GB, 40.8 FPS 1080p Heavy).",
+      "runtime_fps_status": "in_progress",
+      "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
+    },
+    {
+      "id": "rig11-amd-rx9070xt-groknt",
+      "label": "AMD Radeon RX 9070 XT (@groknt) / RDNA4",
+      "os": "Windows 11 25H2 (Adrenalin 26.12.1)",
+      "backends": ["Vulkan", "DirectX 12"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: First RDNA4 30-Min Soak (6/6 Recoveries, +0.0000 MiB/min Healthy)",
+      "m4_rayquery_note": "First verified AMD Radeon RX 9070 XT (RDNA4) contributed by @groknt on Windows 11 25H2 (AMD Adrenalin 26.12.1 / 32.0.32031.5009, budget=15,419 MiB): full 30-minute --m5-30min-soak PASS (6/6 recoveries, peak_vram=11,900 MiB, +0.0000 MiB/min Healthy, rows_lost=0, Issue #4).",
+      "runtime_fps_status": "in_progress",
+      "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
+    },
+    {
+      "id": "rig12-nvidia-rtx3080ti-ftgwgames",
+      "label": "NVIDIA RTX 3080 Ti (RogueAnubis / @ftgwgames)",
+      "os": "Windows x86_64 (Driver 621.47)",
+      "backends": ["Vulkan", "DirectX 12"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: LayerBench 102/102 (12,269.54 ms) + 30-Min Soak Report",
+      "m4_rayquery_note": "Verified by RogueAnubis (@ftgwgames) on Windows x86_64 + NVIDIA GeForce RTX 3080 Ti (driver 621.47): LayerBench 9/9 suites 102/102 checks PASS in 12,269.54 ms, plus 30-minute soak report on GitHub Issue #4 / #30.",
+      "runtime_fps_status": "in_progress",
+      "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
+    },
+    {
+      "id": "rig4-intel-arc",
+      "label": "Intel Arc B580 & B390 Handheld (@rafal52, @OneRadRedDad & @krogoth2k)",
+      "os": "Windows 11 (Desktop Battlemage & OneXPlayer 3 Handheld)",
+      "backends": ["Vulkan 1.4.359 / 1.4.364", "DirectX 12 (Intel Arc)"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: 3 Intel Arc Passes (B580 Dual 102/102 + First Arc B390 Handheld 102/102, 144.95 FPS Window)",
+      "m4_4k_parity_status": "pass",
+      "m4_4k_parity_label": "LayerBench 102/102: Passed (SSIM 0.9999, 192.4-443.4 FPS 4K)",
+      "m4_rayquery_note": "Three independent Intel Arc passes (14 GPUs total across all 3 vendors): (1) @rafal52 B580 12 GB (Windows 11 IoT LTSC 25H2, Vulkan 1.4.364, driver 1664045): LayerBench v0.4.1 102/102 first try (SSIM 0.9999, 4K 296.6 FPS, 1080p Heavy 212.5 FPS, Issue #73); (2) @OneRadRedDad B580 12 GB (Windows 11 Home 26H2, Vulkan 1.4.359, driver 32.0.101.9175): 300f window 60.63 FPS + LayerBench 102/102 in 13.83s (4K 443.4 FPS, SSIM 0.9819, Issue #73); (3) @krogoth2k Intel Arc B390 handheld (OneXPlayer 3, Intel G3 Extreme, 0x8086:0xb080, Windows 11, Vulkan 1.4.359, driver 9175, 17,649.7 MiB budget): --quick-test READY + 300f window 144.95 FPS (recreates=0, xinput1_4.dll slot 1) + LayerBench v0.4.1 102/102 in 20.11s (SSIM 0.9999, 4K 192.4 FPS, 1080p Heavy 68.7 FPS / 8.02 ms, Issue #29).",
+      "runtime_fps_status": "pass",
+      "runtime_fps_label": "Intel Arc B580 & B390 Verified (14 GPUs Across All 3 Vendors)"
+    }
+  ]
+}
