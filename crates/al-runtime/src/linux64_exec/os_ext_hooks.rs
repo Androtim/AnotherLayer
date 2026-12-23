@@ -1901,6 +1901,7 @@ pub(super) unsafe extern "win64" fn hle_nt_open_file(
             let status = match err {
                 ERROR_ACCESS_DENIED => 0xC000_0022u32 as i32,
                 ERROR_INVALID_PARAMETER => STATUS_INVALID_PARAMETER_NT,
+                ERROR_PATH_NOT_FOUND => STATUS_OBJECT_PATH_NOT_FOUND_NT,
                 _ => NT_OBJ_NAME_NOT_FOUND,
             };
             unsafe {

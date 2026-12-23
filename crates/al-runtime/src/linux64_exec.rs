@@ -1429,6 +1429,22 @@ fn io_err_to_win32(err: &std::io::Error) -> u32 {
     }
 }
 
+fn missing_path_win32_error(host_path: &Path) -> u32 {
+    if let Some(parent) = host_path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            return ERROR_PATH_NOT_FOUND;
+        }
+    }
+    ERROR_FILE_NOT_FOUND
+}
+
+fn io_err_to_win32_for_path(err: &std::io::Error, host_path: &Path) -> u32 {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return missing_path_win32_error(host_path);
+    }
+    io_err_to_win32(err)
+}
+
 fn win32_err_to_ntstatus(err: u32) -> i32 {
     match err {
         0 => STATUS_SUCCESS,
@@ -8433,7 +8449,7 @@ fn open_linux_host_file_handle(
             h as usize as *mut c_void
         }
         Err(err) => {
-            set_last_error(io_err_to_win32(&err));
+            set_last_error(io_err_to_win32_for_path(&err, &host_path));
             INVALID_HANDLE_VAL
         }
     }
@@ -10438,7 +10454,7 @@ fn rename_open_file_handle(
         return Err((ERROR_ACCESS_DENIED, STATUS_ACCESS_DENIED_NT));
     }
     let src_meta = fs::symlink_metadata(&src_path).map_err(|err| {
-        let w = io_err_to_win32(&err);
+        let w = io_err_to_win32_for_path(&err, &src_path);
         (w, win32_err_to_ntstatus(w))
     })?;
 
@@ -10483,7 +10499,7 @@ fn rename_open_file_handle(
     }
 
     fs::rename(&src_path, &dst_path).map_err(|err| {
-        let w = io_err_to_win32(&err);
+        let w = io_err_to_win32_for_path(&err, &dst_path);
         (w, win32_err_to_ntstatus(w))
     })?;
     guard.host_path = dst_path;
@@ -10691,7 +10707,7 @@ unsafe extern "win64" fn hle_get_file_attributes_w(path: *const u16) -> u32 {
             metadata_to_win32_attrs(&m)
         }
         Err(err) => {
-            set_last_error(io_err_to_win32(&err));
+            set_last_error(io_err_to_win32_for_path(&err, &p));
             u32::MAX
         }
     }
@@ -10712,7 +10728,7 @@ unsafe extern "win64" fn hle_get_file_attributes_a(path: *const u8) -> u32 {
             metadata_to_win32_attrs(&m)
         }
         Err(err) => {
-            set_last_error(io_err_to_win32(&err));
+            set_last_error(io_err_to_win32_for_path(&err, &p));
             u32::MAX
         }
     }
@@ -10740,7 +10756,7 @@ fn set_file_attributes_impl(
     let meta = match fs::metadata(&host_path) {
         Ok(m) => m,
         Err(err) => {
-            set_last_error(io_err_to_win32(&err));
+            set_last_error(io_err_to_win32_for_path(&err, &host_path));
             return 0;
         }
     };
@@ -10749,7 +10765,7 @@ fn set_file_attributes_impl(
     if perms.readonly() != want_readonly {
         perms.set_readonly(want_readonly);
         if let Err(err) = fs::set_permissions(&host_path, perms) {
-            set_last_error(io_err_to_win32(&err));
+            set_last_error(io_err_to_win32_for_path(&err, &host_path));
             return 0;
         }
     }
@@ -10822,7 +10838,7 @@ unsafe extern "win64" fn hle_get_file_attributes_ex_w(
             1
         }
         Err(err) => {
-            set_last_error(io_err_to_win32(&err));
+            set_last_error(io_err_to_win32_for_path(&err, &p));
             0
         }
     }
@@ -10871,7 +10887,7 @@ unsafe extern "win64" fn hle_get_compressed_file_size_w(
             if !file_size_high.is_null() {
                 *file_size_high = 0;
             }
-            set_last_error(io_err_to_win32(&err));
+            set_last_error(io_err_to_win32_for_path(&err, &p));
             u32::MAX
         }
     }
@@ -10913,6 +10929,30 @@ fn enumerate_pattern_entries(
     raw_pattern: &str,
 ) -> Result<Vec<al_hle::VfsFindData>, u32> {
     let norm = raw_pattern.replace('\\', "/");
+    let stripped = norm
+        .strip_prefix("//?/")
+        .or_else(|| norm.strip_prefix("/??/"))
+        .or_else(|| norm.strip_prefix("//./"))
+        .unwrap_or(&norm);
+    let drive_trimmed = stripped.trim_end_matches('/');
+    if drive_trimmed.len() == 2
+        && drive_trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && drive_trimmed.as_bytes()[1] == b':'
+    {
+        let drive_root = format!("{drive_trimmed}/");
+        let host_dir = resolve_linux_path(env, &drive_root);
+        let meta = fs::metadata(&host_dir).map_err(|e| io_err_to_win32_for_path(&e, &host_dir))?;
+        if meta.is_dir() {
+            return Ok(vec![al_hle::VfsFindData {
+                file_name: drive_trimmed.to_owned(),
+                file_size: 0,
+                file_attributes: metadata_to_win32_attrs(&meta),
+                creation_time_100ns: system_time_to_filetime_100ns(meta.created().ok()),
+                last_write_time_100ns: system_time_to_filetime_100ns(meta.modified().ok()),
+            }]);
+        }
+        return Err(ERROR_PATH_NOT_FOUND);
+    }
     let (dir_owned, file_pat) = match norm.rsplit_once('/') {
         Some((d, f)) => {
             let dir = if d.is_empty() {
@@ -10942,7 +10982,13 @@ fn enumerate_pattern_entries(
             }
         }
     }
-    let rd = fs::read_dir(&host_dir).map_err(|e| io_err_to_win32(&e))?;
+    let rd = fs::read_dir(&host_dir).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ERROR_PATH_NOT_FOUND
+        } else {
+            io_err_to_win32(&e)
+        }
+    })?;
     for entry in rd.flatten() {
         let file_name = entry.file_name().to_string_lossy().into_owned();
         if !wildcard_match(file_pat, &file_name) {
@@ -11365,13 +11411,14 @@ unsafe extern "win64" fn hle_delete_file_w(path: *const u16) -> i32 {
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    match fs::remove_file(resolve_linux_path(&env, &raw)) {
+    let p = resolve_linux_path(&env, &raw);
+    match fs::remove_file(&p) {
         Ok(()) => {
             set_last_error(0);
             1
         }
         Err(err) => {
-            set_last_error(io_err_to_win32(&err));
+            set_last_error(io_err_to_win32_for_path(&err, &p));
             0
         }
     }
@@ -11385,13 +11432,14 @@ unsafe extern "win64" fn hle_delete_file_a(path: *const u8) -> i32 {
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    match fs::remove_file(resolve_linux_path(&env, &raw)) {
+    let p = resolve_linux_path(&env, &raw);
+    match fs::remove_file(&p) {
         Ok(()) => {
             set_last_error(0);
             1
         }
         Err(err) => {
-            set_last_error(io_err_to_win32(&err));
+            set_last_error(io_err_to_win32_for_path(&err, &p));
             0
         }
     }
@@ -11405,13 +11453,14 @@ unsafe extern "win64" fn hle_remove_directory_w(path: *const u16) -> i32 {
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    match fs::remove_dir(resolve_linux_path(&env, &raw)) {
+    let p = resolve_linux_path(&env, &raw);
+    match fs::remove_dir(&p) {
         Ok(()) => {
             set_last_error(0);
             1
         }
         Err(err) => {
-            set_last_error(io_err_to_win32(&err));
+            set_last_error(io_err_to_win32_for_path(&err, &p));
             0
         }
     }
@@ -11425,13 +11474,14 @@ unsafe extern "win64" fn hle_remove_directory_a(path: *const u8) -> i32 {
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    match fs::remove_dir(resolve_linux_path(&env, &raw)) {
+    let p = resolve_linux_path(&env, &raw);
+    match fs::remove_dir(&p) {
         Ok(()) => {
             set_last_error(0);
             1
         }
         Err(err) => {
-            set_last_error(io_err_to_win32(&err));
+            set_last_error(io_err_to_win32_for_path(&err, &p));
             0
         }
     }
@@ -11445,13 +11495,14 @@ unsafe extern "win64" fn hle_create_directory_w(path: *const u16, _sec: *mut c_v
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    match fs::create_dir(resolve_linux_path(&env, &raw)) {
+    let p = resolve_linux_path(&env, &raw);
+    match fs::create_dir(&p) {
         Ok(()) => {
             set_last_error(0);
             1
         }
         Err(err) => {
-            set_last_error(io_err_to_win32(&err));
+            set_last_error(io_err_to_win32_for_path(&err, &p));
             0
         }
     }
@@ -11465,13 +11516,14 @@ unsafe extern "win64" fn hle_create_directory_a(path: *const u8, _sec: *mut c_vo
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
-    match fs::create_dir(resolve_linux_path(&env, &raw)) {
+    let p = resolve_linux_path(&env, &raw);
+    match fs::create_dir(&p) {
         Ok(()) => {
             set_last_error(0);
             1
         }
         Err(err) => {
-            set_last_error(io_err_to_win32(&err));
+            set_last_error(io_err_to_win32_for_path(&err, &p));
             0
         }
     }
@@ -11509,21 +11561,22 @@ fn move_host_path(src_host: &Path, dst_host: Option<&Path>, flags: u32) -> Resul
         return if src_host.exists() {
             Ok(())
         } else {
-            Err(ERROR_FILE_NOT_FOUND)
+            Err(missing_path_win32_error(src_host))
         };
     };
     if dst == Path::new(INVALID_GUEST_HOST_PATH) {
         return Err(ERROR_ACCESS_DENIED);
     }
     if !src_host.exists() {
-        return Err(ERROR_FILE_NOT_FOUND);
+        return Err(missing_path_win32_error(src_host));
     }
     let replace_existing = (flags & MOVEFILE_REPLACE_EXISTING_FLAG) != 0;
     if !replace_existing && dst.exists() {
         return Err(ERROR_ALREADY_EXISTS);
     }
     let allow_copy = (flags & MOVEFILE_COPY_ALLOWED_FLAG) != 0;
-    rename_or_copy_replace(src_host, dst, allow_copy).map_err(|err| io_err_to_win32(&err))
+    rename_or_copy_replace(src_host, dst, allow_copy)
+        .map_err(|err| io_err_to_win32_for_path(&err, dst))
 }
 
 fn replace_host_file(
@@ -11541,8 +11594,10 @@ fn replace_host_file(
     {
         return Err(ERROR_ACCESS_DENIED);
     }
-    let replaced_meta = fs::metadata(replaced_host).map_err(|err| io_err_to_win32(&err))?;
-    let replacement_meta = fs::metadata(replacement_host).map_err(|err| io_err_to_win32(&err))?;
+    let replaced_meta =
+        fs::metadata(replaced_host).map_err(|err| io_err_to_win32_for_path(&err, replaced_host))?;
+    let replacement_meta = fs::metadata(replacement_host)
+        .map_err(|err| io_err_to_win32_for_path(&err, replacement_host))?;
     if replaced_meta.is_dir() || replacement_meta.is_dir() {
         return Err(ERROR_ACCESS_DENIED);
     }
@@ -11550,10 +11605,10 @@ fn replace_host_file(
         if !backup.parent().is_some_and(Path::exists) {
             return Err(ERROR_PATH_NOT_FOUND);
         }
-        fs::copy(replaced_host, backup).map_err(|err| io_err_to_win32(&err))?;
+        fs::copy(replaced_host, backup).map_err(|err| io_err_to_win32_for_path(&err, backup))?;
     }
     rename_or_copy_replace(replacement_host, replaced_host, true)
-        .map_err(|err| io_err_to_win32(&err))
+        .map_err(|err| io_err_to_win32_for_path(&err, replaced_host))
 }
 
 unsafe fn move_file_impl(
@@ -17919,6 +17974,29 @@ unsafe extern "win64" fn hle_set_window_pos(
                 break;
             }
         }
+        drop(map);
+        let mut dlgs = linux_dialogs()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(rec) = dlgs.get_mut(&h) {
+            if (flags & 0x0001) == 0 && cx > 0 && cy > 0 {
+                rec.width = cx as u32;
+                rec.height = cy as u32;
+            }
+        }
+        for rec in dlgs.values_mut() {
+            if let Some(ctrl) = rec.controls.iter_mut().find(|c| c.hwnd == h) {
+                if (flags & 0x0002) == 0 {
+                    ctrl.x = x;
+                    ctrl.y = y;
+                }
+                if (flags & 0x0001) == 0 && cx >= 0 && cy >= 0 {
+                    ctrl.w = cx;
+                    ctrl.h = cy;
+                }
+                break;
+            }
+        }
     }
     if (flags & 0x0001) == 0 && cx > 0 && cy > 0 {
         if let Some(env) = LinuxExecEnv::get_env() {
@@ -18182,7 +18260,7 @@ fn paint_linux_dialog(dlg_hwnd: u64) {
         .filter(|t| !t.is_empty())
         .unwrap_or(rec.title);
     let d_usize = dlg_hwnd as usize;
-    let paint_controls: Vec<al_hle::win64_os_ext::gdi_raster::DialogPaintControl> = rec
+    let mut paint_controls: Vec<al_hle::win64_os_ext::gdi_raster::DialogPaintControl> = rec
         .controls
         .iter()
         .map(|c| {
@@ -18191,8 +18269,24 @@ fn paint_linux_dialog(dlg_hwnd: u64) {
                 c.style,
             );
             let text = match kind {
+                al_hle::win64_os_ext::gdi_raster::DialogControlKind::TreeView => {
+                    linux_treeview_states()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&c.hwnd)
+                        .filter(|tv| !tv.items.is_empty())
+                        .map(|tv| format_treeview_lines(&tv.items))
+                        .or_else(|| {
+                            let items =
+                                al_hle::win64_os_ext::human_cpp_batch1::query_dlg_list_items(
+                                    d_usize,
+                                    c.id as i32,
+                                );
+                            (!items.is_empty()).then(|| items.join("\n"))
+                        })
+                        .unwrap_or_else(|| c.default_text.clone())
+                }
                 al_hle::win64_os_ext::gdi_raster::DialogControlKind::ListBox
-                | al_hle::win64_os_ext::gdi_raster::DialogControlKind::TreeView
                 | al_hle::win64_os_ext::gdi_raster::DialogControlKind::ListView => {
                     let items = al_hle::win64_os_ext::human_cpp_batch1::query_dlg_list_items(
                         d_usize,
@@ -18303,6 +18397,15 @@ fn paint_linux_dialog(dlg_hwnd: u64) {
             }
         })
         .collect();
+
+    // Paint background container chrome (TabControl, GroupBox) before foreground controls
+    // so sibling controls created before their enclosing GroupBox (e.g. PuTTY Configuration)
+    // are never overdrawn.
+    paint_controls.sort_by_key(|c| match c.kind {
+        al_hle::win64_os_ext::gdi_raster::DialogControlKind::TabControl => 0u8,
+        al_hle::win64_os_ext::gdi_raster::DialogControlKind::GroupBox => 1u8,
+        _ => 2u8,
+    });
 
     let store = al_hle::win64_os_ext::gdi_framebuffer::GdiFramebufferStore::global();
     al_hle::win64_os_ext::gdi_raster::render_win32_dialog_surface(
@@ -20026,6 +20129,15 @@ unsafe extern "win64" fn hle_begin_paint(hwnd: *mut c_void, ps: *mut u8) -> *mut
     if !ps.is_null() {
         std::slice::from_raw_parts_mut(ps, 72).fill(0);
         ptr::write_unaligned(ps.cast::<usize>(), hdc as usize);
+        let (rc_w, rc_h) = LinuxExecEnv::get_env()
+            .and_then(|env| env.windows.window_state(h))
+            .map_or((640i32, 480i32), |st| {
+                (st.width.max(1) as i32, st.height.max(1) as i32)
+            });
+        // PAINTSTRUCT (x64): hdc@0 (8), fErase@8 (4), rcPaint@12 (16: left, top, right, bottom).
+        ptr::write_unaligned(ps.add(8).cast::<i32>(), 1);
+        ptr::write_unaligned(ps.add(20).cast::<i32>(), rc_w);
+        ptr::write_unaligned(ps.add(24).cast::<i32>(), rc_h);
     }
     hdc
 }

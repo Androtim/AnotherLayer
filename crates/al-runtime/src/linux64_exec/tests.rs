@@ -13598,3 +13598,305 @@ fn entry704_pdata_xdata_virtual_unwind_covers_alloc_push_save_fpreg_and_chain() 
     assert_eq!(ctx.rip, img_base + 0x1900);
     assert_eq!(ctx.rsp, stack_base + 0x238);
 }
+
+#[test]
+fn entry717_io_err_to_win32_for_path_distinguishes_file_vs_path_not_found() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("al_entry717_err_{stamp}"));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    let not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+    let existing_parent_child = root.join("missing_leaf.txt");
+    let missing_parent_child = root.join("no_such_dir").join("nested").join("leaf.txt");
+
+    assert_eq!(
+        io_err_to_win32_for_path(&not_found, &existing_parent_child),
+        ERROR_FILE_NOT_FOUND
+    );
+    assert_eq!(
+        io_err_to_win32_for_path(&not_found, &missing_parent_child),
+        ERROR_PATH_NOT_FOUND
+    );
+    assert_eq!(
+        io_err_to_win32_for_path(&not_found, Path::new("bare_relative_missing.txt")),
+        ERROR_FILE_NOT_FOUND
+    );
+
+    let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+    assert_eq!(
+        io_err_to_win32_for_path(&denied, &missing_parent_child),
+        ERROR_ACCESS_DENIED
+    );
+    let exists = std::io::Error::new(std::io::ErrorKind::AlreadyExists, "exists");
+    assert_eq!(
+        io_err_to_win32_for_path(&exists, &existing_parent_child),
+        ERROR_ALREADY_EXISTS
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn entry717_win32_file_apis_report_error_path_not_found_and_drive_root_find_first() {
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let vfs_dir = std::env::temp_dir().join(format!("al_entry717_vfs_{stamp}"));
+    let _ = fs::remove_dir_all(&vfs_dir);
+    fs::create_dir_all(&vfs_dir).unwrap();
+
+    let env = build_unit_test_exec_env(&vfs_dir);
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+
+    let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+
+    unsafe {
+        // CreateFileW (CREATE_NEW) in a missing nested subdirectory returns ERROR_PATH_NOT_FOUND (3).
+        let w_nested = to_wide(r"\\?\T:\fixtures\cmake\sample.json");
+        let h_nested = hle_create_file_w(
+            w_nested.as_ptr(),
+            0x4000_0000,
+            0,
+            ptr::null_mut(),
+            1, // CREATE_NEW
+            0x80,
+            ptr::null_mut(),
+        );
+        assert_eq!(h_nested, INVALID_HANDLE_VAL);
+        assert_eq!(get_last_error(), ERROR_PATH_NOT_FOUND);
+
+        // CreateFileW (OPEN_EXISTING) for missing leaf in existing root returns ERROR_FILE_NOT_FOUND (2).
+        let w_missing_leaf = to_wide(r"\\?\T:\only_leaf_missing.txt");
+        let h_leaf = hle_create_file_w(
+            w_missing_leaf.as_ptr(),
+            0x8000_0000,
+            7,
+            ptr::null_mut(),
+            3, // OPEN_EXISTING
+            0x80,
+            ptr::null_mut(),
+        );
+        assert_eq!(h_leaf, INVALID_HANDLE_VAL);
+        assert_eq!(get_last_error(), ERROR_FILE_NOT_FOUND);
+
+        // GetFileAttributesW / GetFileAttributesExW / DeleteFileW / CreateDirectoryW distinguish 2 vs 3.
+        assert_eq!(hle_get_file_attributes_w(w_nested.as_ptr()), u32::MAX);
+        assert_eq!(get_last_error(), ERROR_PATH_NOT_FOUND);
+        assert_eq!(hle_get_file_attributes_w(w_missing_leaf.as_ptr()), u32::MAX);
+        assert_eq!(get_last_error(), ERROR_FILE_NOT_FOUND);
+
+        let mut attrs_ex = [0u8; 36];
+        assert_eq!(
+            hle_get_file_attributes_ex_w(w_nested.as_ptr(), 0, attrs_ex.as_mut_ptr()),
+            0
+        );
+        assert_eq!(get_last_error(), ERROR_PATH_NOT_FOUND);
+        assert_eq!(
+            hle_get_file_attributes_ex_w(w_missing_leaf.as_ptr(), 0, attrs_ex.as_mut_ptr()),
+            0
+        );
+        assert_eq!(get_last_error(), ERROR_FILE_NOT_FOUND);
+
+        assert_eq!(hle_delete_file_w(w_nested.as_ptr()), 0);
+        assert_eq!(get_last_error(), ERROR_PATH_NOT_FOUND);
+        assert_eq!(hle_delete_file_w(w_missing_leaf.as_ptr()), 0);
+        assert_eq!(get_last_error(), ERROR_FILE_NOT_FOUND);
+
+        let w_missing_dir = to_wide(r"\\?\T:\fixtures\cmake");
+        assert_eq!(
+            hle_create_directory_w(w_missing_dir.as_ptr(), ptr::null_mut()),
+            0
+        );
+        assert_eq!(get_last_error(), ERROR_PATH_NOT_FOUND);
+
+        // FindFirstFileW: missing parent -> ERROR_PATH_NOT_FOUND (3), missing leaf -> ERROR_FILE_NOT_FOUND (2),
+        // and bare drive root `\\?\T:` -> succeeds with FILE_ATTRIBUTE_DIRECTORY (used by libarchive create_dir).
+        let mut find_data = [0u8; 592];
+        let w_find_missing_parent = to_wide(r"\\?\T:\fixtures\cmake\*");
+        assert_eq!(
+            hle_find_first_file_w(w_find_missing_parent.as_ptr(), find_data.as_mut_ptr()),
+            INVALID_HANDLE_VAL
+        );
+        assert_eq!(get_last_error(), ERROR_PATH_NOT_FOUND);
+
+        let w_find_missing_leaf = to_wide(r"\\?\T:\fixtures");
+        assert_eq!(
+            hle_find_first_file_w(w_find_missing_leaf.as_ptr(), find_data.as_mut_ptr()),
+            INVALID_HANDLE_VAL
+        );
+        assert_eq!(get_last_error(), ERROR_FILE_NOT_FOUND);
+
+        let w_find_drive = to_wide(r"\\?\T:");
+        let h_find_drive = hle_find_first_file_w(w_find_drive.as_ptr(), find_data.as_mut_ptr());
+        assert_ne!(h_find_drive, INVALID_HANDLE_VAL);
+        let attrs = u32::from_le_bytes(find_data[0..4].try_into().unwrap());
+        assert_ne!(attrs & FILE_ATTRIBUTE_DIRECTORY, 0);
+        assert_eq!(hle_find_close(h_find_drive), 1);
+    }
+
+    let _ = fs::remove_dir_all(&vfs_dir);
+}
+
+#[test]
+fn entry717_begin_paint_populates_rc_paint_and_set_window_pos_updates_dialog_controls() {
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            linux_dialogs()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let vfs_dir = std::env::temp_dir().join(format!("al_entry717_gui_{stamp}"));
+    let _ = fs::remove_dir_all(&vfs_dir);
+    fs::create_dir_all(&vfs_dir).unwrap();
+
+    let env = build_unit_test_exec_env(&vfs_dir);
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+    let _guest_guard = GuestThreadGuard::enter(&env.input_runtime, true);
+
+    let hwnd = env
+        .windows
+        .create_window_for_class(
+            true,
+            true,
+            CreateWindowDesc {
+                ex_style: 0,
+                class_name: "PuTTY".to_owned(),
+                title: "PuTTY".to_owned(),
+                style: 0x10CF_0000,
+                x: 0,
+                y: 0,
+                width: 642,
+                height: 386,
+            },
+            &env.recorder,
+        )
+        .unwrap();
+
+    al_hle::win64_os_ext::default_os_ext()
+        .godot_user32_final_n_z
+        .attach_windows(Arc::clone(&env.windows));
+
+    // BeginPaint must populate PAINTSTRUCT.fErase and PAINTSTRUCT.rcPaint with the window client rect.
+    let mut ps = [0u8; 72];
+    unsafe {
+        let hdc = hle_begin_paint(hwnd as usize as *mut c_void, ps.as_mut_ptr());
+        assert!(!hdc.is_null());
+        let ps_hdc = ptr::read_unaligned(ps.as_ptr().cast::<usize>());
+        let f_erase = ptr::read_unaligned(ps.as_ptr().add(8).cast::<i32>());
+        let rc_left = ptr::read_unaligned(ps.as_ptr().add(12).cast::<i32>());
+        let rc_top = ptr::read_unaligned(ps.as_ptr().add(16).cast::<i32>());
+        let rc_right = ptr::read_unaligned(ps.as_ptr().add(20).cast::<i32>());
+        let rc_bottom = ptr::read_unaligned(ps.as_ptr().add(24).cast::<i32>());
+        assert_eq!(ps_hdc, hdc as usize);
+        assert_eq!(f_erase, 1);
+        assert_eq!((rc_left, rc_top, rc_right, rc_bottom), (0, 0, 642, 386));
+        assert_eq!(hle_end_paint(hwnd as usize as *mut c_void, ps.as_ptr()), 1);
+    }
+
+    // SetWindowPos must propagate dynamic control repositioning and dialog resize into linux_dialogs().
+    let dlg_hwnd = 0x1000_7717u64;
+    let ctrl_hwnd = 0x1000_7718u64;
+    linux_dialogs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            dlg_hwnd,
+            LinuxDialogRecord {
+                title: "PuTTY Configuration".to_owned(),
+                width: 525,
+                height: 441,
+                hdc: 0,
+                controls: vec![LinuxDialogControl {
+                    id: 1049,
+                    hwnd: ctrl_hwnd,
+                    class_name: "BUTTON".to_owned(),
+                    default_text: "&SSH".to_owned(),
+                    style: 0x5003_4009,
+                    x: 220,
+                    y: 150,
+                    w: 52,
+                    h: 16,
+                }],
+            },
+        );
+
+    unsafe {
+        // Move control with SWP_NOSIZE (0x01) | SWP_NOZORDER (0x04) | SWP_NOACTIVATE (0x10) = 0x15.
+        assert_eq!(
+            hle_set_window_pos(
+                ctrl_hwnd as usize as *mut c_void,
+                ptr::null_mut(),
+                220,
+                190,
+                0,
+                0,
+                0x15,
+            ),
+            1
+        );
+        // Resize dialog with SWP_NOMOVE (0x02) | SWP_NOZORDER (0x04) = 0x06.
+        assert_eq!(
+            hle_set_window_pos(
+                dlg_hwnd as usize as *mut c_void,
+                ptr::null_mut(),
+                0,
+                0,
+                560,
+                500,
+                0x06,
+            ),
+            1
+        );
+    }
+
+    let dlgs = linux_dialogs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rec = dlgs.get(&dlg_hwnd).expect("dialog record present");
+    assert_eq!((rec.width, rec.height), (560, 500));
+    assert_eq!(
+        (
+            rec.controls[0].x,
+            rec.controls[0].y,
+            rec.controls[0].w,
+            rec.controls[0].h
+        ),
+        (220, 190, 52, 16)
+    );
+    drop(dlgs);
+
+    let _ = fs::remove_dir_all(&vfs_dir);
+}
