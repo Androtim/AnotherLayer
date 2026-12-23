@@ -536,13 +536,21 @@ fn entry320_pdata_tls_reloc_and_section_bounds_regressions() {
     };
     assert!(parse_static_tls(&base_bytes, &tls_bleed_pe, None).is_err());
 
-    // 6. parse_static_tls_from_mapped rejects dir.size < 40.
+    // 6. parse_static_tls_from_mapped ignores dir.size < 40 when VA != 0 and 40 bytes fit,
+    //    but still rejects when fewer than 40 bytes remain in mapped image bounds.
     let mapped = base_pe.map_image_buffer(&base_bytes, None).unwrap();
     let mut small_tls_pe = base_pe.clone();
     small_tls_pe.optional.data_directories[IMAGE_DIRECTORY_ENTRY_TLS] = DataDirectory {
         virtual_address: 0x6000,
         size: 20,
     };
+    assert!(
+        parse_static_tls_from_mapped(&mapped, &small_tls_pe, IMAGE_BASE, None)
+            .unwrap()
+            .is_some()
+    );
+    small_tls_pe.optional.data_directories[IMAGE_DIRECTORY_ENTRY_TLS].virtual_address =
+        base_pe.optional.size_of_image - 20;
     assert!(parse_static_tls_from_mapped(&mapped, &small_tls_pe, IMAGE_BASE, None).is_err());
 
     // 7. TLS AddressOfIndex at end of SizeOfImage (only 2 bytes left) rejected.

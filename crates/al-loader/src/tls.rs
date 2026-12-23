@@ -149,25 +149,17 @@ pub fn parse_tls_directory(
     bytes: &[u8],
     pe: &Pe64Image,
 ) -> Result<Option<DecodedTlsDirectory>, AlError> {
+    // Spec: Windows PE loader ignores DataDirectory[9].Size when VirtualAddress != 0
+    // and always reads the full 40-byte IMAGE_TLS_DIRECTORY64 if within bounds.
     let Some(dir) = pe
         .optional
         .data_directories
         .get(IMAGE_DIRECTORY_ENTRY_TLS)
         .copied()
-        .filter(|d| d.is_present())
+        .filter(|d| d.virtual_address != 0)
     else {
         return Ok(None);
     };
-
-    if (dir.size as usize) < TLS_DIRECTORY64_SIZE {
-        return Err(AlError::parse(
-            "pe64::tls",
-            format!(
-                "TLS directory size {} smaller than 40-byte IMAGE_TLS_DIRECTORY64",
-                dir.size
-            ),
-        ));
-    }
 
     let (off, sec_remaining) =
         rva_raw_remaining(&pe.sections, dir.virtual_address).ok_or_else(|| {
@@ -373,25 +365,17 @@ pub fn parse_static_tls(
     pe: &Pe64Image,
     recorder: Option<&FlightRecorder>,
 ) -> Result<Option<StaticTlsPlan>, AlError> {
+    // Spec: Windows PE loader ignores DataDirectory[9].Size when VirtualAddress != 0
+    // and always reads the full 40-byte IMAGE_TLS_DIRECTORY64 if within bounds.
     let Some(dir) = pe
         .optional
         .data_directories
         .get(IMAGE_DIRECTORY_ENTRY_TLS)
         .copied()
-        .filter(|d| d.is_present())
+        .filter(|d| d.virtual_address != 0)
     else {
         return Ok(None);
     };
-
-    if (dir.size as usize) < TLS_DIRECTORY64_SIZE {
-        return Err(AlError::parse(
-            "pe64::tls",
-            format!(
-                "TLS directory size {} smaller than 40-byte IMAGE_TLS_DIRECTORY64",
-                dir.size
-            ),
-        ));
-    }
 
     let (off, sec_remaining) =
         rva_raw_remaining(&pe.sections, dir.virtual_address).ok_or_else(|| {
@@ -607,25 +591,17 @@ pub fn parse_static_tls_from_mapped(
     actual_base: u64,
     recorder: Option<&FlightRecorder>,
 ) -> Result<Option<StaticTlsPlan>, AlError> {
+    // Spec: Windows PE loader ignores DataDirectory[9].Size when VirtualAddress != 0
+    // and always reads the full 40-byte IMAGE_TLS_DIRECTORY64 if within bounds.
     let Some(dir) = pe
         .optional
         .data_directories
         .get(IMAGE_DIRECTORY_ENTRY_TLS)
         .copied()
-        .filter(|d| d.is_present())
+        .filter(|d| d.virtual_address != 0)
     else {
         return Ok(None);
     };
-
-    if (dir.size as usize) < TLS_DIRECTORY64_SIZE {
-        return Err(AlError::parse(
-            "pe64::tls",
-            format!(
-                "TLS directory size {} smaller than 40-byte IMAGE_TLS_DIRECTORY64",
-                dir.size
-            ),
-        ));
-    }
 
     let image_size = pe.optional.size_of_image;
     let off = dir.virtual_address as usize;
@@ -862,5 +838,106 @@ mod tests {
         let start_va = read_u64(&bytes, off).unwrap();
         write_u64(&mut bytes, off + 8, start_va - 4);
         assert!(parse_static_tls(&bytes, &pe, None).is_err());
+    }
+
+    #[test]
+    fn parses_tls_directory_with_short_or_zero_size_when_in_bounds() {
+        let bytes = build_synthetic_pe64_with_extras();
+        let base_pe = Pe64Image::parse(&bytes).unwrap();
+        let mapped = base_pe.map_image_buffer(&bytes, None).unwrap();
+        let image_base = base_pe.optional.image_base;
+
+        for reported_size in [24u32, 0u32, 40u32] {
+            let mut pe = base_pe.clone();
+            pe.optional.data_directories[IMAGE_DIRECTORY_ENTRY_TLS].size = reported_size;
+
+            let decoded = parse_tls_directory(&bytes, &pe)
+                .unwrap_or_else(|e| {
+                    panic!("parse_tls_directory failed for size {reported_size}: {e}")
+                })
+                .expect("TLS directory should be present when VA != 0");
+            assert_eq!(decoded.raw_data_size, 16);
+            assert_eq!(decoded.size_of_zero_fill, 32);
+            assert_eq!(decoded.alignment_bytes, 16);
+            assert_eq!(decoded.callback_rvas, vec![0x1010, 0x1020]);
+
+            let plan = parse_static_tls(&bytes, &pe, None)
+                .unwrap_or_else(|e| panic!("parse_static_tls failed for size {reported_size}: {e}"))
+                .expect("TLS plan should be present when VA != 0");
+            assert_eq!(plan.template_data, b"AL_TLS_INIT\0\0\0\0\0");
+            assert_eq!(plan.zero_fill_bytes, 32);
+            assert_eq!(plan.callback_rvas, vec![0x1010, 0x1020]);
+
+            let mapped_plan = parse_static_tls_from_mapped(&mapped, &pe, image_base, None)
+                .unwrap_or_else(|e| {
+                    panic!("parse_static_tls_from_mapped failed for size {reported_size}: {e}")
+                })
+                .expect("mapped TLS plan should be present when VA != 0");
+            assert_eq!(mapped_plan.template_data, b"AL_TLS_INIT\0\0\0\0\0");
+            assert_eq!(mapped_plan.zero_fill_bytes, 32);
+            assert_eq!(mapped_plan.callback_rvas, vec![0x1010, 0x1020]);
+        }
+    }
+
+    #[test]
+    fn rejects_short_size_tls_directory_when_truncated_out_of_bounds() {
+        let bytes = build_synthetic_pe64_with_extras();
+        let base_pe = Pe64Image::parse(&bytes).unwrap();
+        let mapped = base_pe.map_image_buffer(&bytes, None).unwrap();
+        let image_base = base_pe.optional.image_base;
+
+        let tls_dir = base_pe.optional.data_directories[IMAGE_DIRECTORY_ENTRY_TLS];
+        let tls_sec = base_pe
+            .sections
+            .iter()
+            .find(|s| {
+                tls_dir.virtual_address >= s.virtual_address
+                    && tls_dir.virtual_address
+                        < s.virtual_address.saturating_add(s.size_of_raw_data)
+            })
+            .expect("TLS directory is inside a section");
+        let sec_end_rva = tls_sec.virtual_address + tls_sec.size_of_raw_data;
+
+        // Only 24 bytes remaining in section raw data (40-byte read must be rejected).
+        let mut pe_sec_oob = base_pe.clone();
+        pe_sec_oob.optional.data_directories[IMAGE_DIRECTORY_ENTRY_TLS].virtual_address =
+            sec_end_rva - 24;
+        pe_sec_oob.optional.data_directories[IMAGE_DIRECTORY_ENTRY_TLS].size = 24;
+        assert!(parse_tls_directory(&bytes, &pe_sec_oob).is_err());
+        assert!(parse_static_tls(&bytes, &pe_sec_oob, None).is_err());
+
+        // Only 24 bytes remaining in file buffer even if section claims enough raw bytes.
+        let tls_off = base_pe.rva_to_file_offset(tls_dir.virtual_address).unwrap();
+        let truncated_bytes = &bytes[..tls_off + 24];
+        let mut pe_file_oob = base_pe.clone();
+        pe_file_oob.optional.data_directories[IMAGE_DIRECTORY_ENTRY_TLS].size = 24;
+        assert!(parse_tls_directory(truncated_bytes, &pe_file_oob).is_err());
+        assert!(parse_static_tls(truncated_bytes, &pe_file_oob, None).is_err());
+
+        // Only 24 bytes remaining in mapped image.
+        let mut pe_mapped_oob = base_pe.clone();
+        pe_mapped_oob.optional.data_directories[IMAGE_DIRECTORY_ENTRY_TLS].virtual_address =
+            base_pe.optional.size_of_image - 24;
+        pe_mapped_oob.optional.data_directories[IMAGE_DIRECTORY_ENTRY_TLS].size = 24;
+        assert!(parse_static_tls_from_mapped(&mapped, &pe_mapped_oob, image_base, None).is_err());
+    }
+
+    #[test]
+    fn returns_none_when_tls_virtual_address_is_zero() {
+        let bytes = build_synthetic_pe64_with_extras();
+        let base_pe = Pe64Image::parse(&bytes).unwrap();
+        let mapped = base_pe.map_image_buffer(&bytes, None).unwrap();
+        let image_base = base_pe.optional.image_base;
+
+        for reported_size in [0u32, 24u32, 40u32] {
+            let mut pe = base_pe.clone();
+            pe.optional.data_directories[IMAGE_DIRECTORY_ENTRY_TLS].virtual_address = 0;
+            pe.optional.data_directories[IMAGE_DIRECTORY_ENTRY_TLS].size = reported_size;
+            assert!(parse_tls_directory(&bytes, &pe).unwrap().is_none());
+            assert!(parse_static_tls(&bytes, &pe, None).unwrap().is_none());
+            assert!(parse_static_tls_from_mapped(&mapped, &pe, image_base, None)
+                .unwrap()
+                .is_none());
+        }
     }
 }
