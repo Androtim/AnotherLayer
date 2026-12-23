@@ -1085,6 +1085,7 @@ pub struct WglBridgeState {
     last_swap_at: Mutex<Option<std::time::Instant>>,
     idle_close_sent: AtomicBool,
     last_captured: Mutex<Option<(u32, u32, u64)>>,
+    last_captured_non_uniform: AtomicBool,
     recorder: RwLock<Option<std::sync::Arc<FlightRecorder>>>,
 }
 
@@ -1118,6 +1119,7 @@ impl WglBridgeState {
             last_swap_at: Mutex::new(None),
             idle_close_sent: AtomicBool::new(false),
             last_captured: Mutex::new(None),
+            last_captured_non_uniform: AtomicBool::new(false),
             recorder: RwLock::new(None),
         }
     }
@@ -1271,6 +1273,7 @@ pub fn configure_capture_and_auto_close(
     *st.last_captured
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    st.last_captured_non_uniform.store(false, Ordering::Relaxed);
     let target = max_swaps.map_or(1, |n| n.max(1));
     let has_capture = capture_path.is_some();
     *st.capture_path
@@ -1298,6 +1301,7 @@ pub fn reset_capture_and_auto_close() {
     *st.last_captured
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    st.last_captured_non_uniform.store(false, Ordering::Relaxed);
     st.session_swaps.store(0, Ordering::Relaxed);
 }
 
@@ -1308,13 +1312,15 @@ fn should_capture_before_swap(
     session_swaps: u64,
     session_target: u64,
     prev_capture_non_black: Option<u64>,
+    prev_capture_non_uniform: bool,
 ) -> Option<bool> {
     if env_cap_swap == Some(swaps) {
         Some(false)
     } else if session_target > 0
         && (session_swaps == session_target
             || session_swaps == 1
-            || prev_capture_non_black == Some(0))
+            || prev_capture_non_black == Some(0)
+            || (prev_capture_non_black.is_some() && !prev_capture_non_uniform))
     {
         Some(true)
     } else {
@@ -2639,15 +2645,17 @@ wgl_abi_fn!(pub hle_gdi32_swap_buffers(hdc: *mut c_void) -> i32 {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .map(|(_, _, nb)| nb);
+        let prev_non_uniform = st.last_captured_non_uniform.load(Ordering::Relaxed);
         // Read back the rendered back buffer before eglSwapBuffers rotates it away.
-        // If swap #1 was an empty window-init swap, retry on subsequent swaps until
-        // a non-black frame or the target swap index is reached.
+        // If early swaps are empty or a single solid clear color, retry on subsequent
+        // swaps until a non-uniform UI frame or the target swap index is reached.
         let cap_info = match should_capture_before_swap(
             swaps,
             env_cap_swap,
             session_swaps,
             session_target,
             prev_non_black,
+            prev_non_uniform,
         ) {
             Some(false) => env_cap_path.map(|p| (p, false)),
             Some(true) => st
@@ -2693,6 +2701,8 @@ wgl_abi_fn!(pub hle_gdi32_swap_buffers(hdc: *mut c_void) -> i32 {
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner) =
                                         Some((w as u32, h as u32, non_black));
+                                    st.last_captured_non_uniform
+                                        .store(non_uniform, Ordering::Relaxed);
                                 }
                                 if wgl_trace_enabled() {
                                     match res {
@@ -4694,20 +4704,30 @@ mod tests {
     #[test]
     fn entry514_wgl_capture_trigger_and_idle_wait_close_policy() {
         assert_eq!(
-            should_capture_before_swap(3, Some(3), 1, 5, None),
+            should_capture_before_swap(3, Some(3), 1, 5, None, false),
             Some(false)
         );
-        assert_eq!(should_capture_before_swap(1, None, 1, 5, None), Some(true));
-        assert_eq!(should_capture_before_swap(2, None, 2, 5, Some(100)), None);
         assert_eq!(
-            should_capture_before_swap(2, None, 2, 5, Some(0)),
+            should_capture_before_swap(1, None, 1, 5, None, false),
             Some(true)
         );
         assert_eq!(
-            should_capture_before_swap(5, None, 5, 5, Some(100)),
+            should_capture_before_swap(2, None, 2, 5, Some(100), true),
+            None
+        );
+        assert_eq!(
+            should_capture_before_swap(2, None, 2, 5, Some(100), false),
             Some(true)
         );
-        assert_eq!(should_capture_before_swap(1, None, 1, 0, None), None);
+        assert_eq!(
+            should_capture_before_swap(2, None, 2, 5, Some(0), false),
+            Some(true)
+        );
+        assert_eq!(
+            should_capture_before_swap(5, None, 5, 5, Some(100), true),
+            Some(true)
+        );
+        assert_eq!(should_capture_before_swap(1, None, 1, 0, None, false), None);
 
         let timeout = std::time::Duration::from_millis(500);
         let past = Some(std::time::Duration::from_millis(600));

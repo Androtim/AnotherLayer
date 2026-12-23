@@ -52,9 +52,12 @@ fn timer_states() -> &'static Mutex<BTreeMap<usize, (u32, u32)>> {
     TIMER_STATES.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-// Static MSVC `locale::id` counters for `ctype<char>` and `collate<char>`.
+// Static MSVC `locale::id` counters for `ctype<char>`, `collate<char>`,
+// `ctype<wchar_t>`, and `collate<wchar_t>`.
 static CTYPE_CHAR_ID: AtomicUsize = AtomicUsize::new(3);
 static COLLATE_CHAR_ID: AtomicUsize = AtomicUsize::new(4);
+static CTYPE_WCHAR_ID: AtomicUsize = AtomicUsize::new(5);
+static COLLATE_WCHAR_ID: AtomicUsize = AtomicUsize::new(6);
 static NEXT_LOCALE_ID: AtomicUsize = AtomicUsize::new(16);
 static STD_BADOFF: i64 = -1;
 
@@ -150,6 +153,16 @@ static LOCIMP_SINGLETON: [AtomicUsize; 12] = [
 ];
 static LOCALE_SINGLETON: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static CTYPE_FACET_OBJ: [AtomicUsize; 8] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
+static CTYPE_WCHAR_FACET_OBJ: [AtomicUsize; 8] = [
     AtomicUsize::new(0),
     AtomicUsize::new(0),
     AtomicUsize::new(0),
@@ -455,6 +468,13 @@ fn ensure_singletons() {
         CTYPE_FACET_OBJ[2].store(0, Ordering::Release);
         CTYPE_FACET_OBJ[3].store(ASCII_CTYPE_TABLE.as_ptr() as usize, Ordering::Release);
         CTYPE_FACET_OBJ[4].store(0, Ordering::Release);
+
+        // `ctype<wchar_t>` layout: mirrors `ctype<char>` with the shared MSVC mask table.
+        CTYPE_WCHAR_FACET_OBJ[0].store(fvtbl, Ordering::Release);
+        CTYPE_WCHAR_FACET_OBJ[1].store(1, Ordering::Release);
+        CTYPE_WCHAR_FACET_OBJ[2].store(0, Ordering::Release);
+        CTYPE_WCHAR_FACET_OBJ[3].store(ASCII_CTYPE_TABLE.as_ptr() as usize, Ordering::Release);
+        CTYPE_WCHAR_FACET_OBJ[4].store(0, Ordering::Release);
 
         STD_STREAMBUF_OBJ[0].store(STREAMBUF_VTABLE.as_ptr() as usize, Ordering::Release);
         STD_STREAMBUF_OBJ[13].store(LOCALE_SINGLETON.as_ptr() as usize, Ordering::Release);
@@ -840,6 +860,151 @@ hcb2_abi_fn!(pub hle_strxfrm(
         let cap = (dest_last as usize).saturating_sub(dest_first as usize);
         let n = src_len.min(cap);
         unsafe { ptr::copy_nonoverlapping(src_first, dest_first, n) };
+    }
+    src_len
+});
+
+fn wchar_ctype_mask(ch: u16) -> i16 {
+    if ch < 0x80 {
+        return ASCII_CTYPE_TABLE[ch as usize];
+    }
+    let Some(c) = char::from_u32(ch as u32) else {
+        return 0;
+    };
+    let mut mask = 0i16;
+    if c.is_control() {
+        mask |= 0x20;
+    }
+    if c.is_whitespace() {
+        mask |= 0x08;
+    }
+    if c.is_uppercase() {
+        mask |= 0x01;
+    }
+    if c.is_lowercase() {
+        mask |= 0x02;
+    }
+    if c.is_ascii_digit() {
+        mask |= 0x04;
+    }
+    mask
+}
+
+fn wchar_to_lower_bmp(ch: u16) -> u16 {
+    if ch < 0x80 {
+        return (ch as u8).to_ascii_lowercase() as u16;
+    }
+    let Some(c) = char::from_u32(ch as u32) else {
+        return ch;
+    };
+    let mut iter = c.to_lowercase();
+    match (iter.next(), iter.next()) {
+        (Some(lc), None) if (lc as u32) <= u16::MAX as u32 => lc as u16,
+        _ => ch,
+    }
+}
+
+hcb2_abi_fn!(pub hle_ctype_w_getcat(
+    p_facet: *mut *const c_void,
+    _loc: *const c_void,
+) -> usize {
+    ensure_singletons();
+    if is_valid_mut_ptr(p_facet) {
+        let cur = unsafe { ptr::read_unaligned(p_facet) };
+        if cur.is_null() {
+            unsafe {
+                ptr::write_unaligned(p_facet, CTYPE_WCHAR_FACET_OBJ.as_ptr() as *const c_void);
+            }
+        }
+    }
+    CTYPE_WCHAR_ID.load(Ordering::Acquire)
+});
+
+hcb2_abi_fn!(pub hle_ctype_w_is(_this: *const c_void, mask: i16, ch: u16) -> u8 {
+    u8::from((wchar_ctype_mask(ch) & mask) != 0)
+});
+
+hcb2_abi_fn!(pub hle_ctype_w_tolower_ch(_this: *const c_void, ch: u16) -> u16 {
+    wchar_to_lower_bmp(ch)
+});
+
+hcb2_abi_fn!(pub hle_ctype_w_tolower_range(
+    _this: *const c_void,
+    first: *mut u16,
+    last: *const u16,
+) -> *const u16 {
+    if is_valid_mut_ptr(first) && is_valid_ptr(last) && (last as usize) >= (first as usize) {
+        let byte_len = (last as usize).saturating_sub(first as usize);
+        let len = (byte_len / std::mem::size_of::<u16>()).min(65536);
+        for i in 0..len {
+            unsafe {
+                let p = first.add(i);
+                let ch = ptr::read_unaligned(p);
+                ptr::write_unaligned(p, wchar_to_lower_bmp(ch));
+            }
+        }
+    }
+    last
+});
+
+hcb2_abi_fn!(pub hle_wcscoll(
+    first1: *const u16,
+    last1: *const u16,
+    first2: *const u16,
+    last2: *const u16,
+    _coll: *const c_void,
+) -> i32 {
+    if !is_valid_ptr(first1)
+        || !is_valid_ptr(last1)
+        || !is_valid_ptr(first2)
+        || !is_valid_ptr(last2)
+    {
+        return 0;
+    }
+    let len1 = ((last1 as usize).saturating_sub(first1 as usize) / std::mem::size_of::<u16>())
+        .min(65536);
+    let len2 = ((last2 as usize).saturating_sub(first2 as usize) / std::mem::size_of::<u16>())
+        .min(65536);
+    for i in 0..len1.min(len2) {
+        let a = unsafe { ptr::read_unaligned(first1.add(i)) };
+        let b = unsafe { ptr::read_unaligned(first2.add(i)) };
+        if a < b {
+            return -1;
+        }
+        if a > b {
+            return 1;
+        }
+    }
+    match len1.cmp(&len2) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+});
+
+hcb2_abi_fn!(pub hle_wcsxfrm(
+    dest_first: *mut u16,
+    dest_last: *mut u16,
+    src_first: *const u16,
+    src_last: *const u16,
+    _coll: *const c_void,
+) -> usize {
+    if !is_valid_ptr(src_first) || !is_valid_ptr(src_last) {
+        return 0;
+    }
+    let src_len = ((src_last as usize).saturating_sub(src_first as usize)
+        / std::mem::size_of::<u16>())
+    .min(65536);
+    if is_valid_mut_ptr(dest_first) && is_valid_mut_ptr(dest_last) {
+        let cap = (dest_last as usize).saturating_sub(dest_first as usize)
+            / std::mem::size_of::<u16>();
+        let n = src_len.min(cap);
+        for i in 0..n {
+            unsafe {
+                let ch = ptr::read_unaligned(src_first.add(i));
+                ptr::write_unaligned(dest_first.add(i), ch);
+            }
+        }
     }
     src_len
 });
@@ -1842,6 +2007,27 @@ pub fn lookup_export(module_stem: &str, sym_name: &str) -> Option<u64> {
         }
         ("msvcp140.dll", "_Strcoll") => hle_strcoll as *const () as usize,
         ("msvcp140.dll", "_Strxfrm") => hle_strxfrm as *const () as usize,
+        (
+            "msvcp140.dll",
+            "?_Getcat@?$ctype@_W@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z",
+        ) => hle_ctype_w_getcat as *const () as usize,
+        ("msvcp140.dll", "?id@?$ctype@_W@std@@2V0locale@2@A") => {
+            CTYPE_WCHAR_ID.as_ptr() as usize
+        }
+        ("msvcp140.dll", "?id@?$collate@_W@std@@2V0locale@2@A") => {
+            COLLATE_WCHAR_ID.as_ptr() as usize
+        }
+        ("msvcp140.dll", "?is@?$ctype@_W@std@@QEBA_NF_W@Z") => {
+            hle_ctype_w_is as *const () as usize
+        }
+        ("msvcp140.dll", "?tolower@?$ctype@_W@std@@QEBA_W_W@Z") => {
+            hle_ctype_w_tolower_ch as *const () as usize
+        }
+        ("msvcp140.dll", "?tolower@?$ctype@_W@std@@QEBAPEB_WPEA_WPEB_W@Z") => {
+            hle_ctype_w_tolower_range as *const () as usize
+        }
+        ("msvcp140.dll", "_Wcscoll") => hle_wcscoll as *const () as usize,
+        ("msvcp140.dll", "_Wcsxfrm") => hle_wcsxfrm as *const () as usize,
         ("msvcp140.dll", "__crtLCMapStringA") => hle_crt_lc_map_string_a as *const () as usize,
         ("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z") => {
             hle_fiopen_w as *const () as usize
@@ -2099,6 +2285,20 @@ mod tests {
             ),
             ("msvcp140.dll", "?id@?$ctype@D@std@@2V0locale@2@A"),
             ("msvcp140.dll", "?id@?$collate@D@std@@2V0locale@2@A"),
+            (
+                "msvcp140.dll",
+                "?_Getcat@?$ctype@_W@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z",
+            ),
+            ("msvcp140.dll", "?id@?$ctype@_W@std@@2V0locale@2@A"),
+            ("msvcp140.dll", "?id@?$collate@_W@std@@2V0locale@2@A"),
+            ("msvcp140.dll", "?is@?$ctype@_W@std@@QEBA_NF_W@Z"),
+            ("msvcp140.dll", "?tolower@?$ctype@_W@std@@QEBA_W_W@Z"),
+            (
+                "msvcp140.dll",
+                "?tolower@?$ctype@_W@std@@QEBAPEB_WPEA_WPEB_W@Z",
+            ),
+            ("msvcp140.dll", "_Wcscoll"),
+            ("msvcp140.dll", "_Wcsxfrm"),
             ("msvcp140.dll", "?good@ios_base@std@@QEBA_NXZ"),
             ("msvcp140.dll", "__crtLCMapStringA"),
             ("kernel32.dll", "CreateTimerQueueTimer"),
@@ -2383,6 +2583,76 @@ mod tests {
             );
             assert_eq!(n, 4);
             assert_eq!(&out[..4], b"ABC\0");
+        }
+    }
+
+    #[test]
+    fn wide_ctype_and_wcscoll_and_wcsxfrm_work() {
+        unsafe {
+            let mut facet_ptr: *const c_void = ptr::null();
+            let id = hle_ctype_w_getcat(&mut facet_ptr, ptr::null());
+            assert_eq!(id, CTYPE_WCHAR_ID.load(Ordering::Acquire));
+            assert!(!facet_ptr.is_null());
+
+            // _UPPER = 0x01, _LOWER = 0x02, _DIGIT = 0x04, _SPACE = 0x08
+            assert_eq!(hle_ctype_w_is(facet_ptr, 0x01, b'A' as u16), 1);
+            assert_eq!(hle_ctype_w_is(facet_ptr, 0x02, b'A' as u16), 0);
+            assert_eq!(hle_ctype_w_is(facet_ptr, 0x04, b'7' as u16), 1);
+            assert_eq!(hle_ctype_w_is(facet_ptr, 0x08, b' ' as u16), 1);
+            assert_eq!(hle_ctype_w_is(facet_ptr, 0x01, 'É' as u16), 1);
+
+            assert_eq!(hle_ctype_w_tolower_ch(facet_ptr, b'Z' as u16), b'z' as u16);
+            assert_eq!(hle_ctype_w_tolower_ch(facet_ptr, 'É' as u16), 'é' as u16);
+
+            let mut wbuf: Vec<u16> = "HeLLo É!".encode_utf16().collect();
+            let wend = wbuf.as_ptr().add(wbuf.len());
+            let ret = hle_ctype_w_tolower_range(facet_ptr, wbuf.as_mut_ptr(), wend);
+            assert_eq!(ret, wend);
+            assert_eq!(String::from_utf16_lossy(&wbuf), "hello é!");
+
+            let wa: Vec<u16> = "alpha".encode_utf16().collect();
+            let wb: Vec<u16> = "alphabet".encode_utf16().collect();
+            assert_eq!(
+                hle_wcscoll(
+                    wa.as_ptr(),
+                    wa.as_ptr().add(wa.len()),
+                    wb.as_ptr(),
+                    wb.as_ptr().add(wb.len()),
+                    ptr::null()
+                ),
+                -1
+            );
+            assert_eq!(
+                hle_wcscoll(
+                    wa.as_ptr(),
+                    wa.as_ptr().add(wa.len()),
+                    wa.as_ptr(),
+                    wa.as_ptr().add(wa.len()),
+                    ptr::null()
+                ),
+                0
+            );
+            assert_eq!(
+                hle_wcscoll(
+                    wb.as_ptr(),
+                    wb.as_ptr().add(wb.len()),
+                    wa.as_ptr(),
+                    wa.as_ptr().add(wa.len()),
+                    ptr::null()
+                ),
+                1
+            );
+
+            let mut dst = [0u16; 8];
+            let copied = hle_wcsxfrm(
+                dst.as_mut_ptr(),
+                dst.as_mut_ptr().add(4),
+                wb.as_ptr(),
+                wb.as_ptr().add(wb.len()),
+                ptr::null(),
+            );
+            assert_eq!(copied, wb.len());
+            assert_eq!(&dst[..4], &wb[..4]);
         }
     }
 
