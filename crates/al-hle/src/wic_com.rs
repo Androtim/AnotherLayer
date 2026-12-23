@@ -327,6 +327,34 @@ pub const GUID_WIC_PIXEL_FORMAT_32BPP_RGBA: Guid = Guid::new(
     0x43DD,
     [0xA7, 0xA8, 0xA2, 0x99, 0x35, 0x26, 0x1A, 0xE9],
 );
+/// `GUID_WICPixelFormat48bppRGB` (`6FDDC324-4E03-4BFE-B185-3D77768DC915`).
+pub const GUID_WIC_PIXEL_FORMAT_48BPP_RGB: Guid = Guid::new(
+    0x6FDD_C324,
+    0x4E03,
+    0x4BFE,
+    [0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9, 0x15],
+);
+/// `GUID_WICPixelFormat64bppRGBA` (`6FDDC324-4E03-4BFE-B185-3D77768DC916`).
+pub const GUID_WIC_PIXEL_FORMAT_64BPP_RGBA: Guid = Guid::new(
+    0x6FDD_C324,
+    0x4E03,
+    0x4BFE,
+    [0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9, 0x16],
+);
+/// `GUID_WICPixelFormat128bppRGBAFloat` (`6FDDC324-4E03-4BFE-B185-3D77768DC919`).
+pub const GUID_WIC_PIXEL_FORMAT_128BPP_RGBA_FLOAT: Guid = Guid::new(
+    0x6FDD_C324,
+    0x4E03,
+    0x4BFE,
+    [0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9, 0x19],
+);
+
+/// `WICBitmapInterpolationMode` constants (`wincodec.h`).
+pub const WIC_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR: u32 = 0;
+pub const WIC_BITMAP_INTERPOLATION_MODE_LINEAR: u32 = 1;
+pub const WIC_BITMAP_INTERPOLATION_MODE_CUBIC: u32 = 2;
+pub const WIC_BITMAP_INTERPOLATION_MODE_FANT: u32 = 3;
+pub const WIC_BITMAP_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC: u32 = 4;
 
 /// `WICRect` (`wincodec.h`).
 #[repr(C)]
@@ -394,6 +422,759 @@ impl WicPixelFormat {
     }
 }
 
+/// Extended pixel format set including high-bit-depth and floating-point formats
+/// supported by `IWICFormatConverter`, `IWICBitmap`, `IWICBitmapScaler`,
+/// `IWICBitmapClipper`, `IWICBitmapFlipRotator`, and the 16-bit PNG decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WicExtPixelFormat {
+    Base(WicPixelFormat),
+    /// 16-bit unsigned integer R, G, B (little-endian, 6 bytes/pixel).
+    Rgb48,
+    /// 16-bit unsigned integer R, G, B, A (little-endian, 8 bytes/pixel).
+    Rgba64,
+    /// 32-bit IEEE-754 float R, G, B, A (little-endian, 16 bytes/pixel).
+    Rgba128Float,
+}
+
+impl WicExtPixelFormat {
+    fn from_guid(guid: &Guid) -> Option<Self> {
+        if let Some(base) = WicPixelFormat::from_guid(guid) {
+            Some(Self::Base(base))
+        } else if *guid == GUID_WIC_PIXEL_FORMAT_48BPP_RGB {
+            Some(Self::Rgb48)
+        } else if *guid == GUID_WIC_PIXEL_FORMAT_64BPP_RGBA {
+            Some(Self::Rgba64)
+        } else if *guid == GUID_WIC_PIXEL_FORMAT_128BPP_RGBA_FLOAT {
+            Some(Self::Rgba128Float)
+        } else {
+            None
+        }
+    }
+
+    const fn to_guid(self) -> Guid {
+        match self {
+            Self::Base(base) => base.to_guid(),
+            Self::Rgb48 => GUID_WIC_PIXEL_FORMAT_48BPP_RGB,
+            Self::Rgba64 => GUID_WIC_PIXEL_FORMAT_64BPP_RGBA,
+            Self::Rgba128Float => GUID_WIC_PIXEL_FORMAT_128BPP_RGBA_FLOAT,
+        }
+    }
+
+    const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Base(base) => base.bytes_per_pixel(),
+            Self::Rgb48 => 6,
+            Self::Rgba64 => 8,
+            Self::Rgba128Float => 16,
+        }
+    }
+}
+
+#[inline]
+fn premul_u8(c: u8, a: u8) -> u8 {
+    ((u16::from(c) * u16::from(a) + 127) / 255) as u8
+}
+
+#[inline]
+fn unpremul_u8(c: u8, a: u8) -> u8 {
+    if a == 0 {
+        0
+    } else if a == 255 {
+        c
+    } else {
+        ((u16::from(c) * 255 + u16::from(a) / 2) / u16::from(a)).min(255) as u8
+    }
+}
+
+#[inline]
+fn u16_to_u8(c: u16) -> u8 {
+    ((u32::from(c) + 128) / 257).min(255) as u8
+}
+
+#[inline]
+fn u8_to_u16(c: u8) -> u16 {
+    u16::from(c) * 257
+}
+
+#[inline]
+fn f32_to_u16(v: f32) -> u16 {
+    if v.is_nan() {
+        0
+    } else {
+        (v.clamp(0.0, 1.0) * 65_535.0).round() as u16
+    }
+}
+
+#[inline]
+fn f32_to_u8(v: f32) -> u8 {
+    if v.is_nan() {
+        0
+    } else {
+        (v.clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+}
+
+#[inline]
+fn read_u16_le(bytes: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([bytes[off], bytes[off + 1]])
+}
+
+#[inline]
+fn read_f32_le(bytes: &[u8], off: usize) -> f32 {
+    f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+}
+
+#[inline]
+fn gray8_from_rgb8(r: u8, g: u8, b: u8) -> u8 {
+    ((77 * u16::from(r) + 150 * u16::from(g) + 29 * u16::from(b) + 128) >> 8) as u8
+}
+
+/// High-bit-depth / floating-point image buffer (`48bppRGB`, `64bppRGBA`, `128bppRGBAFloat`).
+#[derive(Debug, Clone)]
+struct ExtImage {
+    width: u32,
+    height: u32,
+    format: WicExtPixelFormat,
+    container: Guid,
+    pixels: Vec<u8>,
+}
+
+impl ExtImage {
+    fn stride(&self) -> usize {
+        self.width as usize * self.format.bytes_per_pixel()
+    }
+
+    fn copy_pixels(
+        &self,
+        rect: Option<WicRect>,
+        dst_stride: u32,
+        dst: &mut [u8],
+    ) -> Result<(), i32> {
+        let (rx, ry, rw, rh) = validate_copy_rect(self.width, self.height, rect)?;
+        copy_packed_rows(
+            &self.pixels,
+            self.stride(),
+            self.format.bytes_per_pixel(),
+            rx,
+            ry,
+            rw,
+            rh,
+            dst_stride,
+            dst,
+        )
+    }
+
+    fn scale(&self, dst_width: u32, dst_height: u32, mode: u32) -> Result<Self, i32> {
+        let bpp = self.format.bytes_per_pixel();
+        let total = validate_image_dims(dst_width, dst_height, bpp)?;
+        if dst_width == self.width && dst_height == self.height {
+            return Ok(self.clone());
+        }
+        let sw = self.width as usize;
+        let sh = self.height as usize;
+        let dw = dst_width as usize;
+        let dh = dst_height as usize;
+        let mut out = vec![0u8; total];
+
+        if mode == WIC_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR {
+            for y in 0..dh {
+                let sy =
+                    (((y as f64 + 0.5) * (sh as f64 / dh as f64)).floor() as usize).min(sh - 1);
+                for x in 0..dw {
+                    let sx =
+                        (((x as f64 + 0.5) * (sw as f64 / dw as f64)).floor() as usize).min(sw - 1);
+                    let src_off = (sy * sw + sx) * bpp;
+                    let dst_off = (y * dw + x) * bpp;
+                    out[dst_off..dst_off + bpp]
+                        .copy_from_slice(&self.pixels[src_off..src_off + bpp]);
+                }
+            }
+            return Ok(Self {
+                width: dst_width,
+                height: dst_height,
+                format: self.format,
+                container: self.container,
+                pixels: out,
+            });
+        }
+
+        let (channels, is_float) = match self.format {
+            WicExtPixelFormat::Rgb48 => (3usize, false),
+            WicExtPixelFormat::Rgba64 => (4usize, false),
+            WicExtPixelFormat::Rgba128Float => (4usize, true),
+            WicExtPixelFormat::Base(_) => return Err(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT),
+        };
+        let read_ch = |off: usize, c: usize| -> f64 {
+            if is_float {
+                f64::from(read_f32_le(&self.pixels, off + c * 4))
+            } else {
+                f64::from(read_u16_le(&self.pixels, off + c * 2))
+            }
+        };
+        let write_ch = |dst: &mut [u8], off: usize, c: usize, val: f64| {
+            if is_float {
+                let v = val as f32;
+                dst[off + c * 4..off + c * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            } else {
+                let v = val.round().clamp(0.0, 65_535.0) as u16;
+                dst[off + c * 2..off + c * 2 + 2].copy_from_slice(&v.to_le_bytes());
+            }
+        };
+
+        let scale_x = sw as f64 / dw as f64;
+        let scale_y = sh as f64 / dh as f64;
+        if mode == WIC_BITMAP_INTERPOLATION_MODE_FANT && (dw < sw || dh < sh) {
+            for y in 0..dh {
+                let y0 = y as f64 * scale_y;
+                let y1 = (y + 1) as f64 * scale_y;
+                let iy0 = y0.floor() as usize;
+                let iy1 = (y1.ceil() as usize).min(sh);
+                for x in 0..dw {
+                    let x0 = x as f64 * scale_x;
+                    let x1 = (x + 1) as f64 * scale_x;
+                    let ix0 = x0.floor() as usize;
+                    let ix1 = (x1.ceil() as usize).min(sw);
+                    let mut acc = [0.0f64; 4];
+                    let mut wsum = 0.0f64;
+                    for sy in iy0..iy1 {
+                        let wy = ((sy + 1) as f64).min(y1) - (sy as f64).max(y0);
+                        if wy <= 0.0 {
+                            continue;
+                        }
+                        for sx in ix0..ix1 {
+                            let wx = ((sx + 1) as f64).min(x1) - (sx as f64).max(x0);
+                            if wx <= 0.0 {
+                                continue;
+                            }
+                            let w = wx * wy;
+                            let off = (sy * sw + sx) * bpp;
+                            for (c, acc_c) in acc.iter_mut().enumerate().take(channels) {
+                                *acc_c += read_ch(off, c) * w;
+                            }
+                            wsum += w;
+                        }
+                    }
+                    let dst_off = (y * dw + x) * bpp;
+                    if wsum > 0.0 {
+                        for (c, &acc_c) in acc.iter().enumerate().take(channels) {
+                            write_ch(&mut out, dst_off, c, acc_c / wsum);
+                        }
+                    }
+                }
+            }
+        } else {
+            for y in 0..dh {
+                let fy = ((y as f64 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f64);
+                let y0 = fy.floor() as usize;
+                let y1 = (y0 + 1).min(sh - 1);
+                let wy = fy - y0 as f64;
+                for x in 0..dw {
+                    let fx = ((x as f64 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f64);
+                    let x0 = fx.floor() as usize;
+                    let x1 = (x0 + 1).min(sw - 1);
+                    let wx = fx - x0 as f64;
+                    let o00 = (y0 * sw + x0) * bpp;
+                    let o10 = (y0 * sw + x1) * bpp;
+                    let o01 = (y1 * sw + x0) * bpp;
+                    let o11 = (y1 * sw + x1) * bpp;
+                    let dst_off = (y * dw + x) * bpp;
+                    for c in 0..channels {
+                        let top = read_ch(o00, c) * (1.0 - wx) + read_ch(o10, c) * wx;
+                        let bot = read_ch(o01, c) * (1.0 - wx) + read_ch(o11, c) * wx;
+                        write_ch(&mut out, dst_off, c, top * (1.0 - wy) + bot * wy);
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            width: dst_width,
+            height: dst_height,
+            format: self.format,
+            container: self.container,
+            pixels: out,
+        })
+    }
+
+    fn clip(&self, rect: WicRect) -> Result<Self, i32> {
+        if rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 {
+            return Err(E_INVALIDARG);
+        }
+        let x = rect.x as u32;
+        let y = rect.y as u32;
+        let w = rect.width as u32;
+        let h = rect.height as u32;
+        if x.checked_add(w).map_or(true, |e| e > self.width)
+            || y.checked_add(h).map_or(true, |e| e > self.height)
+        {
+            return Err(E_INVALIDARG);
+        }
+        let bpp = self.format.bytes_per_pixel();
+        let total = validate_image_dims(w, h, bpp)?;
+        let dst_stride = w.checked_mul(bpp as u32).ok_or(E_OUTOFMEMORY)?;
+        let mut out = vec![0u8; total];
+        self.copy_pixels(Some(rect), dst_stride, &mut out)?;
+        Ok(Self {
+            width: w,
+            height: h,
+            format: self.format,
+            container: self.container,
+            pixels: out,
+        })
+    }
+
+    fn flip_rotate(&self, options: u32) -> Result<Self, i32> {
+        if (options & !WIC_BITMAP_TRANSFORM_VALID_MASK) != 0 {
+            return Err(E_INVALIDARG);
+        }
+        let rot = options & WIC_BITMAP_TRANSFORM_ROTATE_270;
+        let flip_h = (options & WIC_BITMAP_TRANSFORM_FLIP_HORIZONTAL) != 0;
+        let flip_v = (options & WIC_BITMAP_TRANSFORM_FLIP_VERTICAL) != 0;
+        if rot == WIC_BITMAP_TRANSFORM_ROTATE_0 && !flip_h && !flip_v {
+            return Ok(self.clone());
+        }
+        let sw = self.width as usize;
+        let sh = self.height as usize;
+        let (dst_w, dst_h) =
+            if rot == WIC_BITMAP_TRANSFORM_ROTATE_90 || rot == WIC_BITMAP_TRANSFORM_ROTATE_270 {
+                (self.height, self.width)
+            } else {
+                (self.width, self.height)
+            };
+        let dw = dst_w as usize;
+        let dh = dst_h as usize;
+        let bpp = self.format.bytes_per_pixel();
+        let total = validate_image_dims(dst_w, dst_h, bpp)?;
+        let mut out = vec![0u8; total];
+        for sy in 0..sh {
+            for sx in 0..sw {
+                let (mut dx, mut dy) = match rot {
+                    WIC_BITMAP_TRANSFORM_ROTATE_90 => (sh - 1 - sy, sx),
+                    WIC_BITMAP_TRANSFORM_ROTATE_180 => (sw - 1 - sx, sh - 1 - sy),
+                    WIC_BITMAP_TRANSFORM_ROTATE_270 => (sy, sw - 1 - sx),
+                    _ => (sx, sy),
+                };
+                if flip_h {
+                    dx = dw - 1 - dx;
+                }
+                if flip_v {
+                    dy = dh - 1 - dy;
+                }
+                let src_off = (sy * sw + sx) * bpp;
+                let dst_off = (dy * dw + dx) * bpp;
+                out[dst_off..dst_off + bpp].copy_from_slice(&self.pixels[src_off..src_off + bpp]);
+            }
+        }
+        Ok(Self {
+            width: dst_w,
+            height: dst_h,
+            format: self.format,
+            container: self.container,
+            pixels: out,
+        })
+    }
+}
+
+/// Unified image buffer inside `wic_com.rs` covering both 8-bit [`DecodedImage`]
+/// and high-bit-depth / floating-point [`ExtImage`] buffers.
+#[derive(Debug, Clone)]
+enum WicBuffer {
+    Base(Arc<DecodedImage>),
+    HighDepth(Arc<ExtImage>),
+}
+
+impl WicBuffer {
+    fn from_decoded(img: DecodedImage) -> Self {
+        Self::Base(Arc::new(img))
+    }
+
+    fn width(&self) -> u32 {
+        match self {
+            Self::Base(img) => img.width,
+            Self::HighDepth(img) => img.width,
+        }
+    }
+
+    fn height(&self) -> u32 {
+        match self {
+            Self::Base(img) => img.height,
+            Self::HighDepth(img) => img.height,
+        }
+    }
+
+    fn format(&self) -> WicExtPixelFormat {
+        match self {
+            Self::Base(img) => WicExtPixelFormat::Base(img.format),
+            Self::HighDepth(img) => img.format,
+        }
+    }
+
+    fn container(&self) -> Guid {
+        match self {
+            Self::Base(img) => img.container,
+            Self::HighDepth(img) => img.container,
+        }
+    }
+
+    fn copy_pixels(
+        &self,
+        rect: Option<WicRect>,
+        dst_stride: u32,
+        dst: &mut [u8],
+    ) -> Result<(), i32> {
+        match self {
+            Self::Base(img) => img.copy_pixels(rect, dst_stride, dst),
+            Self::HighDepth(img) => img.copy_pixels(rect, dst_stride, dst),
+        }
+    }
+
+    fn scale(&self, dst_width: u32, dst_height: u32, mode: u32) -> Result<Self, i32> {
+        match self {
+            Self::Base(img) => img
+                .scale(dst_width, dst_height, mode)
+                .map(Self::from_decoded),
+            Self::HighDepth(img) => img
+                .scale(dst_width, dst_height, mode)
+                .map(|e| Self::HighDepth(Arc::new(e))),
+        }
+    }
+
+    fn clip(&self, rect: WicRect) -> Result<Self, i32> {
+        match self {
+            Self::Base(img) => img.clip(rect).map(Self::from_decoded),
+            Self::HighDepth(img) => img.clip(rect).map(|e| Self::HighDepth(Arc::new(e))),
+        }
+    }
+
+    fn flip_rotate(&self, options: u32) -> Result<Self, i32> {
+        match self {
+            Self::Base(img) => img.flip_rotate(options).map(Self::from_decoded),
+            Self::HighDepth(img) => img
+                .flip_rotate(options)
+                .map(|e| Self::HighDepth(Arc::new(e))),
+        }
+    }
+
+    fn convert(&self, dst_format: WicExtPixelFormat) -> Result<Self, i32> {
+        let src_format = self.format();
+        if src_format == dst_format {
+            return Ok(self.clone());
+        }
+        if let (Self::Base(src), WicExtPixelFormat::Base(dst_base)) = (self, dst_format) {
+            return src.convert(dst_base).map(Self::from_decoded);
+        }
+
+        let width = self.width();
+        let height = self.height();
+        let container = self.container();
+        let out_bytes = validate_image_dims(width, height, dst_format.bytes_per_pixel())?;
+        let src_pixels: &[u8] = match self {
+            Self::Base(img) => &img.pixels,
+            Self::HighDepth(img) => &img.pixels,
+        };
+        let src_bpp = src_format.bytes_per_pixel();
+        let mut out = Vec::with_capacity(out_bytes);
+
+        match (src_format, dst_format) {
+            (WicExtPixelFormat::Rgb48, WicExtPixelFormat::Rgba64) => {
+                for px in src_pixels.chunks_exact(6) {
+                    out.extend_from_slice(px);
+                    out.extend_from_slice(&u16::MAX.to_le_bytes());
+                }
+            }
+            (WicExtPixelFormat::Rgba64, WicExtPixelFormat::Rgb48) => {
+                for px in src_pixels.chunks_exact(8) {
+                    out.extend_from_slice(&px[0..6]);
+                }
+            }
+            (_, WicExtPixelFormat::Rgba128Float) => {
+                for px in src_pixels.chunks_exact(src_bpp) {
+                    let (r, g, b, a) = match src_format {
+                        WicExtPixelFormat::Base(WicPixelFormat::Gray8) => {
+                            let v = f32::from(px[0]) / 255.0;
+                            (v, v, v, 1.0)
+                        }
+                        WicExtPixelFormat::Base(WicPixelFormat::Rgb24) => (
+                            f32::from(px[0]) / 255.0,
+                            f32::from(px[1]) / 255.0,
+                            f32::from(px[2]) / 255.0,
+                            1.0,
+                        ),
+                        WicExtPixelFormat::Base(WicPixelFormat::Bgr24) => (
+                            f32::from(px[2]) / 255.0,
+                            f32::from(px[1]) / 255.0,
+                            f32::from(px[0]) / 255.0,
+                            1.0,
+                        ),
+                        WicExtPixelFormat::Base(WicPixelFormat::Rgba32) => (
+                            f32::from(px[0]) / 255.0,
+                            f32::from(px[1]) / 255.0,
+                            f32::from(px[2]) / 255.0,
+                            f32::from(px[3]) / 255.0,
+                        ),
+                        WicExtPixelFormat::Base(WicPixelFormat::Bgra32) => (
+                            f32::from(px[2]) / 255.0,
+                            f32::from(px[1]) / 255.0,
+                            f32::from(px[0]) / 255.0,
+                            f32::from(px[3]) / 255.0,
+                        ),
+                        WicExtPixelFormat::Base(WicPixelFormat::Pbgra32) => {
+                            let a = px[3];
+                            (
+                                f32::from(unpremul_u8(px[2], a)) / 255.0,
+                                f32::from(unpremul_u8(px[1], a)) / 255.0,
+                                f32::from(unpremul_u8(px[0], a)) / 255.0,
+                                f32::from(a) / 255.0,
+                            )
+                        }
+                        WicExtPixelFormat::Rgb48 => (
+                            f32::from(read_u16_le(px, 0)) / 65_535.0,
+                            f32::from(read_u16_le(px, 2)) / 65_535.0,
+                            f32::from(read_u16_le(px, 4)) / 65_535.0,
+                            1.0,
+                        ),
+                        WicExtPixelFormat::Rgba64 => (
+                            f32::from(read_u16_le(px, 0)) / 65_535.0,
+                            f32::from(read_u16_le(px, 2)) / 65_535.0,
+                            f32::from(read_u16_le(px, 4)) / 65_535.0,
+                            f32::from(read_u16_le(px, 6)) / 65_535.0,
+                        ),
+                        WicExtPixelFormat::Rgba128Float => (
+                            read_f32_le(px, 0),
+                            read_f32_le(px, 4),
+                            read_f32_le(px, 8),
+                            read_f32_le(px, 12),
+                        ),
+                    };
+                    out.extend_from_slice(&r.to_le_bytes());
+                    out.extend_from_slice(&g.to_le_bytes());
+                    out.extend_from_slice(&b.to_le_bytes());
+                    out.extend_from_slice(&a.to_le_bytes());
+                }
+            }
+            (_, WicExtPixelFormat::Rgb48 | WicExtPixelFormat::Rgba64) => {
+                for px in src_pixels.chunks_exact(src_bpp) {
+                    let (r, g, b, a) = match src_format {
+                        WicExtPixelFormat::Base(WicPixelFormat::Gray8) => {
+                            let v = u8_to_u16(px[0]);
+                            (v, v, v, u16::MAX)
+                        }
+                        WicExtPixelFormat::Base(WicPixelFormat::Rgb24) => (
+                            u8_to_u16(px[0]),
+                            u8_to_u16(px[1]),
+                            u8_to_u16(px[2]),
+                            u16::MAX,
+                        ),
+                        WicExtPixelFormat::Base(WicPixelFormat::Bgr24) => (
+                            u8_to_u16(px[2]),
+                            u8_to_u16(px[1]),
+                            u8_to_u16(px[0]),
+                            u16::MAX,
+                        ),
+                        WicExtPixelFormat::Base(WicPixelFormat::Rgba32) => (
+                            u8_to_u16(px[0]),
+                            u8_to_u16(px[1]),
+                            u8_to_u16(px[2]),
+                            u8_to_u16(px[3]),
+                        ),
+                        WicExtPixelFormat::Base(WicPixelFormat::Bgra32) => (
+                            u8_to_u16(px[2]),
+                            u8_to_u16(px[1]),
+                            u8_to_u16(px[0]),
+                            u8_to_u16(px[3]),
+                        ),
+                        WicExtPixelFormat::Base(WicPixelFormat::Pbgra32) => {
+                            let a = px[3];
+                            (
+                                u8_to_u16(unpremul_u8(px[2], a)),
+                                u8_to_u16(unpremul_u8(px[1], a)),
+                                u8_to_u16(unpremul_u8(px[0], a)),
+                                u8_to_u16(a),
+                            )
+                        }
+                        WicExtPixelFormat::Rgb48 => (
+                            read_u16_le(px, 0),
+                            read_u16_le(px, 2),
+                            read_u16_le(px, 4),
+                            u16::MAX,
+                        ),
+                        WicExtPixelFormat::Rgba64 => (
+                            read_u16_le(px, 0),
+                            read_u16_le(px, 2),
+                            read_u16_le(px, 4),
+                            read_u16_le(px, 6),
+                        ),
+                        WicExtPixelFormat::Rgba128Float => (
+                            f32_to_u16(read_f32_le(px, 0)),
+                            f32_to_u16(read_f32_le(px, 4)),
+                            f32_to_u16(read_f32_le(px, 8)),
+                            f32_to_u16(read_f32_le(px, 12)),
+                        ),
+                    };
+                    out.extend_from_slice(&r.to_le_bytes());
+                    out.extend_from_slice(&g.to_le_bytes());
+                    out.extend_from_slice(&b.to_le_bytes());
+                    if dst_format == WicExtPixelFormat::Rgba64 {
+                        out.extend_from_slice(&a.to_le_bytes());
+                    }
+                }
+            }
+            (_, WicExtPixelFormat::Base(dst_base)) => {
+                for px in src_pixels.chunks_exact(src_bpp) {
+                    let (r, g, b, a) = match src_format {
+                        WicExtPixelFormat::Rgb48 => (
+                            u16_to_u8(read_u16_le(px, 0)),
+                            u16_to_u8(read_u16_le(px, 2)),
+                            u16_to_u8(read_u16_le(px, 4)),
+                            255,
+                        ),
+                        WicExtPixelFormat::Rgba64 => (
+                            u16_to_u8(read_u16_le(px, 0)),
+                            u16_to_u8(read_u16_le(px, 2)),
+                            u16_to_u8(read_u16_le(px, 4)),
+                            u16_to_u8(read_u16_le(px, 6)),
+                        ),
+                        WicExtPixelFormat::Rgba128Float => (
+                            f32_to_u8(read_f32_le(px, 0)),
+                            f32_to_u8(read_f32_le(px, 4)),
+                            f32_to_u8(read_f32_le(px, 8)),
+                            f32_to_u8(read_f32_le(px, 12)),
+                        ),
+                        WicExtPixelFormat::Base(_) => {
+                            return Err(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT)
+                        }
+                    };
+                    match dst_base {
+                        WicPixelFormat::Gray8 => out.push(gray8_from_rgb8(r, g, b)),
+                        WicPixelFormat::Rgb24 => out.extend_from_slice(&[r, g, b]),
+                        WicPixelFormat::Bgr24 => out.extend_from_slice(&[b, g, r]),
+                        WicPixelFormat::Rgba32 => out.extend_from_slice(&[r, g, b, a]),
+                        WicPixelFormat::Bgra32 => out.extend_from_slice(&[b, g, r, a]),
+                        WicPixelFormat::Pbgra32 => {
+                            out.extend_from_slice(&[
+                                premul_u8(b, a),
+                                premul_u8(g, a),
+                                premul_u8(r, a),
+                                a,
+                            ]);
+                        }
+                    }
+                }
+                return Ok(Self::from_decoded(DecodedImage {
+                    width,
+                    height,
+                    format: dst_base,
+                    container,
+                    pixels: out,
+                }));
+            }
+        }
+
+        match dst_format {
+            WicExtPixelFormat::Base(dst_base) => Ok(Self::from_decoded(DecodedImage {
+                width,
+                height,
+                format: dst_base,
+                container,
+                pixels: out,
+            })),
+            WicExtPixelFormat::Rgb48
+            | WicExtPixelFormat::Rgba64
+            | WicExtPixelFormat::Rgba128Float => Ok(Self::HighDepth(Arc::new(ExtImage {
+                width,
+                height,
+                format: dst_format,
+                container,
+                pixels: out,
+            }))),
+        }
+    }
+
+    fn into_decoded_image(self) -> Result<DecodedImage, i32> {
+        match self {
+            Self::Base(img) => Ok((*img).clone()),
+            Self::HighDepth(ref ext) => {
+                let target = match ext.format {
+                    WicExtPixelFormat::Rgb48 => WicPixelFormat::Rgb24,
+                    WicExtPixelFormat::Rgba64 | WicExtPixelFormat::Rgba128Float => {
+                        WicPixelFormat::Rgba32
+                    }
+                    WicExtPixelFormat::Base(base) => base,
+                };
+                self.to_decoded_image(target)
+            }
+        }
+    }
+
+    fn to_decoded_image(&self, target: WicPixelFormat) -> Result<DecodedImage, i32> {
+        match self.convert(WicExtPixelFormat::Base(target))? {
+            Self::Base(img) => Ok((*img).clone()),
+            Self::HighDepth(_) => Err(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT),
+        }
+    }
+}
+
+fn validate_copy_rect(
+    width: u32,
+    height: u32,
+    rect: Option<WicRect>,
+) -> Result<(usize, usize, usize, usize), i32> {
+    match rect {
+        Some(r) => {
+            if r.x < 0 || r.y < 0 || r.width < 0 || r.height < 0 {
+                return Err(E_INVALIDARG);
+            }
+            let x = r.x as u32;
+            let y = r.y as u32;
+            let w = r.width as u32;
+            let h = r.height as u32;
+            if x.checked_add(w).map_or(true, |e| e > width)
+                || y.checked_add(h).map_or(true, |e| e > height)
+            {
+                return Err(E_INVALIDARG);
+            }
+            Ok((x as usize, y as usize, w as usize, h as usize))
+        }
+        None => Ok((0, 0, width as usize, height as usize)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_packed_rows(
+    src_pixels: &[u8],
+    src_stride: usize,
+    bpp: usize,
+    rx: usize,
+    ry: usize,
+    rw: usize,
+    rh: usize,
+    dst_stride: u32,
+    dst: &mut [u8],
+) -> Result<(), i32> {
+    let copy_row_bytes = rw.checked_mul(bpp).ok_or(E_INVALIDARG)?;
+    let dst_stride_usize = dst_stride as usize;
+    if dst_stride_usize < copy_row_bytes {
+        return Err(E_INVALIDARG);
+    }
+    if rh == 0 || rw == 0 {
+        return Ok(());
+    }
+    let needed = (rh - 1)
+        .checked_mul(dst_stride_usize)
+        .and_then(|v| v.checked_add(copy_row_bytes))
+        .ok_or(WINCODEC_ERR_INSUFFICIENTBUFFER)?;
+    if dst.len() < needed {
+        return Err(WINCODEC_ERR_INSUFFICIENTBUFFER);
+    }
+    for row in 0..rh {
+        let src_off = (ry + row) * src_stride + rx * bpp;
+        let dst_off = row * dst_stride_usize;
+        dst[dst_off..dst_off + copy_row_bytes]
+            .copy_from_slice(&src_pixels[src_off..src_off + copy_row_bytes]);
+    }
+    Ok(())
+}
+
 /// Decoded in-memory raster image buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedImage {
@@ -418,48 +1199,18 @@ impl DecodedImage {
         dst_stride: u32,
         dst: &mut [u8],
     ) -> Result<(), i32> {
-        let (rx, ry, rw, rh) = match rect {
-            Some(r) => {
-                if r.x < 0 || r.y < 0 || r.width < 0 || r.height < 0 {
-                    return Err(E_INVALIDARG);
-                }
-                let x = r.x as u32;
-                let y = r.y as u32;
-                let w = r.width as u32;
-                let h = r.height as u32;
-                if x.checked_add(w).map_or(true, |e| e > self.width)
-                    || y.checked_add(h).map_or(true, |e| e > self.height)
-                {
-                    return Err(E_INVALIDARG);
-                }
-                (x as usize, y as usize, w as usize, h as usize)
-            }
-            None => (0, 0, self.width as usize, self.height as usize),
-        };
-        let bpp = self.format.bytes_per_pixel();
-        let copy_row_bytes = rw.checked_mul(bpp).ok_or(E_INVALIDARG)?;
-        let dst_stride_usize = dst_stride as usize;
-        if dst_stride_usize < copy_row_bytes {
-            return Err(E_INVALIDARG);
-        }
-        if rh == 0 || rw == 0 {
-            return Ok(());
-        }
-        let needed = (rh - 1)
-            .checked_mul(dst_stride_usize)
-            .and_then(|v| v.checked_add(copy_row_bytes))
-            .ok_or(WINCODEC_ERR_INSUFFICIENTBUFFER)?;
-        if dst.len() < needed {
-            return Err(WINCODEC_ERR_INSUFFICIENTBUFFER);
-        }
-        let src_stride = self.stride();
-        for row in 0..rh {
-            let src_off = (ry + row) * src_stride + rx * bpp;
-            let dst_off = row * dst_stride_usize;
-            dst[dst_off..dst_off + copy_row_bytes]
-                .copy_from_slice(&self.pixels[src_off..src_off + copy_row_bytes]);
-        }
-        Ok(())
+        let (rx, ry, rw, rh) = validate_copy_rect(self.width, self.height, rect)?;
+        copy_packed_rows(
+            &self.pixels,
+            self.stride(),
+            self.format.bytes_per_pixel(),
+            rx,
+            ry,
+            rw,
+            rh,
+            dst_stride,
+            dst,
+        )
     }
 
     /// Converts this image into `dst_format`.
@@ -490,30 +1241,24 @@ impl DecodedImage {
                     let a = px[3];
                     if a == 0 {
                         (0, 0, 0, 0)
-                    } else if a == 255 {
-                        (px[2], px[1], px[0], 255)
                     } else {
-                        let unpremul = |c: u8| -> u8 {
-                            ((u16::from(c) * 255 + u16::from(a) / 2) / u16::from(a)).min(255) as u8
-                        };
-                        (unpremul(px[2]), unpremul(px[1]), unpremul(px[0]), a)
+                        (
+                            unpremul_u8(px[2], a),
+                            unpremul_u8(px[1], a),
+                            unpremul_u8(px[0], a),
+                            a,
+                        )
                     }
                 }
             };
             match dst_format {
-                WicPixelFormat::Gray8 => {
-                    let y = ((77 * u16::from(r) + 150 * u16::from(g) + 29 * u16::from(b) + 128)
-                        >> 8) as u8;
-                    out.push(y);
-                }
+                WicPixelFormat::Gray8 => out.push(gray8_from_rgb8(r, g, b)),
                 WicPixelFormat::Rgb24 => out.extend_from_slice(&[r, g, b]),
                 WicPixelFormat::Bgr24 => out.extend_from_slice(&[b, g, r]),
                 WicPixelFormat::Rgba32 => out.extend_from_slice(&[r, g, b, a]),
                 WicPixelFormat::Bgra32 => out.extend_from_slice(&[b, g, r, a]),
                 WicPixelFormat::Pbgra32 => {
-                    let premul =
-                        |c: u8| -> u8 { ((u16::from(c) * u16::from(a) + 127) / 255) as u8 };
-                    out.extend_from_slice(&[premul(b), premul(g), premul(r), a]);
+                    out.extend_from_slice(&[premul_u8(b, a), premul_u8(g, a), premul_u8(r, a), a]);
                 }
             }
         }
@@ -817,11 +1562,16 @@ fn decode_bmp(data: &[u8]) -> Result<DecodedImage, i32> {
 
     let out_len = validate_image_dims(width, height, bpp)?;
     let row_bytes = (width as usize).checked_mul(bpp).ok_or(E_OUTOFMEMORY)?;
-    let file_stride = (row_bytes + 3) & !3;
+    let file_stride = row_bytes.checked_add(3).ok_or(E_OUTOFMEMORY)? & !3;
     let total_file_bytes = file_stride
         .checked_mul(height as usize)
         .ok_or(E_OUTOFMEMORY)?;
-    if bf_off_bits < 14 + bi_size
+    let min_off = if bit_count == 32 && compression == 3 {
+        (14 + bi_size).max(66)
+    } else {
+        14 + bi_size
+    };
+    if bf_off_bits < min_off
         || bf_off_bits
             .checked_add(total_file_bytes)
             .map_or(true, |e| e > data.len())
@@ -982,7 +1732,11 @@ impl<'a> BitReader<'a> {
             rem -= 1;
         }
         if rem > 0 {
-            if self.byte_pos + rem > self.data.len() {
+            if self
+                .byte_pos
+                .checked_add(rem)
+                .map_or(true, |end| end > self.data.len())
+            {
                 return Err(WINCODEC_ERR_BADIMAGE);
             }
             out.extend_from_slice(&self.data[self.byte_pos..self.byte_pos + rem]);
@@ -1135,7 +1889,10 @@ pub(crate) fn inflate_zlib_bounded(zlib: &[u8], expected_len: usize) -> Result<V
     ];
 
     let mut bits = BitReader::new(&zlib[2..]);
-    let mut out = Vec::with_capacity(expected_len.min(WIC_MAX_DECODED_BYTES));
+    let initial_cap = expected_len
+        .min(zlib.len().saturating_mul(8).max(4096))
+        .min(WIC_MAX_DECODED_BYTES);
+    let mut out = Vec::with_capacity(initial_cap);
 
     loop {
         let bfinal = bits.read_bits(1)?;
@@ -1279,7 +2036,7 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-pub(crate) fn decode_png(data: &[u8]) -> Result<DecodedImage, i32> {
+fn decode_png_ext(data: &[u8]) -> Result<WicBuffer, i32> {
     const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     if data.len() < 8 || &data[0..8] != PNG_SIG {
         return Err(WINCODEC_ERR_BADHEADER);
@@ -1292,7 +2049,7 @@ pub(crate) fn decode_png(data: &[u8]) -> Result<DecodedImage, i32> {
     let mut idat = Vec::new();
     let mut saw_iend = false;
 
-    while pos + 12 <= data.len() {
+    while pos.checked_add(12).is_some_and(|end| end <= data.len()) {
         let len =
             u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let ctype = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]];
@@ -1333,14 +2090,30 @@ pub(crate) fn decode_png(data: &[u8]) -> Result<DecodedImage, i32> {
                 if interlace != 0 {
                     return Err(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT);
                 }
-                if bit_depth != 8 || !matches!(color_type, 0 | 2 | 3 | 4 | 6) {
+                if color_type == 3 && bit_depth == 16 {
+                    return Err(WINCODEC_ERR_BADHEADER);
+                }
+                if !matches!(
+                    (bit_depth, color_type),
+                    (8, 0 | 2 | 3 | 4 | 6) | (16, 0 | 2 | 4 | 6)
+                ) {
                     return Err(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT);
                 }
-                let _ = validate_image_dims(width, height, 4)?;
+                let max_bpp = if bit_depth == 16 {
+                    match color_type {
+                        0 | 2 => 6,
+                        _ => 8,
+                    }
+                } else {
+                    4
+                };
+                let _ = validate_image_dims(width, height, max_bpp)?;
                 ihdr = Some((width, height, bit_depth, color_type));
             }
             b"PLTE" => {
                 if ihdr.is_none()
+                    || palette.is_some()
+                    || !idat.is_empty()
                     || payload.is_empty()
                     || payload.len() % 3 != 0
                     || payload.len() > 768
@@ -1380,7 +2153,7 @@ pub(crate) fn decode_png(data: &[u8]) -> Result<DecodedImage, i32> {
         pos = crc_end;
     }
 
-    let Some((width, height, _bit_depth, color_type)) = ihdr else {
+    let Some((width, height, bit_depth, color_type)) = ihdr else {
         return Err(WINCODEC_ERR_BADHEADER);
     };
     if !saw_iend || idat.is_empty() {
@@ -1390,11 +2163,12 @@ pub(crate) fn decode_png(data: &[u8]) -> Result<DecodedImage, i32> {
         return Err(WINCODEC_ERR_BADHEADER);
     }
 
+    let bytes_per_sample = usize::from(bit_depth / 8);
     let bpp = match color_type {
-        0 | 3 => 1usize,
-        4 => 2usize,
-        2 => 3usize,
-        6 => 4usize,
+        0 | 3 => bytes_per_sample,
+        4 => 2 * bytes_per_sample,
+        2 => 3 * bytes_per_sample,
+        6 => 4 * bytes_per_sample,
         _ => return Err(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT),
     };
     let row_bytes = (width as usize).checked_mul(bpp).ok_or(E_OUTOFMEMORY)?;
@@ -1402,14 +2176,17 @@ pub(crate) fn decode_png(data: &[u8]) -> Result<DecodedImage, i32> {
     let expected_raw = scanline_stride
         .checked_mul(height as usize)
         .ok_or(E_OUTOFMEMORY)?;
-    if expected_raw > WIC_MAX_DECODED_BYTES + (height as usize) {
+    if expected_raw > WIC_MAX_DECODED_BYTES.saturating_add(height as usize) {
         return Err(E_OUTOFMEMORY);
     }
 
     let raw = inflate_zlib_bounded(&idat, expected_raw)?;
 
     // Unfilter all scanlines in-place into `unfiltered`.
-    let mut unfiltered = vec![0u8; row_bytes * (height as usize)];
+    let unfiltered_len = row_bytes
+        .checked_mul(height as usize)
+        .ok_or(E_OUTOFMEMORY)?;
+    let mut unfiltered = vec![0u8; unfiltered_len];
     for y in 0..(height as usize) {
         let src_base = y * scanline_stride;
         let filter = raw[src_base];
@@ -1461,6 +2238,85 @@ pub(crate) fn decode_png(data: &[u8]) -> Result<DecodedImage, i32> {
         }
     }
 
+    if bit_depth == 16 {
+        let pixel_count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(E_OUTOFMEMORY)?;
+        return match color_type {
+            0 => {
+                let out_len = pixel_count.checked_mul(6).ok_or(E_OUTOFMEMORY)?;
+                if out_len > WIC_MAX_DECODED_BYTES {
+                    return Err(E_OUTOFMEMORY);
+                }
+                let mut rgb48 = Vec::with_capacity(out_len);
+                for g_be in unfiltered.chunks_exact(2) {
+                    let g_le = [g_be[1], g_be[0]];
+                    rgb48.extend_from_slice(&g_le);
+                    rgb48.extend_from_slice(&g_le);
+                    rgb48.extend_from_slice(&g_le);
+                }
+                Ok(WicBuffer::HighDepth(Arc::new(ExtImage {
+                    width,
+                    height,
+                    format: WicExtPixelFormat::Rgb48,
+                    container: GUID_CONTAINER_FORMAT_PNG,
+                    pixels: rgb48,
+                })))
+            }
+            2 => {
+                let mut rgb48 = Vec::with_capacity(unfiltered.len());
+                for ch in unfiltered.chunks_exact(2) {
+                    rgb48.push(ch[1]);
+                    rgb48.push(ch[0]);
+                }
+                Ok(WicBuffer::HighDepth(Arc::new(ExtImage {
+                    width,
+                    height,
+                    format: WicExtPixelFormat::Rgb48,
+                    container: GUID_CONTAINER_FORMAT_PNG,
+                    pixels: rgb48,
+                })))
+            }
+            4 => {
+                let out_len = pixel_count.checked_mul(8).ok_or(E_OUTOFMEMORY)?;
+                if out_len > WIC_MAX_DECODED_BYTES {
+                    return Err(E_OUTOFMEMORY);
+                }
+                let mut rgba64 = Vec::with_capacity(out_len);
+                for ga in unfiltered.chunks_exact(4) {
+                    let g_le = [ga[1], ga[0]];
+                    let a_le = [ga[3], ga[2]];
+                    rgba64.extend_from_slice(&g_le);
+                    rgba64.extend_from_slice(&g_le);
+                    rgba64.extend_from_slice(&g_le);
+                    rgba64.extend_from_slice(&a_le);
+                }
+                Ok(WicBuffer::HighDepth(Arc::new(ExtImage {
+                    width,
+                    height,
+                    format: WicExtPixelFormat::Rgba64,
+                    container: GUID_CONTAINER_FORMAT_PNG,
+                    pixels: rgba64,
+                })))
+            }
+            6 => {
+                let mut rgba64 = Vec::with_capacity(unfiltered.len());
+                for ch in unfiltered.chunks_exact(2) {
+                    rgba64.push(ch[1]);
+                    rgba64.push(ch[0]);
+                }
+                Ok(WicBuffer::HighDepth(Arc::new(ExtImage {
+                    width,
+                    height,
+                    format: WicExtPixelFormat::Rgba64,
+                    container: GUID_CONTAINER_FORMAT_PNG,
+                    pixels: rgba64,
+                })))
+            }
+            _ => Err(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT),
+        };
+    }
+
     let (format, pixels) = match color_type {
         0 => (WicPixelFormat::Gray8, unfiltered),
         2 => (WicPixelFormat::Rgb24, unfiltered),
@@ -1494,17 +2350,42 @@ pub(crate) fn decode_png(data: &[u8]) -> Result<DecodedImage, i32> {
         _ => return Err(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT),
     };
 
-    Ok(DecodedImage {
+    Ok(WicBuffer::from_decoded(DecodedImage {
         width,
         height,
         format,
         container: GUID_CONTAINER_FORMAT_PNG,
         pixels,
-    })
+    }))
+}
+
+pub(crate) fn decode_png(data: &[u8]) -> Result<DecodedImage, i32> {
+    decode_png_ext(data)?.into_decoded_image()
 }
 
 /// Decoded image frame paired with its horizontal and vertical DPI.
 pub type DecodedFrameWithDpi = (DecodedImage, f64, f64);
+
+fn decode_image_frames_with_dpi_ext(data: &[u8]) -> Result<(Guid, Vec<StoredExtFrame>), i32> {
+    if data.len() > WIC_MAX_INPUT_BYTES {
+        return Err(E_OUTOFMEMORY);
+    }
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Ok((
+            GUID_CONTAINER_FORMAT_PNG,
+            vec![(decode_png_ext(data)?, 96.0, 96.0)],
+        ))
+    } else {
+        let (container, frames) = decode_image_frames_with_dpi(data)?;
+        Ok((
+            container,
+            frames
+                .into_iter()
+                .map(|(img, dx, dy)| (WicBuffer::from_decoded(img), dx, dy))
+                .collect(),
+        ))
+    }
+}
 
 /// Decodes BMP, PNG, baseline JPEG (`SOF0`), GIF87a/GIF89a, ICO/CUR, TIFF, or TGA bytes
 /// along with per-frame `(dpi_x, dpi_y)` values.
@@ -1722,30 +2603,30 @@ struct WicDecoderState {
     container: Guid,
     expected_container: Option<Guid>,
     initialized: AtomicBool,
-    frames: Mutex<Vec<StoredFrame>>,
+    frames: Mutex<Vec<StoredExtFrame>>,
     tracker: Arc<WicTracker>,
 }
 
-type StoredFrame = (Arc<DecodedImage>, f64, f64);
+type StoredExtFrame = (WicBuffer, f64, f64);
 
 #[derive(Debug)]
 struct WicConverterState {
-    converted: Mutex<Option<StoredFrame>>,
+    converted: Mutex<Option<StoredExtFrame>>,
 }
 
 #[derive(Debug)]
 struct WicScalerState {
-    scaled: Mutex<Option<StoredFrame>>,
+    scaled: Mutex<Option<StoredExtFrame>>,
 }
 
 #[derive(Debug)]
 struct WicClipperState {
-    clipped: Mutex<Option<StoredFrame>>,
+    clipped: Mutex<Option<StoredExtFrame>>,
 }
 
 #[derive(Debug)]
 struct WicFlipRotatorState {
-    transformed: Mutex<Option<StoredFrame>>,
+    transformed: Mutex<Option<StoredExtFrame>>,
 }
 
 #[derive(Debug)]
@@ -1840,7 +2721,7 @@ impl Drop for WicStreamState {
 }
 
 struct WicBitmapInner {
-    image: Arc<DecodedImage>,
+    image: WicBuffer,
     dpi_x: f64,
     dpi_y: f64,
 }
@@ -1850,7 +2731,7 @@ struct WicBitmapState {
 }
 
 impl WicBitmapState {
-    fn new(image: Arc<DecodedImage>) -> Self {
+    fn new(image: WicBuffer) -> Self {
         Self {
             inner: Mutex::new(WicBitmapInner {
                 image,
@@ -1868,7 +2749,7 @@ struct WicBitmapLockState {
     width: u32,
     height: u32,
     stride: u32,
-    format: WicPixelFormat,
+    format: WicExtPixelFormat,
     flags: u32,
     staging: Mutex<Vec<u8>>,
 }
@@ -1890,19 +2771,31 @@ impl Drop for WicBitmapLockState {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let dst = Arc::make_mut(&mut parent.image);
-        if dst.format != self.format {
-            return;
-        }
-        let dst_stride = (dst.width as usize).saturating_mul(bpp);
+        let (dst_w, dst_pixels) = match &mut parent.image {
+            WicBuffer::Base(img) => {
+                if WicExtPixelFormat::Base(img.format) != self.format {
+                    return;
+                }
+                let dst = Arc::make_mut(img);
+                (dst.width as usize, &mut dst.pixels)
+            }
+            WicBuffer::HighDepth(img) => {
+                if img.format != self.format {
+                    return;
+                }
+                let dst = Arc::make_mut(img);
+                (dst.width as usize, &mut dst.pixels)
+            }
+        };
+        let dst_stride = dst_w.saturating_mul(bpp);
         for row in 0..(self.height as usize) {
             let src_off = row * lock_stride;
             let dst_y = (self.y as usize) + row;
             let dst_off = dst_y * dst_stride + (self.x as usize) * bpp;
             if src_off + copy_row_bytes <= staging.len()
-                && dst_off + copy_row_bytes <= dst.pixels.len()
+                && dst_off + copy_row_bytes <= dst_pixels.len()
             {
-                dst.pixels[dst_off..dst_off + copy_row_bytes]
+                dst_pixels[dst_off..dst_off + copy_row_bytes]
                     .copy_from_slice(&staging[src_off..src_off + copy_row_bytes]);
             }
         }
@@ -1913,7 +2806,7 @@ impl Drop for WicBitmapLockState {
 enum WicPayload {
     Factory(Arc<WicFactoryState>),
     Decoder(Arc<WicDecoderState>),
-    FrameDecode(Arc<DecodedImage>, f64, f64),
+    FrameDecode(WicBuffer, f64, f64),
     Bitmap(Arc<WicBitmapState>),
     BitmapLock(Arc<WicBitmapLockState>),
     FormatConverter(Arc<WicConverterState>),
@@ -2149,12 +3042,12 @@ unsafe fn write_all_to_istream(stream: *mut c_void, data: &[u8]) -> Result<(), i
 
 // ---- `IWICBitmapSource` Helper for Reading Any Guest/Local Source ----
 
-unsafe fn read_bitmap_source(source: *mut c_void) -> Result<DecodedImage, i32> {
+unsafe fn read_bitmap_source(source: *mut c_void) -> Result<WicBuffer, i32> {
     if !is_valid_guest_ptr(source) {
         return Err(E_INVALIDARG);
     }
     if let Some(obj) = unsafe { valid_wic_obj(source.cast()) } {
-        return image_of_source(obj).map(|img| (*img).clone());
+        return buffer_of_source(obj);
     }
 
     type FnGetSize = unsafe extern "win64" fn(*mut c_void, *mut u32, *mut u32) -> i32;
@@ -2181,7 +3074,8 @@ unsafe fn read_bitmap_source(source: *mut c_void) -> Result<DecodedImage, i32> {
     if hr < 0 {
         return Err(hr);
     }
-    let format = WicPixelFormat::from_guid(&fmt_guid).ok_or(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT)?;
+    let format =
+        WicExtPixelFormat::from_guid(&fmt_guid).ok_or(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT)?;
     let total_bytes = validate_image_dims(width, height, format.bytes_per_pixel())?;
     let stride = (width as usize) * format.bytes_per_pixel();
     let mut pixels = vec![0u8; total_bytes];
@@ -2199,13 +3093,24 @@ unsafe fn read_bitmap_source(source: *mut c_void) -> Result<DecodedImage, i32> {
             return Err(hr);
         }
     }
-    Ok(DecodedImage {
-        width,
-        height,
-        format,
-        container: Guid::new(0, 0, 0, [0; 8]),
-        pixels,
-    })
+    match format {
+        WicExtPixelFormat::Base(base) => Ok(WicBuffer::from_decoded(DecodedImage {
+            width,
+            height,
+            format: base,
+            container: Guid::new(0, 0, 0, [0; 8]),
+            pixels,
+        })),
+        WicExtPixelFormat::Rgb48 | WicExtPixelFormat::Rgba64 | WicExtPixelFormat::Rgba128Float => {
+            Ok(WicBuffer::HighDepth(Arc::new(ExtImage {
+                width,
+                height,
+                format,
+                container: Guid::new(0, 0, 0, [0; 8]),
+                pixels,
+            })))
+        }
+    }
 }
 
 // ---- `IWICImagingFactory` / `IWICImagingFactory2` Methods ----
@@ -2255,7 +3160,7 @@ unsafe extern "win64" fn wic_factory_create_decoder_from_filename(
     let Ok(bytes) = std::fs::read(&host_path) else {
         return HRESULT_FILE_NOT_FOUND;
     };
-    let (container, decoded_frames) = match decode_image_frames_with_dpi(&bytes) {
+    let (container, decoded_frames) = match decode_image_frames_with_dpi_ext(&bytes) {
         Ok(res) => res,
         Err(hr) => return hr,
     };
@@ -2263,12 +3168,7 @@ unsafe extern "win64" fn wic_factory_create_decoder_from_filename(
         container,
         expected_container: None,
         initialized: AtomicBool::new(true),
-        frames: Mutex::new(
-            decoded_frames
-                .into_iter()
-                .map(|(img, dx, dy)| (Arc::new(img), dx, dy))
-                .collect(),
-        ),
+        frames: Mutex::new(decoded_frames),
         tracker: Arc::clone(&fac.tracker),
     });
     let dec_obj = alloc_wic_com(WicPayload::Decoder(dec), Some(&fac.tracker));
@@ -2317,7 +3217,7 @@ unsafe extern "win64" fn wic_factory_create_decoder_from_file_handle(
     if bytes.len() > WIC_MAX_INPUT_BYTES {
         return E_OUTOFMEMORY;
     }
-    let (container, decoded_frames) = match decode_image_frames_with_dpi(&bytes) {
+    let (container, decoded_frames) = match decode_image_frames_with_dpi_ext(&bytes) {
         Ok(res) => res,
         Err(hr) => return hr,
     };
@@ -2325,12 +3225,7 @@ unsafe extern "win64" fn wic_factory_create_decoder_from_file_handle(
         container,
         expected_container: None,
         initialized: AtomicBool::new(true),
-        frames: Mutex::new(
-            decoded_frames
-                .into_iter()
-                .map(|(img, dx, dy)| (Arc::new(img), dx, dy))
-                .collect(),
-        ),
+        frames: Mutex::new(decoded_frames),
         tracker: Arc::clone(&fac.tracker),
     });
     let dec_obj = alloc_wic_com(WicPayload::Decoder(dec), Some(&fac.tracker));
@@ -2391,7 +3286,7 @@ unsafe extern "win64" fn wic_factory_create_decoder_from_stream(
         Ok(b) => b,
         Err(hr) => return hr,
     };
-    let (container, decoded_frames) = match decode_image_frames_with_dpi(&bytes) {
+    let (container, decoded_frames) = match decode_image_frames_with_dpi_ext(&bytes) {
         Ok(res) => res,
         Err(hr) => return hr,
     };
@@ -2399,12 +3294,7 @@ unsafe extern "win64" fn wic_factory_create_decoder_from_stream(
         container,
         expected_container: None,
         initialized: AtomicBool::new(true),
-        frames: Mutex::new(
-            decoded_frames
-                .into_iter()
-                .map(|(img, dx, dy)| (Arc::new(img), dx, dy))
-                .collect(),
-        ),
+        frames: Mutex::new(decoded_frames),
         tracker: Arc::clone(&fac.tracker),
     });
     let dec_obj = alloc_wic_com(WicPayload::Decoder(dec), Some(&fac.tracker));
@@ -2553,7 +3443,7 @@ unsafe extern "win64" fn wic_factory_create_bitmap_from_memory(
     let Some(fmt_guid) = (unsafe { read_guid_unaligned(pixel_format) }) else {
         return E_INVALIDARG;
     };
-    let Some(format) = WicPixelFormat::from_guid(&fmt_guid) else {
+    let Some(format) = WicExtPixelFormat::from_guid(&fmt_guid) else {
         return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
     };
     let bpp = format.bytes_per_pixel();
@@ -2585,13 +3475,24 @@ unsafe extern "win64" fn wic_factory_create_bitmap_from_memory(
             .copy_from_slice(&src_slice[src_off..src_off + row_bytes]);
     }
 
-    let bmp = Arc::new(DecodedImage {
-        width: ui_width,
-        height: ui_height,
-        format,
-        container: Guid::new(0, 0, 0, [0; 8]),
-        pixels,
-    });
+    let bmp = match format {
+        WicExtPixelFormat::Base(base) => WicBuffer::from_decoded(DecodedImage {
+            width: ui_width,
+            height: ui_height,
+            format: base,
+            container: Guid::new(0, 0, 0, [0; 8]),
+            pixels,
+        }),
+        WicExtPixelFormat::Rgb48 | WicExtPixelFormat::Rgba64 | WicExtPixelFormat::Rgba128Float => {
+            WicBuffer::HighDepth(Arc::new(ExtImage {
+                width: ui_width,
+                height: ui_height,
+                format,
+                container: Guid::new(0, 0, 0, [0; 8]),
+                pixels,
+            }))
+        }
+    };
     let bmp_obj = alloc_wic_com(
         WicPayload::Bitmap(Arc::new(WicBitmapState::new(bmp))),
         Some(&fac.tracker),
@@ -2657,7 +3558,7 @@ unsafe extern "win64" fn wic_factory_create_bitmap(
     let Some(fmt_guid) = (unsafe { read_guid_unaligned(pixel_format) }) else {
         return E_INVALIDARG;
     };
-    let Some(format) = WicPixelFormat::from_guid(&fmt_guid) else {
+    let Some(format) = WicExtPixelFormat::from_guid(&fmt_guid) else {
         return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
     };
     let bpp = format.bytes_per_pixel();
@@ -2665,13 +3566,24 @@ unsafe extern "win64" fn wic_factory_create_bitmap(
         Ok(b) => b,
         Err(hr) => return hr,
     };
-    let bmp = Arc::new(DecodedImage {
-        width: ui_width,
-        height: ui_height,
-        format,
-        container: Guid::new(0, 0, 0, [0; 8]),
-        pixels: vec![0u8; total_bytes],
-    });
+    let bmp = match format {
+        WicExtPixelFormat::Base(base) => WicBuffer::from_decoded(DecodedImage {
+            width: ui_width,
+            height: ui_height,
+            format: base,
+            container: Guid::new(0, 0, 0, [0; 8]),
+            pixels: vec![0u8; total_bytes],
+        }),
+        WicExtPixelFormat::Rgb48 | WicExtPixelFormat::Rgba64 | WicExtPixelFormat::Rgba128Float => {
+            WicBuffer::HighDepth(Arc::new(ExtImage {
+                width: ui_width,
+                height: ui_height,
+                format,
+                container: Guid::new(0, 0, 0, [0; 8]),
+                pixels: vec![0u8; total_bytes],
+            }))
+        }
+    };
     let bmp_obj = alloc_wic_com(
         WicPayload::Bitmap(Arc::new(WicBitmapState::new(bmp))),
         Some(&fac.tracker),
@@ -2728,7 +3640,7 @@ unsafe extern "win64" fn wic_decoder_initialize(
         Ok(b) => b,
         Err(hr) => return hr,
     };
-    let (detected, decoded_frames) = match decode_image_frames_with_dpi(&bytes) {
+    let (detected, decoded_frames) = match decode_image_frames_with_dpi_ext(&bytes) {
         Ok(res) => res,
         Err(hr) => return hr,
     };
@@ -2744,10 +3656,7 @@ unsafe extern "win64" fn wic_decoder_initialize(
     if dec.initialized.load(Ordering::Acquire) {
         return WINCODEC_ERR_WRONGSTATE;
     }
-    *frames_guard = decoded_frames
-        .into_iter()
-        .map(|(img, dx, dy)| (Arc::new(img), dx, dy))
-        .collect();
+    *frames_guard = decoded_frames;
     dec.initialized.store(true, Ordering::Release);
     S_OK
 }
@@ -2812,7 +3721,7 @@ unsafe extern "win64" fn wic_decoder_get_frame(
         let Some((img, dx, dy)) = frames.get(index as usize) else {
             return WINCODEC_ERR_FRAMEMISSING;
         };
-        (Arc::clone(img), *dx, *dy)
+        (img.clone(), *dx, *dy)
     };
     let frame_obj = alloc_wic_com(
         WicPayload::FrameDecode(frame_img, dpi_x, dpi_y),
@@ -2853,49 +3762,49 @@ unsafe extern "win64" fn wic_decoder_get_color_contexts(
 
 // ---- `IWICBitmapSource` / `IWICBitmapFrameDecode` / `IWICBitmap` / `IWICFormatConverter` ----
 
-fn image_and_dpi_of_source(obj: &WicComObject) -> Result<StoredFrame, i32> {
+fn image_and_dpi_of_source(obj: &WicComObject) -> Result<StoredExtFrame, i32> {
     match &obj.payload {
-        WicPayload::FrameDecode(img, dx, dy) => Ok((Arc::clone(img), *dx, *dy)),
+        WicPayload::FrameDecode(img, dx, dy) => Ok((img.clone(), *dx, *dy)),
         WicPayload::Bitmap(bmp) => {
             let inner = bmp
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Ok((Arc::clone(&inner.image), inner.dpi_x, inner.dpi_y))
+            Ok((inner.image.clone(), inner.dpi_x, inner.dpi_y))
         }
         WicPayload::FormatConverter(conv) => conv
             .converted
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map(|(img, dx, dy)| (Arc::clone(img), *dx, *dy))
+            .map(|(img, dx, dy)| (img.clone(), *dx, *dy))
             .ok_or(WINCODEC_ERR_WRONGSTATE),
         WicPayload::BitmapScaler(scaler) => scaler
             .scaled
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map(|(img, dx, dy)| (Arc::clone(img), *dx, *dy))
+            .map(|(img, dx, dy)| (img.clone(), *dx, *dy))
             .ok_or(WINCODEC_ERR_WRONGSTATE),
         WicPayload::BitmapClipper(clipper) => clipper
             .clipped
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map(|(img, dx, dy)| (Arc::clone(img), *dx, *dy))
+            .map(|(img, dx, dy)| (img.clone(), *dx, *dy))
             .ok_or(WINCODEC_ERR_WRONGSTATE),
         WicPayload::BitmapFlipRotator(fr) => fr
             .transformed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map(|(img, dx, dy)| (Arc::clone(img), *dx, *dy))
+            .map(|(img, dx, dy)| (img.clone(), *dx, *dy))
             .ok_or(WINCODEC_ERR_WRONGSTATE),
         _ => Err(E_NOINTERFACE),
     }
 }
 
-fn image_of_source(obj: &WicComObject) -> Result<Arc<DecodedImage>, i32> {
+fn buffer_of_source(obj: &WicComObject) -> Result<WicBuffer, i32> {
     image_and_dpi_of_source(obj).map(|(img, _, _)| img)
 }
 
@@ -2910,13 +3819,13 @@ unsafe extern "win64" fn wic_source_get_size(
     let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
         return E_INVALIDARG;
     };
-    let img = match image_of_source(obj) {
+    let img = match buffer_of_source(obj) {
         Ok(i) => i,
         Err(hr) => return hr,
     };
     unsafe {
-        ptr::write_unaligned(pui_width, img.width);
-        ptr::write_unaligned(pui_height, img.height);
+        ptr::write_unaligned(pui_width, img.width());
+        ptr::write_unaligned(pui_height, img.height());
     }
     S_OK
 }
@@ -2931,11 +3840,11 @@ unsafe extern "win64" fn wic_source_get_pixel_format(
     let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
         return E_INVALIDARG;
     };
-    let img = match image_of_source(obj) {
+    let img = match buffer_of_source(obj) {
         Ok(i) => i,
         Err(hr) => return hr,
     };
-    unsafe { ptr::write_unaligned(p_pixel_format, img.format.to_guid()) };
+    unsafe { ptr::write_unaligned(p_pixel_format, img.format().to_guid()) };
     S_OK
 }
 
@@ -2974,7 +3883,7 @@ unsafe extern "win64" fn wic_source_copy_pixels(
     let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
         return E_INVALIDARG;
     };
-    let img = match image_of_source(obj) {
+    let img = match buffer_of_source(obj) {
         Ok(i) => i,
         Err(hr) => return hr,
     };
@@ -3010,7 +3919,7 @@ unsafe extern "win64" fn wic_converter_initialize(
     let Some(dst_guid) = (unsafe { read_guid_unaligned(dst_format) }) else {
         return E_INVALIDARG;
     };
-    let Some(dst_fmt) = WicPixelFormat::from_guid(&dst_guid) else {
+    let Some(dst_fmt) = WicExtPixelFormat::from_guid(&dst_guid) else {
         return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
     };
     {
@@ -3025,7 +3934,7 @@ unsafe extern "win64" fn wic_converter_initialize(
     let (src_img, src_dx, src_dy) = if let Some(src_obj) = unsafe { valid_wic_obj(p_source.cast()) }
     {
         match image_and_dpi_of_source(src_obj) {
-            Ok((img, dx, dy)) => ((*img).clone(), dx, dy),
+            Ok(res) => res,
             Err(hr) => return hr,
         }
     } else {
@@ -3041,8 +3950,7 @@ unsafe extern "win64" fn wic_converter_initialize(
     *conv
         .converted
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some((Arc::new(converted), src_dx, src_dy));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((converted, src_dx, src_dy));
     S_OK
 }
 
@@ -3061,8 +3969,8 @@ unsafe extern "win64" fn wic_converter_can_convert(
     let Some(dst_guid) = (unsafe { read_guid_unaligned(dst_format) }) else {
         return E_INVALIDARG;
     };
-    let ok = WicPixelFormat::from_guid(&src_guid).is_some()
-        && WicPixelFormat::from_guid(&dst_guid).is_some();
+    let ok = WicExtPixelFormat::from_guid(&src_guid).is_some()
+        && WicExtPixelFormat::from_guid(&dst_guid).is_some();
     unsafe { ptr::write_unaligned(pf_can_convert, i32::from(ok)) };
     S_OK
 }
@@ -3086,7 +3994,7 @@ unsafe extern "win64" fn wic_scaler_initialize(
     if ui_width == 0 || ui_height == 0 {
         return E_INVALIDARG;
     }
-    if mode > 4 {
+    if mode > WIC_BITMAP_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC {
         return E_INVALIDARG;
     }
     {
@@ -3101,7 +4009,7 @@ unsafe extern "win64" fn wic_scaler_initialize(
     let (src_img, src_dx, src_dy) = if let Some(src_obj) = unsafe { valid_wic_obj(p_source.cast()) }
     {
         match image_and_dpi_of_source(src_obj) {
-            Ok((img, dx, dy)) => ((*img).clone(), dx, dy),
+            Ok(res) => res,
             Err(hr) => return hr,
         }
     } else {
@@ -3117,8 +4025,7 @@ unsafe extern "win64" fn wic_scaler_initialize(
     *scaler
         .scaled
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some((Arc::new(scaled), src_dx, src_dy));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((scaled, src_dx, src_dy));
     S_OK
 }
 
@@ -3152,7 +4059,7 @@ unsafe extern "win64" fn wic_clipper_initialize(
     let (src_img, src_dx, src_dy) = if let Some(src_obj) = unsafe { valid_wic_obj(p_source.cast()) }
     {
         match image_and_dpi_of_source(src_obj) {
-            Ok((img, dx, dy)) => ((*img).clone(), dx, dy),
+            Ok(res) => res,
             Err(hr) => return hr,
         }
     } else {
@@ -3168,8 +4075,7 @@ unsafe extern "win64" fn wic_clipper_initialize(
     *clipper
         .clipped
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some((Arc::new(clipped), src_dx, src_dy));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((clipped, src_dx, src_dy));
     S_OK
 }
 
@@ -3202,7 +4108,7 @@ unsafe extern "win64" fn wic_flip_rotator_initialize(
     let (src_img, src_dx, src_dy) = if let Some(src_obj) = unsafe { valid_wic_obj(p_source.cast()) }
     {
         match image_and_dpi_of_source(src_obj) {
-            Ok((img, dx, dy)) => ((*img).clone(), dx, dy),
+            Ok(res) => res,
             Err(hr) => return hr,
         }
     } else {
@@ -3217,8 +4123,7 @@ unsafe extern "win64" fn wic_flip_rotator_initialize(
     };
     *fr.transformed
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some((Arc::new(transformed), src_dx, src_dy));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((transformed, src_dx, src_dy));
     S_OK
 }
 
@@ -3247,8 +4152,11 @@ unsafe extern "win64" fn wic_bitmap_lock(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let img = &inner.image;
+        let img_w = img.width();
+        let img_h = img.height();
+        let img_fmt = img.format();
         let (rx, ry, rw, rh) = if prc.is_null() {
-            (0u32, 0u32, img.width, img.height)
+            (0u32, 0u32, img_w, img_h)
         } else if !is_valid_guest_ptr(prc) {
             return E_INVALIDARG;
         } else {
@@ -3266,12 +4174,12 @@ unsafe extern "win64" fn wic_bitmap_lock(
             let Some(bottom) = y.checked_add(h) else {
                 return E_INVALIDARG;
             };
-            if right > img.width || bottom > img.height {
+            if right > img_w || bottom > img_h {
                 return E_INVALIDARG;
             }
             (x, y, w, h)
         };
-        let bpp = img.format.bytes_per_pixel();
+        let bpp = img_fmt.bytes_per_pixel();
         let Some(lock_stride_usize) = (rw as usize).checked_mul(bpp) else {
             return E_INVALIDARG;
         };
@@ -3285,16 +4193,20 @@ unsafe extern "win64" fn wic_bitmap_lock(
             return E_OUTOFMEMORY;
         }
         let mut buf = vec![0u8; total_bytes];
-        let src_stride = (img.width as usize).saturating_mul(bpp);
+        let src_pixels: &[u8] = match img {
+            WicBuffer::Base(b) => &b.pixels,
+            WicBuffer::HighDepth(h) => &h.pixels,
+        };
+        let src_stride = (img_w as usize).saturating_mul(bpp);
         for row in 0..(rh as usize) {
             let src_off = ((ry as usize) + row) * src_stride + (rx as usize) * bpp;
             let dst_off = row * lock_stride_usize;
-            if src_off + lock_stride_usize <= img.pixels.len() {
+            if src_off + lock_stride_usize <= src_pixels.len() {
                 buf[dst_off..dst_off + lock_stride_usize]
-                    .copy_from_slice(&img.pixels[src_off..src_off + lock_stride_usize]);
+                    .copy_from_slice(&src_pixels[src_off..src_off + lock_stride_usize]);
             }
         }
-        (rx, ry, rw, rh, img.format, lock_stride, buf)
+        (rx, ry, rw, rh, img_fmt, lock_stride, buf)
     };
     let lock_state = Arc::new(WicBitmapLockState {
         parent: Arc::clone(bmp),
@@ -3769,27 +4681,9 @@ unsafe extern "win64" fn wic_frame_encode_write_source(
             return E_INVALIDARG;
         }
         let rect = unsafe { ptr::read_unaligned(prc) };
-        if rect.width <= 0 || rect.height <= 0 {
-            return E_INVALIDARG;
-        }
-        let rw = rect.width as u32;
-        let rh = rect.height as u32;
-        let bpp = src_img.format.bytes_per_pixel();
-        let cropped_bytes = match validate_image_dims(rw, rh, bpp) {
-            Ok(b) => b,
+        src_img = match src_img.clip(rect) {
+            Ok(img) => img,
             Err(hr) => return hr,
-        };
-        let stride = (rw as usize * bpp) as u32;
-        let mut cropped = vec![0u8; cropped_bytes];
-        if let Err(hr) = src_img.copy_pixels(Some(rect), stride, &mut cropped) {
-            return hr;
-        }
-        src_img = DecodedImage {
-            width: rw,
-            height: rh,
-            format: src_img.format,
-            container: src_img.container,
-            pixels: cropped,
         };
     }
 
@@ -3801,17 +4695,20 @@ unsafe extern "win64" fn wic_frame_encode_write_source(
         return WINCODEC_ERR_WRONGSTATE;
     }
     if inner.width == 0 && inner.height == 0 {
-        inner.width = src_img.width;
-        inner.height = src_img.height;
-    } else if inner.width != src_img.width || inner.height != src_img.height {
+        inner.width = src_img.width();
+        inner.height = src_img.height();
+    } else if inner.width != src_img.width() || inner.height != src_img.height() {
         return E_INVALIDARG;
     }
-    let target_fmt = inner.format.unwrap_or(src_img.format);
-    let converted = match src_img.convert(target_fmt) {
+    let converted = match inner.format {
+        Some(target_fmt) => src_img.to_decoded_image(target_fmt),
+        None => src_img.into_decoded_image(),
+    };
+    let converted = match converted {
         Ok(img) => img,
         Err(hr) => return hr,
     };
-    inner.format = Some(target_fmt);
+    inner.format = Some(converted.format);
     inner.pixels = converted.pixels;
     inner.lines_written = inner.height;
     S_OK
@@ -4697,7 +5594,7 @@ pub unsafe extern "win64" fn hle_wic_convert_bitmap_source(
     let Some(dst_guid) = (unsafe { read_guid_unaligned(dst_format) }) else {
         return E_INVALIDARG;
     };
-    let Some(dst_fmt) = WicPixelFormat::from_guid(&dst_guid) else {
+    let Some(dst_fmt) = WicExtPixelFormat::from_guid(&dst_guid) else {
         return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
     };
     let src_img = match unsafe { read_bitmap_source(p_src) } {
@@ -4709,7 +5606,7 @@ pub unsafe extern "win64" fn hle_wic_convert_bitmap_source(
         Err(hr) => return hr,
     };
     let bmp_obj = alloc_wic_com(
-        WicPayload::Bitmap(Arc::new(WicBitmapState::new(Arc::new(converted)))),
+        WicPayload::Bitmap(Arc::new(WicBitmapState::new(converted))),
         Some(&state.tracker),
     );
     unsafe { ptr::write_unaligned(pp_dst, bmp_obj.cast()) };
@@ -6691,5 +7588,764 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         assert_eq!(wic.active_object_count(), 0);
         assert_eq!(wic_vfs.active_object_count(), 0);
+    }
+
+    fn build_png_16bit(width: u32, height: u32, color_type: u8, raw_scanlines: &[u8]) -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[16, color_type, 0, 0, 0]);
+        png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        png.extend_from_slice(&png_chunk(b"IDAT", &zlib_stored(raw_scanlines)));
+        png.extend_from_slice(&png_chunk(b"IEND", &[]));
+        png
+    }
+
+    fn build_bmp_bitfields(
+        width: u32,
+        height: i32,
+        masks: [u32; 3],
+        bf_off_bits: u32,
+        rows: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let abs_h = height.unsigned_abs() as usize;
+        let row_bytes = (width as usize) * 4;
+        let header_len = bf_off_bits as usize;
+        let file_size = header_len.max(66) + row_bytes * abs_h;
+        let mut out = vec![0u8; file_size];
+        out[0..2].copy_from_slice(b"BM");
+        out[2..6].copy_from_slice(&(file_size as u32).to_le_bytes());
+        out[10..14].copy_from_slice(&bf_off_bits.to_le_bytes());
+        out[14..18].copy_from_slice(&40u32.to_le_bytes());
+        out[18..22].copy_from_slice(&(width as i32).to_le_bytes());
+        out[22..26].copy_from_slice(&height.to_le_bytes());
+        out[26..28].copy_from_slice(&1u16.to_le_bytes());
+        out[28..30].copy_from_slice(&32u16.to_le_bytes());
+        out[30..34].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        for (i, m) in masks.iter().enumerate() {
+            let off = 54 + i * 4;
+            out[off..off + 4].copy_from_slice(&m.to_le_bytes());
+        }
+        for (idx, row) in rows.iter().enumerate() {
+            let off = header_len + idx * row_bytes;
+            if off + row_bytes <= out.len() {
+                out[off..off + row_bytes].copy_from_slice(&row[..row_bytes]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn entry670_format_converter_high_bit_depth_and_premul_roundtrip() {
+        let _global_guard = lock_global_os_ext_for_test();
+
+        // Exhaustive 8-bit <-> 16-bit exact round-trip for all 256 byte values.
+        for v in 0u8..=255 {
+            assert_eq!(u16_to_u8(u8_to_u16(v)), v);
+        }
+        // Exhaustive 16-bit -> float -> 16-bit round-trip check across key steps.
+        for v in (0u16..=65_535)
+            .step_by(257)
+            .chain([1, 32_767, 32_768, 65_534])
+        {
+            let f = f32::from(v) / 65_535.0;
+            assert_eq!(f32_to_u16(f), v);
+        }
+        // Float clamping for NaN, infinities, and out-of-range HDR values.
+        assert_eq!(f32_to_u16(f32::NAN), 0);
+        assert_eq!(f32_to_u16(f32::NEG_INFINITY), 0);
+        assert_eq!(f32_to_u16(-0.5), 0);
+        assert_eq!(f32_to_u16(1.5), 65_535);
+        assert_eq!(f32_to_u16(f32::INFINITY), 65_535);
+        assert_eq!(f32_to_u8(f32::NAN), 0);
+        assert_eq!(f32_to_u8(-0.25), 0);
+        assert_eq!(f32_to_u8(2.0), 255);
+
+        // Premultiplied alpha <-> straight BGRA/RGBA round-trip math.
+        let bgra_src = [
+            // B, G, R, A
+            50u8, 100, 200, 255, // opaque
+            50, 100, 200, 128, // half alpha
+            255, 128, 0, 127, // odd alpha
+            123, 45, 67, 0, // fully transparent
+            200, 100, 50, 1, // near-zero alpha
+        ];
+        let bgra_img = DecodedImage {
+            width: 5,
+            height: 1,
+            format: WicPixelFormat::Bgra32,
+            container: Guid::new(0, 0, 0, [0; 8]),
+            pixels: bgra_src.to_vec(),
+        };
+        let pbgra = bgra_img
+            .convert(WicPixelFormat::Pbgra32)
+            .expect("BGRA -> PBGRA");
+        assert_eq!(&pbgra.pixels[0..4], &[50, 100, 200, 255]);
+        assert_eq!(&pbgra.pixels[4..8], &[25, 50, 100, 128]);
+        assert_eq!(&pbgra.pixels[8..12], &[127, 64, 0, 127]);
+        assert_eq!(&pbgra.pixels[12..16], &[0, 0, 0, 0]);
+        assert_eq!(&pbgra.pixels[16..20], &[1, 0, 0, 1]);
+
+        let back_bgra = pbgra
+            .convert(WicPixelFormat::Bgra32)
+            .expect("PBGRA -> BGRA");
+        assert_eq!(&back_bgra.pixels[0..4], &[50, 100, 200, 255]);
+        assert_eq!(&back_bgra.pixels[4..8], &[50, 100, 199, 128]);
+        assert_eq!(&back_bgra.pixels[8..12], &[255, 129, 0, 127]);
+        assert_eq!(&back_bgra.pixels[12..16], &[0, 0, 0, 0]);
+        assert_eq!(&back_bgra.pixels[16..20], &[255, 0, 0, 1]);
+
+        // Straight RGBA <-> PBGRA round-trip.
+        let rgba_from_pbgra = pbgra
+            .convert(WicPixelFormat::Rgba32)
+            .expect("PBGRA -> RGBA");
+        assert_eq!(&rgba_from_pbgra.pixels[0..4], &[200, 100, 50, 255]);
+        assert_eq!(&rgba_from_pbgra.pixels[4..8], &[199, 100, 50, 128]);
+        assert_eq!(&rgba_from_pbgra.pixels[12..16], &[0, 0, 0, 0]);
+
+        // Out-of-range premultiplied pixel (channel > alpha) clamps cleanly to 255.
+        let oob_pbgra = DecodedImage {
+            width: 1,
+            height: 1,
+            format: WicPixelFormat::Pbgra32,
+            container: Guid::new(0, 0, 0, [0; 8]),
+            pixels: vec![200, 150, 100, 50],
+        };
+        let oob_bgra = oob_pbgra.convert(WicPixelFormat::Bgra32).unwrap();
+        assert_eq!(oob_bgra.pixels, vec![255, 255, 255, 50]);
+
+        // COM-level tests for all 9 pixel formats (CanConvert, Initialize, CopyPixels, WICConvertBitmapSource, 16-bit PNG decode).
+        let wic = WicState::new();
+        let mut fac_ptr: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { wic.create_factory(&mut fac_ptr) }, S_OK);
+        let fac_vtbl = unsafe { *fac_ptr.cast::<*const *const c_void>() };
+        let release: FnRelease = unsafe { vslot(fac_ptr, 2) };
+        let create_conv: FnCreateFmtConv = unsafe { vslot(fac_ptr, 10) };
+        let create_bmp_mem: FnCreateBmpMem = unsafe { vslot(fac_ptr, 20) };
+        let create_dec_stream: FnCreateDecStream = unsafe { vslot(fac_ptr, 4) };
+        let create_stream: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            unsafe { std::mem::transmute_copy(&*fac_vtbl.add(14)) };
+
+        let all_guids = [
+            GUID_WIC_PIXEL_FORMAT_8BPP_GRAY,
+            GUID_WIC_PIXEL_FORMAT_24BPP_BGR,
+            GUID_WIC_PIXEL_FORMAT_24BPP_RGB,
+            GUID_WIC_PIXEL_FORMAT_32BPP_BGRA,
+            GUID_WIC_PIXEL_FORMAT_32BPP_PBGRA,
+            GUID_WIC_PIXEL_FORMAT_32BPP_RGBA,
+            GUID_WIC_PIXEL_FORMAT_48BPP_RGB,
+            GUID_WIC_PIXEL_FORMAT_64BPP_RGBA,
+            GUID_WIC_PIXEL_FORMAT_128BPP_RGBA_FLOAT,
+        ];
+        let unknown_guid = Guid::new(0xDEAD_BEEF, 0, 0, [0; 8]);
+
+        unsafe {
+            let mut conv_probe: *mut c_void = ptr::null_mut();
+            assert_eq!(create_conv(fac_ptr, &mut conv_probe), S_OK);
+            let can_conv: FnCanConvert = vslot(conv_probe, 9);
+            for src_g in &all_guids {
+                for dst_g in &all_guids {
+                    let mut can = 0i32;
+                    assert_eq!(can_conv(conv_probe, src_g, dst_g, &mut can), S_OK);
+                    assert_eq!(can, 1, "expected CanConvert=1 for all supported pairs");
+                }
+            }
+            let mut can = 1i32;
+            assert_eq!(
+                can_conv(
+                    conv_probe,
+                    &GUID_WIC_PIXEL_FORMAT_64BPP_RGBA,
+                    &unknown_guid,
+                    &mut can
+                ),
+                S_OK
+            );
+            assert_eq!(can, 0);
+            assert_eq!(release(conv_probe), 0);
+
+            // 64bppRGBA -> 48bppRGB -> 128bppRGBAFloat -> 8bppGray -> 64bppRGBA.
+            let mut rgba64_src = Vec::new();
+            for ch in [10_000u16, 32_768, 50_000, 40_000] {
+                rgba64_src.extend_from_slice(&ch.to_le_bytes());
+            }
+            let mut bmp64: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_bmp_mem(
+                    fac_ptr,
+                    1,
+                    1,
+                    &GUID_WIC_PIXEL_FORMAT_64BPP_RGBA,
+                    8,
+                    8,
+                    rgba64_src.as_ptr(),
+                    &mut bmp64,
+                ),
+                S_OK
+            );
+
+            // 64bppRGBA -> 48bppRGB drops alpha with zero loss on R, G, B.
+            let mut conv48: *mut c_void = ptr::null_mut();
+            assert_eq!(create_conv(fac_ptr, &mut conv48), S_OK);
+            let c48_init: FnConvInit = vslot(conv48, 8);
+            let c48_fmt: FnGetFmt = vslot(conv48, 4);
+            let c48_copy: FnCopyPixels = vslot(conv48, 7);
+            assert_eq!(
+                c48_init(
+                    conv48,
+                    bmp64,
+                    &GUID_WIC_PIXEL_FORMAT_48BPP_RGB,
+                    0,
+                    ptr::null_mut(),
+                    0.0,
+                    0
+                ),
+                S_OK
+            );
+            let mut out_fmt = unknown_guid;
+            assert_eq!(c48_fmt(conv48, &mut out_fmt), S_OK);
+            assert_eq!(out_fmt, GUID_WIC_PIXEL_FORMAT_48BPP_RGB);
+            let mut rgb48_out = [0u8; 6];
+            assert_eq!(
+                c48_copy(conv48, ptr::null(), 6, 6, rgb48_out.as_mut_ptr()),
+                S_OK
+            );
+            assert_eq!(read_u16_le(&rgb48_out, 0), 10_000);
+            assert_eq!(read_u16_le(&rgb48_out, 2), 32_768);
+            assert_eq!(read_u16_le(&rgb48_out, 4), 50_000);
+
+            // 64bppRGBA -> 128bppRGBAFloat -> 64bppRGBA exact round-trip via WICConvertBitmapSource.
+            let mut float_src: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_wic_convert_bitmap_source(
+                    &GUID_WIC_PIXEL_FORMAT_128BPP_RGBA_FLOAT,
+                    bmp64,
+                    &mut float_src
+                ),
+                S_OK
+            );
+            let float_copy: FnCopyPixels = vslot(float_src, 7);
+            let mut float_out = [0u8; 16];
+            assert_eq!(
+                float_copy(float_src, ptr::null(), 16, 16, float_out.as_mut_ptr()),
+                S_OK
+            );
+            assert!((read_f32_le(&float_out, 0) - 10_000.0 / 65_535.0).abs() < 1e-6);
+            assert!((read_f32_le(&float_out, 4) - 32_768.0 / 65_535.0).abs() < 1e-6);
+            assert!((read_f32_le(&float_out, 8) - 50_000.0 / 65_535.0).abs() < 1e-6);
+            assert!((read_f32_le(&float_out, 12) - 40_000.0 / 65_535.0).abs() < 1e-6);
+
+            let mut rt64: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_wic_convert_bitmap_source(
+                    &GUID_WIC_PIXEL_FORMAT_64BPP_RGBA,
+                    float_src,
+                    &mut rt64
+                ),
+                S_OK
+            );
+            let rt64_copy: FnCopyPixels = vslot(rt64, 7);
+            let mut rt64_out = [0u8; 8];
+            assert_eq!(
+                rt64_copy(rt64, ptr::null(), 8, 8, rt64_out.as_mut_ptr()),
+                S_OK
+            );
+            assert_eq!(rt64_out, rgba64_src.as_slice());
+
+            // 128bppRGBAFloat -> 8bppGray.
+            let mut gray_src: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_wic_convert_bitmap_source(
+                    &GUID_WIC_PIXEL_FORMAT_8BPP_GRAY,
+                    float_src,
+                    &mut gray_src
+                ),
+                S_OK
+            );
+            let gray_copy: FnCopyPixels = vslot(gray_src, 7);
+            let mut gray_out = [0u8; 1];
+            assert_eq!(
+                gray_copy(gray_src, ptr::null(), 1, 1, gray_out.as_mut_ptr()),
+                S_OK
+            );
+            let expected_gray =
+                gray8_from_rgb8(u16_to_u8(10_000), u16_to_u8(32_768), u16_to_u8(50_000));
+            assert_eq!(gray_out[0], expected_gray);
+
+            // IWICBitmapLock read/write on 64bppRGBA bitmap.
+            let bmp_lock: unsafe extern "win64" fn(
+                *mut c_void,
+                *const WicRect,
+                u32,
+                *mut *mut c_void,
+            ) -> i32 = vslot(bmp64, 8);
+            let mut lock_ptr: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                bmp_lock(bmp64, ptr::null(), WIC_BITMAP_LOCK_WRITE, &mut lock_ptr),
+                S_OK
+            );
+            let lock_pf: FnGetFmt = vslot(lock_ptr, 6);
+            let lock_data: unsafe extern "win64" fn(*mut c_void, *mut u32, *mut *mut u8) -> i32 =
+                vslot(lock_ptr, 5);
+            let mut lpf = unknown_guid;
+            assert_eq!(lock_pf(lock_ptr, &mut lpf), S_OK);
+            assert_eq!(lpf, GUID_WIC_PIXEL_FORMAT_64BPP_RGBA);
+            let mut bsz = 0u32;
+            let mut dptr: *mut u8 = ptr::null_mut();
+            assert_eq!(lock_data(lock_ptr, &mut bsz, &mut dptr), S_OK);
+            assert_eq!(bsz, 8);
+            let new_px = 60_000u16.to_le_bytes();
+            ptr::copy_nonoverlapping(new_px.as_ptr(), dptr, 2);
+            assert_eq!(release(lock_ptr), 0);
+            let mut updated64 = [0u8; 8];
+            let bmp64_copy: FnCopyPixels = vslot(bmp64, 7);
+            assert_eq!(
+                bmp64_copy(bmp64, ptr::null(), 8, 8, updated64.as_mut_ptr()),
+                S_OK
+            );
+            assert_eq!(read_u16_le(&updated64, 0), 60_000);
+
+            // 16-bit PNG decode end-to-end through COM (color_type=6 RGBA16 and color_type=2 RGB16 and 0 Gray16 and 4 GrayAlpha16).
+            let png16_cases: &[(u8, Vec<u8>, Guid, Vec<u8>)] = &[
+                (
+                    6,
+                    vec![0, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0],
+                    GUID_WIC_PIXEL_FORMAT_64BPP_RGBA,
+                    vec![0x34, 0x12, 0x78, 0x56, 0xBC, 0x9A, 0xF0, 0xDE],
+                ),
+                (
+                    2,
+                    vec![0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
+                    GUID_WIC_PIXEL_FORMAT_48BPP_RGB,
+                    vec![0x22, 0x11, 0x44, 0x33, 0x66, 0x55],
+                ),
+                (
+                    0,
+                    vec![0, 0xAB, 0xCD],
+                    GUID_WIC_PIXEL_FORMAT_48BPP_RGB,
+                    vec![0xCD, 0xAB, 0xCD, 0xAB, 0xCD, 0xAB],
+                ),
+                (
+                    4,
+                    vec![0, 0x12, 0x34, 0xFE, 0xDC],
+                    GUID_WIC_PIXEL_FORMAT_64BPP_RGBA,
+                    vec![0x34, 0x12, 0x34, 0x12, 0x34, 0x12, 0xDC, 0xFE],
+                ),
+            ];
+            for (ct, raw, expected_guid, expected_le) in png16_cases {
+                let png_bytes = build_png_16bit(1, 1, *ct, raw);
+                let mut stm: *mut c_void = ptr::null_mut();
+                assert_eq!(create_stream(fac_ptr, &mut stm), S_OK);
+                let init_mem: unsafe extern "win64" fn(*mut c_void, *const u8, u32) -> i32 =
+                    vslot(stm, 16);
+                assert_eq!(
+                    init_mem(stm, png_bytes.as_ptr(), png_bytes.len() as u32),
+                    S_OK
+                );
+                let mut dec: *mut c_void = ptr::null_mut();
+                assert_eq!(
+                    create_dec_stream(fac_ptr, stm, ptr::null(), 0, &mut dec),
+                    S_OK
+                );
+                let get_frame: FnGetFrame = vslot(dec, 13);
+                let mut frame: *mut c_void = ptr::null_mut();
+                assert_eq!(get_frame(dec, 0, &mut frame), S_OK);
+                let f_fmt: FnGetFmt = vslot(frame, 4);
+                let f_copy: FnCopyPixels = vslot(frame, 7);
+                let mut got_fmt = unknown_guid;
+                assert_eq!(f_fmt(frame, &mut got_fmt), S_OK);
+                assert_eq!(got_fmt, *expected_guid);
+                let mut got_px = vec![0u8; expected_le.len()];
+                assert_eq!(
+                    f_copy(
+                        frame,
+                        ptr::null(),
+                        expected_le.len() as u32,
+                        expected_le.len() as u32,
+                        got_px.as_mut_ptr()
+                    ),
+                    S_OK
+                );
+                assert_eq!(got_px, *expected_le);
+                assert_eq!(release(frame), 0);
+                assert_eq!(release(dec), 0);
+                assert_eq!(release(stm), 0);
+            }
+
+            // Invalid 16-bit indexed PNG (color_type=3, bit_depth=16) is rejected cleanly.
+            let bad_idx16 = build_png_16bit(1, 1, 3, &[0, 0, 0]);
+            assert_eq!(decode_png(&bad_idx16), Err(WINCODEC_ERR_BADHEADER));
+
+            // 8-bit `decode_png` fallback accurately downsamples 16-bit RGBA PNG.
+            let png16_rgba = build_png_16bit(
+                1,
+                1,
+                6,
+                &[0, 0xFF, 0xFF, 0x80, 0x80, 0x00, 0x00, 0x40, 0x40],
+            );
+            let down8 = decode_png(&png16_rgba).expect("decode_png 16-bit downsample");
+            assert_eq!(down8.format, WicPixelFormat::Rgba32);
+            assert_eq!(down8.pixels, vec![255, 128, 0, 64]);
+
+            assert_eq!(release(gray_src), 0);
+            assert_eq!(release(rt64), 0);
+            assert_eq!(release(float_src), 0);
+            assert_eq!(release(conv48), 0);
+            assert_eq!(release(bmp64), 0);
+            assert_eq!(release(fac_ptr), 0);
+        }
+        assert_eq!(wic.active_object_count(), 0);
+    }
+
+    #[test]
+    fn entry670_bitmap_scaler_modes_edge_clamping_and_midpoints() {
+        // 2x2 Gray8 image: [0, 100; 200, 255]
+        let img = DecodedImage {
+            width: 2,
+            height: 2,
+            format: WicPixelFormat::Gray8,
+            container: GUID_CONTAINER_FORMAT_BMP,
+            pixels: vec![0, 100, 200, 255],
+        };
+
+        // Upscale 2x2 -> 3x3 bilinear:
+        // x=0 clamps to 0.0, x=1 is exact midpoint 0.5, x=2 clamps to 1.0!
+        let lin = img
+            .scale(3, 3, WIC_BITMAP_INTERPOLATION_MODE_LINEAR)
+            .expect("bilinear 2x2->3x3");
+        assert_eq!((lin.width, lin.height), (3, 3));
+        assert_eq!(
+            lin.pixels,
+            vec![
+                0, 50, 100, // y=0: left edge=0, mid=50, right edge=100
+                100, 139,
+                178, // y=1: left mid=100, center=(50+227.5)/2=138.75->139, right mid=177.5->178
+                200, 228, 255, // y=2: left edge=200, mid=227.5->228, right edge=255
+            ]
+        );
+
+        // Upscale 2x2 -> 4x4 NearestNeighbor.
+        let nn = img
+            .scale(4, 4, WIC_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR)
+            .expect("nearest 2x2->4x4");
+        assert_eq!(
+            nn.pixels,
+            vec![0, 0, 100, 100, 0, 0, 100, 100, 200, 200, 255, 255, 200, 200, 255, 255]
+        );
+
+        // Downscale 2x2 -> 1x1 Fant box average: (0 + 100 + 200 + 255) / 4 = 138.75 -> 139.
+        let fant1 = img
+            .scale(1, 1, WIC_BITMAP_INTERPOLATION_MODE_FANT)
+            .expect("fant 2x2->1x1");
+        assert_eq!(fant1.pixels, vec![139]);
+
+        // Fractional Fant downscale 3x3 -> 2x2.
+        let img3 = DecodedImage {
+            width: 3,
+            height: 3,
+            format: WicPixelFormat::Gray8,
+            container: GUID_CONTAINER_FORMAT_BMP,
+            pixels: vec![0, 90, 180, 0, 90, 180, 0, 90, 180],
+        };
+        let fant2 = img3
+            .scale(2, 2, WIC_BITMAP_INTERPOLATION_MODE_FANT)
+            .expect("fant 3x3->2x2");
+        // x0 spans [0, 1.5): weight 1.0*0 + 0.5*90 = 45 / 1.5 = 30.
+        // x1 spans [1.5, 3.0): weight 0.5*90 + 1.0*180 = 225 / 1.5 = 150.
+        assert_eq!(fant2.pixels, vec![30, 150, 30, 150]);
+
+        // Mixed scale (downscale X, upscale Y) with Fant.
+        let mixed = img3
+            .scale(2, 4, WIC_BITMAP_INTERPOLATION_MODE_FANT)
+            .expect("fant 3x3->2x4");
+        assert_eq!((mixed.width, mixed.height), (2, 4));
+        assert_eq!(mixed.pixels, vec![30, 150, 30, 150, 30, 150, 30, 150]);
+
+        // 1x1 source upscaled to 3x2 clamps cleanly on all modes.
+        let dot = DecodedImage {
+            width: 1,
+            height: 1,
+            format: WicPixelFormat::Gray8,
+            container: GUID_CONTAINER_FORMAT_BMP,
+            pixels: vec![77],
+        };
+        for mode in [
+            WIC_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            WIC_BITMAP_INTERPOLATION_MODE_LINEAR,
+            WIC_BITMAP_INTERPOLATION_MODE_FANT,
+        ] {
+            let up = dot.scale(3, 2, mode).unwrap();
+            assert_eq!(up.pixels, vec![77; 6]);
+        }
+
+        // High-depth 128bppRGBAFloat scaling preserves sub-8-bit HDR precision.
+        let mut float_px = Vec::with_capacity(2 * 16);
+        for v in [0.0f32, 0.0, 0.0, 1.0, 2.0, 0.5, 0.25, 1.0] {
+            float_px.extend_from_slice(&v.to_le_bytes());
+        }
+        let float_buf = WicBuffer::HighDepth(Arc::new(ExtImage {
+            width: 2,
+            height: 1,
+            format: WicExtPixelFormat::Rgba128Float,
+            container: Guid::new(0, 0, 0, [0; 8]),
+            pixels: float_px,
+        }));
+        let scaled_float = float_buf
+            .scale(3, 1, WIC_BITMAP_INTERPOLATION_MODE_LINEAR)
+            .expect("float bilinear 2x1->3x1");
+        let mut out_float = [0u8; 3 * 16];
+        scaled_float.copy_pixels(None, 48, &mut out_float).unwrap();
+        // Middle pixel at x=1 is exact midpoint (1.0, 0.25, 0.125, 1.0) — HDR > 1.0 preserved!
+        assert!((read_f32_le(&out_float, 16) - 1.0).abs() < 1e-6);
+        assert!((read_f32_le(&out_float, 20) - 0.25).abs() < 1e-6);
+        assert!((read_f32_le(&out_float, 24) - 0.125).abs() < 1e-6);
+        assert!((read_f32_le(&out_float, 32) - 2.0).abs() < 1e-6);
+
+        // High-depth 64bppRGBA Fant downscale preserves 16-bit midpoint.
+        let mut u16_px = Vec::with_capacity(2 * 8);
+        for v in [100u16, 200, 300, 400, 102, 204, 306, 408] {
+            u16_px.extend_from_slice(&v.to_le_bytes());
+        }
+        let u16_buf = WicBuffer::HighDepth(Arc::new(ExtImage {
+            width: 2,
+            height: 1,
+            format: WicExtPixelFormat::Rgba64,
+            container: Guid::new(0, 0, 0, [0; 8]),
+            pixels: u16_px,
+        }));
+        let scaled_u16 = u16_buf
+            .scale(1, 1, WIC_BITMAP_INTERPOLATION_MODE_FANT)
+            .expect("u16 fant 2x1->1x1");
+        let mut out_u16 = [0u8; 8];
+        scaled_u16.copy_pixels(None, 8, &mut out_u16).unwrap();
+        assert_eq!(read_u16_le(&out_u16, 0), 101);
+        assert_eq!(read_u16_le(&out_u16, 2), 202);
+        assert_eq!(read_u16_le(&out_u16, 4), 303);
+        assert_eq!(read_u16_le(&out_u16, 6), 404);
+
+        // COM scaler validation errors (zero dims, invalid mode, oversize dims).
+        let wic = WicState::new();
+        let mut fac_ptr: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { wic.create_factory(&mut fac_ptr) }, S_OK);
+        unsafe {
+            let release: FnRelease = vslot(fac_ptr, 2);
+            let create_bmp_mem: FnCreateBmpMem = vslot(fac_ptr, 20);
+            let create_scaler: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                vslot(fac_ptr, 11);
+            let mut bmp: *mut c_void = ptr::null_mut();
+            let px = [10u8, 20, 30, 40];
+            assert_eq!(
+                create_bmp_mem(
+                    fac_ptr,
+                    2,
+                    2,
+                    &GUID_WIC_PIXEL_FORMAT_8BPP_GRAY,
+                    2,
+                    4,
+                    px.as_ptr(),
+                    &mut bmp
+                ),
+                S_OK
+            );
+            let mut sc: *mut c_void = ptr::null_mut();
+            assert_eq!(create_scaler(fac_ptr, &mut sc), S_OK);
+            let init_sc: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32, u32) -> i32 =
+                vslot(sc, 8);
+            assert_eq!(init_sc(sc, bmp, 0, 2, 0), E_INVALIDARG);
+            assert_eq!(init_sc(sc, bmp, 2, 0, 1), E_INVALIDARG);
+            assert_eq!(init_sc(sc, bmp, 2, 2, 5), E_INVALIDARG);
+            assert_eq!(
+                init_sc(sc, bmp, WIC_MAX_IMAGE_DIM + 1, 2, 0),
+                WINCODEC_ERR_BADIMAGE
+            );
+            assert_eq!(release(sc), 0);
+            assert_eq!(release(bmp), 0);
+            assert_eq!(release(fac_ptr), 0);
+        }
+        assert_eq!(wic.active_object_count(), 0);
+    }
+
+    #[test]
+    fn entry670_bmp_png_edge_cases_and_1000_case_fuzz() {
+        // 1. 24-bit BMP row padding across widths 1, 2, 3, 4, 5, 7 (both bottom-up and top-down).
+        for w in [1u32, 2, 3, 4, 5, 7] {
+            let row0: Vec<u8> = (0..(w as usize * 3)).map(|i| (i * 11 + 3) as u8).collect();
+            let row1: Vec<u8> = (0..(w as usize * 3)).map(|i| (i * 7 + 91) as u8).collect();
+            // Bottom-up (biHeight = +2): file row 0 is bottom (row1), file row 1 is top (row0).
+            let bu = build_bmp(w, 2, 24, &[row1.clone(), row0.clone()]);
+            let dec_bu = decode_bmp(&bu).expect("bottom-up padded 24bpp bmp");
+            assert_eq!(dec_bu.format, WicPixelFormat::Bgr24);
+            assert_eq!(&dec_bu.pixels[..row0.len()], row0.as_slice());
+            assert_eq!(&dec_bu.pixels[row0.len()..], row1.as_slice());
+            // Top-down (biHeight = -2): file row 0 is top (row0), file row 1 is bottom (row1).
+            let td = build_bmp(w, -2, 24, &[row0.clone(), row1.clone()]);
+            let dec_td = decode_bmp(&td).expect("top-down padded 24bpp bmp");
+            assert_eq!(dec_td.pixels, dec_bu.pixels);
+        }
+
+        // 2. BI_BITFIELDS 32-bit BMP masks: valid BGR, valid RGB, overlapping bfOffBits < 66, truncated masks.
+        let bf_bgr = build_bmp_bitfields(
+            1,
+            1,
+            [0x00FF_0000, 0x0000_FF00, 0x0000_00FF],
+            66,
+            &[vec![1, 2, 3, 4]],
+        );
+        let dec_bgr = decode_bmp(&bf_bgr).expect("BI_BITFIELDS BGRA");
+        assert_eq!(dec_bgr.format, WicPixelFormat::Bgra32);
+        assert_eq!(dec_bgr.pixels, vec![1, 2, 3, 4]);
+
+        let bf_rgb = build_bmp_bitfields(
+            1,
+            -1,
+            [0x0000_00FF, 0x0000_FF00, 0x00FF_0000],
+            66,
+            &[vec![9, 8, 7, 6]],
+        );
+        let dec_rgb = decode_bmp(&bf_rgb).expect("BI_BITFIELDS RGBA");
+        assert_eq!(dec_rgb.format, WicPixelFormat::Rgba32);
+        assert_eq!(dec_rgb.pixels, vec![9, 8, 7, 6]);
+
+        let mut bf_overlap = build_bmp_bitfields(
+            1,
+            1,
+            [0x00FF_0000, 0x0000_FF00, 0x0000_00FF],
+            66,
+            &[vec![1, 2, 3, 4]],
+        );
+        bf_overlap[10..14].copy_from_slice(&54u32.to_le_bytes());
+        assert_eq!(decode_bmp(&bf_overlap), Err(WINCODEC_ERR_BADIMAGE));
+
+        let bf_bad_mask =
+            build_bmp_bitfields(1, 1, [0x0F00, 0x00F0, 0x000F], 66, &[vec![1, 2, 3, 4]]);
+        assert_eq!(
+            decode_bmp(&bf_bad_mask),
+            Err(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT)
+        );
+
+        // biHeight == i32::MIN rejected without overflow panic.
+        let min_h_bmp = build_bmp(1, 1, 24, &[vec![0, 0, 0]]);
+        let mut min_h = min_h_bmp.clone();
+        min_h[22..26].copy_from_slice(&i32::MIN.to_le_bytes());
+        assert_eq!(decode_bmp(&min_h), Err(WINCODEC_ERR_BADHEADER));
+
+        // 3. BMP & PNG encoder round-trip with odd-width 24-bit padding, Pbgra32, and Gray8.
+        let odd_rgb = DecodedImage {
+            width: 3,
+            height: 2,
+            format: WicPixelFormat::Rgb24,
+            container: Guid::new(0, 0, 0, [0; 8]),
+            pixels: (0..18).map(|i| (i * 13) as u8).collect(),
+        };
+        let bmp_enc = crate::wic_encode::encode_bmp(&odd_rgb).expect("encode odd BMP");
+        let bmp_dec = decode_image_bytes(&bmp_enc).expect("decode odd BMP");
+        assert_eq!(
+            bmp_dec.convert(WicPixelFormat::Rgb24).unwrap().pixels,
+            odd_rgb.pixels
+        );
+
+        let png_enc = crate::wic_encode::encode_png(&odd_rgb).expect("encode odd PNG");
+        let png_dec = decode_image_bytes(&png_enc).expect("decode odd PNG");
+        assert_eq!(png_dec.pixels, odd_rgb.pixels);
+
+        // 4. PNG duplicate PLTE and PLTE after IDAT rejected.
+        let pal_payload = [255u8, 0, 0];
+        let mut dup_plte = b"\x89PNG\r\n\x1a\n".to_vec();
+        dup_plte.extend_from_slice(&png_chunk(
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 3, 0, 0, 0],
+        ));
+        dup_plte.extend_from_slice(&png_chunk(b"PLTE", &pal_payload));
+        dup_plte.extend_from_slice(&png_chunk(b"PLTE", &pal_payload));
+        dup_plte.extend_from_slice(&png_chunk(b"IDAT", &zlib_stored(&[0, 0])));
+        dup_plte.extend_from_slice(&png_chunk(b"IEND", &[]));
+        assert_eq!(decode_png(&dup_plte), Err(WINCODEC_ERR_BADHEADER));
+
+        let mut late_plte = b"\x89PNG\r\n\x1a\n".to_vec();
+        late_plte.extend_from_slice(&png_chunk(
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 3, 0, 0, 0],
+        ));
+        late_plte.extend_from_slice(&png_chunk(b"IDAT", &zlib_stored(&[0, 0])));
+        late_plte.extend_from_slice(&png_chunk(b"PLTE", &pal_payload));
+        late_plte.extend_from_slice(&png_chunk(b"IEND", &[]));
+        assert_eq!(decode_png(&late_plte), Err(WINCODEC_ERR_BADHEADER));
+
+        // 5. Truncated valid PNG/BMP headers return clean negative HRESULTs.
+        for cut in 0..png_enc.len() {
+            let err = decode_image_frames_with_dpi_ext(&png_enc[..cut]).unwrap_err();
+            assert!(
+                err < 0,
+                "truncated PNG cut={cut} returned non-negative hr={err}"
+            );
+        }
+        for cut in 0..bmp_enc.len() {
+            let err = decode_image_frames_with_dpi_ext(&bmp_enc[..cut]).unwrap_err();
+            assert!(
+                err < 0,
+                "truncated BMP cut={cut} returned non-negative hr={err}"
+            );
+        }
+
+        // 6. 1,000-case deterministic malformed-image fuzz test (zero panics, clean negative HRESULTs).
+        let mut seed = 0xE670_C0DE_1337_5EEDu64;
+        let mut next_u8 = || -> u8 {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as u8
+        };
+        let prefixes: &[&[u8]] = &[
+            b"\x89PNG\r\n\x1a\n",
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF",
+            b"BM",
+            b"BM\xFF\xFF\xFF\xFF\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00\x00",
+            &[0xFF, 0xD8, 0xFF, 0xE0],
+            &[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08],
+            b"GIF89a",
+            &[0, 0, 1, 0, 2, 0],
+            b"II*\x00\x08\x00\x00\x00",
+            b"RIFF\x20\x00\x00\x00WEBPVP8L",
+        ];
+        let mut total_cases = 0usize;
+        for case in 0..1000usize {
+            let mut buf = if case < 900 {
+                let prefix = prefixes[case % prefixes.len()];
+                let mut b = prefix.to_vec();
+                let extra = (case * 17 + 3) % 128;
+                for _ in 0..extra {
+                    b.push(next_u8());
+                }
+                b
+            } else {
+                // Single-byte and multi-byte mutations of valid PNG & BMP buffers.
+                let mut b = if case % 2 == 0 {
+                    png_enc.clone()
+                } else {
+                    bmp_enc.clone()
+                };
+                let flips = 1 + (case % 4);
+                for _ in 0..flips {
+                    let idx = (next_u8() as usize) % b.len();
+                    b[idx] ^= next_u8().max(1);
+                }
+                b
+            };
+            if case == 999 {
+                // Bomb PNG claiming 4096x4096 RGBA with truncated 4-byte IDAT (must not allocate 64 MiB).
+                buf = b"\x89PNG\r\n\x1a\n".to_vec();
+                buf.extend_from_slice(&png_chunk(
+                    b"IHDR",
+                    &[0, 0, 0x10, 0, 0, 0, 0x10, 0, 8, 6, 0, 0, 0],
+                ));
+                buf.extend_from_slice(&png_chunk(b"IDAT", &[0x78, 0x01, 0x01, 0x00]));
+                buf.extend_from_slice(&png_chunk(b"IEND", &[]));
+            }
+            if let Err(hr) = decode_image_frames_with_dpi_ext(&buf) {
+                assert!(hr < 0, "case {case} returned non-negative error hr={hr}");
+            }
+            total_cases += 1;
+        }
+        assert_eq!(total_cases, 1000);
     }
 }
