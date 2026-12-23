@@ -786,14 +786,28 @@ const _: () = assert!(size_of::<MfAmMediaType>() == 88);
 
 // ---- Safe Pointer & CoTaskMem Helpers ----
 
+#[cfg(target_pointer_width = "64")]
+#[inline]
+fn is_canonical_addr(addr: usize) -> bool {
+    addr <= 0x0000_7FFF_FFFF_FFFF
+}
+
+#[cfg(not(target_pointer_width = "64"))]
+#[inline]
+fn is_canonical_addr(_addr: usize) -> bool {
+    true
+}
+
 #[inline]
 pub(crate) fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
-    !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
+    let addr = ptr as usize;
+    !ptr.is_null() && addr >= MIN_VALID_GUEST_PTR && is_canonical_addr(addr)
 }
 
 #[inline]
 pub(crate) fn is_valid_guest_mut_ptr<T>(ptr: *mut T) -> bool {
-    !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
+    let addr = ptr as usize;
+    !ptr.is_null() && addr >= MIN_VALID_GUEST_PTR && is_canonical_addr(addr)
 }
 
 pub(crate) unsafe fn init_out_ptr<T>(out: *mut *mut T) -> Result<(), i32> {
@@ -3401,15 +3415,16 @@ impl MfDxgiBufferState {
     fn scanline0_and_pitch(&self) -> (*mut u8, i32) {
         let base = self.backing.ptr.as_ptr();
         let abs_pitch = self.pitch.unsigned_abs() as usize;
+        let clamped_neg_pitch = -(abs_pitch.min(i32::MAX as usize) as i32);
         if self.is_bottom_up() && self.height > 1 && abs_pitch > 0 {
             let last_row_off = abs_pitch
                 .saturating_mul((self.height - 1) as usize)
                 .min(self.backing.max_len.saturating_sub(abs_pitch));
             // SAFETY: `last_row_off` is strictly clamped within the backing allocation.
             let scan0 = unsafe { base.add(last_row_off) };
-            (scan0, -(abs_pitch as i32))
+            (scan0, clamped_neg_pitch)
         } else if self.pitch < 0 {
-            (base, -(abs_pitch as i32))
+            (base, clamped_neg_pitch)
         } else {
             (base, self.pitch)
         }
@@ -5303,6 +5318,7 @@ impl MfSourceReaderState {
     }
 
     fn seek_to_100ns(&self, pos_100ns: i64) {
+        let pos_100ns = pos_100ns.max(0);
         let mut guard = self
             .inner
             .lock()
@@ -15161,6 +15177,319 @@ mod tests {
             mf_release_impl(b2d2);
 
             mf_release_impl(b2d);
+        }
+        assert_eq!(plat.active_object_count(), 0);
+    }
+
+    fn xorshift64_mf(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    #[test]
+    fn hardening_edge_cases_mf_com_pointers_and_overflows() {
+        let plat = MfPlatformState::new();
+        let bad_ptrs: &[usize] = &[
+            0,
+            1,
+            0x100,
+            0xFFFF,
+            0xDEAD_BEEF_DEAD_BEEF,
+            0x8000_0000_0000_0000,
+            usize::MAX,
+        ];
+
+        // Non-canonical and low pointers must be rejected by guest pointer validators.
+        for &addr in bad_ptrs {
+            assert!(!is_valid_guest_ptr(addr as *const u8));
+            assert!(!is_valid_guest_mut_ptr(addr as *mut u8));
+        }
+
+        // MfDxgiBufferState with pitch == i32::MIN must not panic on negation.
+        let backing = Arc::new(MfMediaBufferState::new(64, 16).unwrap());
+        let state = Arc::new(MfDxgiBufferState::new(
+            None,
+            0,
+            true,
+            4,
+            4,
+            i32::MIN,
+            backing,
+        ));
+        let (_scan0, pitch) = state.scanline0_and_pitch();
+        assert_eq!(pitch, -i32::MAX);
+        assert_eq!(state.write_contiguous_bytes(&[0u8; 65]), E_INVALIDARG);
+        assert_eq!(state.write_contiguous_bytes(&[1u8; 16]), S_OK);
+        let _ = state.read_contiguous_bytes();
+
+        // IMFMediaBuffer bounds & lock underflow checks.
+        assert!(MfMediaBufferState::new(MF_MAX_BUFFER_BYTES + 1, 16).is_err());
+        assert!(MfMediaBufferState::new(16, 3).is_err());
+        let buf_state = Arc::new(MfMediaBufferState::new(32, 16).unwrap());
+        let buf_obj = alloc_mf_com(
+            MfComPayload::MediaBuffer(buf_state.clone()),
+            Some(plat.tracker_arc()),
+        );
+        assert_eq!(buf_state.unlock(), MF_E_INVALIDREQUEST);
+        assert_eq!(buf_state.set_current_length(33), E_INVALIDARG);
+        assert_eq!(buf_state.write_bytes(&[0u8; 33]), MF_E_BUFFERTOOSMALL);
+        for &addr in bad_ptrs {
+            unsafe {
+                let hr_lock = mf_buf_lock_impl(
+                    buf_obj,
+                    addr as *mut *mut u8,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+                assert_eq!(hr_lock, E_POINTER);
+                let hr_cur = mf_buf_get_current_length_impl(buf_obj, addr as *mut u32);
+                assert_eq!(hr_cur, E_POINTER);
+                let hr_max = mf_buf_get_max_length_impl(buf_obj, addr as *mut u32);
+                assert_eq!(hr_max, E_POINTER);
+            }
+        }
+
+        // IMFSample out-of-range indices and bad pointers.
+        let sample_obj = alloc_mf_com(
+            MfComPayload::Sample(Arc::new(MfSampleState::new())),
+            Some(plat.tracker_arc()),
+        );
+        unsafe {
+            let mut out_buf: *mut MfComObject = ptr::null_mut();
+            assert_eq!(
+                mf_sample_get_buffer_by_index_impl(sample_obj, 0, &mut out_buf),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                mf_sample_get_buffer_by_index_impl(sample_obj, u32::MAX, &mut out_buf),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                mf_sample_remove_buffer_by_index_impl(sample_obj, 0),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                mf_sample_remove_buffer_by_index_impl(sample_obj, u32::MAX),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                mf_sample_add_buffer_impl(sample_obj, ptr::null_mut()),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                mf_sample_add_buffer_impl(
+                    sample_obj,
+                    0xDEAD_BEEF_DEAD_BEEFusize as *mut MfComObject
+                ),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                mf_sample_copy_to_buffer_impl(sample_obj, ptr::null_mut()),
+                E_POINTER
+            );
+            assert_eq!(
+                mf_sample_copy_to_buffer_impl(
+                    sample_obj,
+                    0xDEAD_BEEF_DEAD_BEEFusize as *mut MfComObject
+                ),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                mf_sample_convert_to_contiguous_buffer_impl(sample_obj, &mut out_buf),
+                E_UNEXPECTED
+            );
+        }
+
+        // IMFSourceReader negative seek and invalid stream indices / pointers.
+        let pcm = vec![0u8; 480 * 4];
+        let wav = build_synthetic_wav(1, 2, 48_000, 16, &pcm);
+        let parsed = parse_media_source_bytes(&wav).unwrap();
+        let sr_state = Arc::new(MfSourceReaderState::new_with_d3d_manager(
+            parsed,
+            Some(plat.tracker_arc()),
+            None,
+        ));
+        // Direct seek_to_100ns with negative/extreme values must not panic.
+        sr_state.seek_to_100ns(i64::MIN);
+        sr_state.seek_to_100ns(-1);
+        sr_state.seek_to_100ns(i64::MAX);
+        assert_eq!(
+            sr_state.resolve_stream_index(1),
+            Err(MF_E_INVALIDSTREAMNUMBER)
+        );
+        assert_eq!(
+            sr_state.resolve_stream_index(u32::MAX),
+            Err(MF_E_INVALIDSTREAMNUMBER)
+        );
+        let sr_obj = alloc_mf_com(
+            MfComPayload::SourceReader(sr_state),
+            Some(plat.tracker_arc()),
+        );
+        unsafe {
+            let neg_pv = MfPropVariant::from_i64(-100);
+            assert_eq!(
+                mf_sr_set_current_position_impl(sr_obj, ptr::null(), &neg_pv),
+                E_INVALIDARG
+            );
+            let big_u64 = MfPropVariant::from_u64(u64::MAX);
+            assert_eq!(
+                mf_sr_set_current_position_impl(sr_obj, ptr::null(), &big_u64),
+                E_INVALIDARG
+            );
+            let bad_vt = MfPropVariant::from_u32(5);
+            assert_eq!(
+                mf_sr_set_current_position_impl(sr_obj, ptr::null(), &bad_vt),
+                E_INVALIDARG
+            );
+            let bad_fmt = Guid::new(1, 2, 3, [4; 8]);
+            let ok_pv = MfPropVariant::from_i64(0);
+            assert_eq!(
+                mf_sr_set_current_position_impl(sr_obj, &bad_fmt, &ok_pv),
+                MF_E_UNSUPPORTED_TIME_FORMAT
+            );
+            assert_eq!(
+                mf_sr_set_current_position_impl(
+                    sr_obj,
+                    ptr::null(),
+                    0xDEAD_BEEF_DEAD_BEEFusize as *const MfPropVariant
+                ),
+                E_POINTER
+            );
+            assert_eq!(
+                mf_sr_set_current_media_type_impl(sr_obj, 0, ptr::null_mut(), ptr::null_mut()),
+                E_POINTER
+            );
+        }
+
+        // Cleanup.
+        unsafe {
+            mf_release_impl(sr_obj);
+            mf_release_impl(sample_obj);
+            mf_release_impl(buf_obj);
+        }
+        assert_eq!(plat.active_object_count(), 0);
+    }
+
+    #[test]
+    fn fuzz_mf_com_1000_cases_no_panics() {
+        let mut rng = 0x5EED_0714_C0F0_0001u64;
+        let plat = MfPlatformState::new();
+        let pcm = vec![0u8; 240 * 4];
+        let wav = build_synthetic_wav(1, 2, 48_000, 16, &pcm);
+        let parsed = parse_media_source_bytes(&wav).unwrap();
+        let sr_state = Arc::new(MfSourceReaderState::new_with_d3d_manager(
+            parsed,
+            Some(plat.tracker_arc()),
+            None,
+        ));
+        let sr_obj = alloc_mf_com(
+            MfComPayload::SourceReader(sr_state.clone()),
+            Some(plat.tracker_arc()),
+        );
+        let buf_state = Arc::new(MfMediaBufferState::new(128, 16).unwrap());
+        let buf_obj = alloc_mf_com(
+            MfComPayload::MediaBuffer(buf_state.clone()),
+            Some(plat.tracker_arc()),
+        );
+        let b2d_state = Arc::new(MfDxgiBufferState::new(
+            None,
+            0,
+            true,
+            8,
+            4,
+            -32,
+            Arc::new(MfMediaBufferState::new(128, 16).unwrap()),
+        ));
+        let b2d_obj = alloc_mf_com(
+            MfComPayload::Buffer2D(b2d_state.clone()),
+            Some(plat.tracker_arc()),
+        );
+        let sample_obj = alloc_mf_com(
+            MfComPayload::Sample(Arc::new(MfSampleState::new())),
+            Some(plat.tracker_arc()),
+        );
+        let mt_obj = alloc_mf_com(
+            MfComPayload::MediaType(Arc::new(MfAttributesStore::new())),
+            Some(plat.tracker_arc()),
+        );
+
+        let bad_ptrs: &[usize] = &[0, 0x42, 0xDEAD_BEEF_DEAD_BEEF, usize::MAX];
+
+        for _ in 0..1000usize {
+            let r = xorshift64_mf(&mut rng);
+            let op = r % 10;
+            let bad = bad_ptrs[((r >> 8) as usize) % bad_ptrs.len()];
+            match op {
+                0 => {
+                    let pos = (xorshift64_mf(&mut rng) as i64).wrapping_sub(i64::MAX / 2);
+                    sr_state.seek_to_100ns(pos);
+                }
+                1 => {
+                    let idx = xorshift64_mf(&mut rng) as u32;
+                    let _ = sr_state.resolve_stream_index(idx);
+                }
+                2 => {
+                    let new_len = (xorshift64_mf(&mut rng) as usize) % 256;
+                    let _ = buf_state.set_current_length(new_len);
+                }
+                3 => {
+                    if (r & 0x10) != 0 {
+                        let _ = buf_state.lock();
+                    } else {
+                        let _ = buf_state.unlock();
+                    }
+                }
+                4 => {
+                    let n = (xorshift64_mf(&mut rng) as usize) % 160;
+                    let data = vec![r as u8; n];
+                    let _ = buf_state.write_bytes(&data);
+                    let _ = b2d_state.write_contiguous_bytes(&data);
+                    let _ = b2d_state.read_contiguous_bytes();
+                }
+                5 => unsafe {
+                    let _ = mf_sample_get_total_length_impl(sample_obj, bad as *mut u32);
+                    let _ = mf_sample_remove_buffer_by_index_impl(sample_obj, r as u32);
+                    let _ = mf_sample_add_buffer_impl(sample_obj, bad as *mut MfComObject);
+                },
+                6 => unsafe {
+                    let _ = mf_buf2d_lock2d_impl(b2d_obj, bad as *mut *mut u8, bad as *mut i32);
+                    let _ = mf_buf2d_contiguous_copy_to_impl(b2d_obj, bad as *mut u8, r as u32);
+                    let _ = mf_buf2d_contiguous_copy_from_impl(b2d_obj, bad as *const u8, r as u32);
+                },
+                7 => unsafe {
+                    let mut out_mt: *mut MfComObject = ptr::null_mut();
+                    let _ = mf_sr_get_native_media_type_impl(
+                        sr_obj,
+                        r as u32,
+                        (r >> 32) as u32,
+                        &mut out_mt,
+                    );
+                    if !out_mt.is_null() {
+                        mf_release_impl(out_mt);
+                    }
+                },
+                8 => unsafe {
+                    let mut flags = 0u32;
+                    let _ = mf_mt_is_equal_impl(mt_obj, bad as *mut MfComObject, &mut flags);
+                    let _ = mf_mt_get_major_type_impl(mt_obj, bad as *mut Guid);
+                },
+                _ => unsafe {
+                    let pv = MfPropVariant::from_i64(r as i64);
+                    let _ = mf_sr_set_current_position_impl(sr_obj, ptr::null(), &pv);
+                },
+            }
+        }
+
+        unsafe {
+            mf_release_impl(mt_obj);
+            mf_release_impl(sample_obj);
+            mf_release_impl(b2d_obj);
+            mf_release_impl(buf_obj);
+            mf_release_impl(sr_obj);
         }
         assert_eq!(plat.active_object_count(), 0);
     }

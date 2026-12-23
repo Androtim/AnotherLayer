@@ -1516,8 +1516,9 @@ pub fn hdr_yuv8_to_sdr_rgb8(
 /// Returns `(start_of_zeros, start_of_nal_byte)`.
 fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
     let len = data.len();
-    if from + 3 > len {
-        return None;
+    match from.checked_add(3) {
+        Some(end) if end <= len => {}
+        _ => return None,
     }
     let mut i = from;
     while i + 3 <= len {
@@ -3105,7 +3106,10 @@ fn parse_slice_header(
     if pps.pic_init_qp_minus26 < -(26 + qp_bd_offset_y) {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
-    let slice_qp_y = 26 + pps.pic_init_qp_minus26 + slice_qp_delta;
+    let slice_qp_y = 26i32
+        .checked_add(pps.pic_init_qp_minus26)
+        .and_then(|v| v.checked_add(slice_qp_delta))
+        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     if !(-qp_bd_offset_y..=51).contains(&slice_qp_y) {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
@@ -3355,8 +3359,9 @@ fn decode_cavlc_block_inner(
 /// Wraps `QPY` after applying `mb_qp_delta` per ITU-T H.264 Eq. 7-37 (`[-QpBdOffsetY, 51]`).
 #[inline]
 fn update_qp_y(qp_y: i32, qp_delta: i32, qp_bd_offset_y: i32) -> i32 {
-    let range = 52 + qp_bd_offset_y;
-    (qp_y + qp_delta + 52 + 2 * qp_bd_offset_y).rem_euclid(range) - qp_bd_offset_y
+    let range = i64::from(52 + qp_bd_offset_y);
+    let val = i64::from(qp_y) + i64::from(qp_delta) + 52 + 2 * i64::from(qp_bd_offset_y);
+    (val.rem_euclid(range) - i64::from(qp_bd_offset_y)) as i32
 }
 
 #[inline]
@@ -5132,9 +5137,9 @@ impl Dpb {
             for &op in mmco_ops {
                 match op {
                     MmcoOp::UnusedShortTerm(diff_minus1) => {
-                        let pic_num_x = cur_pic_num - (i64::from(diff_minus1) + 1) as i32;
+                        let pic_num_x = i64::from(cur_pic_num) - (i64::from(diff_minus1) + 1);
                         self.entries
-                            .retain(|e| e.is_long_term || e.pic_num != pic_num_x);
+                            .retain(|e| e.is_long_term || i64::from(e.pic_num) != pic_num_x);
                     }
                     MmcoOp::UnusedLongTerm(lt_pic_num) => {
                         self.entries
@@ -5144,16 +5149,17 @@ impl Dpb {
                         diff_pic_nums_minus1,
                         long_term_frame_idx,
                     } => {
-                        let pic_num_x = cur_pic_num - (i64::from(diff_pic_nums_minus1) + 1) as i32;
+                        let pic_num_x =
+                            i64::from(cur_pic_num) - (i64::from(diff_pic_nums_minus1) + 1);
                         self.entries.retain(|e| {
                             !(e.is_long_term
                                 && e.long_term_frame_idx == long_term_frame_idx
-                                && e.pic_num != pic_num_x)
+                                && i64::from(e.pic_num) != pic_num_x)
                         });
                         if let Some(entry) = self
                             .entries
                             .iter_mut()
-                            .find(|e| !e.is_long_term && e.pic_num == pic_num_x)
+                            .find(|e| !e.is_long_term && i64::from(e.pic_num) == pic_num_x)
                         {
                             entry.is_long_term = true;
                             entry.long_term_frame_idx = long_term_frame_idx;
@@ -5164,11 +5170,11 @@ impl Dpb {
                         }
                     }
                     MmcoOp::MaxLongTermIdx(plus1) => {
-                        let max_lt = plus1 as i32 - 1;
-                        self.max_long_term_frame_idx = max_lt;
+                        let max_lt = i64::from(plus1) - 1;
+                        self.max_long_term_frame_idx = max_lt.clamp(-1, i64::from(i32::MAX)) as i32;
                         self.entries.retain(|e| {
                             !e.is_long_term
-                                || (max_lt >= 0 && (e.long_term_frame_idx as i32) <= max_lt)
+                                || (max_lt >= 0 && i64::from(e.long_term_frame_idx) <= max_lt)
                         });
                     }
                     MmcoOp::ClearAll => {
@@ -5185,7 +5191,7 @@ impl Dpb {
             }
 
             let stored_fn = if mmco5 { 0 } else { frame_num };
-            if !cur_marked_long_term && self.entries.len() >= cap {
+            if self.entries.len() >= cap {
                 if let Some((drop_idx, _)) = self
                     .entries
                     .iter()
@@ -6955,63 +6961,73 @@ impl H264Decoder {
                 let max_poc_lsb = (1u32 << (sps.log2_max_pic_order_cnt_lsb_minus4 + 4)) as i32;
                 let poc_lsb = sh.pic_order_cnt_lsb as i32;
                 let poc_msb = if poc_lsb < self.prev_poc_lsb
-                    && (self.prev_poc_lsb - poc_lsb) >= (max_poc_lsb / 2)
+                    && (self.prev_poc_lsb.wrapping_sub(poc_lsb)) >= (max_poc_lsb / 2)
                 {
-                    self.prev_poc_msb + max_poc_lsb
+                    self.prev_poc_msb.wrapping_add(max_poc_lsb)
                 } else if poc_lsb > self.prev_poc_lsb
-                    && (poc_lsb - self.prev_poc_lsb) > (max_poc_lsb / 2)
+                    && (poc_lsb.wrapping_sub(self.prev_poc_lsb)) > (max_poc_lsb / 2)
                 {
-                    self.prev_poc_msb - max_poc_lsb
+                    self.prev_poc_msb.wrapping_sub(max_poc_lsb)
                 } else {
                     self.prev_poc_msb
                 };
-                let top_poc = poc_msb + poc_lsb;
-                let bottom_poc = top_poc + sh.delta_pic_order_cnt_bottom;
+                let top_poc = poc_msb.wrapping_add(poc_lsb);
+                let bottom_poc = top_poc.wrapping_add(sh.delta_pic_order_cnt_bottom);
                 (top_poc.min(bottom_poc), poc_msb, top_poc, bottom_poc)
             }
             1 => {
                 let fn_offset = if sh.frame_num < self.prev_frame_num {
-                    self.prev_frame_num_offset + max_fn
+                    self.prev_frame_num_offset.wrapping_add(max_fn)
                 } else {
                     self.prev_frame_num_offset
                 };
-                let cycle_len = sps.offset_for_ref_frame.len() as i32;
+                let cycle_len = sps.offset_for_ref_frame.len() as i64;
                 let mut abs_fn = if cycle_len > 0 {
-                    fn_offset + sh.frame_num as i32
+                    i64::from(fn_offset) + i64::from(sh.frame_num)
                 } else {
                     0
                 };
                 if nal_ref_idc == 0 && abs_fn > 0 {
                     abs_fn -= 1;
                 }
-                let expected_delta: i32 = sps.offset_for_ref_frame.iter().copied().sum();
-                let mut expected_poc = 0i32;
+                let expected_delta: i64 = sps
+                    .offset_for_ref_frame
+                    .iter()
+                    .copied()
+                    .fold(0i64, |acc, v| acc.wrapping_add(i64::from(v)));
+                let mut expected_poc = 0i64;
                 if abs_fn > 0 && cycle_len > 0 {
                     let num_cycles = (abs_fn - 1) / cycle_len;
                     let idx_in_cycle = (abs_fn - 1) % cycle_len;
-                    expected_poc = num_cycles * expected_delta;
+                    expected_poc = num_cycles.wrapping_mul(expected_delta);
                     for i in 0..=idx_in_cycle {
-                        expected_poc += sps.offset_for_ref_frame[i as usize];
+                        expected_poc = expected_poc
+                            .wrapping_add(i64::from(sps.offset_for_ref_frame[i as usize]));
                     }
                 }
                 if nal_ref_idc == 0 {
-                    expected_poc += sps.offset_for_non_ref_pic;
+                    expected_poc = expected_poc.wrapping_add(i64::from(sps.offset_for_non_ref_pic));
                 }
-                let top_poc = expected_poc + sh.delta_pic_order_cnt[0];
+                let top_poc_i64 = expected_poc.wrapping_add(i64::from(sh.delta_pic_order_cnt[0]));
+                let bottom_poc_i64 = top_poc_i64
+                    .wrapping_add(i64::from(sps.offset_for_top_to_bottom_field))
+                    .wrapping_add(i64::from(sh.delta_pic_order_cnt[1]));
+                let top_poc = top_poc_i64.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
                 let bottom_poc =
-                    top_poc + sps.offset_for_top_to_bottom_field + sh.delta_pic_order_cnt[1];
+                    bottom_poc_i64.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
                 (top_poc.min(bottom_poc), fn_offset, top_poc, bottom_poc)
             }
             _ => {
                 let fn_offset = if sh.frame_num < self.prev_frame_num {
-                    self.prev_frame_num_offset + max_fn
+                    self.prev_frame_num_offset.wrapping_add(max_fn)
                 } else {
                     self.prev_frame_num_offset
                 };
+                let abs_fn = fn_offset.wrapping_add(sh.frame_num as i32);
                 let poc = if nal_ref_idc == 0 {
-                    2 * (fn_offset + sh.frame_num as i32) - 1
+                    abs_fn.wrapping_mul(2).wrapping_sub(1)
                 } else {
-                    2 * (fn_offset + sh.frame_num as i32)
+                    abs_fn.wrapping_mul(2)
                 };
                 (poc, fn_offset, poc, poc)
             }
@@ -7327,10 +7343,10 @@ impl H264Decoder {
         while mb_addr < mb_total {
             if is_p_slice {
                 let skip_run = br.read_ue()? as usize;
-                if mb_addr + skip_run > mb_total {
+                if skip_run > mb_total.saturating_sub(mb_addr) {
                     return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
                 }
-                let ref0 = &ref_list0[0];
+                let ref0 = ref_list0.first().ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
                 let ref0_uid = ref0.uid;
                 for _ in 0..skip_run {
                     let mb_x = mb_addr % frame.mb_w;
@@ -8043,7 +8059,10 @@ fn decode_slice_cabac(
             frame.mb_cbp_chroma[mb_addr] = 0;
             let mut mask = 0u16;
             if is_p_slice {
-                let ref0_uid = ref_list0[0].uid;
+                let Some(ref0) = ref_list0.first() else {
+                    return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                };
+                let ref0_uid = ref0.uid;
                 let (mvx, mvy) = predict_mv_p_skip(
                     frame,
                     mb_addr,
@@ -10709,7 +10728,7 @@ pub fn parse_annex_b_h264(bytes: &[u8]) -> Result<ParsedAnnexBH264, i32> {
                 access_units.push(H264AccessUnit {
                     offset: s,
                     size: last_end.saturating_sub(s),
-                    timestamp_100ns: idx * frame_dur_100ns,
+                    timestamp_100ns: idx.saturating_mul(frame_dur_100ns),
                     duration_100ns: frame_dur_100ns,
                     is_keyframe: au_is_idr,
                 });
@@ -10735,7 +10754,7 @@ pub fn parse_annex_b_h264(bytes: &[u8]) -> Result<ParsedAnnexBH264, i32> {
             access_units.push(H264AccessUnit {
                 offset: s,
                 size: last_end.saturating_sub(s),
-                timestamp_100ns: idx * frame_dur_100ns,
+                timestamp_100ns: idx.saturating_mul(frame_dur_100ns),
                 duration_100ns: frame_dur_100ns,
                 is_keyframe: au_is_idr,
             });
@@ -10746,7 +10765,7 @@ pub fn parse_annex_b_h264(bytes: &[u8]) -> Result<ParsedAnnexBH264, i32> {
         return Err(MF_E_TOPO_CODEC_NOT_FOUND);
     }
 
-    let duration_100ns = (access_units.len() as u64) * (frame_dur_100ns as u64);
+    let duration_100ns = (access_units.len() as u64).saturating_mul(frame_dur_100ns as u64);
     Ok(ParsedAnnexBH264 {
         data: Arc::new(bytes.to_vec()),
         width: sps.display_width,
@@ -10769,7 +10788,14 @@ pub fn decode_annex_b_h264_frame(
         .access_units
         .get(cursor)
         .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
-    let slice = &stream.data[au.offset..au.offset + au.size];
+    let end = au
+        .offset
+        .checked_add(au.size)
+        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+    let slice = stream
+        .data
+        .get(au.offset..end)
+        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     if out_fmt == H264OutputFormat::NativeH264 {
         return Ok(slice.to_vec());
     }
@@ -14420,5 +14446,165 @@ mod tests {
             "peak pixel should stay bright, got {}",
             bgra[(w as usize - 1) * 4 + 2]
         );
+    }
+
+    fn xorshift64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    #[test]
+    fn hardening_edge_cases_h264_overflows_and_bounds() {
+        // 1. find_start_code with `from` near usize::MAX must return None without panicking.
+        assert_eq!(find_start_code(&[0, 0, 1, 0x67], usize::MAX), None);
+        assert_eq!(find_start_code(&[0, 0, 1, 0x67], usize::MAX - 2), None);
+
+        // 2. Exp-Golomb runaway leading zeros must fail cleanly.
+        let zeros = [0u8; 8];
+        let mut br = H264BitReader::new(&zeros);
+        assert_eq!(br.read_ue(), Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE));
+        let mut br2 = H264BitReader::new(&zeros);
+        assert_eq!(br2.read_se(), Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE));
+
+        // 3. update_qp_y with extreme qp_delta must wrap cleanly without signed overflow panic.
+        for &qp_y in &[0, 26, 51, -12] {
+            for &delta in &[i32::MIN, i32::MIN + 1, -1_000_000, 1_000_000, i32::MAX] {
+                for &bd_off in &[0, 12] {
+                    let q = update_qp_y(qp_y, delta, bd_off);
+                    assert!(q >= -bd_off && q <= 51);
+                }
+            }
+        }
+
+        // 4. Dpb::mark_reference with extreme MMCO values and long-term cap enforcement.
+        let make_ref = |uid: u64, poc: i32| RefPic {
+            uid,
+            poc,
+            is_long_term: false,
+            mb_w: 1,
+            mb_h: 1,
+            y: vec![0u16; 256],
+            u: vec![128u16; 64],
+            v: vec![128u16; 64],
+            mv_l0_x: vec![0i32; 16],
+            mv_l0_y: vec![0i32; 16],
+            ref_idx_l0: vec![-1i8; 16],
+            ref_uid_l0: vec![0u64; 16],
+            mv_l1_x: vec![0i32; 16],
+            mv_l1_y: vec![0i32; 16],
+            ref_idx_l1: vec![-1i8; 16],
+            ref_uid_l1: vec![0u64; 16],
+        };
+        let mut dpb = Dpb::default();
+        let extreme_mmco = [
+            MmcoOp::UnusedShortTerm(u32::MAX),
+            MmcoOp::UnusedLongTerm(u32::MAX),
+            MmcoOp::ShortToLongTerm {
+                diff_pic_nums_minus1: u32::MAX,
+                long_term_frame_idx: 1,
+            },
+            MmcoOp::MaxLongTermIdx(0x8000_0000),
+            MmcoOp::MaxLongTermIdx(u32::MAX),
+        ];
+        for i in 0..(MAX_DPB_FRAMES as u32 + 6) {
+            let uid = dpb.alloc_uid();
+            let cur_op = [MmcoOp::CurToLongTerm(i)];
+            let mmco: &[MmcoOp] = if i == 0 { &extreme_mmco } else { &cur_op };
+            let _ = dpb.mark_reference(
+                make_ref(uid, i as i32),
+                false,
+                i,
+                64,
+                MAX_DPB_FRAMES as u8,
+                false,
+                true,
+                mmco,
+            );
+            assert!(
+                dpb.entries.len() <= MAX_DPB_FRAMES,
+                "DPB exceeded MAX_DPB_FRAMES: {}",
+                dpb.entries.len()
+            );
+        }
+
+        // 5. decode_annex_b_h264_frame with overflowing AU offset/size must fail cleanly.
+        let bad_stream = ParsedAnnexBH264 {
+            data: Arc::new(vec![0, 0, 1, 0x67]),
+            width: 16,
+            height: 16,
+            fps_num: 30,
+            fps_den: 1,
+            duration_100ns: 0,
+            access_units: vec![H264AccessUnit {
+                offset: usize::MAX,
+                size: 16,
+                timestamp_100ns: 0,
+                duration_100ns: 1,
+                is_keyframe: true,
+            }],
+        };
+        let mut dec_slot = None;
+        assert_eq!(
+            decode_annex_b_h264_frame(&bad_stream, 0, H264OutputFormat::Nv12, &mut dec_slot),
+            Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
+        );
+
+        // 6. Malformed avcC and length-prefixed NAL splits must reject cleanly.
+        assert!(AvccConfig::parse(&[]).is_err());
+        assert!(AvccConfig::parse(&[0, 0, 0, 0, 0, 0, 0]).is_err());
+        assert!(AvccConfig::parse(&[1, 66, 0, 30, 0xFF, 0xE1, 0xFF, 0xFF]).is_err());
+        assert!(split_length_prefixed_nals(&[1, 2, 3], 0).is_err());
+        assert!(split_length_prefixed_nals(&[1, 2, 3], 5).is_err());
+        assert!(split_length_prefixed_nals(&[0xFF, 0xFF, 0xFF, 0xFF, 0x65], 4).is_err());
+    }
+
+    #[test]
+    fn fuzz_h264_1000_cases_no_panics_or_oom() {
+        let mut rng = 0x5EED_0714_2640_0001u64;
+        // Minimal valid-prefix templates mixed with pure random bytes.
+        let prefixes: &[&[u8]] = &[
+            &[],
+            &[0x00, 0x00, 0x01, 0x67],
+            &[0x00, 0x00, 0x00, 0x01, 0x68],
+            &[0x00, 0x00, 0x00, 0x01, 0x65],
+            &[0x00, 0x00, 0x00, 0x01, 0x41],
+            &[0x01, 0x64, 0x00, 0x1F, 0xFF, 0xE1],
+            &[0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x04],
+        ];
+        for case in 0..1000usize {
+            let prefix = prefixes[case % prefixes.len()];
+            let tail_len = (xorshift64(&mut rng) as usize) % 96;
+            let mut buf = Vec::with_capacity(prefix.len() + tail_len);
+            buf.extend_from_slice(prefix);
+            for _ in 0..tail_len {
+                let r = xorshift64(&mut rng);
+                let byte = match r & 0x0F {
+                    0..=2 => 0x00,
+                    3 => 0x01,
+                    4 => 0x03,
+                    _ => (r >> 8) as u8,
+                };
+                buf.push(byte);
+            }
+
+            let _ = split_annex_b_nals(&buf);
+            let _ = unescape_rbsp(&buf);
+            let _ = AvccConfig::parse(&buf);
+            let nal_len_sz = (case % 4) + 1;
+            let _ = split_length_prefixed_nals(&buf, nal_len_sz);
+            let _ = Sps::parse(&buf);
+            let _ = Pps::parse(&buf);
+            let _ = parse_annex_b_h264(&buf);
+
+            let mut dec = H264Decoder::new();
+            let _ = dec.feed_nal(&buf);
+            let _ = dec.decode_annex_b_au(&buf);
+            let _ = dec.decode_avcc_au(&buf, nal_len_sz);
+            let _ = dec.drain_output();
+        }
     }
 }
