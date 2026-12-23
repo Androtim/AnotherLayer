@@ -10,6 +10,7 @@
 //! - `ucrtbase.dll!_ftime64` / `msvcrt.dll!_ftime64` (`api-ms-win-crt-time-l1-1-0.dll`)
 //! - `ucrtbase.dll!_invoke_watson` / `msvcrt.dll!_invoke_watson`
 //! - `ucrtbase.dll!_dtest` / `msvcrt.dll!_dtest` (`api-ms-win-crt-math-l1-1-0.dll`)
+//! - `ucrtbase.dll!_fdtest` / `msvcrt.dll!_fdtest` (`api-ms-win-crt-math-l1-1-0.dll`)
 //! - `advapi32.dll!SetNamedSecurityInfoW`
 //! - `advapi32.dll!ConvertSecurityDescriptorToStringSecurityDescriptorW`
 //! - `kernel32.dll!GetApplicationUserModelId` (returns `APPMODEL_ERROR_NO_PACKAGE`)
@@ -223,6 +224,22 @@ pub fn classify_double_msvc(x: f64) -> i16 {
     }
 }
 
+/// Pure helper matching MSVC `_fdtest(const float *px)`.
+#[must_use]
+pub fn classify_float_msvc(x: f32) -> i16 {
+    if x.is_nan() {
+        FP_NAN
+    } else if x.is_infinite() {
+        FP_INFINITE
+    } else if x == 0.0 {
+        FP_ZERO
+    } else if x.is_subnormal() {
+        FP_SUBNORMAL
+    } else {
+        FP_NORMAL
+    }
+}
+
 /// Returns current wall time as MSVC `__timeb64`.
 #[must_use]
 pub fn current_timeb64() -> Timeb64 {
@@ -277,6 +294,17 @@ win64_abi_fn!(hle_dtest(px: *const f64) -> i16 {
     }
     let x = unsafe { *px };
     classify_double_msvc(x)
+});
+
+win64_abi_fn!(hle_fdtest(px: *const f32) -> i16 {
+    default_os_ext()
+        .cli_batch23_ext
+        .record_call(UCRTBASE_DLL, "_fdtest", HleCallDisposition::Handled);
+    if !is_valid_guest_ptr(px) {
+        return FP_NAN;
+    }
+    let x = unsafe { *px };
+    classify_float_msvc(x)
 });
 
 win64_abi_fn!(hle_ftime64(timeptr: *mut Timeb64) {
@@ -597,6 +625,7 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
             "_ftime64" => hle_ftime64 as *const () as usize,
             "_invoke_watson" => hle_invoke_watson as *const () as usize,
             "_dtest" => hle_dtest as *const () as usize,
+            "_fdtest" => hle_fdtest as *const () as usize,
             _ => return None,
         },
         ADVAPI32_DLL => match sym_name {
@@ -689,6 +718,16 @@ mod tests {
             assert_eq!(hle_dtest(&f64::NAN), FP_NAN);
             let sub = f64::from_bits(1);
             assert_eq!(hle_dtest(&sub), FP_SUBNORMAL);
+
+            assert_eq!(hle_fdtest(ptr::null()), FP_NAN);
+            assert_eq!(hle_fdtest(&0.0f32), FP_ZERO);
+            assert_eq!(hle_fdtest(&-0.0f32), FP_ZERO);
+            assert_eq!(hle_fdtest(&1.5f32), FP_NORMAL);
+            assert_eq!(hle_fdtest(&f32::INFINITY), FP_INFINITE);
+            assert_eq!(hle_fdtest(&f32::NEG_INFINITY), FP_INFINITE);
+            assert_eq!(hle_fdtest(&f32::NAN), FP_NAN);
+            let fsub = f32::from_bits(1);
+            assert_eq!(hle_fdtest(&fsub), FP_SUBNORMAL);
 
             let mut tb = Timeb64::default();
             hle_ftime64(&mut tb);
@@ -803,6 +842,8 @@ mod tests {
             (UCRTBASE_DLL, "_ftime64"),
             (UCRTBASE_DLL, "_invoke_watson"),
             (UCRTBASE_DLL, "_dtest"),
+            (UCRTBASE_DLL, "_fdtest"),
+            (MSVCRT_DLL, "_fdtest"),
             (MSVCRT_DLL, "llabs"),
             (ADVAPI32_DLL, "SetNamedSecurityInfoW"),
             (
