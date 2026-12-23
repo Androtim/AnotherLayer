@@ -2119,6 +2119,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| gui_apps_batch8::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch10::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch12::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch15::lookup_export(&canonical, sym_name))
             .or_else(|| gdiplus_vec::lookup_export(&canonical, sym_name))
             .or_else(|| human_cpp_batch6::lookup_export(&canonical, sym_name)),
         "mswsock.dll" | "wlanapi.dll" | "httpapi.dll" | "coremessaging.dll" | "tdh.dll" => {

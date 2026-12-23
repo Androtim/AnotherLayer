@@ -809,7 +809,9 @@ pub fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
         ("gdi32.dll", "SetArcDirection") => hle_set_arc_direction as *const () as usize,
         ("gdi32.dll", "Pie") => hle_pie as *const () as usize,
         ("gdi32.dll", "PolyBezier") => hle_poly_bezier as *const () as usize,
-        ("gdi32.dll", "GdiGradientFill") => hle_gdi_gradient_fill as *const () as usize,
+        ("gdi32.dll", "GdiGradientFill") | ("msimg32.dll", "GradientFill") => {
+            hle_gdi_gradient_fill as *const () as usize
+        }
         ("gdi32.dll", "CreateICW") => hle_create_ic_w as *const () as usize,
         ("gdi32.dll", "RectInRegion") => hle_rect_in_region as *const () as usize,
         ("user32.dll", "RealGetWindowClassW") => hle_real_get_window_class_w as *const () as usize,
@@ -911,6 +913,7 @@ mod tests {
             ("gdi32.dll", "Pie"),
             ("gdi32.dll", "PolyBezier"),
             ("gdi32.dll", "GdiGradientFill"),
+            ("msimg32.dll", "GradientFill"),
             ("gdi32.dll", "CreateICW"),
             ("gdi32.dll", "RectInRegion"),
             ("user32.dll", "RealGetWindowClassW"),
@@ -952,7 +955,7 @@ mod tests {
                 "CreateRandomAccessStreamOverStream",
             ),
         ];
-        assert_eq!(exports.len(), 54);
+        assert_eq!(exports.len(), 55);
         for (dll, sym) in exports {
             assert_eq!(
                 classify_export(dll, sym),
