@@ -1308,6 +1308,34 @@ pub enum D3d12ExecEnhancedBarrier {
     Texture(D3d12ExecEnhancedTextureBarrier),
 }
 
+/// Argument entry inside a multi-argument [`D3d12ExecCommand::ExecuteIndirect`] signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum D3d12ExecIndirectArg {
+    /// Updates `num_32bit_values` words of inline root constants starting at
+    /// `dest_offset_in_32bit_values` in the `InlineConstants` binding targeting `spirv_binding`.
+    SetRootConstants {
+        spirv_binding: u32,
+        dest_offset_in_32bit_values: u32,
+        num_32bit_values: u32,
+    },
+    /// Executes an indexed draw reading 20-byte `D3D12_DRAW_INDEXED_ARGUMENTS`
+    /// `(index_count, instance_count, first_index, vertex_offset, first_instance)`.
+    DrawIndexedInstanced,
+}
+
+impl D3d12ExecIndirectArg {
+    /// Returns the byte size consumed by this argument inside one indirect command record.
+    #[must_use]
+    pub const fn byte_size(self) -> u32 {
+        match self {
+            Self::SetRootConstants {
+                num_32bit_values, ..
+            } => num_32bit_values.saturating_mul(4),
+            Self::DrawIndexedInstanced => 20,
+        }
+    }
+}
+
 /// Lowered GPU command emitted by `D3D12ComBridge::execute_recorded_lists` into [`super::D3d12VkExecutor`].
 #[derive(Debug, Clone)]
 pub enum D3d12ExecCommand {
@@ -1501,6 +1529,20 @@ pub enum D3d12ExecCommand {
     DrawIndexedIndirect {
         pso_id: u64,
         bindings: Vec<D3d12ExecBoundSlot>,
+        arg_buf_id: u64,
+        arg_offset: u64,
+        count_buf_id: Option<u64>,
+        count_offset: u64,
+        max_count: u32,
+        stride: u32,
+    },
+    /// Multi-argument D3D12 `ExecuteIndirect` executing a sequence of records from `arg_buf_id`
+    /// where each record may update inline root constants (`SetRootConstants`) and emit indexed
+    /// draws (`DrawIndexedInstanced`) with explicit `stride` and optional `count_buf_id` clamping.
+    ExecuteIndirect {
+        pso_id: u64,
+        bindings: Vec<D3d12ExecBoundSlot>,
+        args: Vec<D3d12ExecIndirectArg>,
         arg_buf_id: u64,
         arg_offset: u64,
         count_buf_id: Option<u64>,

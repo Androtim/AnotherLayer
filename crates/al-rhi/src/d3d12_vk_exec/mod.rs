@@ -61,19 +61,19 @@ pub use types::{
     D3d12ExecCommand, D3d12ExecComputePsoSpec, D3d12ExecConservativeRasterMode,
     D3d12ExecEnhancedBarrier, D3d12ExecEnhancedBufferBarrier, D3d12ExecEnhancedGlobalBarrier,
     D3d12ExecEnhancedTextureBarrier, D3d12ExecGraphicsPsoExt, D3d12ExecGraphicsPsoSpec,
-    D3d12ExecHeapSpec, D3d12ExecInputElement, D3d12ExecLogicOp, D3d12ExecQueueKind,
-    D3d12ExecRenderTarget, D3d12ExecResolveMode, D3d12ExecResolvedBinding, D3d12ExecResolvedQuery,
-    D3d12ExecResourceKind, D3d12ExecResourceSpec, D3d12ExecResourceTiling, D3d12ExecRtAabbGeomSpec,
-    D3d12ExecRtAsInputs, D3d12ExecRtDispatchTableRegion, D3d12ExecRtGeomSpec,
-    D3d12ExecRtHitGroupSpec, D3d12ExecRtPrebuildInfo, D3d12ExecRtPsoSpec, D3d12ExecRtShaderSpec,
-    D3d12ExecRtShaderStage, D3d12ExecRtTriangleGeomSpec, D3d12ExecShaderBindingSpec,
-    D3d12ExecStencilOpDesc, D3d12ExecStripCutValue, D3d12ExecSubresourceTiling,
-    D3d12ExecTileCoordinate, D3d12ExecTileRange, D3d12ExecTileRangeFlag, D3d12ExecTileRegion,
-    D3d12ExecTileShape, D3d12ExecUploadSlice, D3d12PackedMipInfo, D3d12ShaderContainerKind,
-    ExecMemoryTrimStats, ExecRingRetirementStats, SwapchainEventTuple, AS_SPIRV_BINDING_OFFSET,
-    D3D12_PACKED_TILE_INDEX, D3D12_STANDARD_TILE_SIZE_BYTES, DEFAULT_INLINE_UBO_FREE_CHUNK_CAP,
-    DS_SPIRV_BINDING_OFFSET, GS_SPIRV_BINDING_OFFSET, HS_SPIRV_BINDING_OFFSET,
-    PS_SPIRV_BINDING_OFFSET,
+    D3d12ExecHeapSpec, D3d12ExecIndirectArg, D3d12ExecInputElement, D3d12ExecLogicOp,
+    D3d12ExecQueueKind, D3d12ExecRenderTarget, D3d12ExecResolveMode, D3d12ExecResolvedBinding,
+    D3d12ExecResolvedQuery, D3d12ExecResourceKind, D3d12ExecResourceSpec, D3d12ExecResourceTiling,
+    D3d12ExecRtAabbGeomSpec, D3d12ExecRtAsInputs, D3d12ExecRtDispatchTableRegion,
+    D3d12ExecRtGeomSpec, D3d12ExecRtHitGroupSpec, D3d12ExecRtPrebuildInfo, D3d12ExecRtPsoSpec,
+    D3d12ExecRtShaderSpec, D3d12ExecRtShaderStage, D3d12ExecRtTriangleGeomSpec,
+    D3d12ExecShaderBindingSpec, D3d12ExecStencilOpDesc, D3d12ExecStripCutValue,
+    D3d12ExecSubresourceTiling, D3d12ExecTileCoordinate, D3d12ExecTileRange,
+    D3d12ExecTileRangeFlag, D3d12ExecTileRegion, D3d12ExecTileShape, D3d12ExecUploadSlice,
+    D3d12PackedMipInfo, D3d12ShaderContainerKind, ExecMemoryTrimStats, ExecRingRetirementStats,
+    SwapchainEventTuple, AS_SPIRV_BINDING_OFFSET, D3D12_PACKED_TILE_INDEX,
+    D3D12_STANDARD_TILE_SIZE_BYTES, DEFAULT_INLINE_UBO_FREE_CHUNK_CAP, DS_SPIRV_BINDING_OFFSET,
+    GS_SPIRV_BINDING_OFFSET, HS_SPIRV_BINDING_OFFSET, PS_SPIRV_BINDING_OFFSET,
 };
 
 use cache::{
@@ -1230,6 +1230,7 @@ impl D3d12VkExecutor {
                     | D3d12ExecCommand::DrawIndexedInstanced { bindings, .. }
                     | D3d12ExecCommand::DrawIndirect { bindings, .. }
                     | D3d12ExecCommand::DrawIndexedIndirect { bindings, .. }
+                    | D3d12ExecCommand::ExecuteIndirect { bindings, .. }
                     | D3d12ExecCommand::DispatchMesh { bindings, .. }
                     | D3d12ExecCommand::DispatchMeshIndirect { bindings, .. }
                     | D3d12ExecCommand::TraceRays { bindings, .. }
@@ -1511,6 +1512,28 @@ impl D3d12VkExecutor {
                         }
                     } else {
                         budget.add_fallback_slots(bindings);
+                    }
+                }
+                D3d12ExecCommand::ExecuteIndirect {
+                    pso_id,
+                    bindings,
+                    max_count,
+                    ..
+                } => {
+                    let count = (*max_count).max(1) as usize;
+                    if let Some(pso) = self.gfx_pso_data.get(pso_id) {
+                        if !pso.layout.uses_push_descriptor {
+                            for _ in 0..count {
+                                budget.add_layout(
+                                    pso.layout.descriptor_counts,
+                                    pso.layout.uses_update_after_bind,
+                                );
+                            }
+                        }
+                    } else {
+                        for _ in 0..count {
+                            budget.add_fallback_slots(bindings);
+                        }
                     }
                 }
                 D3d12ExecCommand::Dispatch {

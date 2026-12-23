@@ -5268,6 +5268,9 @@ impl D3d12VkExecutor {
                 | D3d12ExecCommand::DrawIndexedIndirect {
                     pso_id, bindings, ..
                 }
+                | D3d12ExecCommand::ExecuteIndirect {
+                    pso_id, bindings, ..
+                }
                 | D3d12ExecCommand::DispatchMesh {
                     pso_id, bindings, ..
                 }
@@ -5555,6 +5558,11 @@ impl D3d12VkExecutor {
                                 ..
                             }
                             | D3d12ExecCommand::DrawIndexedIndirect {
+                                arg_buf_id,
+                                count_buf_id,
+                                ..
+                            }
+                            | D3d12ExecCommand::ExecuteIndirect {
                                 arg_buf_id,
                                 count_buf_id,
                                 ..
@@ -5876,6 +5884,11 @@ impl D3d12VkExecutor {
                                     ..
                                 }
                                 | D3d12ExecCommand::DrawIndexedIndirect {
+                                    arg_buf_id,
+                                    count_buf_id,
+                                    ..
+                                }
+                                | D3d12ExecCommand::ExecuteIndirect {
                                     arg_buf_id,
                                     count_buf_id,
                                     ..
@@ -6317,7 +6330,8 @@ impl D3d12VkExecutor {
                     }
                     let cur_ib_fmt = match command {
                         D3d12ExecCommand::DrawIndexedInstanced { .. }
-                        | D3d12ExecCommand::DrawIndexedIndirect { .. } => cur_ib.map(|(_, _, f)| f),
+                        | D3d12ExecCommand::DrawIndexedIndirect { .. }
+                        | D3d12ExecCommand::ExecuteIndirect { .. } => cur_ib.map(|(_, _, f)| f),
                         _ => None,
                     };
                     let (
@@ -6526,29 +6540,31 @@ impl D3d12VkExecutor {
                             // prior dynamic depth bounds state per Vulkan spec.
                             last_depth_bounds = None;
                         }
-                        let t_desc0 = if prof_on {
-                            Some(std::time::Instant::now())
-                        } else {
-                            None
-                        };
-                        self.bind_or_push_descriptors(
-                            vk_cmd,
-                            VK_PIPELINE_BIND_POINT_GRAPHICS,
-                            batch_pool,
-                            pipe_layout,
-                            set_layout,
-                            &binding_defs,
-                            gfx_storage_kinds.as_deref(),
-                            gfx_binding_counts.as_deref(),
-                            uses_push_descriptor,
-                            bindings,
-                            &mut desc_scratch,
-                            &mut dset_cache,
-                            &mut last_gfx_dset_key,
-                            &mut last_gfx_dset,
-                        )?;
-                        if let (Some(t), Some(prof)) = (t_desc0, self.profiler.as_mut()) {
-                            prof.counters.cpu_descriptor_ns += t.elapsed().as_nanos() as u64;
+                        if !matches!(command, D3d12ExecCommand::ExecuteIndirect { .. }) {
+                            let t_desc0 = if prof_on {
+                                Some(std::time::Instant::now())
+                            } else {
+                                None
+                            };
+                            self.bind_or_push_descriptors(
+                                vk_cmd,
+                                VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                batch_pool,
+                                pipe_layout,
+                                set_layout,
+                                &binding_defs,
+                                gfx_storage_kinds.as_deref(),
+                                gfx_binding_counts.as_deref(),
+                                uses_push_descriptor,
+                                bindings,
+                                &mut desc_scratch,
+                                &mut dset_cache,
+                                &mut last_gfx_dset_key,
+                                &mut last_gfx_dset,
+                            )?;
+                            if let (Some(t), Some(prof)) = (t_desc0, self.profiler.as_mut()) {
+                                prof.counters.cpu_descriptor_ns += t.elapsed().as_nanos() as u64;
+                            }
                         }
                     }
 
@@ -6718,6 +6734,51 @@ impl D3d12VkExecutor {
                                 *stride,
                             );
                         }
+                        D3d12ExecCommand::ExecuteIndirect {
+                            pso_id,
+                            bindings,
+                            args,
+                            arg_buf_id,
+                            arg_offset,
+                            count_buf_id,
+                            count_offset,
+                            max_count,
+                            stride,
+                        } => {
+                            last_gfx_dset_key = None;
+                            let (ei_storage_kinds, ei_binding_counts) =
+                                match self.gfx_pso_data.get(pso_id) {
+                                    Some(d) => (
+                                        Some(std::sync::Arc::clone(&d.layout.storage_image_kinds)),
+                                        Some(std::sync::Arc::clone(&d.layout.binding_counts)),
+                                    ),
+                                    None => (None, None),
+                                };
+                            let emitted = self.record_execute_indirect_multi_arg(
+                                vk_cmd,
+                                batch_pool,
+                                pipe_layout,
+                                set_layout,
+                                &binding_defs,
+                                ei_storage_kinds.as_deref(),
+                                ei_binding_counts.as_deref(),
+                                uses_push_descriptor,
+                                bindings,
+                                args,
+                                cur_ib,
+                                &mut last_bound_ib,
+                                *arg_buf_id,
+                                *arg_offset,
+                                *count_buf_id,
+                                *count_offset,
+                                *max_count,
+                                *stride,
+                                &mut desc_scratch,
+                                &mut dset_cache,
+                                &mut last_gfx_dset,
+                            )?;
+                            draw_calls += emitted.saturating_sub(1);
+                        }
                         D3d12ExecCommand::DispatchMesh { x, y, z, .. } => {
                             super::mesh::record_draw_mesh_tasks(self, vk_cmd, *x, *y, *z)?;
                         }
@@ -6796,6 +6857,7 @@ impl D3d12VkExecutor {
                         command,
                         D3d12ExecCommand::DrawIndexedInstanced { .. }
                             | D3d12ExecCommand::DrawIndexedIndirect { .. }
+                            | D3d12ExecCommand::ExecuteIndirect { .. }
                     ) {
                         if let Some((ib_id, _, _)) = cur_ib {
                             self.mark_buffer_read_stage2(
@@ -7071,6 +7133,7 @@ impl D3d12VkExecutor {
                 | D3d12ExecCommand::DrawIndexedInstanced { bindings, .. }
                 | D3d12ExecCommand::DrawIndirect { bindings, .. }
                 | D3d12ExecCommand::DrawIndexedIndirect { bindings, .. }
+                | D3d12ExecCommand::ExecuteIndirect { bindings, .. }
                 | D3d12ExecCommand::DispatchMesh { bindings, .. }
                 | D3d12ExecCommand::DispatchMeshIndirect { bindings, .. } => {
                     for_each_srv_texture_id(bindings, |id| srv_ids.push(id));
@@ -7084,6 +7147,11 @@ impl D3d12VkExecutor {
                         ..
                     }
                     | D3d12ExecCommand::DrawIndexedIndirect {
+                        arg_buf_id,
+                        count_buf_id,
+                        ..
+                    }
+                    | D3d12ExecCommand::ExecuteIndirect {
                         arg_buf_id,
                         count_buf_id,
                         ..
@@ -7472,6 +7540,7 @@ impl D3d12VkExecutor {
                 | D3d12ExecCommand::DrawIndexedInstanced { pso_id, .. }
                 | D3d12ExecCommand::DrawIndirect { pso_id, .. }
                 | D3d12ExecCommand::DrawIndexedIndirect { pso_id, .. }
+                | D3d12ExecCommand::ExecuteIndirect { pso_id, .. }
                 | D3d12ExecCommand::DispatchMesh { pso_id, .. }
                 | D3d12ExecCommand::DispatchMeshIndirect { pso_id, .. } => Some(*pso_id),
                 _ => None,
@@ -7593,6 +7662,9 @@ impl D3d12VkExecutor {
                     | D3d12ExecCommand::DrawIndexedIndirect {
                         pso_id, bindings, ..
                     }
+                    | D3d12ExecCommand::ExecuteIndirect {
+                        pso_id, bindings, ..
+                    }
                     | D3d12ExecCommand::DispatchMesh {
                         pso_id, bindings, ..
                     }
@@ -7605,9 +7677,8 @@ impl D3d12VkExecutor {
                         }
                         let cur_ib_fmt = match b_cmd {
                             D3d12ExecCommand::DrawIndexedInstanced { .. }
-                            | D3d12ExecCommand::DrawIndexedIndirect { .. } => {
-                                cur_ib.map(|(_, _, f)| f)
-                            }
+                            | D3d12ExecCommand::DrawIndexedIndirect { .. }
+                            | D3d12ExecCommand::ExecuteIndirect { .. } => cur_ib.map(|(_, _, f)| f),
                             _ => None,
                         };
                         let (
@@ -7805,22 +7876,24 @@ impl D3d12VkExecutor {
                             } else {
                                 sec_last_depth_bounds = None;
                             }
-                            self.bind_or_push_descriptors(
-                                sec_cmd,
-                                VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                batch_pool,
-                                pipe_layout,
-                                set_layout,
-                                &binding_defs,
-                                gfx_storage_kinds.as_deref(),
-                                gfx_binding_counts.as_deref(),
-                                uses_push_descriptor,
-                                bindings,
-                                desc_scratch,
-                                dset_cache,
-                                &mut sec_last_dset_key,
-                                &mut sec_last_dset,
-                            )?;
+                            if !matches!(b_cmd, D3d12ExecCommand::ExecuteIndirect { .. }) {
+                                self.bind_or_push_descriptors(
+                                    sec_cmd,
+                                    VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    batch_pool,
+                                    pipe_layout,
+                                    set_layout,
+                                    &binding_defs,
+                                    gfx_storage_kinds.as_deref(),
+                                    gfx_binding_counts.as_deref(),
+                                    uses_push_descriptor,
+                                    bindings,
+                                    desc_scratch,
+                                    dset_cache,
+                                    &mut sec_last_dset_key,
+                                    &mut sec_last_dset,
+                                )?;
+                            }
                         }
                         if !matches!(
                             b_cmd,
@@ -7973,6 +8046,52 @@ impl D3d12VkExecutor {
                                     *max_count,
                                     *stride,
                                 );
+                            }
+                            D3d12ExecCommand::ExecuteIndirect {
+                                pso_id,
+                                bindings,
+                                args,
+                                arg_buf_id,
+                                arg_offset,
+                                count_buf_id,
+                                count_offset,
+                                max_count,
+                                stride,
+                            } => {
+                                sec_last_dset_key = None;
+                                let (ei_storage_kinds, ei_binding_counts) = match self
+                                    .gfx_pso_data
+                                    .get(pso_id)
+                                {
+                                    Some(d) => (
+                                        Some(std::sync::Arc::clone(&d.layout.storage_image_kinds)),
+                                        Some(std::sync::Arc::clone(&d.layout.binding_counts)),
+                                    ),
+                                    None => (None, None),
+                                };
+                                let _ = self.record_execute_indirect_multi_arg(
+                                    sec_cmd,
+                                    batch_pool,
+                                    pipe_layout,
+                                    set_layout,
+                                    &binding_defs,
+                                    ei_storage_kinds.as_deref(),
+                                    ei_binding_counts.as_deref(),
+                                    uses_push_descriptor,
+                                    bindings,
+                                    args,
+                                    *cur_ib,
+                                    &mut sec_last_ib,
+                                    *arg_buf_id,
+                                    *arg_offset,
+                                    *count_buf_id,
+                                    *count_offset,
+                                    *max_count,
+                                    *stride,
+                                    desc_scratch,
+                                    dset_cache,
+                                    &mut sec_last_dset,
+                                )?;
                             }
                             D3d12ExecCommand::DispatchMesh { x, y, z, .. } => {
                                 super::mesh::record_draw_mesh_tasks(self, sec_cmd, *x, *y, *z)?;
@@ -9559,6 +9678,11 @@ impl D3d12VkExecutor {
             count_buf_id,
             ..
         }
+        | D3d12ExecCommand::ExecuteIndirect {
+            arg_buf_id,
+            count_buf_id,
+            ..
+        }
         | D3d12ExecCommand::DispatchMeshIndirect {
             arg_buf_id,
             count_buf_id,
@@ -9698,6 +9822,7 @@ impl D3d12VkExecutor {
                 | D3d12ExecCommand::DrawIndexedInstanced { bindings, .. }
                 | D3d12ExecCommand::DrawIndirect { bindings, .. }
                 | D3d12ExecCommand::DrawIndexedIndirect { bindings, .. }
+                | D3d12ExecCommand::ExecuteIndirect { bindings, .. }
                 | D3d12ExecCommand::DispatchMesh { bindings, .. }
                 | D3d12ExecCommand::DispatchMeshIndirect { bindings, .. } => {
                     let mut has_uav = false;
@@ -9725,6 +9850,11 @@ impl D3d12VkExecutor {
                         ..
                     }
                     | D3d12ExecCommand::DrawIndexedIndirect {
+                        arg_buf_id,
+                        count_buf_id,
+                        ..
+                    }
+                    | D3d12ExecCommand::ExecuteIndirect {
                         arg_buf_id,
                         count_buf_id,
                         ..
