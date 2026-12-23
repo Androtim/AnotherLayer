@@ -111,6 +111,20 @@ struct FindEntry {
     name: String,
 }
 
+/// Win64 `struct _wfinddata32_t` layout (540 bytes, 4-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FindData32W {
+    pub attrib: u32,
+    pub time_create: i32,
+    pub time_access: i32,
+    pub time_write: i32,
+    pub size: u32,
+    pub name: [u16; 260],
+}
+
+const _: () = assert!(size_of::<FindData32W>() == 540);
+
 /// Win64 `struct _wfinddata64_t` layout (560 bytes, 8-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1298,6 +1312,28 @@ fn write_find_entry(dst: *mut FindData64i32, entry: &FindEntry) {
     unsafe { ptr::write_unaligned(dst, data) };
 }
 
+fn write_wfind32_entry(dst: *mut FindData32W, entry: &FindEntry) {
+    let mut data = FindData32W {
+        attrib: entry.attrib,
+        time_create: entry
+            .time_create
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        time_access: entry
+            .time_access
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        time_write: entry
+            .time_write
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        size: entry.size.min(u64::from(u32::MAX)) as u32,
+        name: [0; 260],
+    };
+    let units: Vec<u16> = entry.name.encode_utf16().collect();
+    let copy_len = units.len().min(259);
+    data.name[..copy_len].copy_from_slice(&units[..copy_len]);
+    // SAFETY: Caller verified `dst` is writable.
+    unsafe { ptr::write_unaligned(dst, data) };
+}
+
 fn write_wfind_entry(dst: *mut FindData64W, entry: &FindEntry) {
     let mut data = FindData64W {
         attrib: entry.attrib,
@@ -1405,6 +1441,60 @@ cli9_abi_fn!(pub hle_crt_findfirst64i32(
             },
         );
     handle
+});
+
+cli9_abi_fn!(pub hle_crt_wfindfirst(
+    filespec: *const u16,
+    fileinfo: *mut FindData32W,
+) -> isize {
+    let st = &default_os_ext().cli_batch9_ext;
+    st.record_call(MSVCRT_DLL, "_wfindfirst", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(fileinfo) {
+        return -1;
+    }
+    let Some(spec) = read_wstr_bounded(filespec, 4096) else {
+        return -1;
+    };
+    let Some(entries) = collect_find_entries(st, &spec) else {
+        return -1;
+    };
+    write_wfind32_entry(fileinfo, &entries[0]);
+    let handle = st.next_find_handle.fetch_add(1, Ordering::Relaxed);
+    st.find_handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            handle,
+            FindSearchState {
+                entries,
+                cursor: 1,
+            },
+        );
+    handle
+});
+
+cli9_abi_fn!(pub hle_crt_wfindnext(
+    handle: isize,
+    fileinfo: *mut FindData32W,
+) -> i32 {
+    let st = &default_os_ext().cli_batch9_ext;
+    st.record_call(MSVCRT_DLL, "_wfindnext", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(fileinfo) || handle <= 0 {
+        return -1;
+    }
+    let mut guard = st
+        .find_handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(search) = guard.get_mut(&handle) else {
+        return -1;
+    };
+    if search.cursor >= search.entries.len() {
+        return -1;
+    }
+    write_wfind32_entry(fileinfo, &search.entries[search.cursor]);
+    search.cursor += 1;
+    0
 });
 
 cli9_abi_fn!(pub hle_crt_wfindfirst64(
@@ -1523,8 +1613,8 @@ pub fn classify_export(canonical_dll: &str, sym_name: &str) -> Option<ImportReso
         | (
             UCRTBASE_DLL | MSVCRT_DLL,
             "_fsopen" | "_sopen_s" | "strncpy_s" | "_findfirst64i32" | "_findnext64i32"
-            | "_wfindfirst64" | "_wfindnext64" | "_findclose" | "_unlink" | "_byteswap_ulong"
-            | "_byteswap_ushort" | "mbstowcs_s" | "wcstombs_s",
+            | "_wfindfirst" | "_wfindnext" | "_wfindfirst64" | "_wfindnext64" | "_findclose"
+            | "_unlink" | "_byteswap_ulong" | "_byteswap_ushort" | "mbstowcs_s" | "wcstombs_s",
         ) => Some(ImportResolution::HleImplemented),
         (
             WLDAP32_DLL,
@@ -1616,6 +1706,8 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         (UCRTBASE_DLL | MSVCRT_DLL, "_findnext64i32") => {
             hle_crt_findnext64i32 as *const () as usize
         }
+        (UCRTBASE_DLL | MSVCRT_DLL, "_wfindfirst") => hle_crt_wfindfirst as *const () as usize,
+        (UCRTBASE_DLL | MSVCRT_DLL, "_wfindnext") => hle_crt_wfindnext as *const () as usize,
         (UCRTBASE_DLL | MSVCRT_DLL, "_wfindfirst64") => hle_crt_wfindfirst64 as *const () as usize,
         (UCRTBASE_DLL | MSVCRT_DLL, "_wfindnext64") => hle_crt_wfindnext64 as *const () as usize,
         (UCRTBASE_DLL | MSVCRT_DLL, "_findclose") => hle_crt_findclose as *const () as usize,
@@ -1880,5 +1972,101 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&tmp_dir);
         }
+    }
+
+    #[test]
+    fn cli_batch9_wfind32_exports_classify_resolve_and_iterate() {
+        let _guard = lock_global_os_ext_for_test();
+        let _reset = GlobalResetGuard;
+
+        assert_eq!(std::mem::size_of::<FindData32W>(), 540);
+        assert_eq!(std::mem::offset_of!(FindData32W, attrib), 0);
+        assert_eq!(std::mem::offset_of!(FindData32W, time_create), 4);
+        assert_eq!(std::mem::offset_of!(FindData32W, time_access), 8);
+        assert_eq!(std::mem::offset_of!(FindData32W, time_write), 12);
+        assert_eq!(std::mem::offset_of!(FindData32W, size), 16);
+        assert_eq!(std::mem::offset_of!(FindData32W, name), 20);
+
+        for (dll, sym) in [
+            ("msvcrt.dll", "_wfindfirst"),
+            ("ucrtbase.dll", "_wfindfirst"),
+            ("msvcrt.dll", "_wfindnext"),
+            ("ucrtbase.dll", "_wfindnext"),
+        ] {
+            assert_eq!(
+                classify_export(dll, sym),
+                Some(ImportResolution::HleImplemented),
+                "missing classify for {dll}!{sym}"
+            );
+            assert!(
+                lookup_win64_os_export(dll, sym).is_some(),
+                "missing lookup for {dll}!{sym}"
+            );
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "al_cli9_wfind32_{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let sub_dir = tmp_dir.join("sub");
+        std::fs::create_dir_all(&sub_dir).expect("mkdir");
+        std::fs::write(tmp_dir.join("alpha.cfg"), b"abc").expect("write alpha");
+        std::fs::write(tmp_dir.join("caf\u{00E9}.cfg"), b"123456").expect("write cafe");
+        std::fs::write(tmp_dir.join("other.log"), b"ignored").expect("write other");
+
+        let vfs = Arc::new(VfsRouter::default());
+        vfs.mount_root("W:\\", &tmp_dir).expect("mount");
+        default_os_ext().cli_batch9_ext.attach_vfs(vfs);
+
+        let mut data = FindData32W {
+            attrib: 0,
+            time_create: 0,
+            time_access: 0,
+            time_write: 0,
+            size: 0,
+            name: [0; 260],
+        };
+        let decode_name = |d: &FindData32W| -> String {
+            let len = d.name.iter().position(|&c| c == 0).unwrap_or(d.name.len());
+            String::from_utf16_lossy(&d.name[..len])
+        };
+
+        unsafe {
+            assert_eq!(hle_crt_wfindfirst(ptr::null(), &raw mut data), -1);
+            let spec_all: Vec<u16> = "W:\\*.cfg\0".encode_utf16().collect();
+            assert_eq!(hle_crt_wfindfirst(spec_all.as_ptr(), ptr::null_mut()), -1);
+
+            let spec_none: Vec<u16> = "W:\\*.missing\0".encode_utf16().collect();
+            assert_eq!(hle_crt_wfindfirst(spec_none.as_ptr(), &raw mut data), -1);
+
+            let h = hle_crt_wfindfirst(spec_all.as_ptr(), &raw mut data);
+            assert!(h > 0);
+            assert_eq!(data.attrib, FILE_ATTRIBUTE_NORMAL);
+            assert_eq!(data.size, 3);
+            assert!(data.time_write > 0);
+            assert_eq!(decode_name(&data), "alpha.cfg");
+
+            assert_eq!(hle_crt_wfindnext(h, &raw mut data), 0);
+            assert_eq!(data.attrib, FILE_ATTRIBUTE_NORMAL);
+            assert_eq!(data.size, 6);
+            assert_eq!(decode_name(&data), "caf\u{00E9}.cfg");
+
+            assert_eq!(hle_crt_wfindnext(h, &raw mut data), -1);
+            assert_eq!(hle_crt_wfindnext(h, ptr::null_mut()), -1);
+            assert_eq!(hle_crt_wfindnext(-1, &raw mut data), -1);
+            assert_eq!(hle_crt_findclose(h), 0);
+            assert_eq!(hle_crt_findclose(h), -1);
+
+            let spec_sub: Vec<u16> = "W:\\sub\0".encode_utf16().collect();
+            let hs = hle_crt_wfindfirst(spec_sub.as_ptr(), &raw mut data);
+            assert!(hs > 0);
+            assert_eq!(data.attrib, FILE_ATTRIBUTE_DIRECTORY);
+            assert_eq!(decode_name(&data), "sub");
+            assert_eq!(hle_crt_findclose(hs), 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

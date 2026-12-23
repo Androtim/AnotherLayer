@@ -1419,19 +1419,13 @@ gui_abi_fn!(pub hle_wfullpath(
     abs_path
 });
 
-gui_abi_fn!(pub hle_wstat(path: *const u16, buffer: *mut CrtStat32) -> i32 {
-    let st = &default_os_ext().gui_apps_ext;
-    st.record_call(MSVCRT_DLL, "_wstat", HleCallDisposition::Handled);
-    if !is_valid_mut_ptr(buffer) {
-        st.set_errno(22);
-        return -1;
-    }
-    let Some(p_str) = (unsafe { read_wstr_bounded(path, MAX_WSTR_UNITS) }) else {
+fn stat32_write_for_path(st: &GuiAppsExtState, p_str: &str, buffer: *mut CrtStat32) -> i32 {
+    if p_str.is_empty() {
         st.set_errno(2);
         return -1;
-    };
+    }
     let host_path = if let Some(vfs) = st.vfs() {
-        let Ok((_, hp)) = vfs.resolve_guest_path(&p_str) else {
+        let Ok((_, hp)) = vfs.resolve_guest_path(p_str) else {
             st.set_errno(2);
             return -1;
         };
@@ -1458,12 +1452,44 @@ gui_abi_fn!(pub hle_wstat(path: *const u16, buffer: *mut CrtStat32) -> i32 {
         _pad0: 0,
         st_rdev: 0,
         st_size: meta.len().min(i32::MAX as u64) as i32,
-        st_atime: system_time_to_unix_i64(meta.accessed()) as i32,
-        st_mtime: system_time_to_unix_i64(meta.modified()) as i32,
-        st_ctime: system_time_to_unix_i64(meta.created()) as i32,
+        st_atime: system_time_to_unix_i64(meta.accessed())
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        st_mtime: system_time_to_unix_i64(meta.modified())
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        st_ctime: system_time_to_unix_i64(meta.created())
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
     };
     unsafe { ptr::write_unaligned(buffer, out) };
+    st.set_errno(0);
     0
+}
+
+gui_abi_fn!(pub hle_stat(path: *const u8, buffer: *mut CrtStat32) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(MSVCRT_DLL, "_stat", HleCallDisposition::Handled);
+    if !is_valid_ptr(path) || !is_valid_mut_ptr(buffer) {
+        st.set_errno(22);
+        return -1;
+    }
+    let Some(p_str) = (unsafe { read_cstr_bounded(path, MAX_CSTR_LEN) }) else {
+        st.set_errno(2);
+        return -1;
+    };
+    stat32_write_for_path(st, &p_str, buffer)
+});
+
+gui_abi_fn!(pub hle_wstat(path: *const u16, buffer: *mut CrtStat32) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(MSVCRT_DLL, "_wstat", HleCallDisposition::Handled);
+    if !is_valid_mut_ptr(buffer) {
+        st.set_errno(22);
+        return -1;
+    }
+    let Some(p_str) = (unsafe { read_wstr_bounded(path, MAX_WSTR_UNITS) }) else {
+        st.set_errno(2);
+        return -1;
+    };
+    stat32_write_for_path(st, &p_str, buffer)
 });
 
 gui_abi_fn!(pub hle_chdir(dirname: *const u8) -> i32 {
@@ -2587,6 +2613,7 @@ pub fn classify_export(canonical_dll: &str, sym_name: &str) -> Option<ImportReso
             | "difftime"
             | "wcsstr"
             | "_wfullpath"
+            | "_stat"
             | "_wstat"
             | "_chdir"
             | "_findfirst64"
@@ -2718,6 +2745,7 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         (MSVCRT_DLL | UCRTBASE_DLL, "difftime") => hle_difftime as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "wcsstr") => hle_wcsstr as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "_wfullpath") => hle_wfullpath as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL, "_stat") => hle_stat as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "_wstat") => hle_wstat as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "_chdir") => hle_chdir as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "_findfirst64") => hle_findfirst64 as *const () as usize,
@@ -3156,6 +3184,77 @@ mod tests {
         assert_eq!(unsafe { hle_wstat(out.as_ptr(), &mut st_buf) }, 0);
         assert_ne!(st_buf.st_mode & _S_IFREG, 0);
         assert!(st_buf.st_size > 0);
+
+        default_os_ext().gui_apps_ext.detach_runtime_hooks();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stat_resolves_files_dirs_and_validates_errors() {
+        let _guard = DetachGuard::lock();
+        let dir = std::env::temp_dir().join(format!("al_stat32_vfs_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        let payload = b"hello mingw stat!";
+        std::fs::write(sub.join("data.bin"), payload).unwrap();
+
+        let vfs = Arc::new(VfsRouter::new(Arc::new(std::sync::atomic::AtomicU64::new(
+            0x6100_0000,
+        ))));
+        vfs.mount_root(r"S:\", &dir).unwrap();
+        default_os_ext().gui_apps_ext.attach_vfs(vfs);
+
+        assert_eq!(
+            classify_export("msvcrt.dll", "_stat"),
+            Some(ImportResolution::HleImplemented)
+        );
+        assert_eq!(
+            classify_export("ucrtbase.dll", "_stat"),
+            Some(ImportResolution::HleImplemented)
+        );
+        assert!(lookup_win64_os_export("msvcrt.dll", "_stat").is_some());
+        assert!(lookup_win64_os_export("ucrtbase.dll", "_stat").is_some());
+        assert_eq!(std::mem::size_of::<CrtStat32>(), 36);
+
+        let mut st_buf = CrtStat32::default();
+        assert_eq!(
+            unsafe { hle_stat(c"S:\\nested\\data.bin".as_ptr().cast(), &mut st_buf) },
+            0
+        );
+        assert_ne!(st_buf.st_mode & _S_IFREG, 0);
+        assert_eq!(st_buf.st_mode & _S_IFDIR, 0);
+        assert_eq!(st_buf.st_nlink, 1);
+        assert_eq!(st_buf.st_size, payload.len() as i32);
+        assert!(st_buf.st_mtime > 0);
+        assert_eq!(THREAD_ERRNO.with(std::cell::Cell::get), 0);
+
+        let mut dir_buf = CrtStat32::default();
+        assert_eq!(
+            unsafe { hle_stat(c"S:\\nested".as_ptr().cast(), &mut dir_buf) },
+            0
+        );
+        assert_ne!(dir_buf.st_mode & _S_IFDIR, 0);
+        assert_eq!(dir_buf.st_mode & _S_IFREG, 0);
+        assert_eq!(THREAD_ERRNO.with(std::cell::Cell::get), 0);
+
+        assert_eq!(
+            unsafe { hle_stat(c"S:\\nested\\missing.bin".as_ptr().cast(), &mut st_buf) },
+            -1
+        );
+        assert_eq!(THREAD_ERRNO.with(std::cell::Cell::get), 2);
+
+        assert_eq!(unsafe { hle_stat(c"".as_ptr().cast(), &mut st_buf) }, -1);
+        assert_eq!(THREAD_ERRNO.with(std::cell::Cell::get), 2);
+
+        assert_eq!(unsafe { hle_stat(ptr::null(), &mut st_buf) }, -1);
+        assert_eq!(THREAD_ERRNO.with(std::cell::Cell::get), 22);
+
+        assert_eq!(
+            unsafe { hle_stat(c"S:\\nested\\data.bin".as_ptr().cast(), ptr::null_mut()) },
+            -1
+        );
+        assert_eq!(THREAD_ERRNO.with(std::cell::Cell::get), 22);
 
         default_os_ext().gui_apps_ext.detach_runtime_hooks();
         let _ = std::fs::remove_dir_all(&dir);
