@@ -150,6 +150,19 @@ impl ComRuntimeState {
             .contains_key(&(ptr as usize))
     }
 
+    /// Returns the requested size of a tracked `CoTaskMem` allocation, or `None` if unknown.
+    #[must_use]
+    pub fn task_mem_size(&self, ptr: *const c_void) -> Option<usize> {
+        if ptr.is_null() {
+            return None;
+        }
+        self.allocations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(ptr as usize))
+            .map(|entry| entry.requested_size)
+    }
+
     /// Initializes COM on the current thread (`CoInitializeEx`).
     pub fn co_initialize_ex(
         &self,

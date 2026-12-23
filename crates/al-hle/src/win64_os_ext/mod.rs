@@ -1431,9 +1431,16 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             "shlwapi.dll",
             "AssocQueryStringA" | "QISearch" | "SHLoadIndirectString" | "SHStrDupW",
         ) => Some(ImportResolution::HleImplemented),
-        ("oleaut32.dll", "SafeArrayCreateVector" | "SafeArrayPutElement" | "SysAllocStringLen") => {
-            Some(ImportResolution::HleImplemented)
-        }
+        (
+            "oleaut32.dll",
+            "SafeArrayCreateVector"
+            | "SafeArrayPutElement"
+            | "SysAllocStringLen"
+            | "VarBstrCat"
+            | "#313"
+            | "VarBstrCmp"
+            | "#314",
+        ) => Some(ImportResolution::HleImplemented),
         ("oleaut32.dll", sym) if crate::oleaut32_com::has_export(sym) => {
             Some(ImportResolution::HleImplemented)
         }

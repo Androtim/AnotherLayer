@@ -9,7 +9,8 @@
 
 use super::{
     default_os_ext, read_cstr_bounded, read_wstr_bounded, ERROR_INSUFFICIENT_BUFFER,
-    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, E_INVALIDARG, E_NOTIMPL, S_OK,
+    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY,
+    E_POINTER, S_OK,
 };
 use crate::d3d12_com::Guid;
 use crate::loader_hle::ERROR_MOD_NOT_FOUND;
@@ -902,6 +903,146 @@ impl EngineUiSysState {
             return entry.units_len as u32;
         }
         0
+    }
+
+    /// Reads exact UTF-16LE code units of a `BSTR`, honoring `bstr_allocs` first and
+    /// falling back to the standard Win32 `u32` byte-length prefix at `bstr - 4` bytes.
+    ///
+    /// # Safety
+    /// If non-null, `bstr` must be a valid `BSTR` pointer with a readable 4-byte length prefix.
+    unsafe fn read_bstr_units(&self, bstr: *const u16) -> Vec<u16> {
+        const MAX_BSTR_UNITS: usize = 8 * 1024 * 1024;
+        if bstr.is_null() || !is_valid_guest_ptr(bstr) {
+            return Vec::new();
+        }
+        let tracked_len = self
+            .bstr_allocs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(bstr as usize))
+            .map(|entry| entry.units_len);
+        let units_len = if let Some(len) = tracked_len {
+            len.min(MAX_BSTR_UNITS)
+        } else if (bstr as usize) >= 0x10004 {
+            // SAFETY: Caller provides a valid Win32 BSTR whose 4-byte byte length precedes `bstr`.
+            let byte_len = unsafe {
+                std::ptr::read_unaligned((bstr as *const u8).sub(4).cast::<u32>()) as usize
+            };
+            (byte_len / 2).min(MAX_BSTR_UNITS)
+        } else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(units_len);
+        for i in 0..units_len {
+            // SAFETY: `bstr` has at least `units_len` readable UTF-16LE code units.
+            out.push(unsafe { std::ptr::read_unaligned(bstr.add(i)) });
+        }
+        out
+    }
+
+    /// Allocates a tracked `BSTR` from exact UTF-16LE code units (preserving embedded NULs).
+    fn sys_alloc_string_units(
+        &self,
+        com: &super::ole32::ComRuntimeState,
+        units: &[u16],
+    ) -> *mut u16 {
+        let str_bytes = units.len().saturating_mul(2);
+        let Ok(str_bytes_u32) = u32::try_from(str_bytes) else {
+            return std::ptr::null_mut();
+        };
+        let total_bytes = 8usize.saturating_add(str_bytes).saturating_add(2);
+        let raw = com.task_mem_alloc(total_bytes, None).cast::<u8>();
+        let Some(base_ptr) = NonNull::new(raw) else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: `raw` points to `total_bytes` writable zeroed bytes.
+        let bstr = unsafe {
+            std::ptr::copy_nonoverlapping(str_bytes_u32.to_le_bytes().as_ptr(), raw.add(4), 4);
+            let dst = raw.add(8).cast::<u16>();
+            if !units.is_empty() {
+                std::ptr::copy_nonoverlapping(units.as_ptr(), dst, units.len());
+            }
+            *dst.add(units.len()) = 0;
+            dst
+        };
+        self.bstr_allocs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                bstr as usize,
+                BstrEntry {
+                    base_ptr,
+                    units_len: units.len(),
+                },
+            );
+        bstr
+    }
+
+    /// `oleaut32.dll!VarBstrCat` (ordinal `#313`).
+    ///
+    /// # Safety
+    /// If non-null, `bstr_left` and `bstr_right` must be valid `BSTR` pointers; `pbstr_result`
+    /// must be writable when valid.
+    pub unsafe fn var_bstr_cat(
+        &self,
+        com: &super::ole32::ComRuntimeState,
+        bstr_left: *const u16,
+        bstr_right: *const u16,
+        pbstr_result: *mut *mut u16,
+    ) -> i32 {
+        self.record_call(OLEAUT32_DLL, "VarBstrCat", HleCallDisposition::Handled);
+        if pbstr_result.is_null() || !is_valid_guest_ptr(pbstr_result) {
+            return E_POINTER;
+        }
+        // SAFETY: Caller provides a valid writable `LPBSTR`.
+        unsafe { std::ptr::write_unaligned(pbstr_result, std::ptr::null_mut()) };
+        // SAFETY: Null pointers are handled safely inside `read_bstr_units`.
+        let mut combined = unsafe { self.read_bstr_units(bstr_left) };
+        let right = unsafe { self.read_bstr_units(bstr_right) };
+        combined.extend_from_slice(&right);
+        let out = self.sys_alloc_string_units(com, &combined);
+        if out.is_null() {
+            return E_OUTOFMEMORY;
+        }
+        // SAFETY: Caller provides a valid writable `LPBSTR`.
+        unsafe { std::ptr::write_unaligned(pbstr_result, out) };
+        S_OK
+    }
+
+    /// `oleaut32.dll!VarBstrCmp` (ordinal `#314`).
+    ///
+    /// # Safety
+    /// If non-null, `bstr_left` and `bstr_right` must be valid `BSTR` pointers.
+    pub unsafe fn var_bstr_cmp(
+        &self,
+        bstr_left: *const u16,
+        bstr_right: *const u16,
+        _lcid: u32,
+        dw_flags: u32,
+    ) -> i32 {
+        const VARCMP_LT: i32 = 0;
+        const VARCMP_EQ: i32 = 1;
+        const VARCMP_GT: i32 = 2;
+        const NORM_IGNORECASE: u32 = 0x0000_0001;
+
+        self.record_call(OLEAUT32_DLL, "VarBstrCmp", HleCallDisposition::Handled);
+        // SAFETY: Null pointers are treated as empty strings per Microsoft VarBstrCmp contract.
+        let left = unsafe { self.read_bstr_units(bstr_left) };
+        let right = unsafe { self.read_bstr_units(bstr_right) };
+        let ord = if (dw_flags & NORM_IGNORECASE) != 0 {
+            let ls = String::from_utf16_lossy(&left);
+            let rs = String::from_utf16_lossy(&right);
+            ls.chars()
+                .flat_map(char::to_lowercase)
+                .cmp(rs.chars().flat_map(char::to_lowercase))
+        } else {
+            left.cmp(&right)
+        };
+        match ord {
+            std::cmp::Ordering::Less => VARCMP_LT,
+            std::cmp::Ordering::Equal => VARCMP_EQ,
+            std::cmp::Ordering::Greater => VARCMP_GT,
+        }
     }
 
     /// `oleaut32.dll!VariantInit`.
@@ -2441,6 +2582,31 @@ win64_abi_fn!(hle_sys_string_len(pbstr: *const u16) -> u32 {
     default_os_ext().engine_ui.sys_string_len(pbstr)
 });
 
+win64_abi_fn!(hle_var_bstr_cat(
+    bstr_left: *const u16,
+    bstr_right: *const u16,
+    pbstr_result: *mut *mut u16,
+) -> i32 {
+    let ctx = default_os_ext();
+    unsafe {
+        ctx.engine_ui
+            .var_bstr_cat(&ctx.com, bstr_left, bstr_right, pbstr_result)
+    }
+});
+
+win64_abi_fn!(hle_var_bstr_cmp(
+    bstr_left: *const u16,
+    bstr_right: *const u16,
+    lcid: u32,
+    dw_flags: u32,
+) -> i32 {
+    unsafe {
+        default_os_ext()
+            .engine_ui
+            .var_bstr_cmp(bstr_left, bstr_right, lcid, dw_flags)
+    }
+});
+
 win64_abi_fn!(hle_variant_init(pvarg: *mut c_void) -> () {
     let ctx = default_os_ext();
     unsafe { ctx.engine_ui.variant_init(pvarg) };
@@ -2555,6 +2721,8 @@ pub(super) fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
         (OLEAUT32_DLL, "SysAllocString") => hle_sys_alloc_string as *const () as usize,
         (OLEAUT32_DLL, "SysFreeString") => hle_sys_free_string as *const () as usize,
         (OLEAUT32_DLL, "SysStringLen") => hle_sys_string_len as *const () as usize,
+        (OLEAUT32_DLL, "VarBstrCat" | "#313") => hle_var_bstr_cat as *const () as usize,
+        (OLEAUT32_DLL, "VarBstrCmp" | "#314") => hle_var_bstr_cmp as *const () as usize,
         (OLEAUT32_DLL, "VariantInit") => hle_variant_init as *const () as usize,
         (OLEAUT32_DLL, "VariantClear") => hle_variant_clear as *const () as usize,
         _ => return None,
@@ -3705,5 +3873,82 @@ mod tests {
         ctx.godot_batch3.detach_runtime_hooks();
         ctx.godot_user32_batch6.detach_runtime_hooks();
         ctx.sdl3_raylib_wgpu.detach_runtime_hooks();
+    }
+
+    #[test]
+    fn entry707_oleaut32_var_bstr_cat_and_cmp_work_by_name_and_ordinal() {
+        for sym in ["VarBstrCat", "#313", "VarBstrCmp", "#314"] {
+            assert_eq!(
+                classify_import(
+                    "OLEAUT32.dll",
+                    &al_loader::ImportSymbol::ByName {
+                        hint: 0,
+                        name: sym.to_owned(),
+                    },
+                ),
+                ImportResolution::HleImplemented,
+                "classify failed for {sym}"
+            );
+            assert!(
+                lookup_win64_os_export("oleaut32.dll", sym).is_some(),
+                "lookup failed for {sym}"
+            );
+        }
+
+        let ui = EngineUiSysState::new();
+        let com = ComRuntimeState::new();
+        let w_left: Vec<u16> = "Hello".encode_utf16().chain(Some(0)).collect();
+        let w_right: Vec<u16> = "DXC".encode_utf16().chain(Some(0)).collect();
+        let w_upper: Vec<u16> = "hello".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: All pointers reference valid stack arrays or BSTRs allocated by `ui`.
+        unsafe {
+            let b_left = ui.sys_alloc_string(&com, w_left.as_ptr());
+            let b_right = ui.sys_alloc_string(&com, w_right.as_ptr());
+            let b_lower = ui.sys_alloc_string(&com, w_upper.as_ptr());
+            assert_eq!(ui.var_bstr_cmp(b_left, b_left, 0, 0), 1);
+            assert_eq!(ui.var_bstr_cmp(b_left, b_right, 0, 0), 2);
+            assert_eq!(ui.var_bstr_cmp(b_right, b_left, 0, 0), 0);
+            assert_eq!(ui.var_bstr_cmp(b_left, b_lower, 0, 0), 0);
+            assert_eq!(ui.var_bstr_cmp(b_left, b_lower, 0, 1), 1);
+            assert_eq!(ui.var_bstr_cmp(std::ptr::null(), std::ptr::null(), 0, 0), 1);
+            assert_eq!(ui.var_bstr_cmp(std::ptr::null(), b_right, 0, 0), 0);
+            assert_eq!(ui.var_bstr_cmp(b_right, std::ptr::null(), 0, 0), 2);
+
+            let mut out: *mut u16 = std::ptr::null_mut();
+            assert_eq!(
+                ui.var_bstr_cat(&com, b_left, b_right, std::ptr::null_mut()),
+                E_POINTER
+            );
+            assert_eq!(ui.var_bstr_cat(&com, b_left, b_right, &mut out), S_OK);
+            assert_eq!(ui.sys_string_len(out), 8);
+            assert_eq!(
+                String::from_utf16_lossy(std::slice::from_raw_parts(out, 8)),
+                "HelloDXC"
+            );
+            ui.sys_free_string(&com, out);
+
+            let mut out_null_cat: *mut u16 = std::ptr::null_mut();
+            assert_eq!(
+                ui.var_bstr_cat(&com, std::ptr::null(), b_right, &mut out_null_cat),
+                S_OK
+            );
+            assert_eq!(ui.var_bstr_cmp(out_null_cat, b_right, 0, 0), 1);
+            ui.sys_free_string(&com, out_null_cat);
+
+            // Untracked guest BSTR with standard 4-byte byte-length prefix.
+            let mut raw = [0u8; 4 + 6 + 2];
+            raw[..4].copy_from_slice(&6u32.to_le_bytes());
+            let chars: [u16; 3] = [b'D' as u16, b'X' as u16, b'C' as u16];
+            for (i, ch) in chars.iter().enumerate() {
+                raw[4 + i * 2..4 + i * 2 + 2].copy_from_slice(&ch.to_le_bytes());
+            }
+            let untracked = raw.as_ptr().add(4).cast::<u16>();
+            assert_eq!(ui.var_bstr_cmp(untracked, b_right, 0, 0), 1);
+
+            ui.sys_free_string(&com, b_left);
+            ui.sys_free_string(&com, b_right);
+            ui.sys_free_string(&com, b_lower);
+        }
+        assert_eq!(ui.active_bstr_count(), 0);
     }
 }

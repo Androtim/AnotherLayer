@@ -2826,13 +2826,126 @@ b2_abi_fn!(pub hle_crt_atoi64(s: *const u8) -> i64 {
     }
 });
 
+const IID_IUNKNOWN_BYTES: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+const IID_IMALLOC_BYTES: [u8; 16] = [
+    0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
+const MEMCTX_TASK: u32 = 1;
+
+#[repr(C)]
+struct IMallocVtbl {
+    query_interface: *const (),
+    add_ref: *const (),
+    release: *const (),
+    alloc: *const (),
+    realloc: *const (),
+    free: *const (),
+    get_size: *const (),
+    did_alloc: *const (),
+    heap_minimize: *const (),
+}
+
+// SAFETY: `IMallocVtbl` contains only immutable `'static` function pointers.
+unsafe impl Sync for IMallocVtbl {}
+
+#[repr(C)]
+struct IMallocObject {
+    vtbl: *const IMallocVtbl,
+}
+
+// SAFETY: `IMallocObject` holds an immutable pointer to a `'static` vtable with no interior mutability.
+unsafe impl Sync for IMallocObject {}
+
+b2_abi_fn!(pub imalloc_query_interface(
+    this: *mut c_void,
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(ppv) {
+        return E_POINTER;
+    }
+    ptr::write_unaligned(ppv, ptr::null_mut());
+    if !is_valid_ptr(riid) {
+        return E_NOINTERFACE;
+    }
+    let mut iid = [0u8; 16];
+    ptr::copy_nonoverlapping(riid, iid.as_mut_ptr(), 16);
+    if iid == IID_IUNKNOWN_BYTES || iid == IID_IMALLOC_BYTES {
+        ptr::write_unaligned(ppv, this);
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+});
+
+b2_abi_fn!(pub imalloc_add_ref(_this: *mut c_void) -> u32 {
+    1
+});
+
+b2_abi_fn!(pub imalloc_release(_this: *mut c_void) -> u32 {
+    1
+});
+
+b2_abi_fn!(pub imalloc_alloc(_this: *mut c_void, cb: usize) -> *mut c_void {
+    super::default_os_ext().com.task_mem_alloc(cb, None)
+});
+
+b2_abi_fn!(pub imalloc_realloc(_this: *mut c_void, pv: *mut c_void, cb: usize) -> *mut c_void {
+    super::default_os_ext().com.task_mem_realloc(pv, cb, None)
+});
+
+b2_abi_fn!(pub imalloc_free(_this: *mut c_void, pv: *mut c_void) -> () {
+    super::default_os_ext().com.task_mem_free(pv, None);
+});
+
+b2_abi_fn!(pub imalloc_get_size(_this: *mut c_void, pv: *mut c_void) -> usize {
+    if pv.is_null() {
+        return usize::MAX;
+    }
+    super::default_os_ext()
+        .com
+        .task_mem_size(pv)
+        .unwrap_or(usize::MAX)
+});
+
+b2_abi_fn!(pub imalloc_did_alloc(_this: *mut c_void, pv: *mut c_void) -> i32 {
+    if pv.is_null() {
+        return -1;
+    }
+    i32::from(super::default_os_ext().com.is_tracked_ptr(pv))
+});
+
+b2_abi_fn!(pub imalloc_heap_minimize(_this: *mut c_void) -> () {});
+
+static TASK_MALLOC_VTBL: IMallocVtbl = IMallocVtbl {
+    query_interface: imalloc_query_interface as *const (),
+    add_ref: imalloc_add_ref as *const (),
+    release: imalloc_release as *const (),
+    alloc: imalloc_alloc as *const (),
+    realloc: imalloc_realloc as *const (),
+    free: imalloc_free as *const (),
+    get_size: imalloc_get_size as *const (),
+    did_alloc: imalloc_did_alloc as *const (),
+    heap_minimize: imalloc_heap_minimize as *const (),
+};
+
+static TASK_MALLOC_OBJ: IMallocObject = IMallocObject {
+    vtbl: &TASK_MALLOC_VTBL,
+};
+
 b2_abi_fn!(pub hle_co_get_malloc(dw_mem_context: u32, pp_malloc: *mut *mut c_void) -> i32 {
-    let _ = dw_mem_context;
     if !is_valid_mut_ptr(pp_malloc) {
         return E_POINTER;
     }
     ptr::write_unaligned(pp_malloc, ptr::null_mut());
-    E_NOTIMPL
+    if dw_mem_context != MEMCTX_TASK {
+        return E_INVALIDARG_HR;
+    }
+    ptr::write_unaligned(pp_malloc, ptr::addr_of!(TASK_MALLOC_OBJ).cast_mut().cast());
+    S_OK
 });
 
 b2_abi_fn!(pub hle_co_revoke_class_object(dw_register: u32) -> i32 {
@@ -4237,6 +4350,49 @@ mod tests {
                 crate::resolver::resolve_ordinal_symbol("shell32.dll", 190),
                 Some("ILCreateFromPathW")
             );
+        }
+    }
+
+    #[test]
+    fn entry707_co_get_malloc_returns_working_imalloc() {
+        let mut malloc: *mut c_void = ptr::null_mut();
+        // SAFETY: Stack pointers are valid writable memory and `malloc` points to our static vtable.
+        unsafe {
+            assert_eq!(hle_co_get_malloc(MEMCTX_TASK, ptr::null_mut()), E_POINTER);
+            assert_eq!(hle_co_get_malloc(2, &mut malloc), E_INVALIDARG_HR);
+            assert!(malloc.is_null());
+            assert_eq!(hle_co_get_malloc(MEMCTX_TASK, &mut malloc), S_OK);
+            assert!(!malloc.is_null());
+
+            let mut qi_out: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                imalloc_query_interface(malloc, IID_IMALLOC_BYTES.as_ptr(), &mut qi_out),
+                S_OK
+            );
+            assert_eq!(qi_out, malloc);
+            assert_eq!(
+                imalloc_query_interface(malloc, IID_IUNKNOWN_BYTES.as_ptr(), &mut qi_out),
+                S_OK
+            );
+            assert_eq!(imalloc_add_ref(malloc), 1);
+            assert_eq!(imalloc_release(malloc), 1);
+
+            let p = imalloc_alloc(malloc, 64);
+            assert!(!p.is_null());
+            assert_eq!(imalloc_did_alloc(malloc, p), 1);
+            assert_eq!(imalloc_did_alloc(malloc, ptr::null_mut()), -1);
+            assert_eq!(imalloc_get_size(malloc, p), 64);
+            ptr::write_bytes(p.cast::<u8>(), 0x5A, 64);
+
+            let p2 = imalloc_realloc(malloc, p, 128);
+            assert!(!p2.is_null());
+            assert_eq!(imalloc_get_size(malloc, p2), 128);
+            assert_eq!(ptr::read(p2.cast::<u8>().add(63)), 0x5A);
+            assert_eq!(ptr::read(p2.cast::<u8>().add(64)), 0x00);
+
+            imalloc_heap_minimize(malloc);
+            imalloc_free(malloc, p2);
+            assert_eq!(imalloc_did_alloc(malloc, p2), 0);
         }
     }
 }
