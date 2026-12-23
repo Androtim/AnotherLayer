@@ -273,6 +273,19 @@ unsafe fn valid_blob<'a>(ptr: *mut D3dBlobComObject) -> Option<&'a D3dBlobComObj
     (obj.magic == BLOB_COM_MAGIC).then_some(obj)
 }
 
+fn saturating_add_ref(counter: &AtomicU32) -> u32 {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        if cur == u32::MAX {
+            return u32::MAX;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return cur + 1,
+            Err(next) => cur = next,
+        }
+    }
+}
+
 unsafe fn blob_qi_impl(
     this: *mut D3dBlobComObject,
     riid: *const Guid,
@@ -288,7 +301,7 @@ unsafe fn blob_qi_impl(
         return E_INVALIDARG;
     };
     if iid == IID_IUNKNOWN || iid == IID_ID3DBLOB {
-        obj.ref_count.fetch_add(1, Ordering::Relaxed);
+        saturating_add_ref(&obj.ref_count);
         // SAFETY: `ppv` was verified writable by `init_out_ptr`.
         unsafe { ptr::write_unaligned(ppv, this.cast::<c_void>()) };
         S_OK
@@ -301,21 +314,33 @@ unsafe fn blob_add_ref_impl(this: *mut D3dBlobComObject) -> u32 {
     let Some(obj) = (unsafe { valid_blob(this) }) else {
         return 0;
     };
-    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+    saturating_add_ref(&obj.ref_count)
 }
 
 unsafe fn blob_release_impl(this: *mut D3dBlobComObject) -> u32 {
     let Some(obj) = (unsafe { valid_blob(this) }) else {
         return 0;
     };
-    let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
-    if prev == 1 {
-        fence(Ordering::Acquire);
-        // SAFETY: Refcount reached zero; `this` was allocated via `Box::into_raw`.
-        unsafe { drop(Box::from_raw(this)) };
-        0
-    } else {
-        prev.saturating_sub(1)
+    let mut cur = obj.ref_count.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return 0;
+        }
+        match obj
+            .ref_count
+            .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                if cur == 1 {
+                    fence(Ordering::Acquire);
+                    // SAFETY: Refcount reached zero; `this` was allocated via `Box::into_raw`.
+                    unsafe { drop(Box::from_raw(this)) };
+                    return 0;
+                }
+                return cur - 1;
+            }
+            Err(next) => cur = next,
+        }
     }
 }
 
@@ -1182,6 +1207,7 @@ fn parse_rdef_chunk(
         && payload.len() >= 60
         && payload.get(28..32) == Some(b"RD11");
     let rb_stride = if is_rd11_extended { 40usize } else { 32usize };
+    let min_rb_off = if is_rd11_extended { 60usize } else { 28usize };
 
     let mut rbs = Vec::with_capacity(rb_count);
     if rb_count > 0 {
@@ -1189,7 +1215,7 @@ fn parse_rdef_chunk(
             .checked_mul(rb_stride)
             .and_then(|v| rb_offset.checked_add(v))
             .ok_or(E_INVALIDARG)?;
-        if rb_offset < 28 || rb_end > payload.len() {
+        if rb_offset < min_rb_off || rb_end > payload.len() {
             return Err(E_INVALIDARG);
         }
         for i in 0..rb_count {
@@ -1285,19 +1311,26 @@ fn parse_sm5_metrics(payload: &[u8]) -> Result<ParsedSm5Metrics, i32> {
             return Err(E_INVALIDARG);
         }
         visited += 1;
-        let op_tok = read_u32_le(payload, pc * 4).ok_or(E_INVALIDARG)?;
+        let op_tok =
+            read_u32_le(payload, pc.checked_mul(4).ok_or(E_INVALIDARG)?).ok_or(E_INVALIDARG)?;
         let raw_opcode = (op_tok & 0x7FF) as u16;
         let mut inst_len = ((op_tok >> 24) & 0x7F) as usize;
         if raw_opcode == 0x6B && inst_len == 0 {
-            inst_len = read_u32_le(payload, (pc + 1) * 4).ok_or(E_INVALIDARG)? as usize;
-            if inst_len < 2 || pc + inst_len > declared_len {
+            let next_off = pc
+                .checked_add(1)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or(E_INVALIDARG)?;
+            inst_len = read_u32_le(payload, next_off).ok_or(E_INVALIDARG)? as usize;
+            let next_pc = pc.checked_add(inst_len).ok_or(E_INVALIDARG)?;
+            if inst_len < 2 || next_pc > declared_len {
                 return Err(E_INVALIDARG);
             }
             out.stats.def_count = out.stats.def_count.saturating_add(1);
-            pc += inst_len;
+            pc = next_pc;
             continue;
         }
-        if inst_len == 0 || pc + inst_len > declared_len {
+        let next_pc = pc.checked_add(inst_len).ok_or(E_INVALIDARG)?;
+        if inst_len == 0 || next_pc > declared_len {
             return Err(E_INVALIDARG);
         }
 
@@ -1425,7 +1458,7 @@ fn parse_sm5_metrics(payload: &[u8]) -> Result<ParsedSm5Metrics, i32> {
                 }
             }
         }
-        pc += inst_len;
+        pc = next_pc;
     }
 
     Ok(out)
@@ -1719,7 +1752,7 @@ unsafe fn reflect_qi_impl(
         || (obj.is_d3d12 && iid == IID_ID3D12_SHADER_REFLECTION)
         || (!obj.is_d3d12 && iid == IID_ID3D11_SHADER_REFLECTION);
     if supported {
-        obj.ref_count.fetch_add(1, Ordering::Relaxed);
+        saturating_add_ref(&obj.ref_count);
         // SAFETY: `ppv` was verified writable by `init_out_ptr`.
         unsafe { ptr::write_unaligned(ppv, this.cast::<c_void>()) };
         S_OK
@@ -1732,21 +1765,33 @@ unsafe fn reflect_add_ref_impl(this: *mut ShaderReflectionComObject) -> u32 {
     let Some(obj) = (unsafe { valid_reflect(this) }) else {
         return 0;
     };
-    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+    saturating_add_ref(&obj.ref_count)
 }
 
 unsafe fn reflect_release_impl(this: *mut ShaderReflectionComObject) -> u32 {
     let Some(obj) = (unsafe { valid_reflect(this) }) else {
         return 0;
     };
-    let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
-    if prev == 1 {
-        fence(Ordering::Acquire);
-        // SAFETY: Refcount reached zero; `this` was allocated via `Box::into_raw`.
-        unsafe { drop(Box::from_raw(this)) };
-        0
-    } else {
-        prev.saturating_sub(1)
+    let mut cur = obj.ref_count.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return 0;
+        }
+        match obj
+            .ref_count
+            .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                if cur == 1 {
+                    fence(Ordering::Acquire);
+                    // SAFETY: Refcount reached zero; `this` was allocated via `Box::into_raw`.
+                    unsafe { drop(Box::from_raw(this)) };
+                    return 0;
+                }
+                return cur - 1;
+            }
+            Err(next) => cur = next,
+        }
     }
 }
 
@@ -3322,5 +3367,181 @@ float4 PSMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {\n\
             },
             E_INVALIDARG
         );
+    }
+
+    #[test]
+    fn dxbc_reflection_rejects_sm5_customdata_overflow_and_rd11_header_overlap() {
+        // 1. SM5 customdata (opcode 0x6B, inst_len=0) with u32::MAX extended length.
+        let shex_words: [u32; 4] = [0x0001_0050, 4, 0x0000_006B, u32::MAX];
+        let mut shex = Vec::with_capacity(16);
+        for w in shex_words {
+            shex.extend_from_slice(&w.to_le_bytes());
+        }
+        let bad_custom = build_dxbc_container_md5(1, 0, &[(b"SHEX", &shex)]).unwrap();
+        let mut out_refl: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                D3DReflect(
+                    bad_custom.as_ptr().cast(),
+                    bad_custom.len(),
+                    &IID_ID3D12_SHADER_REFLECTION,
+                    &mut out_refl,
+                )
+            },
+            E_INVALIDARG
+        );
+        assert!(out_refl.is_null());
+
+        // 2. RD11 extended header with rb_offset pointing inside the 60-byte header.
+        let mut rdef = Vec::new();
+        rdef.extend_from_slice(&0u32.to_le_bytes()); // cb_count
+        rdef.extend_from_slice(&0u32.to_le_bytes()); // cb_offset
+        rdef.extend_from_slice(&1u32.to_le_bytes()); // rb_count
+        rdef.extend_from_slice(&32u32.to_le_bytes()); // rb_offset overlaps RD11 header (< 60)
+        rdef.extend_from_slice(&((5u32 << 16) | 0x0501u32).to_le_bytes()); // cs_5_1
+        rdef.extend_from_slice(&0u32.to_le_bytes()); // flags
+        rdef.extend_from_slice(&0u32.to_le_bytes()); // creator_off
+        rdef.extend_from_slice(b"RD11");
+        rdef.extend_from_slice(&[0u8; 68]); // pad past rb_offset + 40
+        let bad_rd11 = build_dxbc_container_md5(1, 0, &[(b"RDEF", &rdef)]).unwrap();
+        assert_eq!(
+            unsafe {
+                D3DReflect(
+                    bad_rd11.as_ptr().cast(),
+                    bad_rd11.len(),
+                    &IID_ID3D12_SHADER_REFLECTION,
+                    &mut out_refl,
+                )
+            },
+            E_INVALIDARG
+        );
+        assert!(out_refl.is_null());
+    }
+
+    #[test]
+    fn dxbc_malformed_container_fuzz_1000_no_panics_no_leaks() {
+        let seed_dxbc = build_sample_dxbc_with_all_chunks();
+        let mut state: u64 = 0xD3DC_0699_CAFE_BABE;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let parts = [
+            D3D_BLOB_INPUT_SIGNATURE_BLOB,
+            D3D_BLOB_OUTPUT_SIGNATURE_BLOB,
+            D3D_BLOB_INPUT_AND_OUTPUT_SIGNATURE_BLOB,
+            D3D_BLOB_PATCH_CONSTANT_SIGNATURE_BLOB,
+            D3D_BLOB_ALL_SIGNATURE_BLOB,
+            D3D_BLOB_ROOT_SIGNATURE,
+            D3D_BLOB_DEBUG_INFO,
+            D3D_BLOB_PRIVATE_DATA,
+            0xDEAD_BEEF,
+        ];
+
+        for i in 0..1000usize {
+            let buf: Vec<u8> = match i % 5 {
+                0 => {
+                    // Mutated valid DXBC container.
+                    let mut m = seed_dxbc.clone();
+                    let flips = 1 + ((next_u64() % 8) as usize);
+                    for _ in 0..flips {
+                        let pos = (next_u64() as usize) % m.len();
+                        m[pos] ^= (next_u64() & 0xFF) as u8;
+                    }
+                    m
+                }
+                1 => {
+                    // Truncated valid DXBC container.
+                    let cut = (next_u64() as usize) % seed_dxbc.len().max(1);
+                    seed_dxbc[..cut].to_vec()
+                }
+                2 => {
+                    // Crafted DXBC header with arbitrary total_size / chunk_count.
+                    let mut m = vec![0u8; 32 + ((next_u64() % 64) as usize)];
+                    m[0..4].copy_from_slice(b"DXBC");
+                    let total = (next_u64() & 0xFFFF_FFFF) as u32;
+                    let count = (next_u64() & 0xFFFF_FFFF) as u32;
+                    m[24..28].copy_from_slice(&total.to_le_bytes());
+                    m[28..32].copy_from_slice(&count.to_le_bytes());
+                    for b in &mut m[32..] {
+                        *b = (next_u64() & 0xFF) as u8;
+                    }
+                    m
+                }
+                3 => {
+                    // Rebuilt DXBC container with corrupted inner chunk payload.
+                    let tag = [b"ISGN", b"OSGN", b"RDEF", b"STAT", b"SHEX"][i % 5];
+                    let len = (next_u64() % 80) as usize;
+                    let mut payload = vec![0u8; len];
+                    for b in &mut payload {
+                        *b = (next_u64() & 0xFF) as u8;
+                    }
+                    build_dxbc_container_md5(1, 0, &[(tag, &payload)]).unwrap_or_default()
+                }
+                _ => {
+                    // Pure random bytes.
+                    let len = (next_u64() % 128) as usize;
+                    let mut r = vec![0u8; len];
+                    for b in &mut r {
+                        *b = (next_u64() & 0xFF) as u8;
+                    }
+                    r
+                }
+            };
+
+            let _ = parse_dxbc_view(&buf);
+            let _ = verify_dxbc_md5(&buf);
+            let _ = get_dxbc_blob_part_bytes(&buf, parts[i % parts.len()], 0);
+            let _ = strip_dxbc_shader_bytes(&buf, (i as u32) & D3DCOMPILER_STRIP_KNOWN_MASK);
+
+            unsafe {
+                let mut part_blob: *mut D3dBlobComObject = ptr::null_mut();
+                let hr_part = D3DGetBlobPart(
+                    buf.as_ptr().cast(),
+                    buf.len(),
+                    parts[i % parts.len()],
+                    0,
+                    &mut part_blob,
+                );
+                if hr_part == S_OK {
+                    assert!(!part_blob.is_null());
+                    assert_eq!(blob_release_impl(part_blob), 0);
+                } else {
+                    assert!(part_blob.is_null());
+                }
+
+                let mut stripped_blob: *mut D3dBlobComObject = ptr::null_mut();
+                let hr_strip = D3DStripShader(
+                    buf.as_ptr().cast(),
+                    buf.len(),
+                    (i as u32) & D3DCOMPILER_STRIP_KNOWN_MASK,
+                    &mut stripped_blob,
+                );
+                if hr_strip == S_OK {
+                    assert!(!stripped_blob.is_null());
+                    assert_eq!(blob_release_impl(stripped_blob), 0);
+                } else {
+                    assert!(stripped_blob.is_null());
+                }
+
+                let mut refl: *mut c_void = ptr::null_mut();
+                let iid = if (i & 1) == 0 {
+                    &IID_ID3D12_SHADER_REFLECTION
+                } else {
+                    &IID_ID3D11_SHADER_REFLECTION
+                };
+                let hr_refl = D3DReflect(buf.as_ptr().cast(), buf.len(), iid, &mut refl);
+                if hr_refl == S_OK {
+                    assert!(!refl.is_null());
+                    let rel: FnRelease = vslot(refl, 2);
+                    assert_eq!(rel(refl), 0);
+                } else {
+                    assert!(refl.is_null());
+                }
+            }
+        }
     }
 }

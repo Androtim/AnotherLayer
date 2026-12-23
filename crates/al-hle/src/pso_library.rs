@@ -357,6 +357,9 @@ fn decode_payload_body(cur: &mut Cursor<'_>) -> Result<CachedPsoPayload, i32> {
     }
 
     let num_rts = cur.u32()?;
+    if num_rts > 8 {
+        return Err(HRESULT_INVALIDARG);
+    }
     let mut rtv_formats = [0u32; 8];
     for dst in &mut rtv_formats {
         *dst = cur.u32()?;
@@ -466,6 +469,9 @@ pub fn decode_pipeline_library(
         let mut sub = Cursor::new(entry_slice);
         let payload = decode_payload_body(&mut sub)?;
         if sub.pos != sub.bytes.len() {
+            return Err(HRESULT_INVALIDARG);
+        }
+        if map.contains_key(&name) {
             return Err(HRESULT_INVALIDARG);
         }
         map.insert(name, payload);
@@ -619,5 +625,161 @@ mod tests {
             decode_pipeline_library(b"NOT_ALPL", &id),
             Err(HRESULT_INVALIDARG)
         );
+    }
+
+    #[test]
+    fn pipeline_library_rejects_corrupt_header_checksum_duplicates_and_bad_num_rts() {
+        let id = test_identity();
+        let payload = sample_payload();
+        let mut map = BTreeMap::new();
+        map.insert("PassA".to_owned(), payload.clone());
+
+        // 1. Corrupt magic with recomputed valid SHA-256 -> E_INVALIDARG
+        let mut bad_magic = Vec::new();
+        push_identity_header(&mut bad_magic, *b"XXXX", &id);
+        bad_magic.extend_from_slice(&0u32.to_le_bytes());
+        let bad_magic = finalize_with_sha256(bad_magic);
+        assert_eq!(
+            decode_pipeline_library(&bad_magic, &id),
+            Err(HRESULT_INVALIDARG)
+        );
+
+        // 2. Corrupt version with recomputed valid SHA-256 -> E_INVALIDARG
+        let mut bad_ver = Vec::new();
+        bad_ver.extend_from_slice(&ALPL_MAGIC);
+        bad_ver.extend_from_slice(&(PIPELINE_BLOB_VERSION + 1).to_le_bytes());
+        bad_ver.extend_from_slice(&id.vendor_id.to_le_bytes());
+        bad_ver.extend_from_slice(&id.device_id.to_le_bytes());
+        bad_ver.extend_from_slice(&id.driver_version.to_le_bytes());
+        push_str(&mut bad_ver, &id.compiler_tag);
+        bad_ver.extend_from_slice(&0u32.to_le_bytes());
+        let bad_ver = finalize_with_sha256(bad_ver);
+        assert_eq!(
+            decode_pipeline_library(&bad_ver, &id),
+            Err(HRESULT_INVALIDARG)
+        );
+
+        // 3. Corrupt SHA-256 trailer -> E_INVALIDARG
+        let mut bad_sha = encode_pipeline_library(&id, &map);
+        let last = bad_sha.len() - 1;
+        bad_sha[last] ^= 0x5A;
+        assert_eq!(
+            decode_pipeline_library(&bad_sha, &id),
+            Err(HRESULT_INVALIDARG)
+        );
+
+        // 4. Duplicate pipeline name inside ALPL archive with valid SHA-256 -> E_INVALIDARG
+        let mut dup = Vec::new();
+        push_identity_header(&mut dup, ALPL_MAGIC, &id);
+        dup.extend_from_slice(&2u32.to_le_bytes());
+        for _ in 0..2 {
+            push_str(&mut dup, "DupName");
+            let mut entry_bytes = Vec::new();
+            encode_payload_body(&mut entry_bytes, &payload);
+            dup.extend_from_slice(&(entry_bytes.len() as u32).to_le_bytes());
+            dup.extend_from_slice(&entry_bytes);
+        }
+        let dup = finalize_with_sha256(dup);
+        assert_eq!(decode_pipeline_library(&dup, &id), Err(HRESULT_INVALIDARG));
+
+        // 5. Invalid num_rts (> 8) in ALPB blob with valid SHA-256 -> E_INVALIDARG
+        let mut bad_rts = payload;
+        bad_rts.num_rts = 9;
+        let bad_rts_blob = encode_pipeline_blob(&id, &bad_rts);
+        assert_eq!(
+            decode_pipeline_blob(&bad_rts_blob, &id),
+            Err(HRESULT_INVALIDARG)
+        );
+
+        // 6. Entry count overflow (u32::MAX) with valid SHA-256 -> E_INVALIDARG
+        let mut huge_count = Vec::new();
+        push_identity_header(&mut huge_count, ALPL_MAGIC, &id);
+        huge_count.extend_from_slice(&u32::MAX.to_le_bytes());
+        let huge_count = finalize_with_sha256(huge_count);
+        assert_eq!(
+            decode_pipeline_library(&huge_count, &id),
+            Err(HRESULT_INVALIDARG)
+        );
+
+        // 7. Trailing garbage bytes after ALPL body with valid SHA-256 -> E_INVALIDARG
+        let mut trailing = encode_pipeline_library(&id, &map);
+        trailing.truncate(trailing.len() - TRAILER_SHA256_BYTES);
+        trailing.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let trailing = finalize_with_sha256(trailing);
+        assert_eq!(
+            decode_pipeline_library(&trailing, &id),
+            Err(HRESULT_INVALIDARG)
+        );
+    }
+
+    #[test]
+    fn pso_library_malformed_blob_fuzz_1000_no_panics() {
+        let id = test_identity();
+        let mut map = BTreeMap::new();
+        map.insert("MainRender".to_owned(), sample_payload());
+        let seed_blob = encode_pipeline_blob(&id, &sample_payload());
+        let seed_lib = encode_pipeline_library(&id, &map);
+
+        let mut state: u64 = 0xA197_0699_1337_C0DE;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for i in 0..1000usize {
+            let candidate = match i % 5 {
+                0 => {
+                    // Mutated ALPL blob.
+                    let mut m = seed_lib.clone();
+                    let flips = 1 + ((next_u64() % 6) as usize);
+                    for _ in 0..flips {
+                        let pos = (next_u64() as usize) % m.len();
+                        m[pos] ^= (next_u64() & 0xFF) as u8;
+                    }
+                    m
+                }
+                1 => {
+                    // Mutated ALPB blob.
+                    let mut m = seed_blob.clone();
+                    let flips = 1 + ((next_u64() % 6) as usize);
+                    for _ in 0..flips {
+                        let pos = (next_u64() as usize) % m.len();
+                        m[pos] ^= (next_u64() & 0xFF) as u8;
+                    }
+                    m
+                }
+                2 => {
+                    // Truncated ALPL / ALPB slice.
+                    let src = if (i & 1) == 0 { &seed_lib } else { &seed_blob };
+                    let cut = (next_u64() as usize) % src.len().max(1);
+                    src[..cut].to_vec()
+                }
+                3 => {
+                    // Valid SHA-256 envelope with corrupted random body.
+                    let magic = if (i & 1) == 0 { ALPL_MAGIC } else { ALPB_MAGIC };
+                    let mut body = Vec::with_capacity(96);
+                    push_identity_header(&mut body, magic, &id);
+                    let extra = (next_u64() % 64) as usize;
+                    for _ in 0..extra {
+                        body.push((next_u64() & 0xFF) as u8);
+                    }
+                    finalize_with_sha256(body)
+                }
+                _ => {
+                    // Random bytes.
+                    let len = (next_u64() % 128) as usize;
+                    let mut r = vec![0u8; len];
+                    for b in &mut r {
+                        *b = (next_u64() & 0xFF) as u8;
+                    }
+                    r
+                }
+            };
+
+            let _ = decode_pipeline_blob(&candidate, &id);
+            let _ = decode_pipeline_library(&candidate, &id);
+        }
     }
 }

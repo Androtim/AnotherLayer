@@ -41,28 +41,30 @@ unsafe fn read_c_string(ptr: *const u8, max_bytes: usize) -> Option<String> {
         // SAFETY: Caller supplies a guest NUL-terminated ASCII/UTF-8 pointer.
         let b = unsafe { *ptr.add(i) };
         if b == 0 {
-            break;
+            return Some(String::from_utf8_lossy(&bytes).into_owned());
         }
         bytes.push(b);
     }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    None
 }
 
-unsafe fn read_hlsl_source(ptr: *const u8, len: usize) -> Option<String> {
+unsafe fn read_hlsl_source(ptr: *const u8, len: usize) -> Result<String, i32> {
     if ptr.is_null() {
-        return None;
+        return Err(E_INVALIDARG);
     }
     if len == 0 {
-        return unsafe { read_c_string(ptr, MAX_HLSL_SOURCE_BYTES) };
+        return unsafe { read_c_string(ptr, MAX_HLSL_SOURCE_BYTES) }.ok_or(E_OUTOFMEMORY);
     }
-    let clamped = len.min(MAX_HLSL_SOURCE_BYTES);
+    if len > MAX_HLSL_SOURCE_BYTES {
+        return Err(E_OUTOFMEMORY);
+    }
     // SAFETY: Caller passes valid guest source buffer pointer and byte length.
-    let raw = unsafe { std::slice::from_raw_parts(ptr, clamped) };
+    let raw = unsafe { std::slice::from_raw_parts(ptr, len) };
     let trimmed = match raw.iter().position(|&b| b == 0) {
         Some(pos) => &raw[..pos],
         None => raw,
     };
-    Some(String::from_utf8_lossy(trimmed).into_owned())
+    Ok(String::from_utf8_lossy(trimmed).into_owned())
 }
 
 unsafe fn read_defines(defines_ptr: *const D3dShaderMacro) -> Vec<HlslDefine> {
@@ -186,20 +188,28 @@ fn expand_hlsl_includes(
                             }
                             active_stack.insert(canonical.clone());
                             let inc_dir = inc_path.parent().unwrap_or(file_dir);
-                            out.push_str(&expand_hlsl_includes(
+                            let expanded_inc = expand_hlsl_includes(
                                 &inc_text,
                                 inc_dir,
                                 depth + 1,
                                 active_stack,
                                 pragma_once,
-                            ));
+                            );
                             active_stack.remove(&canonical);
+                            if out.len().saturating_add(expanded_inc.len()) > MAX_HLSL_SOURCE_BYTES
+                            {
+                                return out;
+                            }
+                            out.push_str(&expanded_inc);
                             out.push('\n');
                             continue;
                         }
                     }
                 }
             }
+        }
+        if out.len().saturating_add(line.len()).saturating_add(1) > MAX_HLSL_SOURCE_BYTES {
+            return out;
         }
         out.push_str(line);
         out.push('\n');
@@ -344,15 +354,30 @@ pub unsafe fn hle_d3d_compile(
         return E_INVALIDARG;
     }
 
-    let Some(source) = (unsafe { read_hlsl_source(p_src_data, src_data_size) }) else {
-        unsafe {
-            alloc_error_blob(
-                pp_error_msgs,
-                "<source>(1,1): error X3500: pSrcData is null".to_owned(),
-                bridge,
-            );
+    let source = match unsafe { read_hlsl_source(p_src_data, src_data_size) } {
+        Ok(s) => s,
+        Err(E_OUTOFMEMORY) => {
+            unsafe {
+                alloc_error_blob(
+                    pp_error_msgs,
+                    format!(
+                        "<source>(1,1): error X3500: source exceeds {MAX_HLSL_SOURCE_BYTES} bytes"
+                    ),
+                    bridge,
+                );
+            }
+            return E_OUTOFMEMORY;
         }
-        return E_INVALIDARG;
+        Err(hr) => {
+            unsafe {
+                alloc_error_blob(
+                    pp_error_msgs,
+                    "<source>(1,1): error X3500: pSrcData is null".to_owned(),
+                    bridge,
+                );
+            }
+            return hr;
+        }
     };
     let source_name =
         unsafe { read_c_string(p_source_name, 1024) }.unwrap_or_else(|| "<source>".to_owned());
@@ -969,6 +994,220 @@ void main(SPIRV_Cross_Input stage_input)\n\
         let parsed = parse_dxbc_container(dxbc).expect("D3DCompile output must be valid DXBC");
         assert!(parsed.sm5_program.is_some());
         assert_eq!(unsafe { call_blob_release(code_blob) }, 0);
+        assert_eq!(bridge.stats().live_com_objects, 0);
+    }
+
+    #[test]
+    fn d3d_compile_rejects_null_and_oversized_inputs_without_leaking_blobs() {
+        let bridge = test_bridge();
+
+        // Null pp_code -> E_INVALIDARG
+        let hr = unsafe {
+            hle_d3d_compile(
+                b"float4 main() : SV_Target { return 0; }".as_ptr(),
+                39,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                c"main".as_ptr().cast::<u8>(),
+                c"ps_5_0".as_ptr().cast::<u8>(),
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &bridge,
+            )
+        };
+        assert_eq!(hr, E_INVALIDARG);
+
+        // Null p_src_data -> E_INVALIDARG with error blob
+        let mut code_blob: *mut GuestComObject = 1usize as *mut GuestComObject;
+        let mut err_blob: *mut GuestComObject = std::ptr::null_mut();
+        let hr_null_src = unsafe {
+            hle_d3d_compile(
+                std::ptr::null(),
+                128,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                c"main".as_ptr().cast::<u8>(),
+                c"ps_5_0".as_ptr().cast::<u8>(),
+                0,
+                0,
+                &mut code_blob,
+                &mut err_blob,
+                &bridge,
+            )
+        };
+        assert_eq!(hr_null_src, E_INVALIDARG);
+        assert!(code_blob.is_null());
+        assert!(!err_blob.is_null());
+        assert_eq!(unsafe { call_blob_release(err_blob) }, 0);
+
+        // Oversized src_data_size -> E_OUTOFMEMORY with error blob
+        err_blob = std::ptr::null_mut();
+        let hr_huge = unsafe {
+            hle_d3d_compile(
+                b"x".as_ptr(),
+                MAX_HLSL_SOURCE_BYTES + 1,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                c"main".as_ptr().cast::<u8>(),
+                c"ps_5_0".as_ptr().cast::<u8>(),
+                0,
+                0,
+                &mut code_blob,
+                &mut err_blob,
+                &bridge,
+            )
+        };
+        assert_eq!(hr_huge, E_OUTOFMEMORY);
+        assert!(code_blob.is_null());
+        assert!(!err_blob.is_null());
+        assert_eq!(unsafe { call_blob_release(err_blob) }, 0);
+
+        // Null entrypoint & target -> E_INVALIDARG with error blob
+        for (entry, target) in [
+            (std::ptr::null(), c"ps_5_0".as_ptr().cast::<u8>()),
+            (c"main".as_ptr().cast::<u8>(), std::ptr::null()),
+        ] {
+            err_blob = std::ptr::null_mut();
+            let hr_arg = unsafe {
+                hle_d3d_compile(
+                    b"float4 main() : SV_Target { return 0; }".as_ptr(),
+                    39,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    entry,
+                    target,
+                    0,
+                    0,
+                    &mut code_blob,
+                    &mut err_blob,
+                    &bridge,
+                )
+            };
+            assert_eq!(hr_arg, E_INVALIDARG);
+            assert!(code_blob.is_null());
+            assert!(!err_blob.is_null());
+            assert_eq!(unsafe { call_blob_release(err_blob) }, 0);
+        }
+
+        // Unterminated entrypoint (>256 bytes without NUL) -> E_INVALIDARG
+        let long_entry = vec![b'a'; 300];
+        err_blob = std::ptr::null_mut();
+        let hr_unterm = unsafe {
+            hle_d3d_compile(
+                b"float4 main() : SV_Target { return 0; }".as_ptr(),
+                39,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                long_entry.as_ptr(),
+                c"ps_5_0".as_ptr().cast::<u8>(),
+                0,
+                0,
+                &mut code_blob,
+                &mut err_blob,
+                &bridge,
+            )
+        };
+        assert_eq!(hr_unterm, E_INVALIDARG);
+        assert!(code_blob.is_null());
+        assert!(!err_blob.is_null());
+        assert_eq!(unsafe { call_blob_release(err_blob) }, 0);
+
+        // D3DCreateBlob null out pointer & oversized request
+        assert_eq!(
+            unsafe { hle_d3d_create_blob(32, std::ptr::null_mut(), &bridge) },
+            E_INVALIDARG
+        );
+        let mut blob: *mut GuestComObject = 1usize as *mut GuestComObject;
+        assert_eq!(
+            unsafe { hle_d3d_create_blob(MAX_BLOB_BYTES + 1, &mut blob, &bridge) },
+            E_OUTOFMEMORY
+        );
+        assert!(blob.is_null());
+
+        assert_eq!(bridge.stats().live_com_objects, 0);
+    }
+
+    #[test]
+    fn d3d_compile_malformed_hlsl_fuzz_1000_no_panics_no_leaks() {
+        let bridge = test_bridge();
+        let mut state: u64 = 0xD3DC_0699_5EED_CAFE;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let tokens: &[&[u8]] = &[
+            b"float4 ",
+            b"struct ",
+            b"cbuffer ",
+            b"Texture2D ",
+            b"SamplerState ",
+            b"main(",
+            b"SV_Position",
+            b"SV_Target",
+            b"register(b0)",
+            b"#include \"missing.hlsli\"\n",
+            b"#ifdef X\n",
+            b"#endif\n",
+            b"#pragma once\n",
+            b"return ",
+            b"{ ",
+            b"} ",
+            b";\n",
+            b"(",
+            b")",
+            b"\xFF\xFE\x00",
+            b"999999999999999999999",
+            b"/* unterminated",
+        ];
+        let targets: &[&std::ffi::CStr] = &[c"ps_5_0", c"vs_5_0", c"cs_5_0", c"ps_9_9", c""];
+
+        for i in 0..1000usize {
+            let mut src = Vec::with_capacity(128);
+            let piece_count = (next_u64() % 16) as usize;
+            for _ in 0..piece_count {
+                if (next_u64() & 3) == 0 {
+                    src.push((next_u64() & 0xFF) as u8);
+                } else {
+                    let idx = (next_u64() as usize) % tokens.len();
+                    src.extend_from_slice(tokens[idx]);
+                }
+            }
+            let target = targets[i % targets.len()];
+            let mut code_blob: *mut GuestComObject = std::ptr::null_mut();
+            let mut err_blob: *mut GuestComObject = std::ptr::null_mut();
+            let _hr = unsafe {
+                hle_d3d_compile(
+                    src.as_ptr(),
+                    src.len(),
+                    c"fuzz.hlsl".as_ptr().cast::<u8>(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    c"main".as_ptr().cast::<u8>(),
+                    target.as_ptr().cast::<u8>(),
+                    0,
+                    0,
+                    &mut code_blob,
+                    &mut err_blob,
+                    &bridge,
+                )
+            };
+            if !code_blob.is_null() {
+                assert_eq!(unsafe { call_blob_release(code_blob) }, 0);
+            }
+            if !err_blob.is_null() {
+                assert_eq!(unsafe { call_blob_release(err_blob) }, 0);
+            }
+        }
         assert_eq!(bridge.stats().live_com_objects, 0);
     }
 }
