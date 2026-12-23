@@ -40,6 +40,7 @@ use std::ffi::{c_void, CStr};
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Instant;
 
 const D3D11_COM_MAGIC: u64 = 0x414C_4433_4431_3100;
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
@@ -285,6 +286,12 @@ pub const IID_ID3D11_QUERY: Guid = Guid::new(
     0x87b7,
     0x425e,
     [0xb8, 0x4d, 0x44, 0xd1, 0x08, 0x56, 0x0a, 0xfd],
+);
+pub const IID_ID3D11_PREDICATE: Guid = Guid::new(
+    0x9eb5_76dd,
+    0x9f77,
+    0x4d86,
+    [0x81, 0xaa, 0x8b, 0xab, 0x5f, 0xe4, 0x90, 0xe2],
 );
 pub const IID_ID3D11_COMMAND_LIST: Guid = Guid::new(
     0xa24b_c4d1,
@@ -599,6 +606,136 @@ pub struct D3d11QueryDesc {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct D3d11QueryDataTimestampDisjoint {
+    pub frequency: u64,
+    pub disjoint: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct D3d11QueryDataPipelineStatistics {
+    pub ia_vertices: u64,
+    pub ia_primitives: u64,
+    pub vs_invocations: u64,
+    pub gs_invocations: u64,
+    pub gs_primitives: u64,
+    pub c_invocations: u64,
+    pub c_primitives: u64,
+    pub ps_invocations: u64,
+    pub hs_invocations: u64,
+    pub ds_invocations: u64,
+    pub cs_invocations: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct D3d11QueryDataSoStatistics {
+    pub num_primitives_written: u64,
+    pub primitives_storage_needed: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<D3d11QueryDataTimestampDisjoint>() == 16);
+const _: () = assert!(std::mem::size_of::<D3d11QueryDataPipelineStatistics>() == 88);
+const _: () = assert!(std::mem::size_of::<D3d11QueryDataSoStatistics>() == 16);
+
+pub const D3D11_QUERY_EVENT: u32 = 0;
+pub const D3D11_QUERY_OCCLUSION: u32 = 1;
+pub const D3D11_QUERY_TIMESTAMP: u32 = 2;
+pub const D3D11_QUERY_TIMESTAMP_DISJOINT: u32 = 3;
+pub const D3D11_QUERY_PIPELINE_STATISTICS: u32 = 4;
+pub const D3D11_QUERY_OCCLUSION_PREDICATE: u32 = 5;
+pub const D3D11_QUERY_SO_STATISTICS: u32 = 6;
+pub const D3D11_QUERY_SO_OVERFLOW_PREDICATE: u32 = 7;
+pub const D3D11_QUERY_SO_STATISTICS_STREAM0: u32 = 8;
+pub const D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM0: u32 = 9;
+pub const D3D11_QUERY_SO_STATISTICS_STREAM1: u32 = 10;
+pub const D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM1: u32 = 11;
+pub const D3D11_QUERY_SO_STATISTICS_STREAM2: u32 = 12;
+pub const D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM2: u32 = 13;
+pub const D3D11_QUERY_SO_STATISTICS_STREAM3: u32 = 14;
+pub const D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM3: u32 = 15;
+pub const D3D11_QUERY_MISC_PREDICATEHINT: u32 = 0x1;
+pub const D3D11_ASYNC_GETDATA_DONOTFLUSH: u32 = 0x1;
+const D3D11_TIMESTAMP_FREQUENCY_HZ: u64 = 1_000_000_000;
+
+fn query_data_size(qtype: u32) -> u32 {
+    match qtype {
+        D3D11_QUERY_EVENT => 4,
+        D3D11_QUERY_OCCLUSION => 8,
+        D3D11_QUERY_TIMESTAMP => 8,
+        D3D11_QUERY_TIMESTAMP_DISJOINT => {
+            std::mem::size_of::<D3d11QueryDataTimestampDisjoint>() as u32
+        }
+        D3D11_QUERY_PIPELINE_STATISTICS => {
+            std::mem::size_of::<D3d11QueryDataPipelineStatistics>() as u32
+        }
+        D3D11_QUERY_OCCLUSION_PREDICATE => 4,
+        D3D11_QUERY_SO_STATISTICS
+        | D3D11_QUERY_SO_STATISTICS_STREAM0
+        | D3D11_QUERY_SO_STATISTICS_STREAM1
+        | D3D11_QUERY_SO_STATISTICS_STREAM2
+        | D3D11_QUERY_SO_STATISTICS_STREAM3 => {
+            std::mem::size_of::<D3d11QueryDataSoStatistics>() as u32
+        }
+        D3D11_QUERY_SO_OVERFLOW_PREDICATE
+        | D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM0
+        | D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM1
+        | D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM2
+        | D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM3 => 4,
+        _ => 0,
+    }
+}
+
+fn is_predicate_query_type(qtype: u32) -> bool {
+    matches!(
+        qtype,
+        D3D11_QUERY_OCCLUSION_PREDICATE | D3D11_QUERY_SO_OVERFLOW_PREDICATE
+    )
+}
+
+fn is_so_overflow_predicate_type(qtype: u32) -> bool {
+    matches!(
+        qtype,
+        D3D11_QUERY_SO_OVERFLOW_PREDICATE
+            | D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM0
+            | D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM1
+            | D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM2
+            | D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM3
+    )
+}
+
+fn is_so_statistics_type(qtype: u32) -> bool {
+    matches!(
+        qtype,
+        D3D11_QUERY_SO_STATISTICS
+            | D3D11_QUERY_SO_STATISTICS_STREAM0
+            | D3D11_QUERY_SO_STATISTICS_STREAM1
+            | D3D11_QUERY_SO_STATISTICS_STREAM2
+            | D3D11_QUERY_SO_STATISTICS_STREAM3
+    )
+}
+
+fn primitive_count_for_topology(topology: u32, vertex_count: u32, instance_count: u32) -> u64 {
+    let inst = u64::from(instance_count);
+    let verts = u64::from(vertex_count);
+    let per_inst = match topology {
+        1 => verts,                                  // POINTLIST
+        2 => verts / 2,                              // LINELIST
+        3 => verts.saturating_sub(1),                // LINESTRIP
+        4 => verts / 3,                              // TRIANGLELIST
+        5 => verts.saturating_sub(2),                // TRIANGLESTRIP
+        10 => verts / 2,                             // LINELIST_ADJ
+        11 => verts.saturating_sub(3),               // LINESTRIP_ADJ
+        12 => verts / 6,                             // TRIANGLELIST_ADJ
+        13 => verts.saturating_sub(4) / 2,           // TRIANGLESTRIP_ADJ
+        33..=64 => verts / u64::from(topology - 32), // PATCHLIST N control points
+        _ => verts / 3,
+    };
+    per_inst.saturating_mul(inst)
+}
+
+#[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DxgiSurfaceDesc {
     pub width: u32,
@@ -693,6 +830,272 @@ fn dxgi_format_byte_size(format: u32) -> u32 {
         60..=65 => 1,
         _ => 4,
     }
+}
+
+fn dxgi_format_is_bc(format: u32) -> bool {
+    matches!(format, 70..=84 | 94..=99)
+}
+
+fn dxgi_format_block_bytes(format: u32) -> u32 {
+    match format {
+        70..=72 | 79..=81 => 8,
+        73..=78 | 82..=84 | 94..=99 => 16,
+        _ => dxgi_format_byte_size(format),
+    }
+}
+
+fn dxgi_format_is_typeless(format: u32) -> bool {
+    matches!(
+        format,
+        1 | 5
+            | 9
+            | 15
+            | 19
+            | 23
+            | 27
+            | 33
+            | 39
+            | 44
+            | 48
+            | 53
+            | 60
+            | 70
+            | 73
+            | 76
+            | 79
+            | 82
+            | 90
+            | 94
+            | 97
+    )
+}
+
+fn dxgi_format_family(format: u32) -> u32 {
+    match format {
+        1..=4 => 1,         // R32G32B32A32
+        5..=8 => 5,         // R32G32B32
+        9..=14 => 9,        // R16G16B16A16
+        15..=18 => 15,      // R32G32
+        19..=22 => 19,      // R32G8X24
+        23..=25 => 23,      // R10G10B10A2
+        27..=32 => 27,      // R8G8B8A8
+        33..=38 => 33,      // R16G16
+        39..=43 => 39,      // R32
+        44..=47 => 44,      // R24G8
+        48..=52 => 48,      // R8G8
+        53..=59 => 53,      // R16
+        60..=65 => 60,      // R8
+        87 | 90 | 91 => 90, // B8G8R8A8
+        88 | 92 | 93 => 92, // B8G8R8X8
+        other => other,
+    }
+}
+
+fn dxgi_resolve_format_compatible(src_fmt: u32, dst_fmt: u32, resolve_fmt: u32) -> bool {
+    if resolve_fmt == DXGI_FORMAT_UNKNOWN
+        || dxgi_format_is_typeless(resolve_fmt)
+        || dxgi_format_is_bc(resolve_fmt)
+        || dxgi_format_is_bc(src_fmt)
+        || dxgi_format_is_bc(dst_fmt)
+    {
+        return false;
+    }
+    let rfam = dxgi_format_family(resolve_fmt);
+    if dxgi_format_family(src_fmt) != rfam || dxgi_format_family(dst_fmt) != rfam {
+        return false;
+    }
+    let ok_pair = |tex_fmt: u32| -> bool {
+        if tex_fmt == resolve_fmt || dxgi_format_is_typeless(tex_fmt) {
+            return true;
+        }
+        matches!(
+            (tex_fmt, resolve_fmt),
+            (28, 29) | (29, 28) | (87, 91) | (91, 87) | (88, 93) | (93, 88)
+        )
+    };
+    ok_pair(src_fmt) && ok_pair(dst_fmt)
+}
+
+fn srgb_to_linear_u8(v: u8) -> f32 {
+    let c = f32::from(v) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb_u8(c: f32) -> u8 {
+    let clamped = c.clamp(0.0, 1.0);
+    let s = if clamped <= 0.003_130_8 {
+        clamped * 12.92
+    } else {
+        1.055 * clamped.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn generate_mips_cpu_texture2d(
+    cpu_bytes: &mut [u8],
+    desc: &D3d11Texture2dDesc,
+    first_mip: u32,
+    mip_count: u32,
+    first_slice: u32,
+    slice_count: u32,
+) {
+    let fmt = desc.format;
+    let mips = desc.mip_levels.max(1);
+    let bpp = dxgi_format_byte_size(fmt) as usize;
+    if bpp == 0 || dxgi_format_is_bc(fmt) || is_depth_dxgi_format(fmt) {
+        return;
+    }
+    let is_srgb = matches!(fmt, 29 | 91);
+    let is_unorm8_rgba = matches!(fmt, 28 | 29 | 87 | 91);
+    let is_unorm8_rg = fmt == 49;
+    let is_unorm8_r = fmt == 61;
+    let is_f32_rgba = fmt == 2;
+    let is_f32_rg = fmt == 16;
+    let is_f32_r = fmt == 41;
+
+    for slice in first_slice..first_slice.saturating_add(slice_count) {
+        if slice >= desc.array_size.max(1) {
+            break;
+        }
+        for mip in first_mip.saturating_add(1)..first_mip.saturating_add(mip_count) {
+            if mip >= mips {
+                break;
+            }
+            let src_mip = mip - 1;
+            let src_sub = slice * mips + src_mip;
+            let dst_sub = slice * mips + mip;
+            let (_, _, sw, sh) =
+                resolve_subresource_dims(desc.width, desc.height, mips, fmt, src_sub);
+            let (_, _, dw, dh) =
+                resolve_subresource_dims(desc.width, desc.height, mips, fmt, dst_sub);
+            let (src_off, src_rp, src_dp) =
+                subresource_offset_and_pitch(desc.width, desc.height, mips, fmt, src_sub);
+            let (dst_off, dst_rp, dst_dp) =
+                subresource_offset_and_pitch(desc.width, desc.height, mips, fmt, dst_sub);
+            let src_end = src_off.saturating_add(src_dp as usize);
+            let dst_end = dst_off.saturating_add(dst_dp as usize);
+            if src_end > cpu_bytes.len() || dst_end > cpu_bytes.len() {
+                continue;
+            }
+            let src_copy = cpu_bytes[src_off..src_end].to_vec();
+            let dst_slice = &mut cpu_bytes[dst_off..dst_end];
+            let s_rp = src_rp as usize;
+            let d_rp = dst_rp as usize;
+
+            for dy in 0..dh as usize {
+                let sy0 = (dy * 2).min((sh as usize).saturating_sub(1));
+                let sy1 = (dy * 2 + 1).min((sh as usize).saturating_sub(1));
+                for dx in 0..dw as usize {
+                    let sx0 = (dx * 2).min((sw as usize).saturating_sub(1));
+                    let sx1 = (dx * 2 + 1).min((sw as usize).saturating_sub(1));
+                    let o00 = sy0 * s_rp + sx0 * bpp;
+                    let o10 = sy0 * s_rp + sx1 * bpp;
+                    let o01 = sy1 * s_rp + sx0 * bpp;
+                    let o11 = sy1 * s_rp + sx1 * bpp;
+                    let d_o = dy * d_rp + dx * bpp;
+                    if o11 + bpp > src_copy.len() || d_o + bpp > dst_slice.len() {
+                        continue;
+                    }
+                    if is_unorm8_rgba {
+                        if is_srgb {
+                            for ch in 0..3 {
+                                let sum = srgb_to_linear_u8(src_copy[o00 + ch])
+                                    + srgb_to_linear_u8(src_copy[o10 + ch])
+                                    + srgb_to_linear_u8(src_copy[o01 + ch])
+                                    + srgb_to_linear_u8(src_copy[o11 + ch]);
+                                dst_slice[d_o + ch] = linear_to_srgb_u8(sum * 0.25);
+                            }
+                            let a_sum = u32::from(src_copy[o00 + 3])
+                                + u32::from(src_copy[o10 + 3])
+                                + u32::from(src_copy[o01 + 3])
+                                + u32::from(src_copy[o11 + 3]);
+                            dst_slice[d_o + 3] = ((a_sum + 2) / 4) as u8;
+                        } else {
+                            for ch in 0..4 {
+                                let sum = u32::from(src_copy[o00 + ch])
+                                    + u32::from(src_copy[o10 + ch])
+                                    + u32::from(src_copy[o01 + ch])
+                                    + u32::from(src_copy[o11 + ch]);
+                                dst_slice[d_o + ch] = ((sum + 2) / 4) as u8;
+                            }
+                        }
+                    } else if is_unorm8_rg {
+                        for ch in 0..2 {
+                            let sum = u32::from(src_copy[o00 + ch])
+                                + u32::from(src_copy[o10 + ch])
+                                + u32::from(src_copy[o01 + ch])
+                                + u32::from(src_copy[o11 + ch]);
+                            dst_slice[d_o + ch] = ((sum + 2) / 4) as u8;
+                        }
+                    } else if is_unorm8_r {
+                        let sum = u32::from(src_copy[o00])
+                            + u32::from(src_copy[o10])
+                            + u32::from(src_copy[o01])
+                            + u32::from(src_copy[o11]);
+                        dst_slice[d_o] = ((sum + 2) / 4) as u8;
+                    } else if is_f32_rgba || is_f32_rg || is_f32_r {
+                        let lanes = if is_f32_rgba {
+                            4
+                        } else if is_f32_rg {
+                            2
+                        } else {
+                            1
+                        };
+                        for ch in 0..lanes {
+                            let co = ch * 4;
+                            let read_f = |base: usize| -> f32 {
+                                f32::from_le_bytes([
+                                    src_copy[base + co],
+                                    src_copy[base + co + 1],
+                                    src_copy[base + co + 2],
+                                    src_copy[base + co + 3],
+                                ])
+                            };
+                            let avg =
+                                (read_f(o00) + read_f(o10) + read_f(o01) + read_f(o11)) * 0.25;
+                            dst_slice[d_o + co..d_o + co + 4].copy_from_slice(&avg.to_le_bytes());
+                        }
+                    } else {
+                        dst_slice[d_o..d_o + bpp].copy_from_slice(&src_copy[o00..o00 + bpp]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn tex3d_subresource_offset_and_pitch(
+    width: u32,
+    height: u32,
+    depth: u32,
+    mip_levels: u32,
+    format: u32,
+    subresource: u32,
+) -> (usize, u32, u32) {
+    let mips = mip_levels.max(1);
+    let target_mip = subresource.min(mips.saturating_sub(1));
+    let mut off = 0usize;
+    let mut target_rp = 0u32;
+    let mut target_dp = 0u32;
+    for m in 0..mips {
+        let mw = (width >> m).max(1);
+        let mh = (height >> m).max(1);
+        let md = (depth >> m).max(1);
+        let rp = dxgi_format_row_bytes(format, mw);
+        let rows = dxgi_format_row_count(format, mh);
+        let dp = rp.saturating_mul(rows);
+        if m == target_mip {
+            target_rp = rp;
+            target_dp = dp;
+            break;
+        }
+        off = off.saturating_add((dp as usize).saturating_mul(md as usize));
+    }
+    (off, target_rp, target_dp)
 }
 
 fn is_depth_dxgi_format(format: u32) -> bool {
@@ -1020,6 +1423,7 @@ struct GfxPsoCacheKey {
 #[derive(Debug, Clone, Default)]
 struct D3d11QueryEntry {
     desc: D3d11QueryDesc,
+    is_predicate: bool,
     begun: bool,
     ended: bool,
     query_heap_id: u64,
@@ -1027,6 +1431,63 @@ struct D3d11QueryEntry {
     heap_created: bool,
     last_result: u64,
     has_gpu_result: bool,
+    timestamp_value: u64,
+    stats_start: D3d11QueryDataPipelineStatistics,
+    stats_result: D3d11QueryDataPipelineStatistics,
+    disjoint_result: D3d11QueryDataTimestampDisjoint,
+}
+
+#[derive(Default)]
+struct PipelineStatsCounters {
+    ia_vertices: AtomicU64,
+    ia_primitives: AtomicU64,
+    vs_invocations: AtomicU64,
+    gs_invocations: AtomicU64,
+    gs_primitives: AtomicU64,
+    c_invocations: AtomicU64,
+    c_primitives: AtomicU64,
+    ps_invocations: AtomicU64,
+    hs_invocations: AtomicU64,
+    ds_invocations: AtomicU64,
+    cs_invocations: AtomicU64,
+}
+
+impl PipelineStatsCounters {
+    fn snapshot(&self) -> D3d11QueryDataPipelineStatistics {
+        D3d11QueryDataPipelineStatistics {
+            ia_vertices: self.ia_vertices.load(Ordering::Relaxed),
+            ia_primitives: self.ia_primitives.load(Ordering::Relaxed),
+            vs_invocations: self.vs_invocations.load(Ordering::Relaxed),
+            gs_invocations: self.gs_invocations.load(Ordering::Relaxed),
+            gs_primitives: self.gs_primitives.load(Ordering::Relaxed),
+            c_invocations: self.c_invocations.load(Ordering::Relaxed),
+            c_primitives: self.c_primitives.load(Ordering::Relaxed),
+            ps_invocations: self.ps_invocations.load(Ordering::Relaxed),
+            hs_invocations: self.hs_invocations.load(Ordering::Relaxed),
+            ds_invocations: self.ds_invocations.load(Ordering::Relaxed),
+            cs_invocations: self.cs_invocations.load(Ordering::Relaxed),
+        }
+    }
+
+    fn delta_since(
+        &self,
+        start: D3d11QueryDataPipelineStatistics,
+    ) -> D3d11QueryDataPipelineStatistics {
+        let now = self.snapshot();
+        D3d11QueryDataPipelineStatistics {
+            ia_vertices: now.ia_vertices.saturating_sub(start.ia_vertices),
+            ia_primitives: now.ia_primitives.saturating_sub(start.ia_primitives),
+            vs_invocations: now.vs_invocations.saturating_sub(start.vs_invocations),
+            gs_invocations: now.gs_invocations.saturating_sub(start.gs_invocations),
+            gs_primitives: now.gs_primitives.saturating_sub(start.gs_primitives),
+            c_invocations: now.c_invocations.saturating_sub(start.c_invocations),
+            c_primitives: now.c_primitives.saturating_sub(start.c_primitives),
+            ps_invocations: now.ps_invocations.saturating_sub(start.ps_invocations),
+            hs_invocations: now.hs_invocations.saturating_sub(start.hs_invocations),
+            ds_invocations: now.ds_invocations.saturating_sub(start.ds_invocations),
+            cs_invocations: now.cs_invocations.saturating_sub(start.cs_invocations),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1086,6 +1547,8 @@ struct ImmediateContextState {
     cs_samplers: [Option<u64>; 16],
     cs_uavs: [Option<u64>; 64],
     om_uavs: [Option<u64>; 64],
+    predicate_id: Option<u64>,
+    predicate_value: bool,
 }
 
 impl Default for ImmediateContextState {
@@ -1132,6 +1595,8 @@ impl Default for ImmediateContextState {
             cs_samplers: [None; 16],
             cs_uavs: [None; 64],
             om_uavs: [None; 64],
+            predicate_id: None,
+            predicate_value: false,
         }
     }
 }
@@ -1228,6 +1693,8 @@ pub struct D3d11DeviceState {
     draws_recorded: AtomicU64,
     dispatches_recorded: AtomicU64,
     flushes_executed: AtomicU64,
+    pipeline_stats: PipelineStatsCounters,
+    timestamp_origin: Instant,
 }
 
 impl D3d11DeviceState {
@@ -1283,6 +1750,8 @@ impl D3d11DeviceState {
             draws_recorded: AtomicU64::new(0),
             dispatches_recorded: AtomicU64::new(0),
             flushes_executed: AtomicU64::new(0),
+            pipeline_stats: PipelineStatsCounters::default(),
+            timestamp_origin: Instant::now(),
         })
     }
 
@@ -1882,6 +2351,7 @@ enum D3d11Payload {
     Query {
         state: Arc<D3d11DeviceState>,
         id: u64,
+        is_predicate: bool,
     },
 }
 
@@ -2104,10 +2574,11 @@ fn supports_iid(payload: &D3d11Payload, iid: &Guid) -> bool {
         D3d11Payload::DepthStencilState { .. } => {
             *iid == IID_ID3D11_DEVICE_CHILD || *iid == IID_ID3D11_DEPTH_STENCIL_STATE
         }
-        D3d11Payload::Query { .. } => {
+        D3d11Payload::Query { is_predicate, .. } => {
             *iid == IID_ID3D11_DEVICE_CHILD
                 || *iid == IID_ID3D11_ASYNCHRONOUS
                 || *iid == IID_ID3D11_QUERY
+                || (*is_predicate && *iid == IID_ID3D11_PREDICATE)
         }
     }
 }
@@ -2876,12 +3347,8 @@ unsafe fn query_get_data_size_impl(this: *mut D3d11ComObject) -> u32 {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .queries
         .get(&obj.payload.object_id())
-        .map_or(0, |q| q.desc.query);
-    match qtype {
-        0 => 4,     // D3D11_QUERY_EVENT (BOOL)
-        1..=3 => 8, // OCCLUSION / TIMESTAMP / TIMESTAMP_DISJOINT (8..16)
-        _ => 16,
-    }
+        .map(|q| q.desc.query);
+    qtype.map_or(0, query_data_size)
 }
 
 unsafe fn query_get_desc_impl(this: *mut D3d11ComObject, p_desc: *mut D3d11QueryDesc) {
@@ -3973,6 +4440,14 @@ unsafe fn dev_create_query_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
+    let desc = ptr::read_unaligned(p_desc);
+    if query_data_size(desc.query) == 0 || (desc.misc_flags & !D3D11_QUERY_MISC_PREDICATEHINT) != 0
+    {
+        return E_INVALIDARG;
+    }
+    if !is_valid_mut_ptr(pp_query) {
+        return S_FALSE;
+    }
     let s = Arc::clone(obj.payload.state());
     let id = s.alloc_id();
     s.inner
@@ -3982,7 +4457,8 @@ unsafe fn dev_create_query_impl(
         .insert(
             id,
             D3d11QueryEntry {
-                desc: ptr::read_unaligned(p_desc),
+                desc,
+                is_predicate: false,
                 begun: false,
                 ended: false,
                 query_heap_id: 0,
@@ -3990,12 +4466,82 @@ unsafe fn dev_create_query_impl(
                 heap_created: false,
                 last_result: 0,
                 has_gpu_result: false,
+                timestamp_value: 0,
+                stats_start: D3d11QueryDataPipelineStatistics::default(),
+                stats_result: D3d11QueryDataPipelineStatistics::default(),
+                disjoint_result: D3d11QueryDataTimestampDisjoint {
+                    frequency: D3D11_TIMESTAMP_FREQUENCY_HZ,
+                    disjoint: 0,
+                },
             },
         );
     s.record_call("ID3D11Device::CreateQuery");
-    if is_valid_mut_ptr(pp_query) {
-        *pp_query = alloc_obj(D3d11Payload::Query { state: s, id }).cast();
+    *pp_query = alloc_obj(D3d11Payload::Query {
+        state: s,
+        id,
+        is_predicate: false,
+    })
+    .cast();
+    S_OK
+}
+
+unsafe fn dev_create_predicate_impl(
+    this: *mut D3d11ComObject,
+    p_desc: *const D3d11QueryDesc,
+    pp_predicate: *mut *mut c_void,
+) -> i32 {
+    if is_valid_mut_ptr(pp_predicate) {
+        *pp_predicate = ptr::null_mut();
     }
+    if !is_valid_ptr(p_desc) {
+        return E_INVALIDARG;
+    }
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let desc = ptr::read_unaligned(p_desc);
+    if !is_predicate_query_type(desc.query)
+        || (desc.misc_flags & !D3D11_QUERY_MISC_PREDICATEHINT) != 0
+    {
+        return E_INVALIDARG;
+    }
+    if !is_valid_mut_ptr(pp_predicate) {
+        return S_FALSE;
+    }
+    let s = Arc::clone(obj.payload.state());
+    let id = s.alloc_id();
+    s.inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .queries
+        .insert(
+            id,
+            D3d11QueryEntry {
+                desc,
+                is_predicate: true,
+                begun: false,
+                ended: false,
+                query_heap_id: 0,
+                result_buf_id: 0,
+                heap_created: false,
+                last_result: 0,
+                has_gpu_result: false,
+                timestamp_value: 0,
+                stats_start: D3d11QueryDataPipelineStatistics::default(),
+                stats_result: D3d11QueryDataPipelineStatistics::default(),
+                disjoint_result: D3d11QueryDataTimestampDisjoint {
+                    frequency: D3D11_TIMESTAMP_FREQUENCY_HZ,
+                    disjoint: 0,
+                },
+            },
+        );
+    s.record_call("ID3D11Device::CreatePredicate");
+    *pp_predicate = alloc_obj(D3d11Payload::Query {
+        state: s,
+        id,
+        is_predicate: true,
+    })
+    .cast();
     S_OK
 }
 
@@ -4614,19 +5160,71 @@ fn collect_bound_slots_for_stage(
     }
 }
 
+fn ctx_should_skip_for_predication(
+    inner: &D3d11Inner,
+    ctx: &ImmediateContextState,
+    vk_available: bool,
+) -> bool {
+    let Some(pred_id) = ctx.predicate_id else {
+        return false;
+    };
+    let Some(q) = inner.queries.get(&pred_id) else {
+        return false;
+    };
+    if !q.ended {
+        return false;
+    }
+    let evaluated = if is_so_overflow_predicate_type(q.desc.query) {
+        false
+    } else if q.desc.query == D3D11_QUERY_OCCLUSION_PREDICATE {
+        if q.has_gpu_result {
+            q.last_result > 0
+        } else if q.result_buf_id != 0 {
+            match inner.resources.get(&q.result_buf_id) {
+                Some(res) if res.is_sub_readback_valid(0) => {
+                    let count = res
+                        .cpu_bytes
+                        .get(..8)
+                        .and_then(|b| b.try_into().ok())
+                        .map_or(0, u64::from_le_bytes);
+                    count > 0
+                }
+                _ if !vk_available => return false,
+                _ => return false,
+            }
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    };
+    evaluated == ctx.predicate_value
+}
+
+#[cfg(test)]
 fn ensure_gfx_pso_and_emit_draw(
     ctx_obj: &D3d11ComObject,
     draw_cmd: impl FnOnce(u64, Vec<D3d12ExecBoundSlot>) -> D3d12ExecCommand,
 ) {
-    ensure_gfx_pso_and_emit_draw_with_extra_res(ctx_obj, None, draw_cmd);
+    ensure_gfx_pso_and_emit_draw_with_extra_res(ctx_obj, None, None, draw_cmd);
+}
+
+fn ensure_gfx_pso_and_emit_draw_stats(
+    ctx_obj: &D3d11ComObject,
+    stats_hint: (u32, u32),
+    draw_cmd: impl FnOnce(u64, Vec<D3d12ExecBoundSlot>) -> D3d12ExecCommand,
+) {
+    ensure_gfx_pso_and_emit_draw_with_extra_res(ctx_obj, None, Some(stats_hint), draw_cmd);
 }
 
 fn ensure_gfx_pso_and_emit_draw_with_extra_res(
     ctx_obj: &D3d11ComObject,
     extra_res_id: Option<u64>,
+    stats_hint: Option<(u32, u32)>,
     draw_cmd: impl FnOnce(u64, Vec<D3d12ExecBoundSlot>) -> D3d12ExecCommand,
 ) {
     let state = ctx_obj.payload.state();
+    let vk_available = state.bridge.vk_device_available();
     let mut inner_guard = state
         .inner
         .lock()
@@ -4642,6 +5240,13 @@ fn ensure_gfx_pso_and_emit_draw_with_extra_res(
         D3d11Payload::DeviceContext(_) => None,
         _ => return,
     };
+    let is_deferred_pred = match deferred_guard.as_deref() {
+        Some(d) => ctx_should_skip_for_predication(inner, &d.ctx, vk_available),
+        None => ctx_should_skip_for_predication(inner, &inner.ctx, vk_available),
+    };
+    if is_deferred_pred {
+        return;
+    }
     let (ctx, pending, mut dirty_gpu) = match deferred_guard.as_deref_mut() {
         Some(d) => (&mut d.ctx, &mut d.pending, Some(&mut d.dirty_gpu_res_ids)),
         None => (&mut inner.ctx, &mut inner.pending, None),
@@ -4659,6 +5264,18 @@ fn ensure_gfx_pso_and_emit_draw_with_extra_res(
     let blend_id = ctx.blend_state_id.unwrap_or(0);
     let ds_state_id = ctx.ds_state_id.unwrap_or(0);
     let rs_id = ctx.rs_state_id.unwrap_or(0);
+    let draw_topology = ctx.topology;
+    let draw_stats_tuple = stats_hint.map(|(v, i)| {
+        (
+            v,
+            i,
+            draw_topology,
+            hs_id != 0,
+            ds_id != 0,
+            gs_id != 0,
+            ps_id != 0,
+        )
+    });
 
     let mut rtv_formats = [0u32; 8];
     let mut rtv_targets = Vec::new();
@@ -5196,6 +5813,29 @@ fn ensure_gfx_pso_and_emit_draw_with_extra_res(
     pending.commands.push(draw_cmd(pso_id, bound_slots));
     if !is_deferred {
         state.draws_recorded.fetch_add(1, Ordering::Relaxed);
+        if let Some((verts, inst, topo, has_hs, has_ds, has_gs, has_ps)) = draw_stats_tuple {
+            let total_verts = u64::from(verts).saturating_mul(u64::from(inst));
+            let prims = primitive_count_for_topology(topo, verts, inst);
+            let ps = &state.pipeline_stats;
+            ps.ia_vertices.fetch_add(total_verts, Ordering::Relaxed);
+            ps.ia_primitives.fetch_add(prims, Ordering::Relaxed);
+            ps.vs_invocations.fetch_add(total_verts, Ordering::Relaxed);
+            if has_hs {
+                ps.hs_invocations.fetch_add(prims, Ordering::Relaxed);
+            }
+            if has_ds {
+                ps.ds_invocations.fetch_add(prims, Ordering::Relaxed);
+            }
+            if has_gs {
+                ps.gs_invocations.fetch_add(prims, Ordering::Relaxed);
+                ps.gs_primitives.fetch_add(prims, Ordering::Relaxed);
+            }
+            ps.c_invocations.fetch_add(prims, Ordering::Relaxed);
+            ps.c_primitives.fetch_add(prims, Ordering::Relaxed);
+            if has_ps {
+                ps.ps_invocations.fetch_add(prims, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -5238,8 +5878,18 @@ unsafe fn ctx_clear_rtv_impl(
         _ => return,
     };
     let (pending, dirty_gpu) = match deferred_guard.as_deref_mut() {
-        Some(d) => (&mut d.pending, Some(&mut d.dirty_gpu_res_ids)),
-        None => (&mut inner.pending, None),
+        Some(d) => {
+            if ctx_should_skip_for_predication(inner, &d.ctx, s.bridge.vk_device_available()) {
+                return;
+            }
+            (&mut d.pending, Some(&mut d.dirty_gpu_res_ids))
+        }
+        None => {
+            if ctx_should_skip_for_predication(inner, &inner.ctx, s.bridge.vk_device_available()) {
+                return;
+            }
+            (&mut inner.pending, None)
+        }
     };
     pending.referenced_res_ids.insert(view.resource_id);
     mark_res_gpu_dirty(&mut inner.resources, dirty_gpu, view.resource_id);
@@ -5293,8 +5943,18 @@ unsafe fn ctx_clear_dsv_impl(
         _ => return,
     };
     let (pending, dirty_gpu) = match deferred_guard.as_deref_mut() {
-        Some(d) => (&mut d.pending, Some(&mut d.dirty_gpu_res_ids)),
-        None => (&mut inner.pending, None),
+        Some(d) => {
+            if ctx_should_skip_for_predication(inner, &d.ctx, s.bridge.vk_device_available()) {
+                return;
+            }
+            (&mut d.pending, Some(&mut d.dirty_gpu_res_ids))
+        }
+        None => {
+            if ctx_should_skip_for_predication(inner, &inner.ctx, s.bridge.vk_device_available()) {
+                return;
+            }
+            (&mut inner.pending, None)
+        }
     };
     pending.referenced_res_ids.insert(view.resource_id);
     mark_res_gpu_dirty(&mut inner.resources, dirty_gpu, view.resource_id);
@@ -5357,9 +6017,13 @@ unsafe fn ctx_om_set_render_targets_impl(
     };
     with_ctx_state_mut(obj, |ctx| {
         ctx.rtvs = [None; 8];
-        let n = (num_views as usize).min(8);
+        let n = if is_valid_ptr(pp_rtvs) {
+            (num_views as usize).min(8)
+        } else {
+            0
+        };
         ctx.num_rtvs = n;
-        if n > 0 && is_valid_ptr(pp_rtvs) {
+        if n > 0 {
             for (i, slot) in ctx.rtvs.iter_mut().enumerate().take(n) {
                 let p = *pp_rtvs.add(i);
                 *slot = valid_obj(p).map(|v| v.payload.object_id());
@@ -5391,9 +6055,13 @@ unsafe fn ctx_om_set_render_targets_and_uavs_impl(
     with_ctx_state_mut(obj, |ctx| {
         if num_rtvs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL {
             ctx.rtvs = [None; 8];
-            let n = (num_rtvs as usize).min(8);
+            let n = if is_valid_ptr(pp_rtvs) {
+                (num_rtvs as usize).min(8)
+            } else {
+                0
+            };
             ctx.num_rtvs = n;
-            if n > 0 && is_valid_ptr(pp_rtvs) {
+            if n > 0 {
                 for (i, slot) in ctx.rtvs.iter_mut().enumerate().take(n) {
                     let p = *pp_rtvs.add(i);
                     *slot = valid_obj(p).map(|v| v.payload.object_id());
@@ -5653,11 +6321,13 @@ unsafe fn set_obj_slots<const N: usize>(
     num: u32,
     pp_objs: *const *mut D3d11ComObject,
 ) {
-    for i in 0..num as usize {
-        let s = start_slot as usize + i;
-        if s >= N {
-            break;
-        }
+    let base = start_slot as usize;
+    if base >= N {
+        return;
+    }
+    let count = (num as usize).min(N - base);
+    for i in 0..count {
+        let s = base + i;
         slots[s] = if is_valid_ptr(pp_objs) {
             valid_obj(*pp_objs.add(i)).map(|v| v.payload.object_id())
         } else {
@@ -6649,15 +7319,39 @@ unsafe fn ctx_copy_resource_impl(
         _ => return,
     };
     let (pending, dirty_gpu) = match deferred_guard.as_deref_mut() {
-        Some(d) => (&mut d.pending, Some(&mut d.dirty_gpu_res_ids)),
-        None => (&mut inner.pending, None),
+        Some(d) => {
+            if ctx_should_skip_for_predication(inner, &d.ctx, s.bridge.vk_device_available()) {
+                return;
+            }
+            (&mut d.pending, Some(&mut d.dirty_gpu_res_ids))
+        }
+        None => {
+            if ctx_should_skip_for_predication(inner, &inner.ctx, s.bridge.vk_device_available()) {
+                return;
+            }
+            (&mut inner.pending, None)
+        }
     };
     pending.referenced_res_ids.insert(src_id);
     pending.referenced_res_ids.insert(dst_id);
     if dirty_gpu.is_none() {
+        if !s.bridge.vk_device_available() {
+            let src_copy = inner
+                .resources
+                .get(&src_id)
+                .filter(|r| !r.gpu_dirty)
+                .map(|r| r.cpu_bytes.clone());
+            if let (Some(bytes), Some(dst_res)) = (src_copy, inner.resources.get_mut(&dst_id)) {
+                let n = bytes.len().min(dst_res.cpu_bytes.len());
+                dst_res.cpu_bytes[..n].copy_from_slice(&bytes[..n]);
+                dst_res.cpu_dirty = true;
+            }
+        }
         if let Some(dst_res) = inner.resources.get_mut(&dst_id) {
             dst_res.mark_gpu_dirty_all();
-            dst_res.cpu_dirty = false;
+            if s.bridge.vk_device_available() {
+                dst_res.cpu_dirty = false;
+            }
         }
     } else if let Some(set) = dirty_gpu {
         set.insert(dst_id);
@@ -6736,19 +7430,62 @@ unsafe fn ctx_copy_subresource_region_impl(
         D3d11Payload::DeviceContext(_) => None,
         _ => return,
     };
+    let vk_available = s.bridge.vk_device_available();
     let (pending, dirty_gpu) = match deferred_guard.as_deref_mut() {
-        Some(d) => (&mut d.pending, Some(&mut d.dirty_gpu_res_ids)),
-        None => (&mut inner.pending, None),
+        Some(d) => {
+            if ctx_should_skip_for_predication(inner, &d.ctx, vk_available) {
+                return;
+            }
+            (&mut d.pending, Some(&mut d.dirty_gpu_res_ids))
+        }
+        None => {
+            if ctx_should_skip_for_predication(inner, &inner.ctx, vk_available) {
+                return;
+            }
+            (&mut inner.pending, None)
+        }
     };
+    let is_immediate = dirty_gpu.is_none();
     match (src_m, dst_m) {
         (D3d11ResourceMeta::Buffer { desc: sd }, D3d11ResourceMeta::Buffer { desc: dd }) => {
+            if src_subresource != 0 || dst_subresource != 0 || dst_y != 0 || dst_z != 0 {
+                return;
+            }
             let (left, right) = match box_opt {
-                Some(b) => (b.left.min(sd.byte_width), b.right.min(sd.byte_width)),
+                Some(b) => {
+                    if b.right <= b.left || b.bottom <= b.top || b.back <= b.front {
+                        return;
+                    }
+                    if b.top >= 1 || b.front >= 1 {
+                        return;
+                    }
+                    (b.left.min(sd.byte_width), b.right.min(sd.byte_width))
+                }
                 None => (0, sd.byte_width),
             };
             if right > left && dst_x < dd.byte_width {
                 let num_bytes = (right - left).min(dd.byte_width.saturating_sub(dst_x));
                 if num_bytes > 0 {
+                    if is_immediate && !vk_available {
+                        let slice_opt = inner
+                            .resources
+                            .get(&src_id)
+                            .filter(|r| r.is_sub_readback_valid(0))
+                            .and_then(|r| {
+                                let start = left as usize;
+                                let end = start.saturating_add(num_bytes as usize);
+                                r.cpu_bytes.get(start..end).map(<[u8]>::to_vec)
+                            });
+                        if let (Some(tmp), Some(dst_res)) =
+                            (slice_opt, inner.resources.get_mut(&dst_id))
+                        {
+                            let d_start = dst_x as usize;
+                            let d_end = d_start.saturating_add(tmp.len());
+                            if d_end <= dst_res.cpu_bytes.len() {
+                                dst_res.cpu_bytes[d_start..d_end].copy_from_slice(&tmp);
+                            }
+                        }
+                    }
                     pending.referenced_res_ids.insert(src_id);
                     pending.referenced_res_ids.insert(dst_id);
                     // Preserve any prior cpu_dirty data outside the copied sub-range.
@@ -6764,6 +7501,11 @@ unsafe fn ctx_copy_subresource_region_impl(
             }
         }
         (D3d11ResourceMeta::Texture2D { desc: sd }, D3d11ResourceMeta::Texture2D { desc: dd }) => {
+            let src_total_subs = sd.mip_levels.max(1).saturating_mul(sd.array_size.max(1));
+            let dst_total_subs = dd.mip_levels.max(1).saturating_mul(dd.array_size.max(1));
+            if src_subresource >= src_total_subs || dst_subresource >= dst_total_subs {
+                return;
+            }
             let (smip, sslice, sw, sh) = resolve_subresource_dims(
                 sd.width,
                 sd.height,
@@ -6801,6 +7543,72 @@ unsafe fn ctx_copy_subresource_region_impl(
             if ew == 0 || eh == 0 || ed == 0 {
                 return;
             }
+            if is_immediate
+                && !vk_available
+                && dxgi_format_row_bytes(sd.format, 1) == dxgi_format_row_bytes(dd.format, 1)
+            {
+                let (s_off, s_rp, s_dp) = subresource_offset_and_pitch(
+                    sd.width,
+                    sd.height,
+                    sd.mip_levels,
+                    sd.format,
+                    src_subresource,
+                );
+                let (d_off, d_rp, d_dp) = subresource_offset_and_pitch(
+                    dd.width,
+                    dd.height,
+                    dd.mip_levels,
+                    dd.format,
+                    dst_subresource,
+                );
+                let is_bc = dxgi_format_is_bc(sd.format);
+                let block_bytes = dxgi_format_block_bytes(sd.format) as usize;
+                let (x_s_off, x_d_off, copy_row_bytes, y_s_row, y_d_row, copy_rows) = if is_bc {
+                    let blocks_w = ew.div_ceil(4) as usize;
+                    (
+                        (sx / 4) as usize * block_bytes,
+                        (dst_x / 4) as usize * block_bytes,
+                        blocks_w * block_bytes,
+                        dxgi_format_row_offset(sd.format, sy) as usize,
+                        dxgi_format_row_offset(dd.format, dst_y) as usize,
+                        dxgi_format_row_count(sd.format, eh) as usize,
+                    )
+                } else {
+                    (
+                        sx as usize * block_bytes,
+                        dst_x as usize * block_bytes,
+                        ew as usize * block_bytes,
+                        sy as usize,
+                        dst_y as usize,
+                        eh as usize,
+                    )
+                };
+                let src_sub_opt = inner
+                    .resources
+                    .get(&src_id)
+                    .filter(|r| r.is_sub_readback_valid(src_subresource))
+                    .and_then(|r| {
+                        r.cpu_bytes
+                            .get(s_off..s_off.saturating_add(s_dp as usize))
+                            .map(<[u8]>::to_vec)
+                    });
+                if let (Some(src_sub), Some(dst_res)) =
+                    (src_sub_opt, inner.resources.get_mut(&dst_id))
+                {
+                    let d_end = d_off.saturating_add(d_dp as usize);
+                    if d_end <= dst_res.cpu_bytes.len() {
+                        for row in 0..copy_rows {
+                            let s0 = (y_s_row + row) * s_rp as usize + x_s_off;
+                            let d0 = d_off + (y_d_row + row) * d_rp as usize + x_d_off;
+                            if s0 + copy_row_bytes <= src_sub.len() && d0 + copy_row_bytes <= d_end
+                            {
+                                dst_res.cpu_bytes[d0..d0 + copy_row_bytes]
+                                    .copy_from_slice(&src_sub[s0..s0 + copy_row_bytes]);
+                            }
+                        }
+                    }
+                }
+            }
             pending.referenced_res_ids.insert(src_id);
             pending.referenced_res_ids.insert(dst_id);
             // Keep dst cpu_dirty intact so untouched pixels/mips/slices upload before this copy.
@@ -6819,6 +7627,116 @@ unsafe fn ctx_copy_subresource_region_impl(
                     extent: [ew, eh, ed],
                 });
         }
+        (D3d11ResourceMeta::Texture3D { desc: sd }, D3d11ResourceMeta::Texture3D { desc: dd }) => {
+            let smips = sd.mip_levels.max(1);
+            let dmips = dd.mip_levels.max(1);
+            if src_subresource >= smips || dst_subresource >= dmips {
+                return;
+            }
+            let sw = (sd.width >> src_subresource).max(1);
+            let sh = (sd.height >> src_subresource).max(1);
+            let sdepth = (sd.depth >> src_subresource).max(1);
+            let dw = (dd.width >> dst_subresource).max(1);
+            let dh = (dd.height >> dst_subresource).max(1);
+            let ddepth = (dd.depth >> dst_subresource).max(1);
+            let (sx, sy, sz, ew, eh, ed) = match box_opt {
+                Some(b) => {
+                    if b.right <= b.left || b.bottom <= b.top || b.back <= b.front {
+                        return;
+                    }
+                    if b.left >= sw || b.top >= sh || b.front >= sdepth {
+                        return;
+                    }
+                    let cw = (b.right - b.left).min(sw.saturating_sub(b.left));
+                    let ch = (b.bottom - b.top).min(sh.saturating_sub(b.top));
+                    let cd = (b.back - b.front).min(sdepth.saturating_sub(b.front));
+                    (b.left, b.top, b.front, cw, ch, cd)
+                }
+                None => (0, 0, 0, sw, sh, sdepth),
+            };
+            if dst_x >= dw || dst_y >= dh || dst_z >= ddepth {
+                return;
+            }
+            let ew = ew.min(dw.saturating_sub(dst_x));
+            let eh = eh.min(dh.saturating_sub(dst_y));
+            let ed = ed.min(ddepth.saturating_sub(dst_z));
+            if ew == 0 || eh == 0 || ed == 0 {
+                return;
+            }
+            if is_immediate
+                && !vk_available
+                && !dxgi_format_is_bc(sd.format)
+                && sd.format == dd.format
+            {
+                let bpp = dxgi_format_byte_size(sd.format) as usize;
+                let (s_off, s_rp, s_dp) = tex3d_subresource_offset_and_pitch(
+                    sd.width,
+                    sd.height,
+                    sd.depth,
+                    smips,
+                    sd.format,
+                    src_subresource,
+                );
+                let (d_off, d_rp, d_dp) = tex3d_subresource_offset_and_pitch(
+                    dd.width,
+                    dd.height,
+                    dd.depth,
+                    dmips,
+                    dd.format,
+                    dst_subresource,
+                );
+                let s_total = (s_dp as usize).saturating_mul(sdepth as usize);
+                let d_total = (d_dp as usize).saturating_mul(ddepth as usize);
+                let src_sub_opt = inner
+                    .resources
+                    .get(&src_id)
+                    .filter(|r| r.is_sub_readback_valid(src_subresource))
+                    .and_then(|r| {
+                        r.cpu_bytes
+                            .get(s_off..s_off.saturating_add(s_total))
+                            .map(<[u8]>::to_vec)
+                    });
+                if let (Some(src_sub), Some(dst_res)) =
+                    (src_sub_opt, inner.resources.get_mut(&dst_id))
+                {
+                    let d_end = d_off.saturating_add(d_total);
+                    if d_end <= dst_res.cpu_bytes.len() {
+                        let copy_row = ew as usize * bpp;
+                        for z in 0..ed as usize {
+                            for y in 0..eh as usize {
+                                let s0 = (sz as usize + z) * s_dp as usize
+                                    + (sy as usize + y) * s_rp as usize
+                                    + sx as usize * bpp;
+                                let d0 = d_off
+                                    + (dst_z as usize + z) * d_dp as usize
+                                    + (dst_y as usize + y) * d_rp as usize
+                                    + dst_x as usize * bpp;
+                                if s0 + copy_row <= src_sub.len() && d0 + copy_row <= d_end {
+                                    dst_res.cpu_bytes[d0..d0 + copy_row]
+                                        .copy_from_slice(&src_sub[s0..s0 + copy_row]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            pending.referenced_res_ids.insert(src_id);
+            pending.referenced_res_ids.insert(dst_id);
+            mark_res_gpu_dirty(&mut inner.resources, dirty_gpu, dst_id);
+            pending
+                .commands
+                .push(D3d12ExecCommand::CopyTextureToTextureRegion {
+                    dst_id,
+                    dst_mip: dst_subresource,
+                    dst_array_slice: 0,
+                    dst_offset: [dst_x, dst_y, dst_z],
+                    src_id,
+                    src_mip: src_subresource,
+                    src_array_slice: 0,
+                    src_offset: [sx, sy, sz],
+                    extent: [ew, eh, ed],
+                });
+        }
         _ => {}
     }
     drop(deferred_guard);
@@ -6831,13 +7749,15 @@ unsafe fn ctx_draw_impl(this: *mut D3d11ComObject, vertex_count: u32, start_vert
         return;
     };
     let s = obj.payload.state();
-    ensure_gfx_pso_and_emit_draw(obj, |pso_id, bindings| D3d12ExecCommand::DrawInstanced {
-        pso_id,
-        bindings,
-        vertex_count,
-        instance_count: 1,
-        first_vertex: start_vertex,
-        first_instance: 0,
+    ensure_gfx_pso_and_emit_draw_stats(obj, (vertex_count, 1), |pso_id, bindings| {
+        D3d12ExecCommand::DrawInstanced {
+            pso_id,
+            bindings,
+            vertex_count,
+            instance_count: 1,
+            first_vertex: start_vertex,
+            first_instance: 0,
+        }
     });
     s.record_call("ID3D11DeviceContext::Draw");
 }
@@ -6852,7 +7772,7 @@ unsafe fn ctx_draw_indexed_impl(
         return;
     };
     let s = obj.payload.state();
-    ensure_gfx_pso_and_emit_draw(obj, |pso_id, bindings| {
+    ensure_gfx_pso_and_emit_draw_stats(obj, (index_count, 1), |pso_id, bindings| {
         D3d12ExecCommand::DrawIndexedInstanced {
             pso_id,
             bindings,
@@ -6877,14 +7797,18 @@ unsafe fn ctx_draw_instanced_impl(
         return;
     };
     let s = obj.payload.state();
-    ensure_gfx_pso_and_emit_draw(obj, |pso_id, bindings| D3d12ExecCommand::DrawInstanced {
-        pso_id,
-        bindings,
-        vertex_count: vertex_count_per_instance,
-        instance_count,
-        first_vertex: start_vertex,
-        first_instance: start_instance,
-    });
+    ensure_gfx_pso_and_emit_draw_stats(
+        obj,
+        (vertex_count_per_instance, instance_count),
+        |pso_id, bindings| D3d12ExecCommand::DrawInstanced {
+            pso_id,
+            bindings,
+            vertex_count: vertex_count_per_instance,
+            instance_count,
+            first_vertex: start_vertex,
+            first_instance: start_instance,
+        },
+    );
     s.record_call("ID3D11DeviceContext::DrawInstanced");
 }
 
@@ -6900,8 +7824,10 @@ unsafe fn ctx_draw_indexed_instanced_impl(
         return;
     };
     let s = obj.payload.state();
-    ensure_gfx_pso_and_emit_draw(obj, |pso_id, bindings| {
-        D3d12ExecCommand::DrawIndexedInstanced {
+    ensure_gfx_pso_and_emit_draw_stats(
+        obj,
+        (index_count_per_instance, instance_count),
+        |pso_id, bindings| D3d12ExecCommand::DrawIndexedInstanced {
             pso_id,
             bindings,
             index_count: index_count_per_instance,
@@ -6909,8 +7835,8 @@ unsafe fn ctx_draw_indexed_instanced_impl(
             first_index: start_index,
             vertex_offset: base_vertex,
             first_instance: start_instance,
-        }
-    });
+        },
+    );
     s.record_call("ID3D11DeviceContext::DrawIndexedInstanced");
 }
 
@@ -6940,7 +7866,7 @@ unsafe fn ctx_draw_indexed_instanced_indirect_impl(
         return;
     };
     let s = obj.payload.state();
-    ensure_gfx_pso_and_emit_draw_with_extra_res(obj, Some(arg_buf_id), |pso_id, bindings| {
+    ensure_gfx_pso_and_emit_draw_with_extra_res(obj, Some(arg_buf_id), None, |pso_id, bindings| {
         D3d12ExecCommand::DrawIndexedIndirect {
             pso_id,
             bindings,
@@ -6967,7 +7893,7 @@ unsafe fn ctx_draw_instanced_indirect_impl(
         return;
     };
     let s = obj.payload.state();
-    ensure_gfx_pso_and_emit_draw_with_extra_res(obj, Some(arg_buf_id), |pso_id, bindings| {
+    ensure_gfx_pso_and_emit_draw_with_extra_res(obj, Some(arg_buf_id), None, |pso_id, bindings| {
         D3d12ExecCommand::DrawIndirect {
             pso_id,
             bindings,
@@ -7007,6 +7933,14 @@ unsafe fn emit_compute_dispatch(
         D3d11Payload::DeviceContext(_) => None,
         _ => return,
     };
+    let vk_available = s.bridge.vk_device_available();
+    let skip_pred = match deferred_guard.as_deref() {
+        Some(d) => ctx_should_skip_for_predication(inner, &d.ctx, vk_available),
+        None => ctx_should_skip_for_predication(inner, &inner.ctx, vk_available),
+    };
+    if skip_pred {
+        return;
+    }
     let (ctx, pending, dirty_gpu) = match deferred_guard.as_deref_mut() {
         Some(d) => (&mut d.ctx, &mut d.pending, Some(&mut d.dirty_gpu_res_ids)),
         None => (&mut inner.ctx, &mut inner.pending, None),
@@ -7072,6 +8006,9 @@ unsafe fn emit_compute_dispatch(
     drop(inner_guard);
     if !is_deferred {
         s.dispatches_recorded.fetch_add(1, Ordering::Relaxed);
+        s.pipeline_stats
+            .cs_invocations
+            .fetch_add(1, Ordering::Relaxed);
     }
     s.record_call(call_name);
 }
@@ -7190,9 +8127,7 @@ unsafe fn ctx_generate_mips_impl(this: *mut D3d11ComObject, p_srv: *mut D3d11Com
         return;
     };
     let s = obj.payload.state();
-    let Some((vs_dxbc, ps_dxbc)) = gen_mips_dxbc_pair() else {
-        return;
-    };
+    let vk_available = s.bridge.vk_device_available();
     let mut inner_guard = s
         .inner
         .lock()
@@ -7215,11 +8150,11 @@ unsafe fn ctx_generate_mips_impl(this: *mut D3d11ComObject, p_srv: *mut D3d11Com
         return;
     };
     let total_mips = tex_desc.mip_levels.max(1);
-    if total_mips <= 1 || is_depth_dxgi_format(tex_desc.format) {
+    if total_mips <= 1 || tex_desc.sample_desc.count > 1 || is_depth_dxgi_format(tex_desc.format) {
         return;
     }
     // Skip block-compressed formats that cannot be rendered as color attachments.
-    if matches!(tex_desc.format, 70..=84 | 94..=99) {
+    if dxgi_format_is_bc(tex_desc.format) {
         return;
     }
     let (first_mip, mip_count, first_slice, slice_count) =
@@ -7241,8 +8176,39 @@ unsafe fn ctx_generate_mips_impl(this: *mut D3d11ComObject, p_srv: *mut D3d11Com
         _ => return,
     };
     let (pending, dirty_gpu) = match deferred_guard.as_deref_mut() {
-        Some(d) => (&mut d.pending, Some(&mut d.dirty_gpu_res_ids)),
-        None => (&mut inner.pending, None),
+        Some(d) => {
+            if ctx_should_skip_for_predication(inner, &d.ctx, vk_available) {
+                return;
+            }
+            (&mut d.pending, Some(&mut d.dirty_gpu_res_ids))
+        }
+        None => {
+            if ctx_should_skip_for_predication(inner, &inner.ctx, vk_available) {
+                return;
+            }
+            (&mut inner.pending, None)
+        }
+    };
+    if dirty_gpu.is_none() && !vk_available {
+        if let Some(res) = inner.resources.get_mut(&res_id) {
+            generate_mips_cpu_texture2d(
+                &mut res.cpu_bytes,
+                &tex_desc,
+                first_mip,
+                mip_count,
+                first_slice,
+                slice_count,
+            );
+            res.cpu_dirty = true;
+        }
+    }
+    let Some((vs_dxbc, ps_dxbc)) = gen_mips_dxbc_pair() else {
+        if dirty_gpu.is_none() && !vk_available {
+            drop(deferred_guard);
+            drop(inner_guard);
+            s.record_call("ID3D11DeviceContext::GenerateMips");
+        }
+        return;
     };
     let (pso_id, srv_binding_idx, samp_binding_idx) =
         if let Some(&cached) = inner.gen_mips_pso_cache.get(&fmt) {
@@ -7674,9 +8640,11 @@ unsafe fn ctx_get_context_flags_impl(this: *mut D3d11ComObject) -> u32 {
     }
 }
 
-const D3D11_QUERY_OCCLUSION: u32 = 1;
-const D3D11_QUERY_OCCLUSION_PREDICATE: u32 = 5;
 const D3D12_QUERY_TYPE_OCCLUSION_VAL: u32 = 0;
+
+fn is_begin_end_query_type(qtype: u32) -> bool {
+    !matches!(qtype, D3D11_QUERY_EVENT | D3D11_QUERY_TIMESTAMP)
+}
 
 unsafe fn ctx_begin_impl(this: *mut D3d11ComObject, p_async: *mut D3d11ComObject) {
     let (Some(obj), Some(qobj)) = (valid_obj(this), valid_obj(p_async)) else {
@@ -7684,6 +8652,7 @@ unsafe fn ctx_begin_impl(this: *mut D3d11ComObject, p_async: *mut D3d11ComObject
     };
     let s = obj.payload.state();
     let qid = qobj.payload.object_id();
+    let stats_snap = s.pipeline_stats.snapshot();
     let mut create_heap: Option<(u64, u32)> = None;
     {
         let mut inner = s
@@ -7693,10 +8662,18 @@ unsafe fn ctx_begin_impl(this: *mut D3d11ComObject, p_async: *mut D3d11ComObject
         let Some(q) = inner.queries.get_mut(&qid) else {
             return;
         };
+        if !is_begin_end_query_type(q.desc.query) {
+            return;
+        }
         q.begun = true;
         q.ended = false;
         q.has_gpu_result = false;
         q.last_result = 0;
+        q.timestamp_value = 0;
+        if q.desc.query == D3D11_QUERY_PIPELINE_STATISTICS {
+            q.stats_start = stats_snap;
+            q.stats_result = D3d11QueryDataPipelineStatistics::default();
+        }
         let is_occ = matches!(
             q.desc.query,
             D3D11_QUERY_OCCLUSION | D3D11_QUERY_OCCLUSION_PREDICATE
@@ -7748,8 +8725,6 @@ unsafe fn ctx_begin_impl(this: *mut D3d11ComObject, p_async: *mut D3d11ComObject
             if let Some(res) = inner.resources.get_mut(&buf_id) {
                 res.mark_gpu_dirty_all();
             }
-            // Drop query ref before pushing command if heap creation runs on bridge below.
-            let _ = heap_id;
         }
     }
     if let Some((heap_id, qtype)) = create_heap {
@@ -7766,10 +8741,25 @@ unsafe fn ctx_begin_impl(this: *mut D3d11ComObject, p_async: *mut D3d11ComObject
             }
         }
     }
-    let mut inner = s
+    let mut inner_guard = s
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let inner = &mut *inner_guard;
+    let mut deferred_guard = match &obj.payload {
+        D3d11Payload::DeferredDeviceContext { deferred, .. } => Some(
+            deferred
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ),
+        D3d11Payload::DeviceContext(_) => None,
+        _ => return,
+    };
+    let pending = match deferred_guard.as_deref_mut() {
+        Some(d) => &mut d.pending,
+        None => &mut inner.pending,
+    };
     if let Some(q) = inner.queries.get(&qid) {
         if q.heap_created
             && q.query_heap_id != 0
@@ -7778,9 +8768,8 @@ unsafe fn ctx_begin_impl(this: *mut D3d11ComObject, p_async: *mut D3d11ComObject
                 D3D11_QUERY_OCCLUSION | D3D11_QUERY_OCCLUSION_PREDICATE
             )
         {
-            let heap_id = q.query_heap_id;
-            inner.pending.commands.push(D3d12ExecCommand::BeginQuery {
-                query_heap_id: heap_id,
+            pending.commands.push(D3d12ExecCommand::BeginQuery {
+                query_heap_id: q.query_heap_id,
                 query_type: D3D12_QUERY_TYPE_OCCLUSION_VAL,
                 index: 0,
             });
@@ -7794,45 +8783,72 @@ unsafe fn ctx_end_impl(this: *mut D3d11ComObject, p_async: *mut D3d11ComObject) 
     };
     let s = obj.payload.state();
     let qid = qobj.payload.object_id();
-    let mut inner = s
+    let now_ns = s.timestamp_origin.elapsed().as_nanos() as u64;
+    let mut inner_guard = s
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let inner = &mut *inner_guard;
     let end_info = if let Some(q) = inner.queries.get_mut(&qid) {
+        if is_begin_end_query_type(q.desc.query) && !q.begun {
+            return;
+        }
         q.ended = true;
-        if q.heap_created
-            && q.query_heap_id != 0
-            && q.result_buf_id != 0
-            && matches!(
-                q.desc.query,
-                D3D11_QUERY_OCCLUSION | D3D11_QUERY_OCCLUSION_PREDICATE
-            )
-        {
-            Some((q.query_heap_id, q.result_buf_id))
-        } else {
-            None
+        match q.desc.query {
+            D3D11_QUERY_TIMESTAMP => {
+                q.timestamp_value = now_ns;
+                None
+            }
+            D3D11_QUERY_TIMESTAMP_DISJOINT => {
+                q.disjoint_result = D3d11QueryDataTimestampDisjoint {
+                    frequency: D3D11_TIMESTAMP_FREQUENCY_HZ,
+                    disjoint: 0,
+                };
+                None
+            }
+            D3D11_QUERY_PIPELINE_STATISTICS => {
+                q.stats_result = s.pipeline_stats.delta_since(q.stats_start);
+                None
+            }
+            D3D11_QUERY_OCCLUSION | D3D11_QUERY_OCCLUSION_PREDICATE
+                if q.heap_created && q.query_heap_id != 0 && q.result_buf_id != 0 =>
+            {
+                Some((q.query_heap_id, q.result_buf_id))
+            }
+            _ => None,
         }
     } else {
         None
     };
     if let Some((heap_id, buf_id)) = end_info {
-        inner.pending.referenced_res_ids.insert(buf_id);
-        inner.pending.commands.push(D3d12ExecCommand::EndQuery {
+        let mut deferred_guard = match &obj.payload {
+            D3d11Payload::DeferredDeviceContext { deferred, .. } => Some(
+                deferred
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ),
+            D3d11Payload::DeviceContext(_) => None,
+            _ => return,
+        };
+        let pending = match deferred_guard.as_deref_mut() {
+            Some(d) => &mut d.pending,
+            None => &mut inner.pending,
+        };
+        pending.referenced_res_ids.insert(buf_id);
+        pending.commands.push(D3d12ExecCommand::EndQuery {
             query_heap_id: heap_id,
             query_type: D3D12_QUERY_TYPE_OCCLUSION_VAL,
             index: 0,
         });
-        inner
-            .pending
-            .commands
-            .push(D3d12ExecCommand::ResolveQueryData {
-                query_heap_id: heap_id,
-                query_type: D3D12_QUERY_TYPE_OCCLUSION_VAL,
-                start_index: 0,
-                num_queries: 1,
-                dst_res_id: buf_id,
-                aligned_dst_offset: 0,
-            });
+        pending.commands.push(D3d12ExecCommand::ResolveQueryData {
+            query_heap_id: heap_id,
+            query_type: D3D12_QUERY_TYPE_OCCLUSION_VAL,
+            start_index: 0,
+            num_queries: 1,
+            dst_res_id: buf_id,
+            aligned_dst_offset: 0,
+        });
     }
 }
 
@@ -7841,14 +8857,14 @@ unsafe fn ctx_get_data_impl(
     p_async: *mut D3d11ComObject,
     p_data: *mut c_void,
     data_size: u32,
-    _flags: u32,
+    flags: u32,
 ) -> i32 {
     let (Some(obj), Some(qobj)) = (valid_obj(this), valid_obj(p_async)) else {
         return E_INVALIDARG;
     };
     let s = obj.payload.state();
     let qid = qobj.payload.object_id();
-    let (ended, qtype, buf_id, has_gpu, cached_val) = {
+    let (ended, qtype, buf_id, has_gpu, cached_val, ts_val, disjoint_val, stats_val, buf_ready) = {
         let inner = s
             .inner
             .lock()
@@ -7856,14 +8872,34 @@ unsafe fn ctx_get_data_impl(
         let Some(q) = inner.queries.get(&qid) else {
             return E_INVALIDARG;
         };
+        let ready = q.result_buf_id != 0
+            && inner
+                .resources
+                .get(&q.result_buf_id)
+                .is_some_and(|r| r.is_sub_readback_valid(0));
         (
             q.ended,
             q.desc.query,
             if q.heap_created { q.result_buf_id } else { 0 },
             q.has_gpu_result,
             q.last_result,
+            q.timestamp_value,
+            q.disjoint_result,
+            q.stats_result,
+            ready,
         )
     };
+    let expected_size = query_data_size(qtype);
+    if expected_size == 0 {
+        return E_INVALIDARG;
+    }
+    if p_data.is_null() {
+        if data_size != 0 {
+            return E_INVALIDARG;
+        }
+    } else if !is_valid_mut_ptr(p_data) || data_size < expected_size {
+        return E_INVALIDARG;
+    }
     if !ended {
         return S_FALSE;
     }
@@ -7874,7 +8910,13 @@ unsafe fn ctx_get_data_impl(
         if has_gpu {
             cached_val
         } else if buf_id != 0 {
-            s.readback_resource_to_cpu(buf_id, 0);
+            let do_not_flush = (flags & D3D11_ASYNC_GETDATA_DONOTFLUSH) != 0;
+            if do_not_flush && s.bridge.vk_device_available() && !buf_ready {
+                return S_FALSE;
+            }
+            if !do_not_flush {
+                s.readback_resource_to_cpu(buf_id, 0);
+            }
             let mut inner = s
                 .inner
                 .lock()
@@ -7902,22 +8944,146 @@ unsafe fn ctx_get_data_impl(
     };
     if is_valid_mut_ptr(p_data) && data_size > 0 {
         ptr::write_bytes(p_data.cast::<u8>(), 0, data_size as usize);
-        if qtype == D3D11_QUERY_OCCLUSION {
-            if data_size >= 8 {
-                ptr::write_unaligned(p_data.cast::<u64>(), val);
-            } else if data_size >= 4 {
-                ptr::write_unaligned(p_data.cast::<u32>(), val as u32);
+        match qtype {
+            D3D11_QUERY_EVENT => {
+                ptr::write_unaligned(p_data.cast::<u32>(), 1);
             }
-        } else if qtype == D3D11_QUERY_OCCLUSION_PREDICATE {
-            if data_size >= 4 {
+            D3D11_QUERY_OCCLUSION => {
+                ptr::write_unaligned(p_data.cast::<u64>(), val);
+            }
+            D3D11_QUERY_TIMESTAMP => {
+                ptr::write_unaligned(p_data.cast::<u64>(), ts_val);
+            }
+            D3D11_QUERY_TIMESTAMP_DISJOINT => {
+                ptr::write_unaligned(
+                    p_data.cast::<D3d11QueryDataTimestampDisjoint>(),
+                    disjoint_val,
+                );
+            }
+            D3D11_QUERY_PIPELINE_STATISTICS => {
+                ptr::write_unaligned(p_data.cast::<D3d11QueryDataPipelineStatistics>(), stats_val);
+            }
+            D3D11_QUERY_OCCLUSION_PREDICATE => {
                 ptr::write_unaligned(p_data.cast::<u32>(), u32::from(val > 0));
             }
-        } else if data_size >= 4 {
-            // Event query signaled = 1 (TRUE).
-            ptr::write_unaligned(p_data.cast::<u32>(), 1);
+            q if is_so_statistics_type(q) => {
+                ptr::write_unaligned(
+                    p_data.cast::<D3d11QueryDataSoStatistics>(),
+                    D3d11QueryDataSoStatistics::default(),
+                );
+            }
+            q if is_so_overflow_predicate_type(q) => {
+                ptr::write_unaligned(p_data.cast::<u32>(), 0);
+            }
+            _ => return E_INVALIDARG,
         }
     }
     S_OK
+}
+
+unsafe fn ctx_set_predication_impl(
+    this: *mut D3d11ComObject,
+    p_predicate: *mut D3d11ComObject,
+    predicate_value: i32,
+) {
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    let s = obj.payload.state();
+    if p_predicate.is_null() {
+        with_ctx_state_mut(obj, |ctx| {
+            ctx.predicate_id = None;
+            ctx.predicate_value = false;
+        });
+        s.record_call("ID3D11DeviceContext::SetPredication");
+        return;
+    }
+    let Some(pred_obj) = valid_obj(p_predicate) else {
+        return;
+    };
+    let D3d11Payload::Query {
+        state: pred_state,
+        id: pred_id,
+        is_predicate: true,
+    } = &pred_obj.payload
+    else {
+        return;
+    };
+    if !Arc::ptr_eq(pred_state, s) {
+        return;
+    }
+    let pid = *pred_id;
+    let exists = s
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .queries
+        .get(&pid)
+        .is_some_and(|q| q.is_predicate);
+    if !exists {
+        return;
+    }
+    with_ctx_state_mut(obj, |ctx| {
+        ctx.predicate_id = Some(pid);
+        ctx.predicate_value = predicate_value != 0;
+    });
+    s.record_call("ID3D11DeviceContext::SetPredication");
+}
+
+unsafe fn ctx_get_predication_impl(
+    this: *mut D3d11ComObject,
+    pp_predicate: *mut *mut c_void,
+    p_predicate_value: *mut i32,
+) {
+    if is_valid_mut_ptr(pp_predicate) {
+        *pp_predicate = ptr::null_mut();
+    }
+    if is_valid_mut_ptr(p_predicate_value) {
+        *p_predicate_value = 0;
+    }
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    let s = obj.payload.state();
+    let (pred_id, pred_val) = {
+        let inner = s
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &obj.payload {
+            D3d11Payload::DeferredDeviceContext { deferred, .. } => {
+                let d = deferred
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (d.ctx.predicate_id, d.ctx.predicate_value)
+            }
+            D3d11Payload::DeviceContext(_) => (inner.ctx.predicate_id, inner.ctx.predicate_value),
+            _ => return,
+        }
+    };
+    if is_valid_mut_ptr(p_predicate_value) {
+        *p_predicate_value = i32::from(pred_val);
+    }
+    if is_valid_mut_ptr(pp_predicate) {
+        if let Some(id) = pred_id {
+            let valid = s
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .queries
+                .get(&id)
+                .is_some_and(|q| q.is_predicate);
+            if valid {
+                *pp_predicate = alloc_obj(D3d11Payload::Query {
+                    state: Arc::clone(s),
+                    id,
+                    is_predicate: true,
+                })
+                .cast();
+            }
+        }
+    }
 }
 
 unsafe fn ctx_clear_state_impl(this: *mut D3d11ComObject) {
@@ -8044,6 +9210,7 @@ d11p_abi_fn!(dv_rs(this: *mut D3d11ComObject, d: *const D3d11RasterizerDesc, pp:
 d11p_abi_fn!(dv_rs1(this: *mut D3d11ComObject, d: *const D3d11RasterizerDesc, pp: *mut *mut c_void) -> i32 => dev_create_rs1_impl);
 d11p_abi_fn!(dv_sm(this: *mut D3d11ComObject, d: *const D3d11SamplerDesc, pp: *mut *mut c_void) -> i32 => dev_create_sampler_impl);
 d11p_abi_fn!(dv_q(this: *mut D3d11ComObject, d: *const D3d11QueryDesc, pp: *mut *mut c_void) -> i32 => dev_create_query_impl);
+d11p_abi_fn!(dv_pred(this: *mut D3d11ComObject, d: *const D3d11QueryDesc, pp: *mut *mut c_void) -> i32 => dev_create_predicate_impl);
 d11p_abi_fn!(dv_fmt(this: *mut D3d11ComObject, f: u32, p: *mut u32) -> i32 => dev_check_format_support_impl);
 d11p_abi_fn!(dv_msaa(this: *mut D3d11ComObject, f: u32, sc: u32, p: *mut u32) -> i32 => dev_check_msaa_impl);
 d11p_abi_fn!(dv_feat(this: *mut D3d11ComObject, f: u32, d: *mut c_void, s: u32) -> i32 => dev_check_feature_support_impl);
@@ -8076,6 +9243,8 @@ d11p_abi_fn!(cx_vs_sm(t: *mut D3d11ComObject, s: u32, n: u32, pp: *const *mut D3
 d11p_abi_fn!(cx_beg(t: *mut D3d11ComObject, a: *mut D3d11ComObject) => ctx_begin_impl);
 d11p_abi_fn!(cx_end(t: *mut D3d11ComObject, a: *mut D3d11ComObject) => ctx_end_impl);
 d11p_abi_fn!(cx_gdata(t: *mut D3d11ComObject, a: *mut D3d11ComObject, d: *mut c_void, s: u32, f: u32) -> i32 => ctx_get_data_impl);
+d11p_abi_fn!(cx_set_pred(t: *mut D3d11ComObject, p: *mut D3d11ComObject, v: i32) => ctx_set_predication_impl);
+d11p_abi_fn!(cx_get_pred(t: *mut D3d11ComObject, pp: *mut *mut c_void, pv: *mut i32) => ctx_get_predication_impl);
 d11p_abi_fn!(cx_om_rt(t: *mut D3d11ComObject, n: u32, pp: *const *mut D3d11ComObject, dsv: *mut D3d11ComObject) => ctx_om_set_render_targets_impl);
 d11p_abi_fn!(cx_om_rt_uav(t: *mut D3d11ComObject, n_rtv: u32, pp_rtv: *const *mut D3d11ComObject, dsv: *mut D3d11ComObject, uav_s: u32, n_uav: u32, pp_uav: *const *mut D3d11ComObject, ic: *const u32) => ctx_om_set_render_targets_and_uavs_impl);
 d11p_abi_fn!(cx_om_bl(t: *mut D3d11ComObject, p: *mut D3d11ComObject, bf: *const f32, sm: u32) => ctx_om_set_blend_impl);
@@ -8121,6 +9290,7 @@ unsafe fn ctx_resolve_subresource_impl(
         return;
     };
     let s = obj.payload.state();
+    let vk_available = s.bridge.vk_device_available();
     {
         let mut inner_guard = s
             .inner
@@ -8134,7 +9304,15 @@ unsafe fn ctx_resolve_subresource_impl(
             Some(D3d11ResourceMeta::Texture2D { desc: dd }),
         ) = (src_meta, dst_meta)
         {
-            if dst_id != src_id {
+            if dst_id != src_id
+                && dd.sample_desc.count <= 1
+                && dxgi_resolve_format_compatible(sd.format, dd.format, format)
+            {
+                let src_total_subs = sd.mip_levels.max(1).saturating_mul(sd.array_size.max(1));
+                let dst_total_subs = dd.mip_levels.max(1).saturating_mul(dd.array_size.max(1));
+                if src_sub >= src_total_subs || dst_sub >= dst_total_subs {
+                    return;
+                }
                 let (smip, sslice, sw, sh) = resolve_subresource_dims(
                     sd.width,
                     sd.height,
@@ -8160,9 +9338,130 @@ unsafe fn ctx_resolve_subresource_impl(
                     _ => return,
                 };
                 let (pending, dirty_gpu) = match deferred_guard.as_deref_mut() {
-                    Some(d) => (&mut d.pending, Some(&mut d.dirty_gpu_res_ids)),
-                    None => (&mut inner.pending, None),
+                    Some(d) => {
+                        if ctx_should_skip_for_predication(inner, &d.ctx, vk_available) {
+                            return;
+                        }
+                        (&mut d.pending, Some(&mut d.dirty_gpu_res_ids))
+                    }
+                    None => {
+                        if ctx_should_skip_for_predication(inner, &inner.ctx, vk_available) {
+                            return;
+                        }
+                        (&mut inner.pending, None)
+                    }
                 };
+                if dirty_gpu.is_none() && !vk_available {
+                    let (s_off, s_rp, s_dp) = subresource_offset_and_pitch(
+                        sd.width,
+                        sd.height,
+                        sd.mip_levels,
+                        sd.format,
+                        src_sub,
+                    );
+                    let (d_off, d_rp, d_dp) = subresource_offset_and_pitch(
+                        dd.width,
+                        dd.height,
+                        dd.mip_levels,
+                        dd.format,
+                        dst_sub,
+                    );
+                    let sc = sd.sample_desc.count.max(1) as usize;
+                    let bpp = dxgi_format_byte_size(format) as usize;
+                    let rw = sw.min(dw) as usize;
+                    let rh = sh.min(dh) as usize;
+                    let src_sub_opt = inner
+                        .resources
+                        .get(&src_id)
+                        .filter(|r| r.is_sub_readback_valid(src_sub))
+                        .and_then(|r| {
+                            let packed_msaa_len = (sw as usize)
+                                .saturating_mul(sh as usize)
+                                .saturating_mul(sc)
+                                .saturating_mul(bpp);
+                            let len = if sc > 1 && r.cpu_bytes.len() >= s_off + packed_msaa_len {
+                                packed_msaa_len
+                            } else {
+                                s_dp as usize
+                            };
+                            r.cpu_bytes
+                                .get(s_off..s_off.saturating_add(len))
+                                .map(|slice| (slice.to_vec(), len == packed_msaa_len && sc > 1))
+                        });
+                    if let (Some((src_data, is_packed_msaa)), Some(dst_res)) =
+                        (src_sub_opt, inner.resources.get_mut(&dst_id))
+                    {
+                        let d_end = d_off.saturating_add(d_dp as usize);
+                        if d_end <= dst_res.cpu_bytes.len() && bpp > 0 {
+                            let is_unorm8 = matches!(format, 28 | 29 | 87 | 91 | 49 | 61);
+                            let is_srgb = matches!(format, 29 | 91);
+                            let is_f32 = matches!(format, 2 | 16 | 41);
+                            for y in 0..rh {
+                                for x in 0..rw {
+                                    let d0 = d_off + y * d_rp as usize + x * bpp;
+                                    if d0 + bpp > d_end {
+                                        continue;
+                                    }
+                                    if is_packed_msaa {
+                                        let px_base = (y * sw as usize + x) * sc * bpp;
+                                        if px_base + sc * bpp > src_data.len() {
+                                            continue;
+                                        }
+                                        if is_unorm8 {
+                                            for ch in 0..bpp {
+                                                if is_srgb && ch < 3 {
+                                                    let mut sum = 0.0f32;
+                                                    for sample in 0..sc {
+                                                        sum += srgb_to_linear_u8(
+                                                            src_data[px_base + sample * bpp + ch],
+                                                        );
+                                                    }
+                                                    dst_res.cpu_bytes[d0 + ch] =
+                                                        linear_to_srgb_u8(sum / sc as f32);
+                                                } else {
+                                                    let mut sum = 0u32;
+                                                    for sample in 0..sc {
+                                                        sum += u32::from(
+                                                            src_data[px_base + sample * bpp + ch],
+                                                        );
+                                                    }
+                                                    dst_res.cpu_bytes[d0 + ch] =
+                                                        ((sum + (sc as u32 / 2)) / sc as u32) as u8;
+                                                }
+                                            }
+                                        } else if is_f32 {
+                                            let lanes = bpp / 4;
+                                            for ch in 0..lanes {
+                                                let mut sum = 0.0f32;
+                                                for sample in 0..sc {
+                                                    let o = px_base + sample * bpp + ch * 4;
+                                                    sum += f32::from_le_bytes([
+                                                        src_data[o],
+                                                        src_data[o + 1],
+                                                        src_data[o + 2],
+                                                        src_data[o + 3],
+                                                    ]);
+                                                }
+                                                let avg = sum / sc as f32;
+                                                dst_res.cpu_bytes[d0 + ch * 4..d0 + ch * 4 + 4]
+                                                    .copy_from_slice(&avg.to_le_bytes());
+                                            }
+                                        } else {
+                                            dst_res.cpu_bytes[d0..d0 + bpp]
+                                                .copy_from_slice(&src_data[px_base..px_base + bpp]);
+                                        }
+                                    } else {
+                                        let s0 = y * s_rp as usize + x * bpp;
+                                        if s0 + bpp <= src_data.len() {
+                                            dst_res.cpu_bytes[d0..d0 + bpp]
+                                                .copy_from_slice(&src_data[s0..s0 + bpp]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 pending.referenced_res_ids.insert(src_id);
                 pending.referenced_res_ids.insert(dst_id);
                 if crate::d3d12_com::dxgi_format_is_srgb(format) {
@@ -8299,7 +9598,7 @@ static VTBL_DEVICE1: VTable<69> = {
     t[22] = dv_rs as *const () as *const c_void;
     t[23] = dv_sm as *const () as *const c_void;
     t[24] = dv_q as *const () as *const c_void;
-    t[25] = s_ni(); // CreatePredicate
+    t[25] = dv_pred as *const () as *const c_void; // CreatePredicate
     t[26] = s_ni(); // CreateCounter
     t[27] = dv_def as *const () as *const c_void; // CreateDeferredContext
     t[28] = s_ni(); // OpenSharedResource
@@ -8406,6 +9705,7 @@ static VTBL_DEVICE_CONTEXT1: VTable<134> = {
     t[27] = cx_beg as *const () as *const c_void;
     t[28] = cx_end as *const () as *const c_void;
     t[29] = cx_gdata as *const () as *const c_void;
+    t[30] = cx_set_pred as *const () as *const c_void;
     t[31] = cx_gs_srv as *const () as *const c_void;
     t[32] = cx_gs_sm as *const () as *const c_void;
     t[33] = cx_om_rt as *const () as *const c_void;
@@ -8440,6 +9740,7 @@ static VTBL_DEVICE_CONTEXT1: VTable<134> = {
     t[69] = cx_cs_sh as *const () as *const c_void;
     t[70] = cx_cs_sm as *const () as *const c_void;
     t[71] = cx_cs_cb as *const () as *const c_void;
+    t[86] = cx_get_pred as *const () as *const c_void;
     t[110] = cx_clr_st as *const () as *const c_void;
     t[111] = cx_flush as *const () as *const c_void;
     t[112] = cx_type as *const () as *const c_void;
@@ -11141,6 +12442,1306 @@ mod dual_src_blend_tests {
 
             release_impl(q_occ.cast());
             release_impl(q_ev.cast());
+            release_impl(ctx_raw);
+            release_impl(dev_raw);
+        }
+    }
+
+    fn make_synth_shader_for_653(
+        name: &str,
+        stage: al_shader::ShaderStage,
+        shifted: bool,
+    ) -> D3d11ShaderEntry {
+        let words = vec![0x0723_0203u32, 0x0001_0500, 0, 1, 0];
+        D3d11ShaderEntry {
+            compiled: Arc::new(CompiledDxbcShader {
+                name: name.to_owned(),
+                stage,
+                wave_target: al_shader::WaveTarget::Wave64,
+                decoded_instruction_count: 0,
+                lowered_ir_ops: 0,
+                has_dxil: false,
+                bindings: Vec::new(),
+                workgroup_size: [1, 1, 1],
+                input_signature: Vec::new(),
+                output_signature: Vec::new(),
+                spirv: al_shader::SpirvCompileResult {
+                    words: words.clone(),
+                    validation: al_shader::SpirvValidationReport {
+                        version: 0x0001_0500,
+                        bound: 1,
+                        instruction_count: 0,
+                        execution_model: 0,
+                        uses_ray_query: false,
+                        uses_subgroup_ops: false,
+                        uses_image_sampling: false,
+                        uses_uniform_buffers: false,
+                        uses_bindless_descriptors: false,
+                        selection_merge_count: 0,
+                        loop_merge_count: 0,
+                    },
+                },
+            }),
+            shifted_ps_words: shifted.then(|| Arc::new(words)),
+            shifted_ps_dual_src_words: None,
+            raw_bytecode: None,
+            bindings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn entry653_all_query_types_sizes_lifecycle_and_validation() {
+        // Confirm newly wired vtable slots are live.
+        assert_ne!(VTBL_DEVICE1.0[25], s_ni()); // CreatePredicate
+        assert_ne!(VTBL_DEVICE_CONTEXT1.0[30], s_vd()); // SetPredication
+        assert_ne!(VTBL_DEVICE_CONTEXT1.0[86], s_vd()); // GetPredication
+
+        let (dev_raw, ctx_raw) = make_synthetic_d3d11_device_and_ctx("entry653_queries");
+        let state = unsafe { Arc::clone(valid_obj(dev_raw).unwrap().payload.state()) };
+        let vs_id = state.alloc_id();
+        let ps_id = state.alloc_id();
+        let cs_id = state.alloc_id();
+        {
+            let mut inner = state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.vs_shaders.insert(
+                vs_id,
+                make_synth_shader_for_653("vs_653", al_shader::ShaderStage::Vertex, false),
+            );
+            inner.ps_shaders.insert(
+                ps_id,
+                make_synth_shader_for_653("ps_653", al_shader::ShaderStage::Fragment, true),
+            );
+            inner.cs_shaders.insert(
+                cs_id,
+                make_synth_shader_for_653("cs_653", al_shader::ShaderStage::Compute, false),
+            );
+        }
+
+        unsafe {
+            // Parameter validation on CreateQuery / CreatePredicate.
+            assert_eq!(
+                dev_create_query_impl(dev_raw, ptr::null(), ptr::null_mut()),
+                E_INVALIDARG
+            );
+            let bad_type = D3d11QueryDesc {
+                query: 99,
+                misc_flags: 0,
+            };
+            let mut out: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_query_impl(dev_raw, &bad_type, &mut out),
+                E_INVALIDARG
+            );
+            let bad_flag = D3d11QueryDesc {
+                query: D3D11_QUERY_OCCLUSION,
+                misc_flags: 0x2,
+            };
+            assert_eq!(
+                dev_create_query_impl(dev_raw, &bad_flag, &mut out),
+                E_INVALIDARG
+            );
+            let valid_ev = D3d11QueryDesc {
+                query: D3D11_QUERY_EVENT,
+                misc_flags: 0,
+            };
+            assert_eq!(
+                dev_create_query_impl(dev_raw, &valid_ev, ptr::null_mut()),
+                S_FALSE
+            );
+
+            for bad_pred in [
+                D3D11_QUERY_EVENT,
+                D3D11_QUERY_OCCLUSION,
+                D3D11_QUERY_TIMESTAMP,
+                D3D11_QUERY_TIMESTAMP_DISJOINT,
+                D3D11_QUERY_PIPELINE_STATISTICS,
+            ] {
+                let d = D3d11QueryDesc {
+                    query: bad_pred,
+                    misc_flags: 0,
+                };
+                assert_eq!(
+                    dev_create_predicate_impl(dev_raw, &d, &mut out),
+                    E_INVALIDARG
+                );
+            }
+            let pred_desc = D3d11QueryDesc {
+                query: D3D11_QUERY_OCCLUSION_PREDICATE,
+                misc_flags: D3D11_QUERY_MISC_PREDICATEHINT,
+            };
+            assert_eq!(
+                dev_create_predicate_impl(dev_raw, &pred_desc, ptr::null_mut()),
+                S_FALSE
+            );
+
+            // Verify exact GetDataSize for every D3D11_QUERY enum value 0..=15.
+            let expected_sizes: [(u32, u32); 16] = [
+                (D3D11_QUERY_EVENT, 4),
+                (D3D11_QUERY_OCCLUSION, 8),
+                (D3D11_QUERY_TIMESTAMP, 8),
+                (D3D11_QUERY_TIMESTAMP_DISJOINT, 16),
+                (D3D11_QUERY_PIPELINE_STATISTICS, 88),
+                (D3D11_QUERY_OCCLUSION_PREDICATE, 4),
+                (D3D11_QUERY_SO_STATISTICS, 16),
+                (D3D11_QUERY_SO_OVERFLOW_PREDICATE, 4),
+                (D3D11_QUERY_SO_STATISTICS_STREAM0, 16),
+                (D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM0, 4),
+                (D3D11_QUERY_SO_STATISTICS_STREAM1, 16),
+                (D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM1, 4),
+                (D3D11_QUERY_SO_STATISTICS_STREAM2, 16),
+                (D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM2, 4),
+                (D3D11_QUERY_SO_STATISTICS_STREAM3, 16),
+                (D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM3, 4),
+            ];
+            for (qtype, exp_sz) in expected_sizes {
+                let d = D3d11QueryDesc {
+                    query: qtype,
+                    misc_flags: 0,
+                };
+                let mut qp: *mut c_void = ptr::null_mut();
+                assert_eq!(dev_create_query_impl(dev_raw, &d, &mut qp), S_OK);
+                let q = qp.cast::<D3d11ComObject>();
+                assert_eq!(query_get_data_size_impl(q), exp_sz, "query type {qtype}");
+
+                // Undersized buffer and null-with-nonzero-size return E_INVALIDARG.
+                let mut small = [0u8; 88];
+                assert_eq!(
+                    ctx_get_data_impl(ctx_raw, q, ptr::null_mut(), 4, 0),
+                    E_INVALIDARG
+                );
+                assert_eq!(
+                    ctx_get_data_impl(ctx_raw, q, small.as_mut_ptr().cast(), exp_sz - 1, 0),
+                    E_INVALIDARG
+                );
+                // Not ended yet -> S_FALSE.
+                assert_eq!(
+                    ctx_get_data_impl(ctx_raw, q, ptr::null_mut(), 0, 0),
+                    S_FALSE
+                );
+
+                // QueryInterface for IID_ID3D11_PREDICATE must fail on non-predicate CreateQuery.
+                let mut pred_qi: *mut c_void = ptr::null_mut();
+                assert_eq!(
+                    qi_impl(q, &IID_ID3D11_PREDICATE, &mut pred_qi),
+                    E_NOINTERFACE
+                );
+                release_impl(q);
+            }
+
+            // Predicate QI & refcount check.
+            let mut pred_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_predicate_impl(dev_raw, &pred_desc, &mut pred_raw),
+                S_OK
+            );
+            let pred = pred_raw.cast::<D3d11ComObject>();
+            let mut pred_qi: *mut c_void = ptr::null_mut();
+            assert_eq!(qi_impl(pred, &IID_ID3D11_PREDICATE, &mut pred_qi), S_OK);
+            assert_eq!(pred_qi.cast::<D3d11ComObject>(), pred);
+            assert_eq!(release_impl(pred_qi.cast()), 1);
+
+            // SO overflow predicate creation via CreatePredicate.
+            let so_pred_desc = D3d11QueryDesc {
+                query: D3D11_QUERY_SO_OVERFLOW_PREDICATE,
+                misc_flags: 0,
+            };
+            let mut so_pred_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_predicate_impl(dev_raw, &so_pred_desc, &mut so_pred_raw),
+                S_OK
+            );
+            let so_pred = so_pred_raw.cast::<D3d11ComObject>();
+            ctx_begin_impl(ctx_raw, so_pred);
+            ctx_end_impl(ctx_raw, so_pred);
+            let mut so_ovf = 99u32;
+            assert_eq!(
+                ctx_get_data_impl(ctx_raw, so_pred, (&mut so_ovf as *mut u32).cast(), 4, 0),
+                S_OK
+            );
+            assert_eq!(so_ovf, 0);
+            release_impl(so_pred);
+
+            // TIMESTAMP (End without Begin) monotonic ordering.
+            let ts_desc = D3d11QueryDesc {
+                query: D3D11_QUERY_TIMESTAMP,
+                misc_flags: 0,
+            };
+            let mut ts1_raw: *mut c_void = ptr::null_mut();
+            let mut ts2_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(dev_create_query_impl(dev_raw, &ts_desc, &mut ts1_raw), S_OK);
+            assert_eq!(dev_create_query_impl(dev_raw, &ts_desc, &mut ts2_raw), S_OK);
+            let ts1 = ts1_raw.cast::<D3d11ComObject>();
+            let ts2 = ts2_raw.cast::<D3d11ComObject>();
+            ctx_end_impl(ctx_raw, ts1);
+            ctx_end_impl(ctx_raw, ts2);
+            let mut t1 = 0u64;
+            let mut t2 = 0u64;
+            assert_eq!(
+                ctx_get_data_impl(ctx_raw, ts1, (&mut t1 as *mut u64).cast(), 8, 0),
+                S_OK
+            );
+            assert_eq!(
+                ctx_get_data_impl(ctx_raw, ts2, (&mut t2 as *mut u64).cast(), 8, 0),
+                S_OK
+            );
+            assert!(t2 >= t1);
+            release_impl(ts1);
+            release_impl(ts2);
+
+            // TIMESTAMP_DISJOINT returns valid frequency and disjoint = 0.
+            let dj_desc = D3d11QueryDesc {
+                query: D3D11_QUERY_TIMESTAMP_DISJOINT,
+                misc_flags: 0,
+            };
+            let mut dj_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(dev_create_query_impl(dev_raw, &dj_desc, &mut dj_raw), S_OK);
+            let dj = dj_raw.cast::<D3d11ComObject>();
+            ctx_begin_impl(ctx_raw, dj);
+            ctx_end_impl(ctx_raw, dj);
+            let mut dj_val = D3d11QueryDataTimestampDisjoint {
+                frequency: 0,
+                disjoint: 1,
+            };
+            assert_eq!(
+                ctx_get_data_impl(
+                    ctx_raw,
+                    dj,
+                    (&mut dj_val as *mut D3d11QueryDataTimestampDisjoint).cast(),
+                    16,
+                    0
+                ),
+                S_OK
+            );
+            assert_eq!(dj_val.frequency, 1_000_000_000);
+            assert_eq!(dj_val.disjoint, 0);
+            release_impl(dj);
+
+            // PIPELINE_STATISTICS captures real vertex/primitive/shader deltas.
+            let ps_desc = D3d11QueryDesc {
+                query: D3D11_QUERY_PIPELINE_STATISTICS,
+                misc_flags: 0,
+            };
+            let mut pstat_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_query_impl(dev_raw, &ps_desc, &mut pstat_raw),
+                S_OK
+            );
+            let pstat = pstat_raw.cast::<D3d11ComObject>();
+            let vs_obj = alloc_obj(D3d11Payload::VertexShader {
+                state: Arc::clone(&state),
+                id: vs_id,
+            });
+            let ps_obj = alloc_obj(D3d11Payload::PixelShader {
+                state: Arc::clone(&state),
+                id: ps_id,
+            });
+            let cs_obj = alloc_obj(D3d11Payload::ComputeShader {
+                state: Arc::clone(&state),
+                id: cs_id,
+            });
+            ctx_vs_set_shader_impl(ctx_raw, vs_obj, ptr::null(), 0);
+            ctx_ps_set_shader_impl(ctx_raw, ps_obj, ptr::null(), 0);
+            ctx_cs_set_shader_impl(ctx_raw, cs_obj, ptr::null(), 0);
+            ctx_ia_set_topology_impl(ctx_raw, 4); // TRIANGLELIST
+
+            ctx_begin_impl(ctx_raw, pstat);
+            ctx_draw_instanced_impl(ctx_raw, 6, 2, 0, 0); // 12 verts, 4 tris
+            ctx_dispatch_impl(ctx_raw, 4, 2, 1);
+            ctx_end_impl(ctx_raw, pstat);
+            let mut stats = D3d11QueryDataPipelineStatistics::default();
+            assert_eq!(
+                ctx_get_data_impl(
+                    ctx_raw,
+                    pstat,
+                    (&mut stats as *mut D3d11QueryDataPipelineStatistics).cast(),
+                    88,
+                    0
+                ),
+                S_OK
+            );
+            assert_eq!(stats.ia_vertices, 12);
+            assert_eq!(stats.ia_primitives, 4);
+            assert_eq!(stats.vs_invocations, 12);
+            assert_eq!(stats.ps_invocations, 4);
+            assert_eq!(stats.cs_invocations, 1);
+
+            // SO statistics returns zeroed 16-byte struct.
+            let so_desc = D3d11QueryDesc {
+                query: D3D11_QUERY_SO_STATISTICS,
+                misc_flags: 0,
+            };
+            let mut so_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(dev_create_query_impl(dev_raw, &so_desc, &mut so_raw), S_OK);
+            let so = so_raw.cast::<D3d11ComObject>();
+            ctx_begin_impl(ctx_raw, so);
+            ctx_end_impl(ctx_raw, so);
+            let mut so_val = D3d11QueryDataSoStatistics {
+                num_primitives_written: 7,
+                primitives_storage_needed: 9,
+            };
+            assert_eq!(
+                ctx_get_data_impl(
+                    ctx_raw,
+                    so,
+                    (&mut so_val as *mut D3d11QueryDataSoStatistics).cast(),
+                    16,
+                    0
+                ),
+                S_OK
+            );
+            assert_eq!(so_val, D3d11QueryDataSoStatistics::default());
+            release_impl(so);
+
+            // Occlusion predicate returns 0 before result, 1 after >0 result, and resets on Begin.
+            ctx_begin_impl(ctx_raw, pred);
+            ctx_end_impl(ctx_raw, pred);
+            let mut pval = 9u32;
+            assert_eq!(
+                ctx_get_data_impl(ctx_raw, pred, (&mut pval as *mut u32).cast(), 4, 0),
+                S_OK
+            );
+            assert_eq!(pval, 0);
+            let pred_id = valid_obj(pred).unwrap().payload.object_id();
+            {
+                let mut inner = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(q) = inner.queries.get_mut(&pred_id) {
+                    q.last_result = 123;
+                    q.has_gpu_result = true;
+                }
+            }
+            assert_eq!(
+                ctx_get_data_impl(ctx_raw, pred, (&mut pval as *mut u32).cast(), 4, 0),
+                S_OK
+            );
+            assert_eq!(pval, 1);
+            ctx_begin_impl(ctx_raw, pred);
+            assert_eq!(
+                ctx_get_data_impl(ctx_raw, pred, ptr::null_mut(), 0, 0),
+                S_FALSE
+            );
+
+            // Deferred context routes BeginQuery/EndQuery/ResolveQueryData into deferred pending list.
+            let mut def_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(dev_create_deferred_ctx_impl(dev_raw, 0, &mut def_raw), S_OK);
+            let def = def_raw.cast::<D3d11ComObject>();
+            let occ_desc = D3d11QueryDesc {
+                query: D3D11_QUERY_OCCLUSION,
+                misc_flags: 0,
+            };
+            let mut dq_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(dev_create_query_impl(dev_raw, &occ_desc, &mut dq_raw), S_OK);
+            let dq = dq_raw.cast::<D3d11ComObject>();
+            let imm_cmds_before = state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pending
+                .commands
+                .len();
+            ctx_begin_impl(def, dq);
+            ctx_end_impl(def, dq);
+            let imm_cmds_after = state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pending
+                .commands
+                .len();
+            assert_eq!(imm_cmds_before, imm_cmds_after);
+            let def_cmds_len = match &valid_obj(def).unwrap().payload {
+                D3d11Payload::DeferredDeviceContext { deferred, .. } => deferred
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pending
+                    .commands
+                    .len(),
+                _ => 0,
+            };
+            assert_eq!(def_cmds_len, 3); // BeginQuery + EndQuery + ResolveQueryData
+
+            release_impl(dq);
+            release_impl(def);
+            release_impl(cs_obj);
+            release_impl(ps_obj);
+            release_impl(vs_obj);
+            release_impl(pstat);
+            release_impl(pred);
+            release_impl(ctx_raw);
+            release_impl(dev_raw);
+        }
+    }
+
+    #[test]
+    fn entry653_set_and_get_predication_and_skipping() {
+        let (dev_raw, ctx_raw) = make_synthetic_d3d11_device_and_ctx("entry653_predication");
+        let state = unsafe { Arc::clone(valid_obj(dev_raw).unwrap().payload.state()) };
+        let vs_id = state.alloc_id();
+        let cs_id = state.alloc_id();
+        {
+            let mut inner = state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.vs_shaders.insert(
+                vs_id,
+                make_synth_shader_for_653("vs_pred", al_shader::ShaderStage::Vertex, false),
+            );
+            inner.cs_shaders.insert(
+                cs_id,
+                make_synth_shader_for_653("cs_pred", al_shader::ShaderStage::Compute, false),
+            );
+        }
+
+        unsafe {
+            let vs_obj = alloc_obj(D3d11Payload::VertexShader {
+                state: Arc::clone(&state),
+                id: vs_id,
+            });
+            let cs_obj = alloc_obj(D3d11Payload::ComputeShader {
+                state: Arc::clone(&state),
+                id: cs_id,
+            });
+            ctx_vs_set_shader_impl(ctx_raw, vs_obj, ptr::null(), 0);
+            ctx_cs_set_shader_impl(ctx_raw, cs_obj, ptr::null(), 0);
+
+            // Regular query rejected by SetPredication.
+            let reg_desc = D3d11QueryDesc {
+                query: D3D11_QUERY_OCCLUSION_PREDICATE,
+                misc_flags: 0,
+            };
+            let mut reg_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_query_impl(dev_raw, &reg_desc, &mut reg_raw),
+                S_OK
+            );
+            let reg = reg_raw.cast::<D3d11ComObject>();
+            ctx_set_predication_impl(ctx_raw, reg, 0);
+            let mut got_p: *mut c_void = ptr::null_mut();
+            let mut got_v = 1i32;
+            ctx_get_predication_impl(ctx_raw, &mut got_p, &mut got_v);
+            assert!(got_p.is_null());
+            assert_eq!(got_v, 0);
+            release_impl(reg);
+
+            // Create real predicate and bind it.
+            let mut pred_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_predicate_impl(dev_raw, &reg_desc, &mut pred_raw),
+                S_OK
+            );
+            let pred = pred_raw.cast::<D3d11ComObject>();
+            let pred_id = valid_obj(pred).unwrap().payload.object_id();
+
+            // Create an RTV to verify ClearRTV skipping as well.
+            let td = D3d11Texture2dDesc {
+                width: 4,
+                height: 4,
+                mip_levels: 1,
+                array_size: 1,
+                format: 28,
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                usage: 0,
+                bind_flags: D3D11_BIND_RENDER_TARGET,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+            };
+            let mut tex_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_texture2d_impl(dev_raw, &td, ptr::null(), &mut tex_raw),
+                S_OK
+            );
+            let mut rtv_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_rtv_impl(dev_raw, tex_raw.cast(), ptr::null(), &mut rtv_raw),
+                S_OK
+            );
+            let rtv = rtv_raw.cast::<D3d11ComObject>();
+            let clear_col = [1.0f32, 0.0, 0.0, 1.0];
+
+            // End predicate with result = 0 (false).
+            ctx_begin_impl(ctx_raw, pred);
+            ctx_end_impl(ctx_raw, pred);
+            let mut pv = 99u32;
+            assert_eq!(
+                ctx_get_data_impl(ctx_raw, pred, (&mut pv as *mut u32).cast(), 4, 0),
+                S_OK
+            );
+            assert_eq!(pv, 0);
+
+            // SetPredication(pred, FALSE): skip when evaluated == false.
+            ctx_set_predication_impl(ctx_raw, pred, 0);
+            ctx_get_predication_impl(ctx_raw, &mut got_p, &mut got_v);
+            assert!(!got_p.is_null());
+            assert_eq!(got_v, 0);
+            assert_eq!(
+                valid_obj(got_p.cast()).unwrap().payload.object_id(),
+                pred_id
+            );
+            assert_eq!(release_impl(got_p.cast()), 0);
+
+            let cmds_before = state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pending
+                .commands
+                .len();
+            ctx_draw_impl(ctx_raw, 3, 0);
+            ctx_dispatch_impl(ctx_raw, 1, 1, 1);
+            ctx_clear_rtv_impl(ctx_raw, rtv, clear_col.as_ptr());
+            assert_eq!(state.draws_recorded.load(Ordering::Relaxed), 0);
+            assert_eq!(state.dispatches_recorded.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pending
+                    .commands
+                    .len(),
+                cmds_before
+            );
+
+            // Inverted: SetPredication(pred, TRUE) with evaluated == false -> EXECUTES!
+            ctx_set_predication_impl(ctx_raw, pred, 1);
+            ctx_get_predication_impl(ctx_raw, &mut got_p, &mut got_v);
+            assert!(!got_p.is_null());
+            assert_eq!(got_v, 1);
+            assert_eq!(release_impl(got_p.cast()), 0);
+            ctx_draw_impl(ctx_raw, 3, 0);
+            ctx_dispatch_impl(ctx_raw, 1, 1, 1);
+            ctx_clear_rtv_impl(ctx_raw, rtv, clear_col.as_ptr());
+            assert_eq!(state.draws_recorded.load(Ordering::Relaxed), 1);
+            assert_eq!(state.dispatches_recorded.load(Ordering::Relaxed), 1);
+
+            // Flip predicate result to 500 (true).
+            {
+                let mut inner = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(q) = inner.queries.get_mut(&pred_id) {
+                    q.last_result = 500;
+                    q.has_gpu_result = true;
+                }
+            }
+            // PredicateValue = TRUE with evaluated == true -> SKIPS!
+            ctx_draw_impl(ctx_raw, 3, 0);
+            ctx_dispatch_impl(ctx_raw, 1, 1, 1);
+            assert_eq!(state.draws_recorded.load(Ordering::Relaxed), 1);
+            assert_eq!(state.dispatches_recorded.load(Ordering::Relaxed), 1);
+
+            // PredicateValue = FALSE with evaluated == true -> EXECUTES!
+            ctx_set_predication_impl(ctx_raw, pred, 0);
+            ctx_draw_impl(ctx_raw, 3, 0);
+            assert_eq!(state.draws_recorded.load(Ordering::Relaxed), 2);
+
+            // ClearState resets predication.
+            ctx_clear_state_impl(ctx_raw);
+            ctx_get_predication_impl(ctx_raw, &mut got_p, &mut got_v);
+            assert!(got_p.is_null());
+            assert_eq!(got_v, 0);
+
+            release_impl(rtv);
+            release_impl(tex_raw.cast());
+            release_impl(pred);
+            release_impl(cs_obj);
+            release_impl(vs_obj);
+            release_impl(ctx_raw);
+            release_impl(dev_raw);
+        }
+    }
+
+    #[test]
+    fn entry653_copy_subresource_region_cpu_backing_bounds_and_3d() {
+        let (dev_raw, ctx_raw) = make_synthetic_d3d11_device_and_ctx("entry653_copy_sub");
+        let state = unsafe { Arc::clone(valid_obj(dev_raw).unwrap().payload.state()) };
+
+        unsafe {
+            // 1. Buffer sub-range copy + empty/oob box rejection.
+            let bdesc = D3d11BufferDesc {
+                byte_width: 16,
+                usage: 0,
+                bind_flags: 0,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+                structure_byte_stride: 0,
+            };
+            let src_bytes: Vec<u8> = (0u8..16).collect();
+            let dst_init = [0xAAu8; 16];
+            let sinit = D3d11SubresourceData {
+                p_sys_mem: src_bytes.as_ptr().cast(),
+                sys_mem_pitch: 0,
+                sys_mem_slice_pitch: 0,
+            };
+            let dinit = D3d11SubresourceData {
+                p_sys_mem: dst_init.as_ptr().cast(),
+                sys_mem_pitch: 0,
+                sys_mem_slice_pitch: 0,
+            };
+            let mut sb_raw: *mut c_void = ptr::null_mut();
+            let mut db_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_buffer_impl(dev_raw, &bdesc, &sinit, &mut sb_raw),
+                S_OK
+            );
+            assert_eq!(
+                dev_create_buffer_impl(dev_raw, &bdesc, &dinit, &mut db_raw),
+                S_OK
+            );
+            let sb = sb_raw.cast::<D3d11ComObject>();
+            let db = db_raw.cast::<D3d11ComObject>();
+            let db_id = valid_obj(db).unwrap().payload.resource_id().unwrap();
+            let b_box = D3d11Box {
+                left: 4,
+                top: 0,
+                front: 0,
+                right: 10,
+                bottom: 1,
+                back: 1,
+            };
+            ctx_copy_subresource_region_impl(ctx_raw, db, 0, 2, 0, 0, sb, 0, &b_box);
+            let copied = state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .resources[&db_id]
+                .cpu_bytes
+                .clone();
+            assert_eq!(&copied[..2], &[0xAA, 0xAA]);
+            assert_eq!(&copied[2..8], &[4, 5, 6, 7, 8, 9]);
+            assert_eq!(&copied[8..], &[0xAA; 8]);
+
+            // Empty box and nonzero dst_y ignored safely.
+            let empty_box = D3d11Box {
+                left: 5,
+                top: 0,
+                front: 0,
+                right: 5,
+                bottom: 1,
+                back: 1,
+            };
+            let cmds_before = state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pending
+                .commands
+                .len();
+            ctx_copy_subresource_region_impl(ctx_raw, db, 0, 0, 0, 0, sb, 0, &empty_box);
+            ctx_copy_subresource_region_impl(ctx_raw, db, 0, 0, 1, 0, sb, 0, &b_box);
+            ctx_copy_subresource_region_impl(ctx_raw, db, 1, 0, 0, 0, sb, 0, &b_box);
+            assert_eq!(
+                state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pending
+                    .commands
+                    .len(),
+                cmds_before
+            );
+
+            // 2. Texture2D mip + array slice box copy with clamping past edge.
+            let td = D3d11Texture2dDesc {
+                width: 4,
+                height: 4,
+                mip_levels: 2,
+                array_size: 2,
+                format: 28,
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                usage: 0,
+                bind_flags: 0,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+            };
+            let mut st2_raw: *mut c_void = ptr::null_mut();
+            let mut dt2_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_texture2d_impl(dev_raw, &td, ptr::null(), &mut st2_raw),
+                S_OK
+            );
+            assert_eq!(
+                dev_create_texture2d_impl(dev_raw, &td, ptr::null(), &mut dt2_raw),
+                S_OK
+            );
+            let st2 = st2_raw.cast::<D3d11ComObject>();
+            let dt2 = dt2_raw.cast::<D3d11ComObject>();
+            let st2_id = valid_obj(st2).unwrap().payload.resource_id().unwrap();
+            let dt2_id = valid_obj(dt2).unwrap().payload.resource_id().unwrap();
+            // Fill slice 1, mip 0 (subresource = 2) with unique pixel values.
+            let (s2_off, s2_rp, _) = subresource_offset_and_pitch(4, 4, 2, 28, 2);
+            {
+                let mut inner = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let sres = inner.resources.get_mut(&st2_id).unwrap();
+                for y in 0..4usize {
+                    for x in 0..4usize {
+                        let o = s2_off + y * s2_rp as usize + x * 4;
+                        sres.cpu_bytes[o..o + 4].copy_from_slice(&[
+                            x as u8 + 10,
+                            y as u8 + 20,
+                            77,
+                            255,
+                        ]);
+                    }
+                }
+            }
+            // Copy 2x2 region starting at (1, 1) from sub 2 into sub 3 (slice 1, mip 1 = 2x2) at (0, 0),
+            // requesting box past edge (right=99, bottom=99) to test clamping.
+            let clamp_box = D3d11Box {
+                left: 1,
+                top: 1,
+                front: 0,
+                right: 99,
+                bottom: 99,
+                back: 1,
+            };
+            ctx_copy_subresource_region_impl(ctx_raw, dt2, 3, 0, 0, 0, st2, 2, &clamp_box);
+            let (d3_off, d3_rp, _) = subresource_offset_and_pitch(4, 4, 2, 28, 3);
+            {
+                let inner = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let dres = &inner.resources[&dt2_id];
+                assert_eq!(&dres.cpu_bytes[d3_off..d3_off + 4], &[11, 21, 77, 255]);
+                assert_eq!(&dres.cpu_bytes[d3_off + 4..d3_off + 8], &[12, 21, 77, 255]);
+                let row1 = d3_off + d3_rp as usize;
+                assert_eq!(&dres.cpu_bytes[row1..row1 + 4], &[11, 22, 77, 255]);
+                assert_eq!(&dres.cpu_bytes[row1 + 4..row1 + 8], &[12, 22, 77, 255]);
+            }
+            // Out-of-bounds subresource ignored.
+            let cmds_before_t2 = state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pending
+                .commands
+                .len();
+            ctx_copy_subresource_region_impl(ctx_raw, dt2, 4, 0, 0, 0, st2, 0, ptr::null());
+            assert_eq!(
+                state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pending
+                    .commands
+                    .len(),
+                cmds_before_t2
+            );
+
+            // 3. Texture3D sub-box copy.
+            let td3 = D3d11Texture3dDesc {
+                width: 4,
+                height: 4,
+                depth: 4,
+                mip_levels: 1,
+                format: 28,
+                usage: 0,
+                bind_flags: 0,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+            };
+            let mut st3_raw: *mut c_void = ptr::null_mut();
+            let mut dt3_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_texture3d_impl(dev_raw, &td3, ptr::null(), &mut st3_raw),
+                S_OK
+            );
+            assert_eq!(
+                dev_create_texture3d_impl(dev_raw, &td3, ptr::null(), &mut dt3_raw),
+                S_OK
+            );
+            let st3 = st3_raw.cast::<D3d11ComObject>();
+            let dt3 = dt3_raw.cast::<D3d11ComObject>();
+            let st3_id = valid_obj(st3).unwrap().payload.resource_id().unwrap();
+            let dt3_id = valid_obj(dt3).unwrap().payload.resource_id().unwrap();
+            let (_, rp3, dp3) = tex3d_subresource_offset_and_pitch(4, 4, 4, 1, 28, 0);
+            {
+                let mut inner = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let sres = inner.resources.get_mut(&st3_id).unwrap();
+                let o = 2 * dp3 as usize + rp3 as usize + 2 * 4;
+                sres.cpu_bytes[o..o + 4].copy_from_slice(&[9, 8, 7, 6]);
+            }
+            let box3 = D3d11Box {
+                left: 2,
+                top: 1,
+                front: 2,
+                right: 3,
+                bottom: 2,
+                back: 3,
+            };
+            ctx_copy_subresource_region_impl(ctx_raw, dt3, 0, 1, 2, 1, st3, 0, &box3);
+            {
+                let inner = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let dres = &inner.resources[&dt3_id];
+                let o = dp3 as usize + 2 * rp3 as usize + 4;
+                assert_eq!(&dres.cpu_bytes[o..o + 4], &[9, 8, 7, 6]);
+            }
+
+            release_impl(dt3);
+            release_impl(st3);
+            release_impl(dt2);
+            release_impl(st2);
+            release_impl(db);
+            release_impl(sb);
+            release_impl(ctx_raw);
+            release_impl(dev_raw);
+        }
+    }
+
+    #[test]
+    fn entry653_resolve_subresource_validation_and_cpu_resolve() {
+        let (dev_raw, ctx_raw) = make_synthetic_d3d11_device_and_ctx("entry653_resolve");
+        let state = unsafe { Arc::clone(valid_obj(dev_raw).unwrap().payload.state()) };
+
+        unsafe {
+            let make_tex = |fmt: u32, samples: u32| -> *mut D3d11ComObject {
+                let d = D3d11Texture2dDesc {
+                    width: 2,
+                    height: 2,
+                    mip_levels: 1,
+                    array_size: 1,
+                    format: fmt,
+                    sample_desc: DxgiSampleDesc {
+                        count: samples,
+                        quality: 0,
+                    },
+                    usage: 0,
+                    bind_flags: D3D11_BIND_RENDER_TARGET,
+                    cpu_access_flags: 0,
+                    misc_flags: 0,
+                };
+                let mut raw: *mut c_void = ptr::null_mut();
+                assert_eq!(
+                    dev_create_texture2d_impl(dev_raw, &d, ptr::null(), &mut raw),
+                    S_OK
+                );
+                raw.cast()
+            };
+
+            let msaa = make_tex(28, 4);
+            let dst = make_tex(28, 1);
+            let msaa_dst = make_tex(28, 4);
+            let f32_dst = make_tex(2, 1);
+            let bc_src = make_tex(71, 1);
+            let bc_dst = make_tex(71, 1);
+
+            let cmds_before = state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pending
+                .commands
+                .len();
+            // Reject unknown, typeless, BC, mismatched family, MSAA dst, OOB sub, and self-resolve.
+            ctx_resolve_subresource_impl(ctx_raw, dst, 0, msaa, 0, 0);
+            ctx_resolve_subresource_impl(ctx_raw, dst, 0, msaa, 0, 27);
+            ctx_resolve_subresource_impl(ctx_raw, bc_dst, 0, bc_src, 0, 71);
+            ctx_resolve_subresource_impl(ctx_raw, f32_dst, 0, msaa, 0, 28);
+            ctx_resolve_subresource_impl(ctx_raw, msaa_dst, 0, msaa, 0, 28);
+            ctx_resolve_subresource_impl(ctx_raw, dst, 1, msaa, 0, 28);
+            ctx_resolve_subresource_impl(ctx_raw, dst, 0, dst, 0, 28);
+            assert_eq!(
+                state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pending
+                    .commands
+                    .len(),
+                cmds_before
+            );
+
+            // Populate packed 4x MSAA samples for pixel (0,0) and verify exact average resolve.
+            let msaa_id = valid_obj(msaa).unwrap().payload.resource_id().unwrap();
+            let dst_id = valid_obj(dst).unwrap().payload.resource_id().unwrap();
+            {
+                let mut inner = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut packed = vec![0u8; 2 * 2 * 4 * 4];
+                // 4 samples for pixel (0,0): R = [0, 100, 100, 200] -> avg 100; G = 40; B = 200; A = 255.
+                packed[0..4].copy_from_slice(&[0, 40, 200, 255]);
+                packed[4..8].copy_from_slice(&[100, 40, 200, 255]);
+                packed[8..12].copy_from_slice(&[100, 40, 200, 255]);
+                packed[12..16].copy_from_slice(&[200, 40, 200, 255]);
+                inner.resources.get_mut(&msaa_id).unwrap().cpu_bytes = packed;
+            }
+            ctx_resolve_subresource_impl(ctx_raw, dst, 0, msaa, 0, 28);
+            let out_px = state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .resources[&dst_id]
+                .cpu_bytes[0..4]
+                .to_vec();
+            assert_eq!(out_px, vec![100, 40, 200, 255]);
+
+            release_impl(bc_dst);
+            release_impl(bc_src);
+            release_impl(f32_dst);
+            release_impl(msaa_dst);
+            release_impl(dst);
+            release_impl(msaa);
+            release_impl(ctx_raw);
+            release_impl(dev_raw);
+        }
+    }
+
+    #[test]
+    fn entry653_generate_mips_cpu_pyramid_linear_srgb_odd_and_validation() {
+        let (dev_raw, ctx_raw) = make_synthetic_d3d11_device_and_ctx("entry653_genmips");
+        let state = unsafe { Arc::clone(valid_obj(dev_raw).unwrap().payload.state()) };
+
+        unsafe {
+            // 1. Linear 4x4 RGBA8 -> 2x2 -> 1x1 exact averages.
+            let lin_desc = D3d11Texture2dDesc {
+                width: 4,
+                height: 4,
+                mip_levels: 3,
+                array_size: 1,
+                format: 28,
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                usage: 0,
+                bind_flags: D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
+                cpu_access_flags: 0,
+                misc_flags: 1, // D3D11_RESOURCE_MISC_GENERATE_MIPS
+            };
+            let mut lin_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_texture2d_impl(dev_raw, &lin_desc, ptr::null(), &mut lin_raw),
+                S_OK
+            );
+            let lin_tex = lin_raw.cast::<D3d11ComObject>();
+            let lin_id = valid_obj(lin_tex).unwrap().payload.resource_id().unwrap();
+            {
+                let mut inner = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let res = inner.resources.get_mut(&lin_id).unwrap();
+                for y in 0..4usize {
+                    for x in 0..4usize {
+                        let o = (y * 4 + x) * 4;
+                        let r = if x < 2 && y < 2 { 200u8 } else { 0u8 };
+                        let g = if x >= 2 && y < 2 { 100u8 } else { 0u8 };
+                        let b = if y >= 2 { 80u8 } else { 0u8 };
+                        res.cpu_bytes[o..o + 4].copy_from_slice(&[r, g, b, 255]);
+                    }
+                }
+            }
+            let mut srv_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_srv_impl(dev_raw, lin_tex, ptr::null(), &mut srv_raw),
+                S_OK
+            );
+            let srv = srv_raw.cast::<D3d11ComObject>();
+            ctx_generate_mips_impl(ctx_raw, srv);
+            let (m1_off, _, _) = subresource_offset_and_pitch(4, 4, 3, 28, 1);
+            let (m2_off, _, _) = subresource_offset_and_pitch(4, 4, 3, 28, 2);
+            {
+                let inner = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let bytes = &inner.resources[&lin_id].cpu_bytes;
+                // Mip 1 (2x2)
+                assert_eq!(&bytes[m1_off..m1_off + 4], &[200, 0, 0, 255]);
+                assert_eq!(&bytes[m1_off + 4..m1_off + 8], &[0, 100, 0, 255]);
+                assert_eq!(&bytes[m1_off + 8..m1_off + 12], &[0, 0, 80, 255]);
+                assert_eq!(&bytes[m1_off + 12..m1_off + 16], &[0, 0, 80, 255]);
+                // Mip 2 (1x1) = average of 4 quadrants
+                assert_eq!(&bytes[m2_off..m2_off + 4], &[50, 25, 40, 255]);
+            }
+            release_impl(srv);
+            release_impl(lin_tex);
+
+            // 2. sRGB 2x2 -> 1x1 averages in linear space (not naive gamma 128).
+            let srgb_desc = D3d11Texture2dDesc {
+                width: 2,
+                height: 2,
+                mip_levels: 2,
+                format: 29, // R8G8B8A8_UNORM_SRGB
+                ..lin_desc
+            };
+            let mut srgb_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_texture2d_impl(dev_raw, &srgb_desc, ptr::null(), &mut srgb_raw),
+                S_OK
+            );
+            let srgb_tex = srgb_raw.cast::<D3d11ComObject>();
+            let srgb_id = valid_obj(srgb_tex).unwrap().payload.resource_id().unwrap();
+            {
+                let mut inner = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let res = inner.resources.get_mut(&srgb_id).unwrap();
+                res.cpu_bytes[0..4].copy_from_slice(&[255, 0, 0, 255]);
+                res.cpu_bytes[4..8].copy_from_slice(&[0, 0, 0, 255]);
+                res.cpu_bytes[8..12].copy_from_slice(&[255, 0, 0, 255]);
+                res.cpu_bytes[12..16].copy_from_slice(&[0, 0, 0, 255]);
+            }
+            let mut srgb_srv_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_srv_impl(dev_raw, srgb_tex, ptr::null(), &mut srgb_srv_raw),
+                S_OK
+            );
+            let srgb_srv = srgb_srv_raw.cast::<D3d11ComObject>();
+            ctx_generate_mips_impl(ctx_raw, srgb_srv);
+            let (sm1_off, _, _) = subresource_offset_and_pitch(2, 2, 2, 29, 1);
+            let avg_r = state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .resources[&srgb_id]
+                .cpu_bytes[sm1_off];
+            // Linear 0.5 encoded in sRGB is ~188 (not 128).
+            assert!(
+                (185..=190).contains(&avg_r),
+                "unexpected sRGB avg_r={avg_r}"
+            );
+            release_impl(srgb_srv);
+            release_impl(srgb_tex);
+
+            // 3. Odd dimensions 5x3 downsample safely without panic.
+            let odd_desc = D3d11Texture2dDesc {
+                width: 5,
+                height: 3,
+                mip_levels: 3,
+                format: 28,
+                ..lin_desc
+            };
+            let mut odd_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_texture2d_impl(dev_raw, &odd_desc, ptr::null(), &mut odd_raw),
+                S_OK
+            );
+            let odd_tex = odd_raw.cast::<D3d11ComObject>();
+            let mut odd_srv_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_srv_impl(dev_raw, odd_tex, ptr::null(), &mut odd_srv_raw),
+                S_OK
+            );
+            let odd_srv = odd_srv_raw.cast::<D3d11ComObject>();
+            ctx_generate_mips_impl(ctx_raw, odd_srv);
+            release_impl(odd_srv);
+            release_impl(odd_tex);
+
+            // 4. MSAA texture GenerateMips ignored safely.
+            let msaa_desc = D3d11Texture2dDesc {
+                width: 4,
+                height: 4,
+                mip_levels: 2,
+                sample_desc: DxgiSampleDesc {
+                    count: 4,
+                    quality: 0,
+                },
+                ..lin_desc
+            };
+            let mut msaa_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_texture2d_impl(dev_raw, &msaa_desc, ptr::null(), &mut msaa_raw),
+                S_OK
+            );
+            let msaa_tex = msaa_raw.cast::<D3d11ComObject>();
+            let mut msaa_srv_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_srv_impl(dev_raw, msaa_tex, ptr::null(), &mut msaa_srv_raw),
+                S_OK
+            );
+            let msaa_srv = msaa_srv_raw.cast::<D3d11ComObject>();
+            let cmds_before = state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pending
+                .commands
+                .len();
+            ctx_generate_mips_impl(ctx_raw, msaa_srv);
+            assert_eq!(
+                state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pending
+                    .commands
+                    .len(),
+                cmds_before
+            );
+            release_impl(msaa_srv);
+            release_impl(msaa_tex);
+
+            release_impl(ctx_raw);
+            release_impl(dev_raw);
+        }
+    }
+
+    #[test]
+    fn entry653_om_set_rtvs_and_uavs_edge_sentinels() {
+        let (dev_raw, ctx_raw) = make_synthetic_d3d11_device_and_ctx("entry653_om_sentinels");
+        unsafe {
+            let td = D3d11Texture2dDesc {
+                width: 4,
+                height: 4,
+                mip_levels: 1,
+                array_size: 1,
+                format: 28,
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                usage: 0,
+                bind_flags: D3D11_BIND_RENDER_TARGET,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+            };
+            let dtd = D3d11Texture2dDesc {
+                format: 45,
+                bind_flags: D3D11_BIND_DEPTH_STENCIL,
+                ..td
+            };
+            let mut rt_tex: *mut c_void = ptr::null_mut();
+            let mut ds_tex: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_texture2d_impl(dev_raw, &td, ptr::null(), &mut rt_tex),
+                S_OK
+            );
+            assert_eq!(
+                dev_create_texture2d_impl(dev_raw, &dtd, ptr::null(), &mut ds_tex),
+                S_OK
+            );
+            let mut rtv_raw: *mut c_void = ptr::null_mut();
+            let mut dsv_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_rtv_impl(dev_raw, rt_tex.cast(), ptr::null(), &mut rtv_raw),
+                S_OK
+            );
+            assert_eq!(
+                dev_create_dsv_impl(dev_raw, ds_tex.cast(), ptr::null(), &mut dsv_raw),
+                S_OK
+            );
+            let rtv = rtv_raw.cast::<D3d11ComObject>();
+            let dsv = dsv_raw.cast::<D3d11ComObject>();
+            let rtv_id = valid_obj(rtv).unwrap().payload.object_id();
+            let dsv_id = valid_obj(dsv).unwrap().payload.object_id();
+
+            let bd = D3d11BufferDesc {
+                byte_width: 64,
+                usage: 0,
+                bind_flags: D3D11_BIND_UNORDERED_ACCESS,
+                cpu_access_flags: 0,
+                misc_flags: 0x20,
+                structure_byte_stride: 0,
+            };
+            let mut buf_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_buffer_impl(dev_raw, &bd, ptr::null(), &mut buf_raw),
+                S_OK
+            );
+            let ud = D3d11UnorderedAccessViewDesc {
+                format: 39,
+                view_dimension: 1,
+                data: [0, 16, 1],
+            };
+            let mut uav_raw: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_uav_impl(dev_raw, buf_raw.cast(), &ud, &mut uav_raw),
+                S_OK
+            );
+            let uav = uav_raw.cast::<D3d11ComObject>();
+            let uav_id = valid_obj(uav).unwrap().payload.object_id();
+
+            // Bind RTV0 + DSV + UAV1.
+            ctx_om_set_render_targets_and_uavs_impl(ctx_raw, 1, &rtv, dsv, 1, 1, &uav, ptr::null());
+            // Both sentinels together keep RTV0, DSV, and UAV1 intact.
+            ctx_om_set_render_targets_and_uavs_impl(
+                ctx_raw,
+                D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
+                ptr::null(),
+                ptr::null_mut(),
+                0,
+                D3D11_KEEP_UNORDERED_ACCESS_VIEWS,
+                ptr::null(),
+                ptr::null(),
+            );
+            {
+                let st = valid_obj(ctx_raw).unwrap().payload.state();
+                let inner = st.inner.lock().unwrap();
+                assert_eq!(inner.ctx.num_rtvs, 1);
+                assert_eq!(inner.ctx.rtvs[0], Some(rtv_id));
+                assert_eq!(inner.ctx.dsv, Some(dsv_id));
+                assert_eq!(inner.ctx.om_uavs[1], Some(uav_id));
+            }
+            // Nonzero num_rtvs with null pp_rtvs unbinds RTVs cleanly (num_rtvs == 0) while preserving UAVs.
+            ctx_om_set_render_targets_and_uavs_impl(
+                ctx_raw,
+                3,
+                ptr::null(),
+                dsv,
+                0,
+                D3D11_KEEP_UNORDERED_ACCESS_VIEWS,
+                ptr::null(),
+                ptr::null(),
+            );
+            {
+                let st = valid_obj(ctx_raw).unwrap().payload.state();
+                let inner = st.inner.lock().unwrap();
+                assert_eq!(inner.ctx.num_rtvs, 0);
+                assert_eq!(inner.ctx.rtvs[0], None);
+                assert_eq!(inner.ctx.dsv, Some(dsv_id));
+                assert_eq!(inner.ctx.om_uavs[1], Some(uav_id));
+            }
+            // Huge uav_start_slot safely no-ops without overflow.
+            ctx_om_set_render_targets_and_uavs_impl(
+                ctx_raw,
+                D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
+                ptr::null(),
+                ptr::null_mut(),
+                u32::MAX,
+                4,
+                &uav,
+                ptr::null(),
+            );
+            {
+                let st = valid_obj(ctx_raw).unwrap().payload.state();
+                let inner = st.inner.lock().unwrap();
+                assert_eq!(inner.ctx.om_uavs[1], Some(uav_id));
+            }
+
+            release_impl(uav);
+            release_impl(buf_raw.cast());
+            release_impl(dsv);
+            release_impl(rtv);
+            release_impl(ds_tex.cast());
+            release_impl(rt_tex.cast());
             release_impl(ctx_raw);
             release_impl(dev_raw);
         }
