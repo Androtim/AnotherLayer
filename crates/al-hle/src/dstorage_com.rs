@@ -165,6 +165,14 @@ pub fn decode_gdeflate_stream(
         return Err(E_INVALIDARG);
     }
 
+    // Guard against absurdly oversized inputs before allocating the tile offset table.
+    let max_gdeflate_input = MAX_DSTORAGE_REQUEST_BYTES
+        .saturating_add(8)
+        .saturating_add(MAX_GDEFLATE_TILES * 4);
+    if input.len() > max_gdeflate_input {
+        return Err(E_INVALIDARG);
+    }
+
     let n = usize::from(header.num_tiles);
     let table_bytes = n.checked_mul(4).ok_or(E_INVALIDARG)?;
     let data_start = 8usize.checked_add(table_bytes).ok_or(E_INVALIDARG)?;
@@ -172,8 +180,8 @@ pub fn decode_gdeflate_stream(
         return Err(E_INVALIDARG);
     }
 
-    // Tile offset table holds `num_tiles` little-endian offsets relative to `data_start`.
-    // Entry 0 must be 0; the final tile runs from `offsets[n - 1]` to the end of `input`.
+    // Pass 1: validate the entire offset table and every tile length BEFORE allocating `out`
+    // so a small malformed or compressed stream cannot trigger a 128 MiB pre-allocation bomb.
     let mut offsets = Vec::with_capacity(n);
     for i in 0..n {
         let base = 8 + i * 4;
@@ -196,6 +204,31 @@ pub fn decode_gdeflate_stream(
         offsets.push(off);
     }
 
+    for i in 0..n {
+        let start = data_start.checked_add(offsets[i]).ok_or(E_INVALIDARG)?;
+        let end = if i + 1 < n {
+            data_start.checked_add(offsets[i + 1]).ok_or(E_INVALIDARG)?
+        } else {
+            input.len()
+        };
+        if end < start || end > input.len() {
+            return Err(E_INVALIDARG);
+        }
+        let tile_in_len = end - start;
+        let tile_out_len = if i + 1 < n || header.last_tile_size == 0 {
+            GDEFLATE_TILE_SIZE
+        } else {
+            header.last_tile_size as usize
+        };
+        if tile_in_len == 0 || tile_in_len > tile_out_len {
+            return Err(E_INVALIDARG);
+        }
+        if tile_in_len < tile_out_len {
+            return Err(E_NOTIMPL);
+        }
+    }
+
+    // Pass 2: all tiles are validated stored tiles (1:1 with input bytes), safe to allocate.
     let mut out = Vec::with_capacity(total_out);
     for i in 0..n {
         let start = data_start + offsets[i];
@@ -204,25 +237,7 @@ pub fn decode_gdeflate_stream(
         } else {
             input.len()
         };
-        if end < start || end > input.len() {
-            return Err(E_INVALIDARG);
-        }
-        let tile_in = &input[start..end];
-        let tile_out_len = if i + 1 < n || header.last_tile_size == 0 {
-            GDEFLATE_TILE_SIZE
-        } else {
-            header.last_tile_size as usize
-        };
-        if tile_in.is_empty() {
-            return Err(E_INVALIDARG);
-        }
-        if tile_in.len() == tile_out_len {
-            out.extend_from_slice(tile_in);
-        } else if tile_in.len() > tile_out_len {
-            return Err(E_INVALIDARG);
-        } else {
-            return Err(E_NOTIMPL);
-        }
+        out.extend_from_slice(&input[start..end]);
     }
 
     if out.len() != total_out {
@@ -612,7 +627,7 @@ impl DStorageComBridge {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let id = st.next_id;
-        st.next_id += 1;
+        st.next_id = st.next_id.wrapping_add(1).max(1);
         id
     }
 
@@ -653,21 +668,21 @@ pub unsafe fn dstorage_get_factory_com(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> i32 {
-    if !is_valid_mut_ptr(ppv) {
+    if !is_valid_mut_ptr_for(ppv) {
         return E_POINTER;
     }
-    *ppv = ptr::null_mut();
+    ptr::write_unaligned(ppv, ptr::null_mut());
     if !riid.is_null() {
-        if !is_valid_ptr(riid) {
+        if !is_valid_ptr_for(riid) {
             return E_INVALIDARG;
         }
-        let g = *riid;
+        let g = ptr::read_unaligned(riid);
         if g != IID_IUNKNOWN && g != IID_IDSTORAGE_FACTORY {
             return E_NOINTERFACE;
         }
     }
     let obj = bridge.create_factory();
-    *ppv = obj.cast::<c_void>();
+    ptr::write_unaligned(ppv, obj.cast::<c_void>());
     S_OK
 }
 
@@ -686,17 +701,49 @@ fn is_valid_guest_addr(addr: usize) -> bool {
 }
 
 #[inline]
+fn is_valid_guest_range(addr: usize, len: usize) -> bool {
+    is_valid_guest_addr(addr)
+        && addr
+            .checked_add(len)
+            .is_some_and(|end| end <= MAX_VALID_GUEST_PTR)
+}
+
+#[inline]
 fn is_valid_ptr<T>(ptr: *const T) -> bool {
     is_valid_guest_addr(ptr as usize)
 }
 
+#[cfg(test)]
 #[inline]
 fn is_valid_mut_ptr<T>(ptr: *mut T) -> bool {
     is_valid_guest_addr(ptr as usize)
 }
 
+#[inline]
+fn is_valid_ptr_for<T>(ptr: *const T) -> bool {
+    is_valid_guest_range(ptr as usize, std::mem::size_of::<T>())
+}
+
+#[inline]
+fn is_valid_mut_ptr_for<T>(ptr: *mut T) -> bool {
+    is_valid_guest_range(ptr as usize, std::mem::size_of::<T>())
+}
+
+fn saturating_add_ref(counter: &AtomicU32) -> u32 {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        if cur == u32::MAX {
+            return u32::MAX;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return cur + 1,
+            Err(next) => cur = next,
+        }
+    }
+}
+
 unsafe fn valid_obj<'a>(ptr: *mut DStorageComObject) -> Option<&'a DStorageComObject> {
-    if !is_valid_mut_ptr(ptr) || !ptr.is_aligned() {
+    if !is_valid_mut_ptr_for(ptr) || !ptr.is_aligned() {
         return None;
     }
     let magic = ptr::read_unaligned(ptr::addr_of!((*ptr).magic));
@@ -707,11 +754,12 @@ unsafe fn valid_obj<'a>(ptr: *mut DStorageComObject) -> Option<&'a DStorageComOb
 }
 
 unsafe fn read_utf16_cstr(ptr: *const u16) -> String {
-    if !is_valid_ptr(ptr) {
+    if !is_valid_ptr_for(ptr) {
         return String::new();
     }
+    let max_units = ((MAX_VALID_GUEST_PTR.saturating_sub(ptr as usize)) / 2).min(4096);
     let mut len = 0usize;
-    while len < 4096 && ptr::read_unaligned(ptr.add(len)) != 0 {
+    while len < max_units && ptr::read_unaligned(ptr.add(len)) != 0 {
         len += 1;
     }
     let mut words = Vec::with_capacity(len);
@@ -722,11 +770,12 @@ unsafe fn read_utf16_cstr(ptr: *const u16) -> String {
 }
 
 unsafe fn read_utf8_cstr(ptr: *const u8, max_len: usize) -> String {
-    if !is_valid_ptr(ptr) {
+    if !is_valid_ptr_for(ptr) {
         return String::new();
     }
+    let bounded_len = max_len.min(MAX_VALID_GUEST_PTR.saturating_sub(ptr as usize));
     let mut bytes = Vec::new();
-    for i in 0..max_len {
+    for i in 0..bounded_len {
         let b = ptr::read_unaligned(ptr.add(i));
         if b == 0 {
             break;
@@ -746,16 +795,17 @@ macro_rules! win64_abi_fn {
 }
 
 win64_abi_fn!(ds_qi(this: *mut DStorageComObject, riid: *const Guid, ppv: *mut *mut c_void) -> i32 {
+    if !is_valid_mut_ptr_for(ppv) {
+        return E_POINTER;
+    }
+    ptr::write_unaligned(ppv, ptr::null_mut());
     let Some(obj) = valid_obj(this) else {
         return E_POINTER;
     };
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    *ppv = ptr::null_mut();
-    let Some(g) = (!riid.is_null()).then(|| *riid) else {
+    if !is_valid_ptr_for(riid) {
         return E_INVALIDARG;
-    };
+    }
+    let g = ptr::read_unaligned(riid);
     let ok = g == IID_IUNKNOWN
         || match obj.kind {
             DStorageComKind::Factory => g == IID_IDSTORAGE_FACTORY,
@@ -764,8 +814,8 @@ win64_abi_fn!(ds_qi(this: *mut DStorageComObject, riid: *const Guid, ppv: *mut *
             DStorageComKind::StatusArray => g == IID_IDSTORAGE_STATUS_ARRAY,
         };
     if ok {
-        obj.ref_count.fetch_add(1, Ordering::Relaxed);
-        *ppv = this.cast::<c_void>();
+        saturating_add_ref(&obj.ref_count);
+        ptr::write_unaligned(ppv, this.cast::<c_void>());
         S_OK
     } else {
         E_NOINTERFACE
@@ -776,16 +826,30 @@ win64_abi_fn!(ds_add_ref(this: *mut DStorageComObject) -> u32 {
     let Some(obj) = valid_obj(this) else {
         return 0;
     };
-    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+    saturating_add_ref(&obj.ref_count)
 });
 
 win64_abi_fn!(ds_release(this: *mut DStorageComObject) -> u32 {
     let Some(obj) = valid_obj(this) else {
         return 0;
     };
-    let prev = obj.ref_count.fetch_sub(1, Ordering::AcqRel);
+    let mut cur = obj.ref_count.load(Ordering::Acquire);
+    let prev = loop {
+        if cur == 0 {
+            return 0;
+        }
+        match obj
+            .ref_count
+            .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => break cur,
+            Err(next) => cur = next,
+        }
+    };
     if prev == 1 {
-        let boxed = Box::from_raw(this);
+        std::sync::atomic::fence(Ordering::Acquire);
+        let mut boxed = Box::from_raw(this);
+        boxed.magic = 0;
         match boxed.kind {
             DStorageComKind::File => {
                 let removed = boxed
@@ -858,27 +922,30 @@ win64_abi_fn!(ds_factory_create_queue(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> i32 {
-    if !is_valid_mut_ptr(ppv) {
+    if !is_valid_mut_ptr_for(ppv) {
         return E_POINTER;
     }
-    *ppv = ptr::null_mut();
+    ptr::write_unaligned(ppv, ptr::null_mut());
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if obj.kind != DStorageComKind::Factory || !is_valid_ptr(desc_ptr) {
+    if obj.kind != DStorageComKind::Factory || !is_valid_ptr_for(desc_ptr) {
         return E_INVALIDARG;
     }
     if !riid.is_null() {
-        if !is_valid_ptr(riid) {
+        if !is_valid_ptr_for(riid) {
             return E_INVALIDARG;
         }
-        let g = *riid;
+        let g = ptr::read_unaligned(riid);
         if g != IID_IUNKNOWN && g != IID_IDSTORAGE_QUEUE && g != IID_IDSTORAGE_QUEUE1 {
             return E_NOINTERFACE;
         }
     }
     let desc = ptr::read_unaligned(desc_ptr);
-    if desc.capacity == 0 || desc.capacity > DSTORAGE_MAX_QUEUE_CAPACITY {
+    if desc.capacity == 0
+        || desc.capacity > DSTORAGE_MAX_QUEUE_CAPACITY
+        || desc.source_type > DSTORAGE_REQUEST_SOURCE_MEMORY
+    {
         return E_INVALIDARG;
     }
     let q_name = read_utf8_cstr(desc.name as usize as *const u8, 256);
@@ -924,7 +991,7 @@ win64_abi_fn!(ds_factory_create_queue(
     let com = obj
         .bridge
         .alloc_com_object_with_id(DStorageComKind::Queue, VTBL_DSTORAGE_QUEUE.0.as_ptr(), id);
-    *ppv = com.cast::<c_void>();
+    ptr::write_unaligned(ppv, com.cast::<c_void>());
     S_OK
 });
 
@@ -935,10 +1002,10 @@ win64_abi_fn!(ds_factory_create_status_array(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> i32 {
-    if !is_valid_mut_ptr(ppv) {
+    if !is_valid_mut_ptr_for(ppv) {
         return E_POINTER;
     }
-    *ppv = ptr::null_mut();
+    ptr::write_unaligned(ppv, ptr::null_mut());
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
@@ -949,10 +1016,10 @@ win64_abi_fn!(ds_factory_create_status_array(
         return E_INVALIDARG;
     }
     if !riid.is_null() {
-        if !is_valid_ptr(riid) {
+        if !is_valid_ptr_for(riid) {
             return E_INVALIDARG;
         }
-        let g = *riid;
+        let g = ptr::read_unaligned(riid);
         if g != IID_IUNKNOWN && g != IID_IDSTORAGE_STATUS_ARRAY {
             return E_NOINTERFACE;
         }
@@ -975,7 +1042,7 @@ win64_abi_fn!(ds_factory_create_status_array(
         VTBL_DSTORAGE_STATUS_ARRAY.0.as_ptr(),
         id,
     );
-    *ppv = com.cast::<c_void>();
+    ptr::write_unaligned(ppv, com.cast::<c_void>());
     S_OK
 });
 
@@ -985,21 +1052,21 @@ win64_abi_fn!(ds_factory_open_file(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> i32 {
-    if !is_valid_mut_ptr(ppv) {
+    if !is_valid_mut_ptr_for(ppv) {
         return E_POINTER;
     }
-    *ppv = ptr::null_mut();
+    ptr::write_unaligned(ppv, ptr::null_mut());
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if obj.kind != DStorageComKind::Factory || !is_valid_ptr(path_ptr) {
+    if obj.kind != DStorageComKind::Factory || !is_valid_ptr_for(path_ptr) {
         return E_INVALIDARG;
     }
     if !riid.is_null() {
-        if !is_valid_ptr(riid) {
+        if !is_valid_ptr_for(riid) {
             return E_INVALIDARG;
         }
-        let g = *riid;
+        let g = ptr::read_unaligned(riid);
         if g != IID_IUNKNOWN && g != IID_IDSTORAGE_FILE {
             return E_NOINTERFACE;
         }
@@ -1046,7 +1113,7 @@ win64_abi_fn!(ds_factory_open_file(
     let com = obj
         .bridge
         .alloc_com_object_with_id(DStorageComKind::File, VTBL_DSTORAGE_FILE.0.as_ptr(), id);
-    *ppv = com.cast::<c_void>();
+    ptr::write_unaligned(ppv, com.cast::<c_void>());
     S_OK
 });
 
@@ -1103,7 +1170,7 @@ win64_abi_fn!(ds_file_get_info(
     this: *mut DStorageComObject,
     info_ptr: *mut Win32ByHandleFileInformation,
 ) -> i32 {
-    if !is_valid_mut_ptr(info_ptr) {
+    if !is_valid_mut_ptr_for(info_ptr) {
         return E_POINTER;
     }
     let Some(obj) = valid_obj(this) else {
@@ -1259,9 +1326,19 @@ fn parse_queued_request(raw: &DStorageRequestRaw) -> QueuedCommand {
         }
         DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION => {
             let res_ptr = raw.destination_words[0] as usize as *mut c_void;
-            match D3D12ComBridge::resolve_com_resource_id(res_ptr) {
-                Some(res_id) => QueuedDest::TextureRegion { res_id },
-                None => QueuedDest::Invalid,
+            let left = (raw.destination_words[1] >> 32) as u32;
+            let top = (raw.destination_words[2] & 0xFFFF_FFFF) as u32;
+            let front = (raw.destination_words[2] >> 32) as u32;
+            let right = (raw.destination_words[3] & 0xFFFF_FFFF) as u32;
+            let bottom = (raw.destination_words[3] >> 32) as u32;
+            let back = (raw.destination_words[4] & 0xFFFF_FFFF) as u32;
+            if right < left || bottom < top || back < front {
+                QueuedDest::Invalid
+            } else {
+                match D3D12ComBridge::resolve_com_resource_id(res_ptr) {
+                    Some(res_id) => QueuedDest::TextureRegion { res_id },
+                    None => QueuedDest::Invalid,
+                }
             }
         }
         _ => QueuedDest::Invalid,
@@ -1292,7 +1369,7 @@ fn dispatch_queue_batch(
         }
         let batch: Vec<QueuedCommand> = q.pending.drain(..).collect();
         let count = batch.len();
-        q.in_flight += count;
+        q.in_flight = q.in_flight.saturating_add(count);
         q.submitted_batches.push_back(batch);
         let spawn = !q.worker_active;
         if spawn {
@@ -1339,7 +1416,7 @@ fn dispatch_queue_batch(
                     );
                     match res {
                         Ok(n) => {
-                            streamed_bytes += n as u64;
+                            streamed_bytes = streamed_bytes.saturating_add(n as u64);
                             b.bytes_streamed.fetch_add(n as u64, Ordering::Relaxed);
                         }
                         Err(hr) => {
@@ -1366,7 +1443,7 @@ fn dispatch_queue_batch(
                             if q.pending_status_hr == S_OK {
                                 q.pending_status_hr = hr;
                             }
-                            q.error_count += 1;
+                            q.error_count = q.error_count.saturating_add(1);
                             if q.first_error.is_none() {
                                 q.first_error = Some((hr, 0, *raw, failed_filename));
                             }
@@ -1521,6 +1598,9 @@ fn execute_dstorage_request(
             }
             let copy_len = payload.len();
             if copy_len > 0 {
+                if !is_valid_guest_range(*addr, copy_len) {
+                    return Err(E_INVALIDARG);
+                }
                 unsafe {
                     ptr::copy_nonoverlapping(payload.as_ptr(), (*addr) as *mut u8, copy_len);
                 }
@@ -1610,7 +1690,7 @@ win64_abi_fn!(ds_queue_enqueue_request(
     let Some(obj) = valid_obj(this) else {
         return;
     };
-    if obj.kind != DStorageComKind::Queue || !is_valid_ptr(req_ptr) {
+    if obj.kind != DStorageComKind::Queue || !is_valid_ptr_for(req_ptr) {
         return;
     }
     let raw = ptr::read_unaligned(req_ptr);
@@ -1770,7 +1850,7 @@ win64_abi_fn!(ds_queue_retrieve_error_record(
     this: *mut DStorageComObject,
     record_ptr: *mut DStorageErrorRecord,
 ) -> () {
-    if !is_valid_mut_ptr(record_ptr) {
+    if !is_valid_mut_ptr_for(record_ptr) {
         return;
     }
     let Some(obj) = valid_obj(this) else {
@@ -1824,7 +1904,7 @@ win64_abi_fn!(ds_queue_query(
     this: *mut DStorageComObject,
     info_ptr: *mut DStorageQueueInfo,
 ) -> () {
-    if info_ptr.is_null() {
+    if !is_valid_mut_ptr_for(info_ptr) {
         return;
     }
     let Some(obj) = valid_obj(this) else {
@@ -1843,7 +1923,7 @@ win64_abi_fn!(ds_queue_query(
         .cloned();
     if let Some(q_arc) = q_arc {
         let q = q_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let used = q.pending.len() + q.in_flight;
+        let used = q.pending.len().saturating_add(q.in_flight);
         let empty = (q.desc.capacity as usize).saturating_sub(used) as u32;
         let half = ((q.desc.capacity as usize) / 2).max(1);
         let info = DStorageQueueInfo {

@@ -23,6 +23,10 @@ pub const D3DCOMPILER_MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
 pub const D3DCOMPILER_MAX_DXBC_CHUNKS: usize = 256;
 
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
+#[cfg(target_arch = "x86_64")]
+const MAX_VALID_GUEST_PTR: usize = 0x0000_7FFF_FFFF_FFFF;
+#[cfg(not(target_arch = "x86_64"))]
+const MAX_VALID_GUEST_PTR: usize = usize::MAX;
 const BLOB_COM_MAGIC: u64 = 0x414C_4433_4442_4C01;
 const REFLECT_COM_MAGIC: u64 = 0x414C_4433_4452_4602;
 const REFLECT_CB_COM_MAGIC: u64 = 0x414C_4433_4443_4203;
@@ -143,19 +147,39 @@ struct SyncVtbl<const N: usize>([*const c_void; N]);
 // SAFETY: Static vtable arrays contain only immutable function pointers.
 unsafe impl<const N: usize> Sync for SyncVtbl<N> {}
 
-fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
-    !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
+#[inline]
+fn is_valid_guest_range(addr: usize, len: usize) -> bool {
+    (MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr)
+        && addr
+            .checked_add(len)
+            .is_some_and(|end| end <= MAX_VALID_GUEST_PTR)
 }
 
+#[inline]
+fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
+    is_valid_guest_range(ptr as usize, size_of::<T>())
+}
+
+#[inline]
 fn is_valid_guest_mut_ptr<T>(ptr: *mut T) -> bool {
-    !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
+    is_valid_guest_range(ptr as usize, size_of::<T>())
+}
+
+#[inline]
+fn is_valid_guest_void_ptr(ptr: *const c_void, len: usize) -> bool {
+    is_valid_guest_range(ptr as usize, len)
+}
+
+#[inline]
+fn is_valid_guest_void_mut_ptr(ptr: *mut c_void, len: usize) -> bool {
+    is_valid_guest_range(ptr as usize, len)
 }
 
 unsafe fn init_out_ptr<T>(ppv: *mut *mut T) -> Result<(), i32> {
     if !is_valid_guest_mut_ptr(ppv) {
         return Err(E_POINTER);
     }
-    // SAFETY: Caller verified `ppv` is non-null and above minimum address guard.
+    // SAFETY: Caller verified `ppv` is non-null and within canonical user-mode range.
     unsafe { ptr::write_unaligned(ppv, ptr::null_mut()) };
     Ok(())
 }
@@ -172,9 +196,10 @@ unsafe fn read_cstr_guest(ptr: *const u8, max_len: usize) -> Option<String> {
     if !is_valid_guest_ptr(ptr) {
         return None;
     }
+    let bounded_len = max_len.min(MAX_VALID_GUEST_PTR.saturating_sub(ptr as usize));
     let mut bytes = Vec::new();
-    for i in 0..max_len {
-        // SAFETY: Caller supplies a NUL-terminated C string pointer.
+    for i in 0..bounded_len {
+        // SAFETY: Caller supplies a NUL-terminated C string pointer within canonical range.
         let b = unsafe { ptr::read_unaligned(ptr.add(i)) };
         if b == 0 {
             return Some(String::from_utf8_lossy(&bytes).into_owned());
@@ -478,18 +503,17 @@ fn md5_transform(state: &mut [u32; 4], block: &[u8; 64]) {
 
 fn md5_with_dxbc_mode(data: &[u8], dxbc_mode: bool) -> [u8; 16] {
     let mut state = MD5_INIT_STATE;
-    let full_blocks = data.len() / 64;
-    for i in 0..full_blocks {
-        let off = i * 64;
-        let block: &[u8; 64] = data[off..off + 64]
-            .try_into()
-            .expect("64-byte MD5 block slice");
-        md5_transform(&mut state, block);
+    let chunks = data.chunks_exact(64);
+    let rem_slice = chunks.remainder();
+    for chunk in chunks {
+        let mut block = [0u8; 64];
+        block.copy_from_slice(chunk);
+        md5_transform(&mut state, &block);
     }
 
-    let rem = data.len() % 64;
+    let rem = rem_slice.len();
     let mut tail = [0u8; 64];
-    tail[..rem].copy_from_slice(&data[full_blocks * 64..]);
+    tail[..rem].copy_from_slice(rem_slice);
     tail[rem] = 0x80;
 
     if rem >= 56 {
@@ -617,6 +641,8 @@ pub fn parse_dxbc_view(bytes: &[u8]) -> Result<DxbcContainerView<'_>, i32> {
     }
 
     let bounded = &bytes[..total_usize];
+    let max_chunk_span = total_usize - table_end;
+    let mut cumulative_chunk_span = 0usize;
     let mut chunks = Vec::with_capacity(chunk_count);
     for idx in 0..chunk_count {
         let off = read_u32_le(bounded, DXBC_HEADER_BYTES + idx * 4).ok_or(E_INVALIDARG)?;
@@ -632,6 +658,14 @@ pub fn parse_dxbc_view(bytes: &[u8]) -> Result<DxbcContainerView<'_>, i32> {
         let chunk_size = read_u32_le(bounded, off_usize + 4).ok_or(E_INVALIDARG)? as usize;
         let payload_end = hdr_end.checked_add(chunk_size).ok_or(E_INVALIDARG)?;
         if payload_end > total_usize {
+            return Err(E_INVALIDARG);
+        }
+        // Guard against overlapping-chunk amplification bombs (256 aliases of the same payload).
+        let entry_span = 8usize.checked_add(chunk_size).ok_or(E_INVALIDARG)?;
+        cumulative_chunk_span = cumulative_chunk_span
+            .checked_add(entry_span)
+            .ok_or(E_INVALIDARG)?;
+        if cumulative_chunk_span > max_chunk_span {
             return Err(E_INVALIDARG);
         }
         let payload = bounded.get(hdr_end..payload_end).ok_or(E_INVALIDARG)?;
@@ -1180,15 +1214,22 @@ fn parse_rdef_chunk(
         String::new()
     };
 
-    let mut cbs = Vec::with_capacity(cb_count);
+    let is_rd11_extended = (major > 5 || (major == 5 && minor >= 1))
+        && payload.len() >= 60
+        && payload.get(28..32) == Some(b"RD11");
+    let rb_stride = if is_rd11_extended { 40usize } else { 32usize };
+    let min_table_off = if is_rd11_extended { 60usize } else { 28usize };
+
+    let mut cbs = Vec::new();
     if cb_count > 0 {
         let cb_end = cb_count
             .checked_mul(24)
             .and_then(|v| cb_offset.checked_add(v))
             .ok_or(E_INVALIDARG)?;
-        if cb_offset < 28 || cb_end > payload.len() {
+        if cb_offset < min_table_off || cb_end > payload.len() {
             return Err(E_INVALIDARG);
         }
+        cbs.reserve_exact(cb_count);
         for i in 0..cb_count {
             let base = cb_offset + i * 24;
             let name_off = read_u32_le(payload, base).ok_or(E_INVALIDARG)? as usize;
@@ -1203,21 +1244,16 @@ fn parse_rdef_chunk(
         }
     }
 
-    let is_rd11_extended = (major > 5 || (major == 5 && minor >= 1))
-        && payload.len() >= 60
-        && payload.get(28..32) == Some(b"RD11");
-    let rb_stride = if is_rd11_extended { 40usize } else { 32usize };
-    let min_rb_off = if is_rd11_extended { 60usize } else { 28usize };
-
-    let mut rbs = Vec::with_capacity(rb_count);
+    let mut rbs = Vec::new();
     if rb_count > 0 {
         let rb_end = rb_count
             .checked_mul(rb_stride)
             .and_then(|v| rb_offset.checked_add(v))
             .ok_or(E_INVALIDARG)?;
-        if rb_offset < min_rb_off || rb_end > payload.len() {
+        if rb_offset < min_table_off || rb_end > payload.len() {
             return Err(E_INVALIDARG);
         }
+        rbs.reserve_exact(rb_count);
         for i in 0..rb_count {
             let base = rb_offset + i * rb_stride;
             let name_off = read_u32_le(payload, base).ok_or(E_INVALIDARG)? as usize;
@@ -1937,7 +1973,12 @@ unsafe fn reflect_get_resource_binding_desc_impl(
     let Some(obj) = (unsafe { valid_reflect(this) }) else {
         return E_INVALIDARG;
     };
-    if !is_valid_guest_mut_ptr(p_desc) {
+    let needed = if obj.is_d3d12 {
+        size_of::<D3d12ShaderInputBindDesc>()
+    } else {
+        size_of::<D3d11ShaderInputBindDesc>()
+    };
+    if !is_valid_guest_void_mut_ptr(p_desc, needed) {
         return E_INVALIDARG;
     }
     let Some(rb) = obj.state.resource_bindings.get(resource_index as usize) else {
@@ -2022,7 +2063,12 @@ unsafe fn reflect_get_resource_binding_desc_by_name_impl(
     let Some(obj) = (unsafe { valid_reflect(this) }) else {
         return E_INVALIDARG;
     };
-    if !is_valid_guest_mut_ptr(p_desc) {
+    let needed = if obj.is_d3d12 {
+        size_of::<D3d12ShaderInputBindDesc>()
+    } else {
+        size_of::<D3d11ShaderInputBindDesc>()
+    };
+    if !is_valid_guest_void_mut_ptr(p_desc, needed) {
         return E_INVALIDARG;
     }
     let Some(name_str) = (unsafe { read_cstr_guest(name, 1024) }) else {
@@ -2309,10 +2355,10 @@ static VTBL_SHADER_REFLECTION_TYPE: SyncVtbl<11> = SyncVtbl([
 // ---- Public Win64 ABI `d3dcompiler_47.dll` Exports ----
 
 unsafe fn read_guest_dxbc_slice<'a>(ptr: *const c_void, size: usize) -> Result<&'a [u8], i32> {
-    if !is_valid_guest_ptr(ptr) || size == 0 || size > D3DCOMPILER_MAX_BLOB_BYTES {
+    if size == 0 || size > D3DCOMPILER_MAX_BLOB_BYTES || !is_valid_guest_void_ptr(ptr, size) {
         return Err(E_INVALIDARG);
     }
-    // SAFETY: Caller supplies a valid guest byte slice of `size` bytes.
+    // SAFETY: Caller supplies a valid guest byte slice of `size` bytes within canonical range.
     Ok(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) })
 }
 

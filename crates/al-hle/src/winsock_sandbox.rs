@@ -48,15 +48,30 @@ pub const IPV6_V6ONLY: i32 = 27;
 pub const WSA_SUCCESS: i32 = 0;
 pub const WSAEINTR: i32 = 10004;
 pub const WSAEINVAL: i32 = 10022;
+pub const WSAEMFILE: i32 = 10024;
 pub const WSAEWOULDBLOCK: i32 = 10035;
 pub const WSAENOTSOCK: i32 = 10038;
+pub const WSAEMSGSIZE: i32 = 10040;
 pub const WSAEAFNOSUPPORT: i32 = 10047;
 pub const WSAEADDRINUSE: i32 = 10048;
+pub const WSAENOBUFS: i32 = 10055;
 pub const WSAENOTCONN: i32 = 10057;
 pub const WSAECONNREFUSED: i32 = 10061;
 pub const WSAEHOSTUNREACH: i32 = 10065;
 pub const WSAVERNOTSUPPORTED: i32 = 10092;
 pub const WSANOTINITIALISED: i32 = 10093;
+
+/// Hard resource caps protecting the offline Winsock2 sandbox from guest memory/handle exhaustion.
+pub const MAX_SANDBOX_SOCKETS: usize = 4096;
+pub const MAX_TCP_STREAM_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_UDP_DATAGRAM_BYTES: usize = 65_507;
+pub const MAX_UDP_INBOX_PACKETS: usize = 1024;
+pub const MAX_ACCEPT_BACKLOG: usize = 512;
+pub const MAX_SOCKOPT_BYTES: usize = 4096;
+pub const MAX_SOCKOPT_ENTRIES: usize = 128;
+pub const MAX_UNIX_PATH_BYTES: usize = 108;
+pub const MAX_HOSTNAME_BYTES: usize = 255;
+pub const MAX_SERVICE_NAME_BYTES: usize = 64;
 
 /// `ioctlsocket` command constants.
 pub const FIONREAD: i32 = 0x4004_667F;
@@ -533,6 +548,10 @@ impl WinsockSandbox {
             }
         };
 
+        if g.sockets.len() >= MAX_SANDBOX_SOCKETS {
+            self.set_last_error(WSAEMFILE);
+            return INVALID_SOCKET;
+        }
         let sock = self.next_socket.fetch_add(1, Ordering::Relaxed);
         g.sockets.insert(
             sock,
@@ -723,6 +742,10 @@ impl WinsockSandbox {
             self.set_last_error(WSAEAFNOSUPPORT);
             return SOCKET_ERROR;
         }
+        if path.len() > MAX_UNIX_PATH_BYTES || path.as_bytes().contains(&0) {
+            self.set_last_error(WSAEINVAL);
+            return SOCKET_ERROR;
+        }
         let key = if path.is_empty() {
             format!("@anon-{sock}")
         } else {
@@ -824,9 +847,17 @@ impl WinsockSandbox {
             self.set_last_error(WSANOTINITIALISED);
             return Err(WSANOTINITIALISED);
         }
-        if !g.sockets.contains_key(&accept_sock) {
+        if listen_sock == accept_sock {
+            self.set_last_error(WSAEINVAL);
+            return Err(WSAEINVAL);
+        }
+        let Some(acc_existing) = g.sockets.get(&accept_sock) else {
             self.set_last_error(WSAENOTSOCK);
             return Err(WSAENOTSOCK);
+        };
+        if acc_existing.listening || acc_existing.connected_peer.is_some() {
+            self.set_last_error(WSAEINVAL);
+            return Err(WSAEINVAL);
         }
         let (local_addr, pending) = {
             let Some(listener) = g.sockets.get_mut(&listen_sock) else {
@@ -885,6 +916,10 @@ impl WinsockSandbox {
             self.set_last_error(WSAEAFNOSUPPORT);
             return SOCKET_ERROR;
         }
+        if existing.listening || path.len() > MAX_UNIX_PATH_BYTES || path.as_bytes().contains(&0) {
+            self.set_last_error(WSAEINVAL);
+            return SOCKET_ERROR;
+        }
         let listener_id = g
             .sockets
             .iter()
@@ -893,6 +928,13 @@ impl WinsockSandbox {
             })
             .map(|(&id, _)| id);
         if let Some(lid) = listener_id {
+            if g.sockets
+                .get(&lid)
+                .is_some_and(|l| l.accept_queue.len() >= MAX_ACCEPT_BACKLOG)
+            {
+                self.set_last_error(WSAECONNREFUSED);
+                return SOCKET_ERROR;
+            }
             let c2s = Arc::new(LoopbackTcpPipe::default());
             let s2c = Arc::new(LoopbackTcpPipe::default());
             let cli_addr = SandboxSockAddr::V4 {
@@ -949,6 +991,10 @@ impl WinsockSandbox {
             self.set_last_error(WSAENOTSOCK);
             return SOCKET_ERROR;
         };
+        if existing.listening {
+            self.set_last_error(WSAEINVAL);
+            return SOCKET_ERROR;
+        }
         let addr =
             if existing.family == AF_INET6 && !existing.ipv6_v6only && addr.family() == AF_INET {
                 addr.to_v6_mapped()
@@ -985,6 +1031,13 @@ impl WinsockSandbox {
                 })
                 .map(|(&id, _)| id);
             if let Some(lid) = listener_id {
+                if g.sockets
+                    .get(&lid)
+                    .is_some_and(|l| l.accept_queue.len() >= MAX_ACCEPT_BACKLOG)
+                {
+                    self.set_last_error(WSAECONNREFUSED);
+                    return SOCKET_ERROR;
+                }
                 let c2s = Arc::new(LoopbackTcpPipe::default());
                 let s2c = Arc::new(LoopbackTcpPipe::default());
                 let cli_addr = existing
@@ -1189,12 +1242,17 @@ impl WinsockSandbox {
         }
         if cmd == FIONREAD {
             let readable = if let Some(ref rx) = st.rx_stream {
-                rx.buf
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .len() as u32
+                u32::try_from(
+                    rx.buf
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .len(),
+                )
+                .unwrap_or(u32::MAX)
             } else {
-                st.udp_inbox.front().map_or(0, |(_, p)| p.len() as u32)
+                st.udp_inbox
+                    .front()
+                    .map_or(0, |(_, p)| u32::try_from(p.len()).unwrap_or(u32::MAX))
             };
             self.set_last_error(WSA_SUCCESS);
             return Ok(readable);
@@ -1234,15 +1292,22 @@ impl WinsockSandbox {
             self.set_last_error(WSAENOTCONN);
             return SOCKET_ERROR;
         }
-        if data.len() > i32::MAX as usize {
-            self.set_last_error(WSAEINVAL);
+        if data.len() > MAX_TCP_STREAM_BUFFER_BYTES || data.len() > i32::MAX as usize {
+            self.set_last_error(WSAENOBUFS);
             return SOCKET_ERROR;
         }
         // Hold `self.inner` across buffer write + notify_all so `recv`/`select` cannot miss wakeups.
-        tx.buf
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(data);
+        {
+            let mut q = tx
+                .buf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if q.len().saturating_add(data.len()) > MAX_TCP_STREAM_BUFFER_BYTES {
+                self.set_last_error(WSAENOBUFS);
+                return SOCKET_ERROR;
+            }
+            q.extend(data);
+        }
         self.cv.notify_all();
         drop(g);
         self.set_last_error(WSA_SUCCESS);
@@ -1360,8 +1425,8 @@ impl WinsockSandbox {
             self.emit_blocked_event(recorder, "sendto", &format!("{to:?}"));
             return SOCKET_ERROR;
         }
-        if data.len() > i32::MAX as usize {
-            self.set_last_error(WSAEINVAL);
+        if data.len() > MAX_UDP_DATAGRAM_BYTES {
+            self.set_last_error(WSAEMSGSIZE);
             return SOCKET_ERROR;
         }
         let sender_addr = sender.bound_addr.unwrap_or_else(|| match sender.family {
@@ -1380,6 +1445,10 @@ impl WinsockSandbox {
                 && st.family == to.family()
                 && st.bound_addr.is_some_and(|b| b.port() == target_port)
         }) {
+            if dst.udp_inbox.len() >= MAX_UDP_INBOX_PACKETS {
+                self.set_last_error(WSAENOBUFS);
+                return SOCKET_ERROR;
+            }
             dst.udp_inbox.push_back((sender_addr, data.to_vec()));
             self.cv.notify_all();
         }
@@ -1458,7 +1527,7 @@ impl WinsockSandbox {
             self.set_last_error(WSANOTINITIALISED);
             return Err(WSANOTINITIALISED);
         }
-        let deadline = timeout.map(|d| Instant::now() + d);
+        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
         loop {
             if self.exiting.load(Ordering::Acquire) {
                 self.set_last_error(WSAEINTR);
@@ -1554,7 +1623,7 @@ impl WinsockSandbox {
         let deadline = if timeout_ms < 0 {
             None
         } else {
-            Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
+            Instant::now().checked_add(Duration::from_millis(timeout_ms as u64))
         };
         loop {
             if self.exiting.load(Ordering::Acquire) {
@@ -1640,17 +1709,23 @@ impl WinsockSandbox {
 
         let port: u16 = match service_name.map(str::trim).filter(|s| !s.is_empty()) {
             None => 0,
-            Some(svc) => match svc.parse::<u16>() {
-                Ok(p) => p,
-                Err(_) => match svc.to_ascii_lowercase().as_str() {
-                    "http" => 80,
-                    "https" => 443,
-                    _ => {
-                        self.set_last_error(WSAEINVAL);
-                        return Err(WSAEINVAL);
-                    }
-                },
-            },
+            Some(svc) => {
+                if svc.len() > MAX_SERVICE_NAME_BYTES || svc.as_bytes().contains(&0) {
+                    self.set_last_error(WSAEINVAL);
+                    return Err(WSAEINVAL);
+                }
+                match svc.parse::<u16>() {
+                    Ok(p) => p,
+                    Err(_) => match svc.to_ascii_lowercase().as_str() {
+                        "http" => 80,
+                        "https" => 443,
+                        _ => {
+                            self.set_last_error(WSAEINVAL);
+                            return Err(WSAEINVAL);
+                        }
+                    },
+                }
+            }
         };
 
         let sock_type = if matches!(sock_type_hint, SOCK_STREAM | SOCK_DGRAM) {
@@ -1665,6 +1740,12 @@ impl WinsockSandbox {
         };
 
         let node = node_name.map(str::trim).unwrap_or("");
+        if node.len() > MAX_HOSTNAME_BYTES || node.as_bytes().contains(&0) {
+            g.external_blocked_calls += 1;
+            self.set_last_error(WSAEHOSTUNREACH);
+            self.emit_blocked_event(recorder, "getaddrinfo", node);
+            return Err(WSAEHOSTUNREACH);
+        }
         let node_lower = node.to_ascii_lowercase();
 
         // Check if node is strictly local loopback or empty.
@@ -1770,6 +1851,16 @@ impl WinsockSandbox {
             self.set_last_error(WSAENOTSOCK);
             return SOCKET_ERROR;
         };
+        if val.len() > MAX_SOCKOPT_BYTES {
+            self.set_last_error(WSAEINVAL);
+            return SOCKET_ERROR;
+        }
+        if !st.sock_opts.contains_key(&(level, optname))
+            && st.sock_opts.len() >= MAX_SOCKOPT_ENTRIES
+        {
+            self.set_last_error(WSAENOBUFS);
+            return SOCKET_ERROR;
+        }
         if level == IPPROTO_IPV6 && optname == IPV6_V6ONLY && val.len() >= 4 {
             let v = i32::from_le_bytes([val[0], val[1], val[2], val[3]]);
             st.ipv6_v6only = v != 0;
@@ -1897,9 +1988,13 @@ impl WinsockSandbox {
     }
 
     fn emit_blocked_event(&self, recorder: &FlightRecorder, api: &str, target: &str) {
+        let safe_target: String = target.chars().take(128).collect();
         let mut fields = BTreeMap::new();
         fields.insert("api".to_owned(), TelemetryValue::Str(api.to_owned()));
-        fields.insert("target".to_owned(), TelemetryValue::Str(target.to_owned()));
+        fields.insert(
+            "target".to_owned(),
+            TelemetryValue::Str(safe_target.clone()),
+        );
         fields.insert(
             "wsa_error".to_owned(),
             TelemetryValue::I64(i64::from(WSAEHOSTUNREACH)),
@@ -1909,7 +2004,7 @@ impl WinsockSandbox {
             "hle.winsock_sandbox_blocked",
             None,
             format!(
-                "Offline Winsock sandbox blocked external `{api}` target `{target}` -> WSAEHOSTUNREACH ({WSAEHOSTUNREACH})"
+                "Offline Winsock sandbox blocked external `{api}` target `{safe_target}` -> WSAEHOSTUNREACH ({WSAEHOSTUNREACH})"
             ),
             fields,
         );
