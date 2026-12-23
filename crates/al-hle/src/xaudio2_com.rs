@@ -4471,6 +4471,243 @@ mod tests {
         }
     }
 
+    /// Source voices created at 22.05, 44.1 and 96 kHz play for the right wall-clock time at the
+    /// 48 kHz master rate, play mono as a centered stereo signal, and then go silent.
+    #[test]
+    fn xaudio2_source_rates_play_for_the_right_duration_mono_to_stereo() {
+        unsafe {
+            let mut xa2: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_xaudio2_create(&mut xa2, 0, XAUDIO2_DEFAULT_PROCESSOR),
+                S_OK
+            );
+            let mut master: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (xa2_vtbl(xa2).create_mastering_voice)(
+                    xa2,
+                    &mut master,
+                    2,
+                    48_000,
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                    0
+                ),
+                S_OK
+            );
+
+            // (sample rate, float32 vs 16-bit PCM)
+            for (rate, pcm16) in [
+                (22_050u32, false),
+                (22_050, true),
+                (44_100, false),
+                (44_100, true),
+                (96_000, false),
+                (96_000, true),
+            ] {
+                let fmt = if pcm16 {
+                    make_wave_fmt(1, 1, rate, 16)
+                } else {
+                    make_wave_fmt(WAVE_FORMAT_IEEE_FLOAT, 1, rate, 32)
+                };
+                let mut sv: *mut c_void = ptr::null_mut();
+                assert_eq!(
+                    (xa2_vtbl(xa2).create_source_voice)(
+                        xa2,
+                        &mut sv,
+                        &fmt,
+                        0,
+                        4.0,
+                        ptr::null_mut(),
+                        ptr::null(),
+                        ptr::null()
+                    ),
+                    S_OK,
+                    "rate {rate} pcm16={pcm16}"
+                );
+
+                // 20 ms of a constant 0.5 signal.
+                let src_frames = (rate / 50) as usize;
+                let pcm: Vec<u8> = if pcm16 {
+                    (0..src_frames)
+                        .flat_map(|_| 16_384i16.to_le_bytes())
+                        .collect()
+                } else {
+                    (0..src_frames).flat_map(|_| 0.5f32.to_le_bytes()).collect()
+                };
+                let buf = XAudio2Buffer {
+                    audio_bytes: pcm.len() as u32,
+                    p_audio_data: pcm.as_ptr(),
+                    ..XAudio2Buffer::default()
+                };
+                assert_eq!(
+                    (voice_vtbl(sv).submit_source_buffer)(sv, &buf, ptr::null()),
+                    S_OK
+                );
+                assert_eq!((voice_vtbl(sv).start)(sv, 0, XAUDIO2_COMMIT_NOW), S_OK);
+
+                // 20 ms is 960 output frames at 48 kHz: still playing after 800, finished after 1100.
+                let mut out = vec![0.0f32; 800 * 2];
+                assert_eq!(render_frames(xa2, &mut out), 800);
+                let mut st = XAudio2VoiceState::default();
+                (voice_vtbl(sv).get_state)(sv, &mut st, 0);
+                let queued = st.buffers_queued;
+                assert_eq!(
+                    queued, 1,
+                    "rate {rate} pcm16={pcm16}: buffer retired too early"
+                );
+                // Mono plays at full level on both channels, away from the edges.
+                for frame in [10usize, 400, 790] {
+                    for ch in 0..2 {
+                        assert!(
+                            (out[frame * 2 + ch] - 0.5).abs() < 0.01,
+                            "rate {rate} pcm16={pcm16} frame {frame} ch {ch}: {}",
+                            out[frame * 2 + ch]
+                        );
+                    }
+                }
+
+                let mut tail = vec![0.0f32; 300 * 2];
+                assert_eq!(render_frames(xa2, &mut tail), 300);
+                (voice_vtbl(sv).get_state)(sv, &mut st, 0);
+                let queued = st.buffers_queued;
+                assert_eq!(
+                    queued, 0,
+                    "rate {rate} pcm16={pcm16}: buffer not retired after 1100 frames"
+                );
+                // Silence once the buffer has played out.
+                assert!(
+                    tail[2 * 250..].iter().all(|v| v.abs() < 1e-6),
+                    "rate {rate} pcm16={pcm16}: signal after the end of the buffer"
+                );
+                (voice_vtbl(sv).destroy_voice)(sv);
+            }
+            (voice_vtbl(master).destroy_voice)(master);
+            assert_eq!((xa2_vtbl(xa2).release)(xa2), 0);
+        }
+    }
+
+    /// A mono 96 kHz source routed through a stereo 44.1 kHz submix still keeps its level and duration
+    /// at the 48 kHz master, and the submix output matrix pans it.
+    #[test]
+    fn xaudio2_mixed_rate_submix_keeps_level_and_duration() {
+        unsafe {
+            let mut xa2: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_xaudio2_create(&mut xa2, 0, XAUDIO2_DEFAULT_PROCESSOR),
+                S_OK
+            );
+            let mut master: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (xa2_vtbl(xa2).create_mastering_voice)(
+                    xa2,
+                    &mut master,
+                    2,
+                    48_000,
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                    0
+                ),
+                S_OK
+            );
+            let mut submix: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (xa2_vtbl(xa2).create_submix_voice)(
+                    xa2,
+                    &mut submix,
+                    2,
+                    44_100,
+                    0,
+                    0,
+                    ptr::null(),
+                    ptr::null()
+                ),
+                S_OK
+            );
+            let send_desc = XAudio2SendDescriptor {
+                flags: 0,
+                p_output_voice: submix,
+            };
+            let send_list = XAudio2VoiceSends {
+                send_count: 1,
+                p_sends: &send_desc,
+            };
+            let fmt = make_wave_fmt(WAVE_FORMAT_IEEE_FLOAT, 1, 96_000, 32);
+            let mut sv: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (xa2_vtbl(xa2).create_source_voice)(
+                    xa2,
+                    &mut sv,
+                    &fmt,
+                    0,
+                    4.0,
+                    ptr::null_mut(),
+                    &send_list,
+                    ptr::null()
+                ),
+                S_OK
+            );
+            // 20 ms at 96 kHz.
+            let pcm: Vec<u8> = (0..1920).flat_map(|_| 0.5f32.to_le_bytes()).collect();
+            let buf = XAudio2Buffer {
+                audio_bytes: pcm.len() as u32,
+                p_audio_data: pcm.as_ptr(),
+                ..XAudio2Buffer::default()
+            };
+            assert_eq!(
+                (voice_vtbl(sv).submit_source_buffer)(sv, &buf, ptr::null()),
+                S_OK
+            );
+            assert_eq!((voice_vtbl(sv).start)(sv, 0, XAUDIO2_COMMIT_NOW), S_OK);
+
+            let mut out = vec![0.0f32; 800 * 2];
+            assert_eq!(render_frames(xa2, &mut out), 800);
+            for frame in [10usize, 400, 790] {
+                for ch in 0..2 {
+                    assert!(
+                        (out[frame * 2 + ch] - 0.5).abs() < 0.01,
+                        "frame {frame} ch {ch}: {}",
+                        out[frame * 2 + ch]
+                    );
+                }
+            }
+            let mut st = XAudio2VoiceState::default();
+            (voice_vtbl(sv).get_state)(sv, &mut st, 0);
+            let queued = st.buffers_queued;
+            assert_eq!(queued, 1, "buffer retired too early");
+
+            // Pan hard right through the submix.
+            let pan_right = [0.0f32, 1.0f32];
+            assert_eq!(
+                (voice_vtbl(sv).set_output_matrix)(
+                    sv,
+                    submix,
+                    1,
+                    2,
+                    pan_right.as_ptr(),
+                    XAUDIO2_COMMIT_NOW
+                ),
+                S_OK
+            );
+            let mut tail = vec![0.0f32; 100 * 2];
+            assert_eq!(render_frames(xa2, &mut tail), 100);
+            assert!(tail[20 * 2].abs() < 1e-4, "left leaked: {}", tail[20 * 2]);
+            assert!((tail[20 * 2 + 1] - 0.5).abs() < 0.01);
+
+            let mut rest = vec![0.0f32; 300 * 2];
+            assert_eq!(render_frames(xa2, &mut rest), 300);
+            (voice_vtbl(sv).get_state)(sv, &mut st, 0);
+            let queued = st.buffers_queued;
+            assert_eq!(queued, 0, "buffer not retired after 1200 frames");
+
+            (voice_vtbl(sv).destroy_voice)(sv);
+            (voice_vtbl(submix).destroy_voice)(submix);
+            (voice_vtbl(master).destroy_voice)(master);
+            assert_eq!((xa2_vtbl(xa2).release)(xa2), 0);
+        }
+    }
+
     #[test]
     fn xaudio2_resampling_loops_engine_toggle_and_lowpass_filter() {
         unsafe {
