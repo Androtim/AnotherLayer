@@ -650,7 +650,8 @@ hcb2_abi_fn!(pub hle_locinfo_ctor_cat(
     _name: *const u8,
 ) -> *mut u8 {
     if is_valid_mut_ptr(this) {
-        unsafe { ptr::write_bytes(this, 0, 0x80) };
+        // MSVC x64 `std::_Locinfo` is 0x68 bytes; clearing 0x80 overwrites caller stack cookies.
+        unsafe { ptr::write_bytes(this, 0, 0x68) };
     }
     this
 });
@@ -660,7 +661,8 @@ hcb2_abi_fn!(pub hle_locinfo_ctor_name(
     _name: *const u8,
 ) -> *mut u8 {
     if is_valid_mut_ptr(this) {
-        unsafe { ptr::write_bytes(this, 0, 0x80) };
+        // MSVC x64 `std::_Locinfo` is 0x68 bytes; clearing 0x80 overwrites caller stack cookies.
+        unsafe { ptr::write_bytes(this, 0, 0x68) };
     }
     this
 });
