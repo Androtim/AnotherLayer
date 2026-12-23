@@ -112,6 +112,7 @@ const DEC_COL_MAJOR: u32 = 5;
 const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_MATRIX_STRIDE: u32 = 7;
 const DEC_BUILTIN: u32 = 11;
+const DEC_VOLATILE: u32 = 21;
 const DEC_FLAT: u32 = 14;
 const DEC_INVARIANT: u32 = 15;
 const DEC_NON_WRITABLE: u32 = 24;
@@ -3510,6 +3511,9 @@ impl<'a> Compiler<'a> {
         let spv_ty = self.spv_type(ty, false)?;
         let var_id = self.spv.global_var(SC_INPUT, spv_ty);
         self.spv.dec(var_id, DEC_BUILTIN, &[builtin]);
+        if builtin == BUILTIN_RAY_TMAX_KHR && self.stage == ShaderStage::Intersection {
+            self.spv.dec(var_id, DEC_VOLATILE, &[]);
+        }
         self.interface_vars.insert(var_id);
         self.builtin_vars.insert(builtin, var_id);
         Ok(var_id)

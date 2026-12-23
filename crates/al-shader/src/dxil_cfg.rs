@@ -2752,32 +2752,34 @@ impl<'a> DxilSpirvCtx<'a> {
         loop_stack: &mut Vec<(usize, LoopEmitCtx)>,
         label_already_emitted: bool,
     ) -> Result<(), AlError> {
-        let emit_ft =
-            |this: &mut Self, lstack: &[(usize, LoopEmitCtx)], ft: &ForwardTarget| match ft {
-                ForwardTarget::Item {
-                    from_bb,
-                    to_bb,
-                    item_idx,
-                } => {
-                    if *from_bb < this.bb_labels.len() && *to_bb < this.bb_labels.len() {
-                        this.emit_phi_stores_for_edge(*from_bb, *to_bb, func_values, phi_stores);
-                    }
-                    let c = this.const_u32(*item_idx as u32);
-                    SpvEmitter::inst(&mut this.spv.body, OP_STORE, &[dag_var, c]);
-                    SpvEmitter::inst(&mut this.spv.body, OP_BRANCH, &[next_check_lbl]);
+        let emit_ft = |this: &mut Self,
+                       lstack: &[(usize, LoopEmitCtx)],
+                       ft: &ForwardTarget,
+                       after_lbl: u32| match ft {
+            ForwardTarget::Item {
+                from_bb,
+                to_bb,
+                item_idx,
+            } => {
+                if *from_bb < this.bb_labels.len() && *to_bb < this.bb_labels.len() {
+                    this.emit_phi_stores_for_edge(*from_bb, *to_bb, func_values, phi_stores);
                 }
-                ForwardTarget::Done { from_bb, to_bb } => {
-                    if *from_bb < this.bb_labels.len() && *to_bb < this.bb_labels.len() {
-                        this.emit_phi_stores_for_edge(*from_bb, *to_bb, func_values, phi_stores);
-                    }
-                    let c = this.const_u32(u32::MAX);
-                    SpvEmitter::inst(&mut this.spv.body, OP_STORE, &[dag_var, c]);
-                    SpvEmitter::inst(&mut this.spv.body, OP_BRANCH, &[next_check_lbl]);
+                let c = this.const_u32(*item_idx as u32);
+                SpvEmitter::inst(&mut this.spv.body, OP_STORE, &[dag_var, c]);
+                SpvEmitter::inst(&mut this.spv.body, OP_BRANCH, &[after_lbl]);
+            }
+            ForwardTarget::Done { from_bb, to_bb } => {
+                if *from_bb < this.bb_labels.len() && *to_bb < this.bb_labels.len() {
+                    this.emit_phi_stores_for_edge(*from_bb, *to_bb, func_values, phi_stores);
                 }
-                ForwardTarget::DirectRegionExit(edge) => {
-                    this.emit_region_edge_jump(edge, func_values, phi_stores, stop_lbl, lstack);
-                }
-            };
+                let c = this.const_u32(u32::MAX);
+                SpvEmitter::inst(&mut this.spv.body, OP_STORE, &[dag_var, c]);
+                SpvEmitter::inst(&mut this.spv.body, OP_BRANCH, &[after_lbl]);
+            }
+            ForwardTarget::DirectRegionExit(edge) => {
+                this.emit_region_edge_jump(edge, func_values, phi_stores, stop_lbl, lstack);
+            }
+        };
 
         match item {
             ForwardItem::Block { bb, term } => {
@@ -2792,7 +2794,7 @@ impl<'a> DxilSpirvCtx<'a> {
                     ForwardBlockTerm::Return | ForwardBlockTerm::Unreachable => {
                         self.emit_return_seq();
                     }
-                    ForwardBlockTerm::Branch(t) => emit_ft(self, loop_stack, t),
+                    ForwardBlockTerm::Branch(t) => emit_ft(self, loop_stack, t, next_check_lbl),
                     ForwardBlockTerm::CondBr {
                         cond_val,
                         true_target,
@@ -2812,11 +2814,11 @@ impl<'a> DxilSpirvCtx<'a> {
                         SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[tl]);
                         self.cur_bb = *bb;
                         self.cur_block_reloads.clear();
-                        emit_ft(self, loop_stack, true_target);
+                        emit_ft(self, loop_stack, true_target, ml);
                         SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[fl]);
                         self.cur_bb = *bb;
                         self.cur_block_reloads.clear();
-                        emit_ft(self, loop_stack, false_target);
+                        emit_ft(self, loop_stack, false_target, ml);
                         SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[ml]);
                         self.cur_block_reloads.clear();
                         SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[next_check_lbl]);
@@ -2843,12 +2845,12 @@ impl<'a> DxilSpirvCtx<'a> {
                         SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[def_lbl]);
                         self.cur_bb = *bb;
                         self.cur_block_reloads.clear();
-                        emit_ft(self, loop_stack, default_target);
+                        emit_ft(self, loop_stack, default_target, ml);
                         for ((_, t), lbl) in cases.iter().zip(case_lbls) {
                             SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[lbl]);
                             self.cur_bb = *bb;
                             self.cur_block_reloads.clear();
-                            emit_ft(self, loop_stack, t);
+                            emit_ft(self, loop_stack, t, ml);
                         }
                         SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[ml]);
                         self.cur_block_reloads.clear();
@@ -2882,7 +2884,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 if exit_targets.is_empty() {
                     self.emit_return_seq();
                 } else if exit_targets.len() == 1 {
-                    emit_ft(self, loop_stack, &exit_targets[0].1);
+                    emit_ft(self, loop_stack, &exit_targets[0].1, next_check_lbl);
                 } else {
                     let ev = self
                         .loop_exit_vars
@@ -2907,7 +2909,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[lbl]);
                         self.cur_bb = usize::MAX;
                         self.cur_block_reloads.clear();
-                        emit_ft(self, loop_stack, ft);
+                        emit_ft(self, loop_stack, ft, ml);
                     }
                     SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[ml]);
                     self.cur_block_reloads.clear();

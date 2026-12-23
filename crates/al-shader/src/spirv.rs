@@ -3392,6 +3392,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut uses_sg_quad = false;
     let mut has_ray_tracing_cap = false;
     let mut has_ray_tracing_ext = false;
+    let mut has_vulkan_memory_model_cap = false;
+    let mut volatile_targets: BTreeSet<u32> = BTreeSet::new();
     let mut has_mesh_shading_cap = false;
     let mut has_mesh_shader_ext = false;
     let mut has_non_uniform_cap = false;
@@ -3898,6 +3900,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         has_multi_view_cap = true;
                     } else if cap == CAP_RAY_TRACING_KHR {
                         has_ray_tracing_cap = true;
+                    } else if cap == 5345 {
+                        // Capability::VulkanMemoryModel
+                        has_vulkan_memory_model_cap = true;
                     } else if cap == CAP_MESH_SHADING_EXT {
                         has_mesh_shading_cap = true;
                     } else if cap == CAP_GROUP_NON_UNIFORM
@@ -3996,6 +4001,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
             }
             OP_DECORATE => {
+                if ops.get(1).copied() == Some(21) {
+                    // Decoration::Volatile
+                    if let Some(&target_id) = ops.first() {
+                        volatile_targets.insert(target_id);
+                    }
+                }
                 if ops.get(1).copied() == Some(DEC_BUILTIN) {
                     if let Some(&target_id) = ops.first() {
                         builtin_structs.insert(target_id);
@@ -8866,6 +8877,22 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             "shader::spirv",
             "OpIgnoreIntersectionKHR/OpTerminateRayKHR are only valid in AnyHitKHR execution model",
         ));
+    }
+    if has_entry_point
+        && execution_model == EXEC_MODEL_INTERSECTION_KHR
+        && !has_vulkan_memory_model_cap
+    {
+        for &(var_id, bi) in &builtin_var_decos {
+            // BuiltIn::RayTmaxKHR (5326) in IntersectionKHR requires Volatile without VulkanMemoryModel.
+            if bi == 5326 && !volatile_targets.contains(&var_id) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "BuiltIn RayTmaxKHR variable %{var_id} in IntersectionKHR requires OpDecorate Volatile without VulkanMemoryModel"
+                    ),
+                ));
+            }
+        }
     }
     let uses_runtime_desc_array = runtime_array_elem_types.iter().any(|(arr_ty, elem_ty)| {
         image_or_sampler_types.contains(elem_ty)

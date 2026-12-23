@@ -766,6 +766,7 @@ const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
 const DEC_INVARIANT: u32 = 18;
+const DEC_VOLATILE: u32 = 21;
 const DEC_PER_PRIMITIVE_EXT: u32 = 5271;
 const DEC_NON_UNIFORM: u32 = 5300;
 
@@ -2143,7 +2144,28 @@ fn parse_dxil_resources_node(
             };
             let range_id =
                 md_as_int(metadata, values, fields.first().copied().flatten()).unwrap_or(0) as u32;
-            let global_val_id = md_as_func_val_id(metadata, fields.get(1).copied().flatten());
+            let mut global_val_id = md_as_func_val_id(metadata, fields.get(1).copied().flatten());
+            // SM6.6 lib_6_* wraps %dx.types.Handle resource globals in a constant bitcast inside !dx.resources.
+            if let Some(mut vid) = global_val_id {
+                for _ in 0..8 {
+                    match values.get(vid).map(|v| &v.kind) {
+                        Some(LlvmValueKind::Constant {
+                            val: LlvmConstant::ConstExprCast { val },
+                            ..
+                        }) => {
+                            vid = *val;
+                        }
+                        Some(LlvmValueKind::Constant {
+                            val: LlvmConstant::ConstExprGep { base, .. },
+                            ..
+                        }) => {
+                            vid = *base;
+                        }
+                        _ => break,
+                    }
+                }
+                global_val_id = Some(vid);
+            }
             let space =
                 md_as_int(metadata, values, fields.get(3).copied().flatten()).unwrap_or(0) as u32;
             let reg =
@@ -2152,7 +2174,12 @@ fn parse_dxil_resources_node(
                 md_as_int(metadata, values, fields.get(5).copied().flatten()).unwrap_or(1) as u32;
             let shape =
                 md_as_int(metadata, values, fields.get(6).copied().flatten()).unwrap_or(2) as u32;
-            let mut stride_bytes = 4u32;
+            let mut stride_bytes = if class == DxilResClass::Cbv {
+                // For CBV entries in !dx.resources, field 6 is the cbuffer size in bytes.
+                shape.max(4)
+            } else {
+                4u32
+            };
             let mut elem_type = 9u32;
             if matches!(class, DxilResClass::Srv | DxilResClass::Uav) {
                 let tags_idx = if class == DxilResClass::Uav { 10 } else { 8 };
@@ -7590,6 +7617,10 @@ impl<'a> DxilSpirvCtx<'a> {
                     &[ptr_in_f32, v, SC_INPUT],
                 );
                 self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_RAY_TMAX_KHR]);
+                // VUID-StandaloneSpirv-VulkanMemoryModel-04678: RayTmaxKHR in IntersectionKHR must be Volatile.
+                if self.module.stage == ShaderStage::Intersection {
+                    self.spv.dec(v, DEC_VOLATILE, &[]);
+                }
                 self.in_ray_tmax = Some(v);
                 iface_vars.push(v);
             }
