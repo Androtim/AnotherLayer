@@ -68,6 +68,168 @@ pub const DSTORAGE_REQUEST_DESTINATION_BUFFER: u64 = 1;
 pub const DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION: u64 = 2;
 
 pub const DSTORAGE_COMPRESSION_FORMAT_NONE: u8 = 0;
+pub const DSTORAGE_COMPRESSION_FORMAT_GDEFLATE: u8 = 1;
+
+/// Maximum queue capacity per DirectStorage `dstorage.h` (`DSTORAGE_MAX_QUEUE_CAPACITY`).
+pub const DSTORAGE_MAX_QUEUE_CAPACITY: u16 = 8192;
+/// Maximum status array capacity allowed by this runtime.
+pub const DSTORAGE_MAX_STATUS_ARRAY_CAPACITY: u32 = 65536;
+/// Maximum single request payload size (128 MiB) to guard against OOM/integer overflow.
+pub const MAX_DSTORAGE_REQUEST_BYTES: usize = 128 * 1024 * 1024;
+
+const GDEFLATE_ID: u8 = 0x04;
+const GDEFLATE_MAGIC: u8 = GDEFLATE_ID ^ 0xFF;
+const GDEFLATE_TILE_SIZE: usize = 65_536;
+const MAX_GDEFLATE_TILES: usize = 4096;
+
+/// Parsed 8-byte GDeflate tile-stream header (`TileStreamHeader`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GDeflateStreamHeader {
+    pub id: u8,
+    pub magic: u8,
+    pub num_tiles: u16,
+    pub tile_size_idx: u8,
+    pub last_tile_size: u32,
+}
+
+impl GDeflateStreamHeader {
+    /// Parses and validates an 8-byte GDeflate tile-stream header.
+    pub fn parse(input: &[u8]) -> Result<Self, i32> {
+        if input.len() < 8 {
+            return Err(E_INVALIDARG);
+        }
+        let id = input[0];
+        let magic = input[1];
+        if id != GDEFLATE_ID || magic != GDEFLATE_MAGIC {
+            return Err(E_INVALIDARG);
+        }
+        let num_tiles = u16::from_le_bytes([input[2], input[3]]);
+        if num_tiles == 0 || usize::from(num_tiles) > MAX_GDEFLATE_TILES {
+            return Err(E_INVALIDARG);
+        }
+        let flags = u32::from_le_bytes([input[4], input[5], input[6], input[7]]);
+        let tile_size_idx = (flags & 0x03) as u8;
+        let reserved_lo = (flags >> 2) & 0x03;
+        let last_tile_size = (flags >> 4) & 0x0003_FFFF;
+        let reserved_hi = flags >> 22;
+        if tile_size_idx != 0 || reserved_lo != 0 || reserved_hi != 0 {
+            return Err(E_INVALIDARG);
+        }
+        let tile_size = GDEFLATE_TILE_SIZE as u32;
+        if last_tile_size > tile_size {
+            return Err(E_INVALIDARG);
+        }
+        Ok(Self {
+            id,
+            magic,
+            num_tiles,
+            tile_size_idx,
+            last_tile_size,
+        })
+    }
+
+    /// Computes total uncompressed output size with strict overflow and anti-OOM guards.
+    pub fn total_uncompressed_size(self) -> Result<usize, i32> {
+        let n = usize::from(self.num_tiles);
+        if n == 0 {
+            return Err(E_INVALIDARG);
+        }
+        let full_tiles = n - 1;
+        let last_len = if self.last_tile_size == 0 {
+            GDEFLATE_TILE_SIZE
+        } else {
+            self.last_tile_size as usize
+        };
+        let total = full_tiles
+            .checked_mul(GDEFLATE_TILE_SIZE)
+            .and_then(|v| v.checked_add(last_len))
+            .ok_or(E_INVALIDARG)?;
+        if total > MAX_DSTORAGE_REQUEST_BYTES {
+            return Err(E_INVALIDARG);
+        }
+        Ok(total)
+    }
+}
+
+/// Validates and decodes a GDeflate tile stream.
+///
+/// Stored (uncompressed) tiles are decoded directly. Valid 32-lane Huffman-compressed
+/// tiles return `E_NOTIMPL` after full header, offset table, truncation, and size checks.
+pub fn decode_gdeflate_stream(
+    input: &[u8],
+    expected_uncompressed_size: u32,
+) -> Result<Vec<u8>, i32> {
+    let header = GDeflateStreamHeader::parse(input)?;
+    let total_out = header.total_uncompressed_size()?;
+    if expected_uncompressed_size != 0 && expected_uncompressed_size as usize != total_out {
+        return Err(E_INVALIDARG);
+    }
+
+    let n = usize::from(header.num_tiles);
+    let table_bytes = n.checked_mul(4).ok_or(E_INVALIDARG)?;
+    let data_start = 8usize.checked_add(table_bytes).ok_or(E_INVALIDARG)?;
+    if data_start > input.len() {
+        return Err(E_INVALIDARG);
+    }
+
+    // Tile offset table holds `num_tiles` little-endian offsets relative to `data_start`.
+    // Entry 0 must be 0; the final tile runs from `offsets[n - 1]` to the end of `input`.
+    let mut offsets = Vec::with_capacity(n);
+    for i in 0..n {
+        let base = 8 + i * 4;
+        let off = u32::from_le_bytes([
+            input[base],
+            input[base + 1],
+            input[base + 2],
+            input[base + 3],
+        ]) as usize;
+        if i == 0 && off != 0 {
+            return Err(E_INVALIDARG);
+        }
+        if i > 0 && off < offsets[i - 1] {
+            return Err(E_INVALIDARG);
+        }
+        let abs_off = data_start.checked_add(off).ok_or(E_INVALIDARG)?;
+        if abs_off > input.len() {
+            return Err(E_INVALIDARG);
+        }
+        offsets.push(off);
+    }
+
+    let mut out = Vec::with_capacity(total_out);
+    for i in 0..n {
+        let start = data_start + offsets[i];
+        let end = if i + 1 < n {
+            data_start + offsets[i + 1]
+        } else {
+            input.len()
+        };
+        if end < start || end > input.len() {
+            return Err(E_INVALIDARG);
+        }
+        let tile_in = &input[start..end];
+        let tile_out_len = if i + 1 < n || header.last_tile_size == 0 {
+            GDEFLATE_TILE_SIZE
+        } else {
+            header.last_tile_size as usize
+        };
+        if tile_in.is_empty() {
+            return Err(E_INVALIDARG);
+        }
+        if tile_in.len() == tile_out_len {
+            out.extend_from_slice(tile_in);
+        } else if tile_in.len() > tile_out_len {
+            return Err(E_INVALIDARG);
+        } else {
+            return Err(E_NOTIMPL);
+        }
+    }
+
+    if out.len() != total_out {
+        return Err(E_FAIL);
+    }
+    Ok(out)
+}
 
 /// Win64 `DSTORAGE_QUEUE_DESC` matching `dstorage.h`.
 #[repr(C)]
@@ -491,11 +653,14 @@ pub unsafe fn dstorage_get_factory_com(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> i32 {
-    if ppv.is_null() {
+    if !is_valid_mut_ptr(ppv) {
         return E_POINTER;
     }
     *ppv = ptr::null_mut();
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let g = *riid;
         if g != IID_IUNKNOWN && g != IID_IDSTORAGE_FACTORY {
             return E_NOINTERFACE;
@@ -693,24 +858,27 @@ win64_abi_fn!(ds_factory_create_queue(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> i32 {
-    if ppv.is_null() {
+    if !is_valid_mut_ptr(ppv) {
         return E_POINTER;
     }
     *ppv = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if obj.kind != DStorageComKind::Factory || desc_ptr.is_null() {
+    if obj.kind != DStorageComKind::Factory || !is_valid_ptr(desc_ptr) {
         return E_INVALIDARG;
     }
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let g = *riid;
         if g != IID_IUNKNOWN && g != IID_IDSTORAGE_QUEUE && g != IID_IDSTORAGE_QUEUE1 {
             return E_NOINTERFACE;
         }
     }
     let desc = ptr::read_unaligned(desc_ptr);
-    if desc.capacity == 0 {
+    if desc.capacity == 0 || desc.capacity > DSTORAGE_MAX_QUEUE_CAPACITY {
         return E_INVALIDARG;
     }
     let q_name = read_utf8_cstr(desc.name as usize as *const u8, 256);
@@ -767,24 +935,30 @@ win64_abi_fn!(ds_factory_create_status_array(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> i32 {
-    if ppv.is_null() {
+    if !is_valid_mut_ptr(ppv) {
         return E_POINTER;
     }
     *ppv = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if obj.kind != DStorageComKind::Factory || capacity == 0 {
+    if obj.kind != DStorageComKind::Factory
+        || capacity == 0
+        || capacity > DSTORAGE_MAX_STATUS_ARRAY_CAPACITY
+    {
         return E_INVALIDARG;
     }
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let g = *riid;
         if g != IID_IUNKNOWN && g != IID_IDSTORAGE_STATUS_ARRAY {
             return E_NOINTERFACE;
         }
     }
     let id = obj.bridge.alloc_id();
-    let slots = (0..capacity.min(65536)).map(|_| AtomicSlotState::new()).collect();
+    let slots = (0..capacity).map(|_| AtomicSlotState::new()).collect();
     obj.bridge
         .state
         .lock()
@@ -811,17 +985,20 @@ win64_abi_fn!(ds_factory_open_file(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> i32 {
-    if ppv.is_null() {
+    if !is_valid_mut_ptr(ppv) {
         return E_POINTER;
     }
     *ppv = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if obj.kind != DStorageComKind::Factory || path_ptr.is_null() {
+    if obj.kind != DStorageComKind::Factory || !is_valid_ptr(path_ptr) {
         return E_INVALIDARG;
     }
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let g = *riid;
         if g != IID_IUNKNOWN && g != IID_IDSTORAGE_FILE {
             return E_NOINTERFACE;
@@ -926,7 +1103,7 @@ win64_abi_fn!(ds_file_get_info(
     this: *mut DStorageComObject,
     info_ptr: *mut Win32ByHandleFileInformation,
 ) -> i32 {
-    if info_ptr.is_null() {
+    if !is_valid_mut_ptr(info_ptr) {
         return E_POINTER;
     }
     let Some(obj) = valid_obj(this) else {
@@ -1019,10 +1196,16 @@ fn parse_queued_request(raw: &DStorageRequestRaw) -> QueuedCommand {
     let source = if src_ty == DSTORAGE_REQUEST_SOURCE_MEMORY {
         let src_ptr = raw.source_words[0] as usize as *const u8;
         let src_size = (raw.source_words[1] & 0xFFFF_FFFF) as u32;
-        if !is_valid_ptr(src_ptr) {
+        let size_usize = src_size as usize;
+        if size_usize > MAX_DSTORAGE_REQUEST_BYTES
+            || !is_valid_ptr(src_ptr)
+            || (src_ptr as usize)
+                .checked_add(size_usize)
+                .map_or(true, |end| end > MAX_VALID_GUEST_PTR)
+        {
             QueuedSource::InvalidFilePtr
         } else {
-            let bytes = unsafe { std::slice::from_raw_parts(src_ptr, src_size as usize) }.to_vec();
+            let bytes = unsafe { std::slice::from_raw_parts(src_ptr, size_usize) }.to_vec();
             QueuedSource::Memory(bytes)
         }
     } else {
@@ -1043,7 +1226,13 @@ fn parse_queued_request(raw: &DStorageRequestRaw) -> QueuedCommand {
         DSTORAGE_REQUEST_DESTINATION_MEMORY => {
             let addr = raw.destination_words[0] as usize;
             let size = (raw.destination_words[1] & 0xFFFF_FFFF) as u32;
-            if !is_valid_guest_addr(addr) {
+            let size_usize = size as usize;
+            if size_usize > MAX_DSTORAGE_REQUEST_BYTES
+                || !is_valid_guest_addr(addr)
+                || addr
+                    .checked_add(size_usize)
+                    .map_or(true, |end| end > MAX_VALID_GUEST_PTR)
+            {
                 QueuedDest::Invalid
             } else {
                 QueuedDest::Memory { addr, size }
@@ -1053,13 +1242,19 @@ fn parse_queued_request(raw: &DStorageRequestRaw) -> QueuedCommand {
             let res_ptr = raw.destination_words[0] as usize as *mut c_void;
             let offset = raw.destination_words[1];
             let size = (raw.destination_words[2] & 0xFFFF_FFFF) as u32;
-            match D3D12ComBridge::resolve_com_resource_id(res_ptr) {
-                Some(res_id) => QueuedDest::Buffer {
-                    res_id,
-                    offset,
-                    size,
-                },
-                None => QueuedDest::Invalid,
+            if (size as usize) > MAX_DSTORAGE_REQUEST_BYTES
+                || offset.checked_add(u64::from(size)).is_none()
+            {
+                QueuedDest::Invalid
+            } else {
+                match D3D12ComBridge::resolve_com_resource_id(res_ptr) {
+                    Some(res_id) => QueuedDest::Buffer {
+                        res_id,
+                        offset,
+                        size,
+                    },
+                    None => QueuedDest::Invalid,
+                }
             }
         }
         DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION => {
@@ -1135,7 +1330,13 @@ fn dispatch_queue_batch(
                     source,
                     dest,
                 } => {
-                    let res = execute_dstorage_request(&b, *compression, source, dest);
+                    let res = execute_dstorage_request(
+                        &b,
+                        *compression,
+                        raw.uncompressed_size,
+                        source,
+                        dest,
+                    );
                     match res {
                         Ok(n) => {
                             streamed_bytes += n as u64;
@@ -1250,13 +1451,16 @@ fn dispatch_queue_batch(
 fn execute_dstorage_request(
     bridge: &DStorageComBridge,
     compression: u8,
+    uncompressed_size: u32,
     source: &QueuedSource,
     dest: &QueuedDest,
 ) -> Result<usize, i32> {
-    if compression != DSTORAGE_COMPRESSION_FORMAT_NONE {
+    if compression != DSTORAGE_COMPRESSION_FORMAT_NONE
+        && compression != DSTORAGE_COMPRESSION_FORMAT_GDEFLATE
+    {
         return Err(E_NOTIMPL);
     }
-    let payload: Vec<u8> = match source {
+    let raw_payload: Vec<u8> = match source {
         QueuedSource::InvalidFilePtr => return Err(E_INVALIDARG),
         QueuedSource::Memory(bytes) => bytes.clone(),
         QueuedSource::File {
@@ -1264,6 +1468,9 @@ fn execute_dstorage_request(
             offset,
             size,
         } => {
+            if (*size as usize) > MAX_DSTORAGE_REQUEST_BYTES {
+                return Err(E_INVALIDARG);
+            }
             let file_arc = bridge
                 .state
                 .lock()
@@ -1279,7 +1486,11 @@ fn execute_dstorage_request(
                 let _ = &g.guest_path;
                 (g.vfs_handle, g.closed, g.size_bytes)
             };
-            if closed || offset.saturating_add(u64::from(*size)) > file_size {
+            if closed
+                || offset
+                    .checked_add(u64::from(*size))
+                    .map_or(true, |end| end > file_size)
+            {
                 return Err(E_INVALIDARG);
             }
             let data = bridge
@@ -1293,12 +1504,26 @@ fn execute_dstorage_request(
         }
     };
 
+    let payload = if compression == DSTORAGE_COMPRESSION_FORMAT_GDEFLATE {
+        decode_gdeflate_stream(&raw_payload, uncompressed_size)?
+    } else {
+        if uncompressed_size != 0 && uncompressed_size as usize != raw_payload.len() {
+            return Err(E_INVALIDARG);
+        }
+        raw_payload
+    };
+
     match dest {
         QueuedDest::Invalid => Err(E_INVALIDARG),
         QueuedDest::Memory { addr, size } => {
-            let copy_len = payload.len().min(*size as usize);
-            unsafe {
-                ptr::copy_nonoverlapping(payload.as_ptr(), (*addr) as *mut u8, copy_len);
+            if payload.len() > *size as usize {
+                return Err(E_INVALIDARG);
+            }
+            let copy_len = payload.len();
+            if copy_len > 0 {
+                unsafe {
+                    ptr::copy_nonoverlapping(payload.as_ptr(), (*addr) as *mut u8, copy_len);
+                }
             }
             Ok(copy_len)
         }
@@ -1307,8 +1532,11 @@ fn execute_dstorage_request(
             offset,
             size,
         } => {
+            if payload.len() > *size as usize {
+                return Err(E_INVALIDARG);
+            }
             let d3d12 = bridge.d3d12.as_ref().ok_or(E_FAIL)?;
-            let copy_len = payload.len().min(*size as usize);
+            let copy_len = payload.len();
             d3d12
                 .write_resource_region_and_upload(*res_id, *offset, &payload[..copy_len])
                 .map_err(|_| E_FAIL)?;
@@ -1336,18 +1564,41 @@ fn push_cmd_and_maybe_autosubmit(obj: &DStorageComObject, cmd: QueuedCommand) {
     let Some(q_arc) = q_arc else {
         return;
     };
-    let should_submit = {
+    let (flush_cmd, should_submit) = {
         let mut q = q_arc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if q.closed {
             return;
         }
-        q.pending.push_back(cmd);
-        let half = ((q.desc.capacity as usize) / 2).max(1);
-        q.desc.capacity >= 2 && q.pending.len() >= half
+        let cap = q.desc.capacity as usize;
+        if q.pending.len() >= cap {
+            (Some(cmd), false)
+        } else {
+            q.pending.push_back(cmd);
+            let half = (cap / 2).max(1);
+            let submit = (cap >= 2 && q.pending.len() >= half) || q.pending.len() >= cap;
+            (None, submit)
+        }
     };
-    if should_submit {
+    if let Some(cmd) = flush_cmd {
+        dispatch_queue_batch(&obj.bridge, obj.id, Arc::clone(&q_arc));
+        let submit_after = {
+            let mut q = q_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if q.closed {
+                return;
+            }
+            let cap = q.desc.capacity as usize;
+            q.pending.push_back(cmd);
+            let half = (cap / 2).max(1);
+            (cap >= 2 && q.pending.len() >= half) || q.pending.len() >= cap
+        };
+        if submit_after {
+            dispatch_queue_batch(&obj.bridge, obj.id, q_arc);
+        }
+    } else if should_submit {
         dispatch_queue_batch(&obj.bridge, obj.id, q_arc);
     }
 }
@@ -1359,7 +1610,7 @@ win64_abi_fn!(ds_queue_enqueue_request(
     let Some(obj) = valid_obj(this) else {
         return;
     };
-    if obj.kind != DStorageComKind::Queue || req_ptr.is_null() {
+    if obj.kind != DStorageComKind::Queue || !is_valid_ptr(req_ptr) {
         return;
     }
     let raw = ptr::read_unaligned(req_ptr);
@@ -1519,7 +1770,7 @@ win64_abi_fn!(ds_queue_retrieve_error_record(
     this: *mut DStorageComObject,
     record_ptr: *mut DStorageErrorRecord,
 ) -> () {
-    if record_ptr.is_null() {
+    if !is_valid_mut_ptr(record_ptr) {
         return;
     }
     let Some(obj) = valid_obj(this) else {
@@ -2126,5 +2377,364 @@ mod tests {
                 assert!(read_utf8_cstr(bad.cast::<u8>(), 64).is_empty());
             }
         }
+    }
+
+    fn build_gdeflate_stored_stream(tiles: &[&[u8]]) -> Vec<u8> {
+        let num_tiles = tiles.len() as u16;
+        let last_len = tiles.last().map_or(0, |t| t.len());
+        let last_field = if last_len == GDEFLATE_TILE_SIZE {
+            0u32
+        } else {
+            last_len as u32
+        };
+        let flags = last_field << 4;
+        let mut out = Vec::new();
+        out.push(GDEFLATE_ID);
+        out.push(GDEFLATE_MAGIC);
+        out.extend_from_slice(&num_tiles.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        let mut off = 0u32;
+        for t in tiles {
+            out.extend_from_slice(&off.to_le_bytes());
+            off += t.len() as u32;
+        }
+        for t in tiles {
+            out.extend_from_slice(t);
+        }
+        out
+    }
+
+    #[test]
+    fn dstorage_validation_limits_memory_source_and_gdeflate_tiles() {
+        let rec = recorder();
+        let next_h = Arc::new(AtomicU64::new(0x2000));
+        let vfs = Arc::new(VfsRouter::new(Arc::clone(&next_h)));
+        let thr = Arc::new(ThreadingRuntime::new(next_h));
+        let ds = DStorageComBridge::new(vfs, Some(Arc::clone(&thr)), None, rec.clone());
+
+        // Single-tile stored GDeflate decode.
+        let single_payload: Vec<u8> = (0..1234usize)
+            .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+            .collect();
+        let single_stream = build_gdeflate_stored_stream(&[&single_payload]);
+        let decoded = decode_gdeflate_stream(&single_stream, single_payload.len() as u32).unwrap();
+        assert_eq!(decoded, single_payload);
+
+        // Multi-tile stored GDeflate batch (64 KiB full tile + 513-byte tail tile).
+        let tile0: Vec<u8> = (0..GDEFLATE_TILE_SIZE).map(|i| (i & 0xFF) as u8).collect();
+        let tile1: Vec<u8> = (0..513usize).map(|i| ((i ^ 0xA5) & 0xFF) as u8).collect();
+        let multi_stream = build_gdeflate_stored_stream(&[&tile0, &tile1]);
+        let expected_len = (GDEFLATE_TILE_SIZE + 513) as u32;
+        let decoded_multi = decode_gdeflate_stream(&multi_stream, expected_len).unwrap();
+        assert_eq!(decoded_multi.len(), expected_len as usize);
+        assert_eq!(&decoded_multi[..GDEFLATE_TILE_SIZE], tile0.as_slice());
+        assert_eq!(&decoded_multi[GDEFLATE_TILE_SIZE..], tile1.as_slice());
+
+        // Decompression size mismatch rejected.
+        assert_eq!(
+            decode_gdeflate_stream(&single_stream, single_payload.len() as u32 + 1),
+            Err(E_INVALIDARG)
+        );
+        // Corrupt header/magic rejected.
+        let mut bad_magic = single_stream.clone();
+        bad_magic[1] = 0x00;
+        assert_eq!(decode_gdeflate_stream(&bad_magic, 0), Err(E_INVALIDARG));
+        // Zero tiles rejected.
+        let mut zero_tiles = single_stream.clone();
+        zero_tiles[2..4].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(decode_gdeflate_stream(&zero_tiles, 0), Err(E_INVALIDARG));
+        // Truncated tile offset table rejected.
+        assert_eq!(
+            decode_gdeflate_stream(&single_stream[..10], 0),
+            Err(E_INVALIDARG)
+        );
+        // Oversized tile (> uncompressed tile size) rejected.
+        let mut oversized = single_stream.clone();
+        oversized.push(0x99);
+        assert_eq!(decode_gdeflate_stream(&oversized, 0), Err(E_INVALIDARG));
+        // Compressed (shorter-than-tile) payload returns E_NOTIMPL cleanly.
+        assert_eq!(
+            decode_gdeflate_stream(&single_stream[..single_stream.len() - 1], 0),
+            Err(E_NOTIMPL)
+        );
+        // Non-monotonic offsets rejected.
+        let mut bad_off = multi_stream.clone();
+        bad_off[12..16].copy_from_slice(&0u32.to_le_bytes());
+        bad_off[8..12].copy_from_slice(&16u32.to_le_bytes());
+        assert_eq!(decode_gdeflate_stream(&bad_off, 0), Err(E_INVALIDARG));
+        // Oversized declared output rejected (num_tiles=4096 -> 256 MiB > 128 MiB cap).
+        let huge_hdr = GDeflateStreamHeader {
+            id: GDEFLATE_ID,
+            magic: GDEFLATE_MAGIC,
+            num_tiles: 4096,
+            tile_size_idx: 0,
+            last_tile_size: 0,
+        };
+        assert_eq!(huge_hdr.total_uncompressed_size(), Err(E_INVALIDARG));
+
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            type AbiRel = unsafe extern "win64" fn(*mut DStorageComObject) -> u32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiRel = unsafe extern "system" fn(*mut DStorageComObject) -> u32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiCreateQ = unsafe extern "win64" fn(
+                *mut DStorageComObject,
+                *const DStorageQueueDesc,
+                *const Guid,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiCreateQ = unsafe extern "system" fn(
+                *mut DStorageComObject,
+                *const DStorageQueueDesc,
+                *const Guid,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiCreateStatus = unsafe extern "win64" fn(
+                *mut DStorageComObject,
+                u32,
+                *const u8,
+                *const Guid,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiCreateStatus = unsafe extern "system" fn(
+                *mut DStorageComObject,
+                u32,
+                *const u8,
+                *const Guid,
+                *mut *mut c_void,
+            ) -> i32;
+            #[cfg(target_arch = "x86_64")]
+            type AbiEnqReq =
+                unsafe extern "win64" fn(*mut DStorageComObject, *const DStorageRequestRaw);
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiEnqReq =
+                unsafe extern "system" fn(*mut DStorageComObject, *const DStorageRequestRaw);
+            #[cfg(target_arch = "x86_64")]
+            type AbiEnqSt =
+                unsafe extern "win64" fn(*mut DStorageComObject, *mut DStorageComObject, u32);
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiEnqSt =
+                unsafe extern "system" fn(*mut DStorageComObject, *mut DStorageComObject, u32);
+            #[cfg(target_arch = "x86_64")]
+            type AbiSubmit = unsafe extern "win64" fn(*mut DStorageComObject);
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiSubmit = unsafe extern "system" fn(*mut DStorageComObject);
+            #[cfg(target_arch = "x86_64")]
+            type AbiIsComp = unsafe extern "win64" fn(*mut DStorageComObject, u32) -> bool;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiIsComp = unsafe extern "system" fn(*mut DStorageComObject, u32) -> bool;
+            #[cfg(target_arch = "x86_64")]
+            type AbiGetHr = unsafe extern "win64" fn(*mut DStorageComObject, u32) -> i32;
+            #[cfg(not(target_arch = "x86_64"))]
+            type AbiGetHr = unsafe extern "system" fn(*mut DStorageComObject, u32) -> i32;
+
+            let mut factory_raw = ptr::null_mut();
+            assert_eq!(
+                dstorage_get_factory_com(&ds, &IID_IDSTORAGE_FACTORY, &mut factory_raw),
+                S_OK
+            );
+            let factory = factory_raw.cast::<DStorageComObject>();
+            let f_rel: AbiRel = vslot(factory, 2);
+            let f_create_q: AbiCreateQ = vslot(factory, 3);
+            let f_create_st: AbiCreateStatus = vslot(factory, 5);
+
+            // Queue & StatusArray capacity limits enforced.
+            let mut out = ptr::null_mut();
+            let bad_q_zero = DStorageQueueDesc {
+                capacity: 0,
+                ..Default::default()
+            };
+            assert_eq!(
+                f_create_q(factory, &bad_q_zero, &IID_IDSTORAGE_QUEUE, &mut out),
+                E_INVALIDARG
+            );
+            let bad_q_huge = DStorageQueueDesc {
+                capacity: DSTORAGE_MAX_QUEUE_CAPACITY + 1,
+                ..Default::default()
+            };
+            assert_eq!(
+                f_create_q(factory, &bad_q_huge, &IID_IDSTORAGE_QUEUE, &mut out),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                f_create_st(
+                    factory,
+                    0,
+                    ptr::null(),
+                    &IID_IDSTORAGE_STATUS_ARRAY,
+                    &mut out
+                ),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                f_create_st(
+                    factory,
+                    DSTORAGE_MAX_STATUS_ARRAY_CAPACITY + 1,
+                    ptr::null(),
+                    &IID_IDSTORAGE_STATUS_ARRAY,
+                    &mut out
+                ),
+                E_INVALIDARG
+            );
+
+            // Memory -> Memory GDeflate stored stream through queue.
+            let ok_q_desc = DStorageQueueDesc {
+                source_type: DSTORAGE_REQUEST_SOURCE_MEMORY,
+                capacity: 16,
+                ..Default::default()
+            };
+            let mut q_raw = ptr::null_mut();
+            assert_eq!(
+                f_create_q(factory, &ok_q_desc, &IID_IDSTORAGE_QUEUE1, &mut q_raw),
+                S_OK
+            );
+            let queue = q_raw.cast::<DStorageComObject>();
+            let mut st_raw = ptr::null_mut();
+            assert_eq!(
+                f_create_st(
+                    factory,
+                    4,
+                    ptr::null(),
+                    &IID_IDSTORAGE_STATUS_ARRAY,
+                    &mut st_raw
+                ),
+                S_OK
+            );
+            let status = st_raw.cast::<DStorageComObject>();
+
+            let f_enq_req: AbiEnqReq = vslot(queue, 3);
+            let f_enq_st: AbiEnqSt = vslot(queue, 4);
+            let f_submit: AbiSubmit = vslot(queue, 6);
+            let f_st_comp: AbiIsComp = vslot(status, 3);
+            let f_st_hr: AbiGetHr = vslot(status, 4);
+
+            let mut dst = vec![0u8; single_payload.len()];
+            let req = DStorageRequestRaw {
+                options: DStorageRequestOptions {
+                    compression_and_reserved: u64::from(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE),
+                    source_and_dest_flags: DSTORAGE_REQUEST_SOURCE_MEMORY
+                        | (DSTORAGE_REQUEST_DESTINATION_MEMORY << 1),
+                },
+                source_words: [
+                    single_stream.as_ptr() as usize as u64,
+                    single_stream.len() as u64,
+                    0,
+                ],
+                destination_words: [dst.as_mut_ptr() as usize as u64, dst.len() as u64, 0, 0, 0],
+                uncompressed_size: single_payload.len() as u32,
+                ..Default::default()
+            };
+            f_enq_req(queue, &req);
+            f_enq_st(queue, status, 0);
+            f_submit(queue);
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !f_st_comp(status, 0) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(f_st_comp(status, 0));
+            assert_eq!(f_st_hr(status, 0), S_OK);
+            assert_eq!(dst, single_payload);
+
+            // Oversized memory source rejected cleanly (no OOM/panic).
+            let bad_mem_req = DStorageRequestRaw {
+                options: DStorageRequestOptions {
+                    compression_and_reserved: 0,
+                    source_and_dest_flags: DSTORAGE_REQUEST_SOURCE_MEMORY
+                        | (DSTORAGE_REQUEST_DESTINATION_MEMORY << 1),
+                },
+                source_words: [single_stream.as_ptr() as usize as u64, u32::MAX as u64, 0],
+                destination_words: [dst.as_mut_ptr() as usize as u64, dst.len() as u64, 0, 0, 0],
+                ..Default::default()
+            };
+            f_enq_req(queue, &bad_mem_req);
+            f_enq_st(queue, status, 1);
+            f_submit(queue);
+            let deadline2 = Instant::now() + Duration::from_secs(5);
+            while !f_st_comp(status, 1) && Instant::now() < deadline2 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(f_st_comp(status, 1));
+            assert_eq!(f_st_hr(status, 1), E_INVALIDARG);
+
+            for o in [status, queue, factory] {
+                f_rel(o);
+            }
+        }
+        assert_eq!(ds.leaked_com_object_count(), 0);
+    }
+
+    #[test]
+    fn dstorage_fuzz_1000_malformed_gdeflate_and_requests_no_panics() {
+        let rec = recorder();
+        let next_h = Arc::new(AtomicU64::new(0x3000));
+        let vfs = Arc::new(VfsRouter::new(next_h));
+        let ds = DStorageComBridge::new(vfs, None, None, rec);
+
+        let mut seed: u64 = 0x5EED_0686_D570_u64;
+        let next = |s: &mut u64| -> u64 {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *s
+        };
+
+        for i in 0..1000u32 {
+            let r = next(&mut seed);
+            let len = (r as usize) % 96;
+            let mut buf = Vec::with_capacity(len);
+            for _ in 0..len {
+                buf.push((next(&mut seed) & 0xFF) as u8);
+            }
+            // Bias 25% of cases to carry the valid GDeflate magic prefix.
+            if i % 4 == 0 && buf.len() >= 2 {
+                buf[0] = GDEFLATE_ID;
+                buf[1] = GDEFLATE_MAGIC;
+            }
+            let expected_sz = if i % 3 == 0 { 0 } else { (r >> 16) as u32 };
+            let _ = decode_gdeflate_stream(&buf, expected_sz);
+
+            let raw = DStorageRequestRaw {
+                options: DStorageRequestOptions {
+                    compression_and_reserved: next(&mut seed),
+                    source_and_dest_flags: next(&mut seed),
+                },
+                source_words: [
+                    if i % 2 == 0 { 0 } else { next(&mut seed) },
+                    next(&mut seed),
+                    next(&mut seed),
+                ],
+                destination_words: [
+                    if i % 2 == 0 { 0 } else { next(&mut seed) },
+                    next(&mut seed),
+                    next(&mut seed),
+                    next(&mut seed),
+                    next(&mut seed),
+                ],
+                uncompressed_size: expected_sz,
+                ..Default::default()
+            };
+            let cmd = parse_queued_request(&raw);
+            if let QueuedCommand::Request {
+                compression,
+                source,
+                dest,
+                raw,
+            } = cmd
+            {
+                let _ = execute_dstorage_request(
+                    &ds,
+                    compression,
+                    raw.uncompressed_size,
+                    &source,
+                    &dest,
+                );
+            }
+        }
+        assert_eq!(ds.leaked_com_object_count(), 0);
     }
 }

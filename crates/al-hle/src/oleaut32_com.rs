@@ -864,8 +864,8 @@ impl OleAut32State {
         if !is_valid_guest_mut_ptr(psa) {
             return E_INVALIDARG;
         }
-        {
-            let map = self
+        let rec = {
+            let mut map = self
                 .safe_arrays
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -876,14 +876,10 @@ impl OleAut32State {
             if c_locks > 0 {
                 return DISP_E_ARRAYISLOCKED;
             }
-        }
-        let Some(rec) = self
-            .safe_arrays
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&(psa as usize))
-        else {
-            return E_INVALIDARG;
+            let Some(r) = map.remove(&(psa as usize)) else {
+                return E_INVALIDARG;
+            };
+            r
         };
 
         if let Some((dp, dl)) = rec.data_alloc {
@@ -1036,7 +1032,21 @@ impl OleAut32State {
                     }
                 }
                 _ => {
-                    let bytes = new_rec.total_elements * (hdr.cb_elements as usize);
+                    if hdr.cb_elements != new_rec.cb_elements {
+                        let _ = unsafe { self.safe_array_destroy(copy) };
+                        return E_INVALIDARG;
+                    }
+                    let Some(bytes) = new_rec
+                        .total_elements
+                        .checked_mul(new_rec.cb_elements as usize)
+                    else {
+                        let _ = unsafe { self.safe_array_destroy(copy) };
+                        return DISP_E_OVERFLOW;
+                    };
+                    if bytes > MAX_SAFEARRAY_BYTES {
+                        let _ = unsafe { self.safe_array_destroy(copy) };
+                        return E_INVALIDARG;
+                    }
                     unsafe { ptr::copy_nonoverlapping(src_data, dst_data, bytes) };
                 }
             }
@@ -1084,6 +1094,9 @@ impl OleAut32State {
             return E_INVALIDARG;
         }
         let c_dims = u32::from(unsafe { ptr::read_unaligned(&raw const (*psa).c_dims) });
+        if c_dims == 0 || c_dims as usize > MAX_SAFEARRAY_DIMS {
+            return E_INVALIDARG;
+        }
         if n_dim == 0 || n_dim > c_dims {
             return DISP_E_BADINDEX;
         }
@@ -1108,6 +1121,9 @@ impl OleAut32State {
             return E_INVALIDARG;
         }
         let c_dims = u32::from(unsafe { ptr::read_unaligned(&raw const (*psa).c_dims) });
+        if c_dims == 0 || c_dims as usize > MAX_SAFEARRAY_DIMS {
+            return E_INVALIDARG;
+        }
         if n_dim == 0 || n_dim > c_dims {
             return DISP_E_BADINDEX;
         }
@@ -1240,8 +1256,11 @@ impl OleAut32State {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&(psa as usize))
-            .map(|r| (r.vt, r.total_elements));
-        if let Some((_, total)) = tracked {
+            .map(|r| (r.vt, r.total_elements, r.c_dims, r.cb_elements));
+        if let Some((_, total, rec_dims, rec_cb)) = tracked {
+            if hdr.c_dims != rec_dims || hdr.cb_elements != rec_cb {
+                return Err(E_INVALIDARG);
+            }
             if linear_idx >= total {
                 return Err(DISP_E_BADINDEX);
             }
@@ -1253,7 +1272,7 @@ impl OleAut32State {
             .checked_mul(hdr.cb_elements as usize)
             .ok_or(DISP_E_BADINDEX)?;
         let vt = tracked
-            .map(|(v, _)| v)
+            .map(|(v, _, _, _)| v)
             .or_else(|| unsafe { infer_safe_array_vartype(psa) })
             .unwrap_or(VT_UI1);
         Ok((
@@ -1885,7 +1904,7 @@ impl OleAut32State {
         if src_vt == VT_EMPTY {
             return match target_vt {
                 VT_BOOL | VT_I1 | VT_UI1 | VT_I2 | VT_UI2 | VT_I4 | VT_UI4 | VT_I8 | VT_UI8
-                | VT_INT | VT_UINT | VT_R4 | VT_R8 | VT_DATE => Ok(Variant {
+                | VT_INT | VT_UINT | VT_R4 | VT_R8 | VT_DATE | VT_CY => Ok(Variant {
                     vt: target_vt,
                     ..Variant::default()
                 }),
@@ -1934,7 +1953,7 @@ impl OleAut32State {
                 VT_UI2 => u16_from_data(&src.data) != 0,
                 VT_I4 | VT_INT => i32_from_data(&src.data) != 0,
                 VT_UI4 | VT_UINT => u32_from_data(&src.data) != 0,
-                VT_I8 => i64_from_data(&src.data) != 0,
+                VT_I8 | VT_CY => i64_from_data(&src.data) != 0,
                 VT_UI8 => u64_from_data(&src.data, 0) != 0,
                 VT_R4 => {
                     let v = f32_from_data(&src.data);
@@ -1974,6 +1993,27 @@ impl OleAut32State {
                 ..Variant::default()
             };
             out.data[0..8].copy_from_slice(&d.to_le_bytes());
+            return Ok(out);
+        }
+
+        // Convert to VT_CY (signed i64 scaled by 10,000).
+        if target_vt == VT_CY {
+            let cy = match src_vt {
+                VT_BSTR => {
+                    let s =
+                        unsafe { self.read_bstr_string(u64_from_data(&src.data, 0) as *const u16) };
+                    parse_bstr_currency(&s)?
+                }
+                _ => {
+                    let num = unsafe { self.variant_to_exact_num(src)? };
+                    num.to_currency()?
+                }
+            };
+            let mut out = Variant {
+                vt: VT_CY,
+                ..Variant::default()
+            };
+            out.data[0..8].copy_from_slice(&cy.to_le_bytes());
             return Ok(out);
         }
 
@@ -2049,6 +2089,7 @@ impl OleAut32State {
             VT_UI4 | VT_UINT => Ok(f64::from(u32_from_data(&src.data))),
             VT_I8 => Ok(i64_from_data(&src.data) as f64),
             VT_UI8 => Ok(u64_from_data(&src.data, 0) as f64),
+            VT_CY => Ok((i64_from_data(&src.data) as f64) / 10_000.0),
             VT_BOOL => Ok(f64::from(i16_from_data(&src.data))),
             VT_R4 => Ok(f64::from(f32_from_data(&src.data))),
             VT_R8 | VT_DATE => Ok(f64_from_data(&src.data)),
@@ -2083,6 +2124,7 @@ impl OleAut32State {
             VT_UI4 | VT_UINT => Ok(ExactNum::Unsigned(u64::from(u32_from_data(&src.data)))),
             VT_I8 => Ok(ExactNum::Signed(i64_from_data(&src.data))),
             VT_UI8 => Ok(ExactNum::Unsigned(u64_from_data(&src.data, 0))),
+            VT_CY => Ok(ExactNum::Currency(i64_from_data(&src.data))),
             VT_BOOL => Ok(ExactNum::Signed(i64::from(i16_from_data(&src.data)))),
             VT_R4 => Ok(ExactNum::Float(f64::from(f32_from_data(&src.data)))),
             VT_R8 | VT_DATE => Ok(ExactNum::Float(f64_from_data(&src.data))),
@@ -2108,6 +2150,7 @@ impl OleAut32State {
             VT_UI4 | VT_UINT => Ok(u32_from_data(&src.data).to_string()),
             VT_I8 => Ok(i64_from_data(&src.data).to_string()),
             VT_UI8 => Ok(u64_from_data(&src.data, 0).to_string()),
+            VT_CY => Ok(format_currency(i64_from_data(&src.data))),
             VT_R4 => Ok(format!("{}", f32_from_data(&src.data))),
             VT_R8 => Ok(format!("{}", f64_from_data(&src.data))),
             VT_BOOL => {
@@ -2219,6 +2262,7 @@ impl OleAut32State {
             return match (ln, rn) {
                 (ExactNum::Signed(a), ExactNum::Signed(b)) => ord_to_varcmp(a.cmp(&b)),
                 (ExactNum::Unsigned(a), ExactNum::Unsigned(b)) => ord_to_varcmp(a.cmp(&b)),
+                (ExactNum::Currency(a), ExactNum::Currency(b)) => ord_to_varcmp(a.cmp(&b)),
                 (ExactNum::Signed(a), ExactNum::Unsigned(b)) => {
                     if a < 0 {
                         VARCMP_LT
@@ -2233,6 +2277,18 @@ impl OleAut32State {
                         ord_to_varcmp(a.cmp(&(b as u64)))
                     }
                 }
+                (ExactNum::Currency(c), ExactNum::Signed(s)) => {
+                    ord_to_varcmp(i128::from(c).cmp(&(i128::from(s) * 10_000)))
+                }
+                (ExactNum::Signed(s), ExactNum::Currency(c)) => {
+                    ord_to_varcmp((i128::from(s) * 10_000).cmp(&i128::from(c)))
+                }
+                (ExactNum::Currency(c), ExactNum::Unsigned(u)) => {
+                    ord_to_varcmp(i128::from(c).cmp(&(i128::from(u) * 10_000)))
+                }
+                (ExactNum::Unsigned(u), ExactNum::Currency(c)) => {
+                    ord_to_varcmp((i128::from(u) * 10_000).cmp(&i128::from(c)))
+                }
                 (a, b) => f64_cmp_to_varcmp(a.as_f64(), b.as_f64()),
             };
         }
@@ -2246,6 +2302,7 @@ impl OleAut32State {
 enum ExactNum {
     Signed(i64),
     Unsigned(u64),
+    Currency(i64),
     Float(f64),
 }
 
@@ -2254,7 +2311,48 @@ impl ExactNum {
         match self {
             Self::Signed(v) => v as f64,
             Self::Unsigned(v) => v as f64,
+            Self::Currency(v) => (v as f64) / 10_000.0,
             Self::Float(v) => v,
+        }
+    }
+
+    fn to_currency(self) -> Result<i64, i32> {
+        match self {
+            Self::Currency(v) => Ok(v),
+            Self::Signed(v) => i128::from(v)
+                .checked_mul(10_000)
+                .and_then(|s| i64::try_from(s).ok())
+                .ok_or(DISP_E_OVERFLOW),
+            Self::Unsigned(v) => i128::from(v)
+                .checked_mul(10_000)
+                .and_then(|s| i64::try_from(s).ok())
+                .ok_or(DISP_E_OVERFLOW),
+            Self::Float(f) => {
+                if !f.is_finite() {
+                    return Err(DISP_E_OVERFLOW);
+                }
+                let scaled = bankers_round(f * 10_000.0);
+                if scaled < -9_223_372_036_854_775_808.0 || scaled >= 9_223_372_036_854_775_808.0 {
+                    return Err(DISP_E_OVERFLOW);
+                }
+                Ok(scaled as i64)
+            }
+        }
+    }
+
+    fn currency_round_to_i128(v: i64) -> i128 {
+        let wide = i128::from(v);
+        let q = wide / 10_000;
+        let r = wide % 10_000;
+        let abs_r = r.abs();
+        if abs_r > 5_000 || (abs_r == 5_000 && (q.abs() % 2 == 1)) {
+            if r > 0 {
+                q + 1
+            } else {
+                q - 1
+            }
+        } else {
+            q
         }
     }
 
@@ -2265,6 +2363,14 @@ impl ExactNum {
                     Err(DISP_E_OVERFLOW)
                 } else {
                     Ok(v)
+                }
+            }
+            Self::Currency(v) => {
+                let rounded = Self::currency_round_to_i128(v);
+                if rounded < i128::from(min) || rounded > i128::from(max) {
+                    Err(DISP_E_OVERFLOW)
+                } else {
+                    Ok(rounded as i64)
                 }
             }
             Self::Unsigned(v) => {
@@ -2302,6 +2408,14 @@ impl ExactNum {
                     Ok(v as u64)
                 }
             }
+            Self::Currency(v) => {
+                let rounded = Self::currency_round_to_i128(v);
+                if rounded < 0 || rounded > i128::from(max) {
+                    Err(DISP_E_OVERFLOW)
+                } else {
+                    Ok(rounded as u64)
+                }
+            }
             Self::Unsigned(v) => {
                 if v > max {
                     Err(DISP_E_OVERFLOW)
@@ -2332,6 +2446,94 @@ impl ExactNum {
 #[inline]
 fn bankers_round(x: f64) -> f64 {
     x.round_ties_even()
+}
+
+fn format_currency(cy: i64) -> String {
+    let neg = cy < 0;
+    let abs = cy.unsigned_abs();
+    let whole = abs / 10_000;
+    let frac = abs % 10_000;
+    if frac == 0 {
+        if neg {
+            format!("-{whole}")
+        } else {
+            format!("{whole}")
+        }
+    } else {
+        let mut frac_str = format!("{frac:04}");
+        while frac_str.ends_with('0') {
+            frac_str.pop();
+        }
+        if neg {
+            format!("-{whole}.{frac_str}")
+        } else {
+            format!("{whole}.{frac_str}")
+        }
+    }
+}
+
+fn parse_bstr_currency(s: &str) -> Result<i64, i32> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err(DISP_E_TYPEMISMATCH);
+    }
+    if trimmed.contains(['e', 'E']) {
+        let f: f64 = trimmed.parse().map_err(|_| DISP_E_TYPEMISMATCH)?;
+        return ExactNum::Float(f).to_currency();
+    }
+    let (neg, body) = if let Some(rest) = trimmed.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, trimmed)
+    };
+    if body.is_empty() {
+        return Err(DISP_E_TYPEMISMATCH);
+    }
+    let (int_part, frac_part) = match body.split_once('.') {
+        Some((i, f)) => {
+            if f.contains('.') {
+                return Err(DISP_E_TYPEMISMATCH);
+            }
+            (i, f)
+        }
+        None => (body, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return Err(DISP_E_TYPEMISMATCH);
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(DISP_E_TYPEMISMATCH);
+    }
+    let whole: i128 = if int_part.is_empty() {
+        0
+    } else {
+        int_part.parse().map_err(|_| DISP_E_OVERFLOW)?
+    };
+    let mut scaled: i128 = whole.checked_mul(10_000).ok_or(DISP_E_OVERFLOW)?;
+    let fb = frac_part.as_bytes();
+    let mut mult = 1_000i128;
+    for &b in fb.iter().take(4) {
+        scaled = scaled
+            .checked_add(i128::from(b - b'0') * mult)
+            .ok_or(DISP_E_OVERFLOW)?;
+        mult /= 10;
+    }
+    if fb.len() > 4 {
+        let fifth = fb[4] - b'0';
+        let any_rest = fb[5..].iter().any(|&b| b != b'0');
+        let round_up = fifth > 5 || (fifth == 5 && (any_rest || (scaled % 2 != 0)));
+        if round_up {
+            scaled = scaled.checked_add(1).ok_or(DISP_E_OVERFLOW)?;
+        }
+    }
+    if neg {
+        scaled = -scaled;
+    }
+    i64::try_from(scaled).map_err(|_| DISP_E_OVERFLOW)
 }
 
 fn parse_bstr_bool(s: &str) -> Result<bool, i32> {
@@ -4222,5 +4424,367 @@ mod tests {
         let mut empty: *mut c_void = 1usize as *mut c_void;
         assert_eq!(unsafe { hle_get_error_info(0, &mut empty) }, S_FALSE);
         assert!(empty.is_null());
+    }
+
+    #[test]
+    fn oleaut32_cy_currency_conversions_and_overflow() {
+        let st = OleAut32State::new();
+        let make_cy = |scaled: i64| {
+            let mut v = Variant {
+                vt: VT_CY,
+                ..Variant::default()
+            };
+            v.data[0..8].copy_from_slice(&scaled.to_le_bytes());
+            v
+        };
+
+        // VT_EMPTY -> VT_CY == 0.
+        let mut dst = Variant::default();
+        assert_eq!(
+            unsafe { st.variant_change_type(&mut dst, &Variant::default(), 0, VT_CY) },
+            S_OK
+        );
+        assert_eq!(dst.vt, VT_CY);
+        assert_eq!(i64_from_data(&dst.data), 0);
+
+        // VT_BSTR -> VT_CY exact decimal parsing + banker's rounding at 5th decimal.
+        let cases = [
+            ("123.45", 1_234_500i64),
+            ("-0.0001", -1),
+            ("42", 420_000),
+            ("+7.5", 75_000),
+            ("0.00005", 0),
+            ("0.00015", 2),
+        ];
+        for (text, expected) in cases {
+            let b = st.alloc_bstr_str(text);
+            let mut src = Variant {
+                vt: VT_BSTR,
+                ..Variant::default()
+            };
+            write_u64_data(&mut src.data, 0, b as usize as u64);
+            assert_eq!(
+                unsafe { st.variant_change_type(&mut dst, &src, 0, VT_CY) },
+                S_OK
+            );
+            assert_eq!(dst.vt, VT_CY);
+            assert_eq!(i64_from_data(&dst.data), expected, "input={text}");
+            assert_eq!(unsafe { st.variant_clear(&mut src) }, S_OK);
+        }
+
+        // VT_CY -> VT_BSTR formatting.
+        let mut bs = Variant::default();
+        assert_eq!(
+            unsafe { st.variant_change_type(&mut bs, &make_cy(1_234_500), 0, VT_BSTR) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { st.read_bstr_string(u64_from_data(&bs.data, 0) as *const u16) },
+            "123.45"
+        );
+        assert_eq!(unsafe { st.variant_clear(&mut bs) }, S_OK);
+        assert_eq!(
+            unsafe { st.variant_change_type(&mut bs, &make_cy(-50_000), 0, VT_BSTR) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { st.read_bstr_string(u64_from_data(&bs.data, 0) as *const u16) },
+            "-5"
+        );
+        assert_eq!(unsafe { st.variant_clear(&mut bs) }, S_OK);
+
+        // VT_CY -> VT_I4 banker's rounding (2.5 -> 2, 3.5 -> 4, -2.5 -> -2).
+        let mut vi = Variant::default();
+        for (cy, want) in [(25_000i64, 2i32), (35_000, 4), (-25_000, -2)] {
+            assert_eq!(
+                unsafe { st.variant_change_type(&mut vi, &make_cy(cy), 0, VT_I4) },
+                S_OK
+            );
+            assert_eq!(i32_from_data(&vi.data), want);
+        }
+
+        // VT_CY -> VT_BOOL / VT_R8 / VariantCompare.
+        let mut vb = Variant::default();
+        assert_eq!(
+            unsafe { st.variant_change_type(&mut vb, &make_cy(1), 0, VT_BOOL) },
+            S_OK
+        );
+        assert_eq!(i16_from_data(&vb.data), VARIANT_TRUE);
+        assert_eq!(
+            unsafe { st.variant_change_type(&mut vb, &make_cy(0), 0, VT_BOOL) },
+            S_OK
+        );
+        assert_eq!(i16_from_data(&vb.data), VARIANT_FALSE);
+        assert_eq!(
+            unsafe { st.variant_compare(&make_cy(100_000), &var_i4(10), 0, 0) },
+            VARCMP_EQ
+        );
+        assert_eq!(
+            unsafe { st.variant_compare(&make_cy(-1), &var_i4(0), 0, 0) },
+            VARCMP_LT
+        );
+
+        // VT_NULL -> VT_CY returns DISP_E_TYPEMISMATCH; overflow returns DISP_E_OVERFLOW.
+        let vnull = Variant {
+            vt: VT_NULL,
+            ..Variant::default()
+        };
+        assert_eq!(
+            unsafe { st.variant_change_type(&mut dst, &vnull, 0, VT_CY) },
+            DISP_E_TYPEMISMATCH
+        );
+        let mut huge_i8 = Variant {
+            vt: VT_I8,
+            ..Variant::default()
+        };
+        huge_i8.data[0..8].copy_from_slice(&i64::MAX.to_le_bytes());
+        assert_eq!(
+            unsafe { st.variant_change_type(&mut dst, &huge_i8, 0, VT_CY) },
+            DISP_E_OVERFLOW
+        );
+        let mut neg_cy = make_cy(-10_000);
+        assert_eq!(
+            unsafe { st.variant_change_type(&mut dst, &neg_cy, 0, VT_UI4) },
+            DISP_E_OVERFLOW
+        );
+        assert_eq!(unsafe { st.variant_clear(&mut neg_cy) }, S_OK);
+        assert_eq!(st.active_bstr_count(), 0);
+    }
+
+    #[test]
+    fn oleaut32_bstr_safearray_edge_cases_and_bounds() {
+        let st = OleAut32State::new();
+
+        // Null BSTR handling.
+        assert!(unsafe { st.dup_bstr(ptr::null()) }.is_null());
+        assert_eq!(st.sys_string_len(ptr::null()), 0);
+        assert_eq!(st.sys_string_byte_len(ptr::null()), 0);
+        st.sys_free_string(ptr::null_mut());
+
+        // SysAllocStringLen with null input produces zeroed BSTR of requested length.
+        let zeroed = unsafe { st.sys_alloc_string_len(ptr::null(), 5) };
+        assert!(!zeroed.is_null());
+        assert_eq!(st.sys_string_len(zeroed), 5);
+        assert_eq!(st.sys_string_byte_len(zeroed), 10);
+        assert_eq!(unsafe { std::slice::from_raw_parts(zeroed, 6) }, &[0u16; 6]);
+        st.sys_free_string(zeroed);
+
+        // Overflowing SysAllocStringLen / SysReAllocStringLen rejected.
+        assert!(unsafe { st.sys_alloc_string_len(ptr::null(), u32::MAX) }.is_null());
+        let mut p: *mut u16 = ptr::null_mut();
+        assert_eq!(
+            unsafe { st.sys_realloc_string_len(&mut p, ptr::null(), u32::MAX) },
+            0
+        );
+
+        // 3D SafeArray bounds, Put/Get, lock/unlock underflow, and corrupt header guard.
+        let bounds = [
+            SafeArrayBound {
+                c_elements: 2,
+                l_lbound: -1,
+            },
+            SafeArrayBound {
+                c_elements: 3,
+                l_lbound: 0,
+            },
+            SafeArrayBound {
+                c_elements: 4,
+                l_lbound: 10,
+            },
+        ];
+        let sa = unsafe { st.safe_array_create(VT_I2, 3, bounds.as_ptr()) };
+        assert!(!sa.is_null());
+        let idx_ok = [13i32, 2i32, 0i32];
+        let val_ok = -1234i16;
+        assert_eq!(
+            unsafe { st.safe_array_put_element(sa, idx_ok.as_ptr(), (&raw const val_ok).cast()) },
+            S_OK
+        );
+        let mut out_ok = 0i16;
+        assert_eq!(
+            unsafe { st.safe_array_get_element(sa, idx_ok.as_ptr(), (&raw mut out_ok).cast()) },
+            S_OK
+        );
+        assert_eq!(out_ok, -1234);
+
+        let idx_oob = [14i32, 2i32, 0i32];
+        assert_eq!(
+            unsafe { st.safe_array_get_element(sa, idx_oob.as_ptr(), (&raw mut out_ok).cast()) },
+            DISP_E_BADINDEX
+        );
+
+        // Corrupt cb_elements mismatch is rejected cleanly by Copy and GetElement.
+        let orig_cb = unsafe { ptr::read_unaligned(&raw const (*sa).cb_elements) };
+        unsafe { ptr::write_unaligned(&raw mut (*sa).cb_elements, 64) };
+        let mut sa_copy: *mut SafeArray = ptr::null_mut();
+        assert_eq!(
+            unsafe { st.safe_array_copy(sa, &mut sa_copy) },
+            E_INVALIDARG
+        );
+        assert_eq!(
+            unsafe { st.safe_array_get_element(sa, idx_ok.as_ptr(), (&raw mut out_ok).cast()) },
+            E_INVALIDARG
+        );
+        unsafe { ptr::write_unaligned(&raw mut (*sa).cb_elements, orig_cb) };
+
+        // Lock/unlock refcounting.
+        assert_eq!(unsafe { st.safe_array_lock(sa) }, S_OK);
+        assert_eq!(unsafe { st.safe_array_lock(sa) }, S_OK);
+        assert_eq!(unsafe { st.safe_array_destroy(sa) }, DISP_E_ARRAYISLOCKED);
+        assert_eq!(unsafe { st.safe_array_unlock(sa) }, S_OK);
+        assert_eq!(unsafe { st.safe_array_destroy(sa) }, DISP_E_ARRAYISLOCKED);
+        assert_eq!(unsafe { st.safe_array_unlock(sa) }, S_OK);
+        assert_eq!(unsafe { st.safe_array_unlock(sa) }, E_UNEXPECTED);
+        assert_eq!(unsafe { st.safe_array_destroy(sa) }, S_OK);
+
+        // Overflowing dimension product rejected.
+        let huge_bounds = [
+            SafeArrayBound {
+                c_elements: 100_000,
+                l_lbound: 0,
+            },
+            SafeArrayBound {
+                c_elements: 100_000,
+                l_lbound: 0,
+            },
+        ];
+        assert!(unsafe { st.safe_array_create(VT_R8, 2, huge_bounds.as_ptr()) }.is_null());
+        assert_eq!(st.active_safe_array_count(), 0);
+        assert_eq!(st.active_bstr_count(), 0);
+    }
+
+    #[test]
+    fn oleaut32_fuzz_1000_malformed_variant_safearray_bstr_no_panics() {
+        let st = OleAut32State::new();
+        let mut seed: u64 = 0x5EED_0686_0001_u64;
+        let next = |s: &mut u64| -> u64 {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *s
+        };
+        let vts = [
+            VT_EMPTY,
+            VT_NULL,
+            VT_I1,
+            VT_UI1,
+            VT_I2,
+            VT_UI2,
+            VT_I4,
+            VT_UI4,
+            VT_I8,
+            VT_UI8,
+            VT_R4,
+            VT_R8,
+            VT_BOOL,
+            VT_CY,
+            VT_DATE,
+            VT_BSTR,
+            VT_ARRAY | VT_I4,
+            VT_BYREF | VT_I4,
+            VT_BYREF | VT_EMPTY,
+            0x0FFF,
+            0xFFFF,
+        ];
+
+        for i in 0..1000u32 {
+            let r = next(&mut seed);
+            let src_vt = vts[(r as usize) % vts.len()];
+            let dst_vt = vts[((r >> 8) as usize) % vts.len()];
+
+            let mut src = Variant {
+                vt: src_vt,
+                ..Variant::default()
+            };
+            let mut owned_bstr: *mut u16 = ptr::null_mut();
+            let mut owned_sa: *mut SafeArray = ptr::null_mut();
+            let mut bytes = [0u8; 16];
+            bytes[0..8].copy_from_slice(&next(&mut seed).to_le_bytes());
+            bytes[8..16].copy_from_slice(&next(&mut seed).to_le_bytes());
+
+            match src_vt {
+                VT_BSTR => {
+                    if i % 3 == 0 {
+                        // Null BSTR pointer.
+                        src.data = [0; 16];
+                    } else if i % 3 == 1 {
+                        // Bogus untracked pointer.
+                        write_u64_data(&mut src.data, 0, 0x1000 + u64::from(i));
+                    } else {
+                        let raw = format!(
+                            "{}-{}",
+                            (r as i32) % 999,
+                            if i % 2 == 0 { ".5" } else { "x" }
+                        );
+                        owned_bstr = st.alloc_bstr_str(&raw);
+                        write_u64_data(&mut src.data, 0, owned_bstr as usize as u64);
+                    }
+                }
+                t if t == (VT_ARRAY | VT_I4) => {
+                    if i % 2 == 0 {
+                        owned_sa = st.safe_array_create_vector(VT_I4, -2, (r % 4) as u32);
+                        write_u64_data(&mut src.data, 0, owned_sa as usize as u64);
+                    } else {
+                        write_u64_data(&mut src.data, 0, 0x2000 + u64::from(i));
+                    }
+                }
+                t if (t & VT_BYREF) != 0 => {
+                    write_u64_data(&mut src.data, 0, if i % 2 == 0 { 0 } else { 0x400 });
+                }
+                _ => {
+                    src.data = bytes;
+                }
+            }
+
+            let mut dst = Variant::default();
+            unsafe { st.variant_init(&mut dst) };
+            let _ = unsafe { st.variant_change_type(&mut dst, &src, VARIANT_ALPHABOOL, dst_vt) };
+            let _ = unsafe { st.variant_clear(&mut dst) };
+
+            let mut ind = Variant::default();
+            let _ = unsafe { st.variant_copy_ind(&mut ind, &src) };
+            let _ = unsafe { st.variant_clear(&mut ind) };
+
+            let mut cmp_rhs = Variant {
+                vt: dst_vt,
+                data: bytes,
+                ..Variant::default()
+            };
+            if dst_vt == VT_BSTR || (dst_vt & VT_ARRAY) != 0 || (dst_vt & VT_BYREF) != 0 {
+                cmp_rhs.data = [0; 16];
+            }
+            let _ =
+                unsafe { st.variant_compare(&src, &cmp_rhs, LOCALE_USER_DEFAULT, NORM_IGNORECASE) };
+
+            if !owned_bstr.is_null() {
+                st.sys_free_string(owned_bstr);
+            }
+            if !owned_sa.is_null() {
+                let _ = unsafe { st.safe_array_destroy(owned_sa) };
+            }
+
+            // Exercise malformed SafeArray / BSTR bounds.
+            let bad_len = match i % 5 {
+                0 => 0,
+                1 => 3,
+                2 => u32::MAX,
+                3 => (MAX_BSTR_BYTES as u32).saturating_add(1),
+                _ => (r % 16) as u32,
+            };
+            let b = unsafe { st.sys_alloc_string_byte_len(ptr::null(), bad_len) };
+            if !b.is_null() {
+                let _ = st.sys_string_byte_len(b);
+                let _ = st.sys_string_len(b);
+                st.sys_free_string(b);
+            }
+            let _ = unsafe { st.safe_array_get_dim(ptr::null()) };
+            let _ = unsafe { st.safe_array_get_elemsize(ptr::null()) };
+            let mut lb = 0i32;
+            let _ = unsafe { st.safe_array_get_lbound(ptr::null(), r as u32, &mut lb) };
+            let _ = unsafe { st.safe_array_get_ubound(ptr::null(), r as u32, &mut lb) };
+        }
+
+        assert_eq!(st.active_bstr_count(), 0);
+        assert_eq!(st.active_safe_array_count(), 0);
     }
 }
