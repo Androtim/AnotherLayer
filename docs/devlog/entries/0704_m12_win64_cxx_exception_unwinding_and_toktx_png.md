@@ -28,6 +28,12 @@ Implemented real Windows x64 C++ exception unwinding (`_CxxThrowException` + `__
    - `entry704_cxx_eh_rejects_malformed_metadata_and_cycles`: verifies bounds-checked rejection of bad `FuncInfo` magic, excessive `max_state`, out-of-bounds pointers, unterminated `TypeDescriptor` names, cyclic `UnwindMap` chains, and qualifier/`CT_BY_REFERENCE_ONLY` mismatches.
    - `entry704_pdata_xdata_virtual_unwind_covers_alloc_push_save_fpreg_and_chain`: verifies PE `.pdata`/`.xdata` `UNWIND_INFO` virtual unwinding across `UWOP_ALLOC_SMALL`, `UWOP_ALLOC_LARGE`, `UWOP_PUSH_NONVOL`, `UWOP_SAVE_NONVOL`, `UWOP_SET_FPREG`, and `UNW_FLAG_CHAININFO`.
 
+4. **Modular Split for `max-blob-size` Headroom (`crates/al-runtime/src/linux64_exec/`):**
+   - Extracted pure submodules with zero behavior change so `crates/al-runtime/src/linux64_exec.rs` stays well below `900 KiB` on both LF and Windows CRLF checkouts (`~841 KiB` LF / `~866 KiB` CRLF vs the `1 MiB` `max-blob-size` policy limit):
+     - `cxx_eh_runtime.rs`: Entry #704 C++ EH runtime glue, trampolines (`_CxxThrowException`, `__CxxFrameHandler3`), `uncaught_exceptions`, and `TLS_CXX_EXCEPTION_STATE`.
+     - `msvcp_streams.rs`: `MSVCP140` `basic_istream` / `basic_streambuf` live stream bridges and MSVC x64 RTTI `__RTDynamicCast` helpers.
+     - `os_ext_hooks.rs`: `al_hle::win64_os_ext::*` runtime hook adapters, drop guards, and sandboxed child-process / NT pipe helpers used by those hooks.
+
 ## Live Verification (`KhronosGroup/KTX-Software` `v4.4.2`, Linux WSL)
 
 Outputs and traces were written under `/mnt/d/AnotherLayer-cache/wsl-test-apps/w110_704/` reusing the cached `v4.4.2` binaries and `tex_128.png` from `/mnt/d/AnotherLayer-cache/wsl-test-apps/w107_692/`.
