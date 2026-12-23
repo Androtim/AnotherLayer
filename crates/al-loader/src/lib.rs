@@ -17,8 +17,9 @@ pub mod security;
 pub mod tls;
 
 pub use apiset::{
-    canonical_module_name, is_api_set_name, normalize_dll_name, resolve_api_set, ApiSetResolution,
-    ApiSetResolver,
+    canonical_module_name, is_api_set_name, normalize_dll_name, parse_apiset_v6_schema,
+    resolve_api_set, ApiSetResolution, ApiSetResolver, ApiSetV6Entry, ApiSetV6Schema,
+    ApiSetV6Value, API_SET_SCHEMA_VERSION_V6,
 };
 pub use debug_exports::{
     debug_directory, export_directory, is_forwarded_export_rva, parse_export_directory,
@@ -435,7 +436,13 @@ impl Pe64Image {
             ));
         }
 
-        let mut sections = Vec::with_capacity(sec_count);
+        let mut sections = Vec::new();
+        sections.try_reserve_exact(sec_count).map_err(|_| {
+            AlError::parse(
+                "pe64",
+                format!("failed to reserve {sec_count} section headers"),
+            )
+        })?;
         for idx in 0..sec_count {
             let off = sec_table_offset + idx * SECTION_HEADER_SIZE;
             let raw_name = &bytes[off..off + 8];
@@ -657,9 +664,11 @@ impl Pe64Image {
 
         // Validate every section's virtual and raw bounds before allocating `image_len` bytes.
         let mut copy_plans = Vec::with_capacity(self.sections.len());
+        let mut virtual_va_ranges: Vec<(usize, usize)> = Vec::with_capacity(self.sections.len());
         for sec in &self.sections {
             let va_start = sec.virtual_address as usize;
             let virt_len = sec.virtual_size as usize;
+            let raw_len = sec.size_of_raw_data as usize;
             if virt_len > 0 {
                 let va_virt_end = va_start.checked_add(virt_len).ok_or_else(|| {
                     AlError::parse(
@@ -673,12 +682,12 @@ impl Pe64Image {
                         format!("section {} exceeds size_of_image bounds", sec.name),
                     ));
                 }
+                virtual_va_ranges.push((va_start, va_virt_end));
             }
             if sec.size_of_raw_data == 0 || sec.pointer_to_raw_data == 0 {
                 continue;
             }
             let raw_start = sec.pointer_to_raw_data as usize;
-            let raw_len = sec.size_of_raw_data as usize;
             // Spec: PE/COFF Section Table — when VirtualSize > 0 and VirtualSize < SizeOfRawData
             // (FileAlignment padding), only copy up to VirtualSize bytes into the mapped image.
             let copy_len = if virt_len > 0 {
@@ -707,17 +716,17 @@ impl Pe64Image {
                     format!("section {} exceeds size_of_image bounds", sec.name),
                 ));
             }
+            if virt_len == 0 && copy_len > 0 {
+                virtual_va_ranges.push((va_start, va_end));
+            }
             copy_plans.push((raw_start..raw_end, va_start..va_end));
         }
 
-        // Reject overlapping virtual destination ranges (matches Windows MmCreateSection behavior).
-        let mut sorted_va_ranges: Vec<(usize, usize)> = copy_plans
-            .iter()
-            .map(|(_, dst)| (dst.start, dst.end))
-            .filter(|(start, end)| start < end)
-            .collect();
-        sorted_va_ranges.sort_unstable();
-        for pair in sorted_va_ranges.windows(2) {
+        // Reject overlapping virtual destination ranges (including BSS/uninitialized tails,
+        // matching Windows MmCreateSection behavior).
+        virtual_va_ranges.retain(|(start, end)| start < end);
+        virtual_va_ranges.sort_unstable();
+        for pair in virtual_va_ranges.windows(2) {
             if pair[0].1 > pair[1].0 {
                 return Err(AlError::parse(
                     "pe64",

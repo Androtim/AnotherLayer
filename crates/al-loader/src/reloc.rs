@@ -179,7 +179,13 @@ pub fn parse_base_relocations(
                 format!("base relocation table exceeded {MAX_RELOC_ENTRIES} entry safety limit"),
             ));
         }
-        let mut entries = Vec::with_capacity(entry_count);
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(entry_count).map_err(|_| {
+            AlError::parse(
+                "pe64::reloc",
+                format!("failed to reserve {entry_count} base relocation entries"),
+            )
+        })?;
         let mut idx = 0usize;
         while idx < entry_count {
             let raw_entry = read_u16(bytes, cursor + RELOC_BLOCK_HEADER_SIZE + idx * 2)?;
@@ -431,8 +437,13 @@ pub fn choose_aslr_base(preferred_base: u64, seed: u64) -> u64 {
     // 64 KiB granularity (Windows allocation granularity), +/- 1..=255 slots -> +/- 16 MiB window
     let mixed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17) ^ 0xA076_1D64_78BD_642F;
     let slots = ((mixed % 255) + 1) * 0x1_0000;
-    if (mixed >> 8) & 1 == 0 || preferred_base <= slots + 0x10_0000 {
-        preferred_base.saturating_add(slots)
+    let prefer_up = (mixed >> 8) & 1 == 0 || preferred_base <= slots + 0x10_0000;
+    if prefer_up {
+        if let Some(up) = preferred_base.checked_add(slots) {
+            up
+        } else {
+            preferred_base.saturating_sub(slots)
+        }
     } else {
         preferred_base.saturating_sub(slots)
     }

@@ -5,7 +5,30 @@
 //! instead of linking directly against `kernel32.dll` or `ucrtbase.dll`.
 //! This module resolves those API-Set names cleanly to canonical host HLE modules.
 
-use std::collections::BTreeMap;
+use crate::read_u32;
+use al_core::AlError;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Maximum override hops followed by [`ApiSetResolver::resolve`] before stopping
+/// to guard against cyclic or deeply nested overrides.
+pub const MAX_APISET_OVERRIDE_HOPS: usize = 8;
+
+/// Windows 10/11 binary API-Set schema namespace version (`API_SET_NAMESPACE.Version == 6`).
+pub const API_SET_SCHEMA_VERSION_V6: u32 = 6;
+/// Byte size of the binary `API_SET_NAMESPACE` v6 header (28 bytes).
+pub const API_SET_V6_HEADER_SIZE: usize = 28;
+/// Byte size of one `API_SET_NAMESPACE_ENTRY` v6 record (24 bytes).
+pub const API_SET_V6_ENTRY_SIZE: usize = 24;
+/// Byte size of one `API_SET_VALUE_ENTRY` v6 record (20 bytes).
+pub const API_SET_V6_VALUE_SIZE: usize = 20;
+/// Safety cap on namespace entries accepted from a binary API-Set v6 schema.
+pub const MAX_APISET_V6_ENTRIES: usize = 8192;
+/// Safety cap on value entries accepted per API-Set v6 namespace entry.
+pub const MAX_APISET_V6_VALUES_PER_ENTRY: usize = 64;
+/// Safety cap on total value entries accepted across an entire binary API-Set v6 schema.
+pub const MAX_APISET_V6_TOTAL_VALUES: usize = 16_384;
+/// Safety cap on byte length of any UTF-16LE contract or host name inside an API-Set v6 schema.
+pub const MAX_APISET_V6_NAME_BYTES: usize = 512;
 
 /// Canonical resolution result for a DLL import or dynamic module lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,8 +71,9 @@ impl ApiSetResolver {
         self.overrides.insert(key, val);
     }
 
-    /// Resolves any DLL name, applying overrides first, then the built-in
-    /// API-Set schema table, falling back to the normalized DLL name itself.
+    /// Resolves any DLL name, applying overrides first (with cycle-safe chaining up to
+    /// [`MAX_APISET_OVERRIDE_HOPS`]), then the built-in API-Set schema table, falling back
+    /// to the normalized DLL name itself.
     #[must_use]
     pub fn resolve(&self, dll_name: &str) -> ApiSetResolution {
         let requested = dll_name.trim().to_string();
@@ -57,23 +81,16 @@ impl ApiSetResolver {
         let is_api_set = is_api_set_name(&normalized);
         let version_tag = extract_version_tag(&normalized);
 
-        if let Some(custom_target) = self.overrides.get(&normalized).or_else(|| {
-            if is_api_set {
-                let req_stem = strip_api_set_patch_revision(&normalized)?;
-                self.overrides
-                    .iter()
-                    .find(|(k, _)| {
-                        strip_api_set_patch_revision(k).as_deref() == Some(req_stem.as_str())
-                    })
-                    .map(|(_, v)| v)
+        if let Some(custom_target) = self.resolve_override_chain(&normalized) {
+            let canonical_module = if is_api_set_name(&custom_target) {
+                map_api_set_to_host(&custom_target).to_string()
             } else {
-                None
-            }
-        }) {
+                custom_target
+            };
             return ApiSetResolution {
                 requested,
                 normalized,
-                canonical_module: custom_target.clone(),
+                canonical_module,
                 is_api_set,
                 version_tag,
             };
@@ -92,6 +109,43 @@ impl ApiSetResolver {
             is_api_set,
             version_tag,
         }
+    }
+
+    fn lookup_single_override(&self, key: &str) -> Option<&str> {
+        if let Some(exact) = self.overrides.get(key) {
+            return Some(exact.as_str());
+        }
+        if is_api_set_name(key) {
+            let req_stem = strip_api_set_patch_revision(key)?;
+            return self
+                .overrides
+                .iter()
+                .find(|(k, _)| {
+                    strip_api_set_patch_revision(k).as_deref() == Some(req_stem.as_str())
+                })
+                .map(|(_, v)| v.as_str());
+        }
+        None
+    }
+
+    fn resolve_override_chain(&self, start_normalized: &str) -> Option<String> {
+        let mut current = self.lookup_single_override(start_normalized)?.to_owned();
+        let mut visited = BTreeSet::new();
+        visited.insert(start_normalized.to_owned());
+
+        for _ in 0..MAX_APISET_OVERRIDE_HOPS {
+            if !visited.insert(current.clone()) {
+                // Cycle detected: break cleanly and fall back to built-in schema mapping.
+                return None;
+            }
+            match self.lookup_single_override(&current) {
+                Some(next) => current = next.to_owned(),
+                None => return Some(current),
+            }
+        }
+
+        // Depth limit reached without settling on a terminal host module.
+        None
     }
 }
 
@@ -146,6 +200,7 @@ fn extract_version_tag(normalized_dll: &str) -> Option<String> {
         .unwrap_or(normalized_dll);
     let parts: Vec<&str> = stem.rsplitn(4, '-').collect();
     if parts.len() == 4
+        && !parts[3].is_empty()
         && parts[2].starts_with('l')
         && !parts[2][1..].is_empty()
         && parts[2][1..].bytes().all(|b| b.is_ascii_digit())
@@ -231,6 +286,335 @@ fn map_api_set_to_host(normalized: &str) -> &'static str {
         }
     }
     "kernel32.dll"
+}
+
+/// Single host-redirection target (`API_SET_VALUE_ENTRY`) inside a binary API-Set v6 schema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiSetV6Value {
+    pub flags: u32,
+    /// Optional importing module name for host-specific overrides (empty for default target).
+    pub alias_name: String,
+    /// Resolved host DLL filename (e.g. `kernelbase.dll`).
+    pub host_dll: String,
+}
+
+/// Single virtual contract entry (`API_SET_NAMESPACE_ENTRY`) inside a binary API-Set v6 schema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiSetV6Entry {
+    pub flags: u32,
+    /// Full UTF-16LE decoded API-Set contract name (typically without `.dll`).
+    pub name: String,
+    /// Prefix length (in UTF-16LE bytes) used for Windows API-Set v6 hash lookup.
+    pub hashed_length: u32,
+    /// Host redirection entries (`values[0]` is normally the default target).
+    pub values: Vec<ApiSetV6Value>,
+}
+
+/// Parsed binary Windows 10/11 API-Set v6 schema (`API_SET_NAMESPACE`, `.apiset` section).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiSetV6Schema {
+    pub version: u32,
+    pub size: u32,
+    pub flags: u32,
+    pub hash_factor: u32,
+    pub entries: Vec<ApiSetV6Entry>,
+}
+
+impl ApiSetV6Schema {
+    /// Resolves `dll_name` against this parsed binary API-Set v6 schema, optionally applying
+    /// per-host overrides when `importing_module` matches an entry's `alias_name`.
+    #[must_use]
+    pub fn resolve(&self, dll_name: &str, importing_module: Option<&str>) -> Option<String> {
+        let normalized = normalize_dll_name(dll_name);
+        if !is_api_set_name(&normalized) {
+            return None;
+        }
+        let stem = normalized.strip_suffix(".dll").unwrap_or(&normalized);
+        let req_prefix = strip_api_set_patch_revision(&normalized);
+        let host_norm = importing_module.map(normalize_dll_name);
+
+        let entry = self.entries.iter().find(|e| {
+            let e_norm = normalize_dll_name(&e.name);
+            let e_stem = e_norm.strip_suffix(".dll").unwrap_or(&e_norm);
+            if e_stem == stem {
+                return true;
+            }
+            if let Some(ref req) = req_prefix {
+                if strip_api_set_patch_revision(&e_norm).as_deref() == Some(req.as_str()) {
+                    return true;
+                }
+            }
+            false
+        })?;
+
+        if let Some(ref importer) = host_norm {
+            if let Some(host_match) = entry.values.iter().find(|v| {
+                !v.alias_name.is_empty()
+                    && !v.host_dll.is_empty()
+                    && normalize_dll_name(&v.alias_name) == *importer
+            }) {
+                return Some(normalize_dll_name(&host_match.host_dll));
+            }
+        }
+
+        entry
+            .values
+            .iter()
+            .find(|v| v.alias_name.is_empty() && !v.host_dll.is_empty())
+            .or_else(|| entry.values.iter().find(|v| !v.host_dll.is_empty()))
+            .map(|v| normalize_dll_name(&v.host_dll))
+    }
+
+    /// Converts all default mappings in this binary schema into an [`ApiSetResolver`].
+    #[must_use]
+    pub fn into_resolver(&self) -> ApiSetResolver {
+        let mut resolver = ApiSetResolver::new();
+        for entry in &self.entries {
+            if let Some(default_val) = entry
+                .values
+                .iter()
+                .find(|v| v.alias_name.is_empty() && !v.host_dll.is_empty())
+            {
+                resolver.insert_override(&entry.name, &default_val.host_dll);
+            }
+        }
+        resolver
+    }
+}
+
+/// Parses a binary Windows 10/11 API-Set v6 `.apiset` schema (`API_SET_NAMESPACE` v6)
+/// with strict bounds, alignment, UTF-16LE, and allocation safety checks.
+pub fn parse_apiset_v6_schema(bytes: &[u8]) -> Result<ApiSetV6Schema, AlError> {
+    if bytes.len() < API_SET_V6_HEADER_SIZE {
+        return Err(AlError::parse(
+            "pe64::apiset",
+            format!(
+                "API-Set v6 buffer smaller than {API_SET_V6_HEADER_SIZE}-byte API_SET_NAMESPACE header"
+            ),
+        ));
+    }
+
+    let version = read_u32(bytes, 0)?;
+    if version != API_SET_SCHEMA_VERSION_V6 {
+        return Err(AlError::parse(
+            "pe64::apiset",
+            format!(
+                "unsupported API-Set schema version {version} (expected {API_SET_SCHEMA_VERSION_V6})"
+            ),
+        ));
+    }
+
+    let size = read_u32(bytes, 4)?;
+    let flags = read_u32(bytes, 8)?;
+    let count = read_u32(bytes, 12)? as usize;
+    let entry_offset = read_u32(bytes, 16)? as usize;
+    let hash_offset = read_u32(bytes, 20)? as usize;
+    let hash_factor = read_u32(bytes, 24)?;
+
+    let schema_size = size as usize;
+    if schema_size < API_SET_V6_HEADER_SIZE || schema_size > bytes.len() {
+        return Err(AlError::parse(
+            "pe64::apiset",
+            format!(
+                "API-Set v6 declared size {schema_size} invalid for {}-byte buffer",
+                bytes.len()
+            ),
+        ));
+    }
+    let schema = &bytes[..schema_size];
+
+    if count > MAX_APISET_V6_ENTRIES {
+        return Err(AlError::parse(
+            "pe64::apiset",
+            format!("API-Set v6 entry count {count} exceeds cap ({MAX_APISET_V6_ENTRIES})"),
+        ));
+    }
+
+    let entry_table_bytes = count
+        .checked_mul(API_SET_V6_ENTRY_SIZE)
+        .ok_or_else(|| AlError::parse("pe64::apiset", "API-Set v6 entry table size overflow"))?;
+    let entry_table_end = entry_offset
+        .checked_add(entry_table_bytes)
+        .ok_or_else(|| AlError::parse("pe64::apiset", "API-Set v6 entry table offset overflow"))?;
+    if entry_table_end > schema.len() {
+        return Err(AlError::parse(
+            "pe64::apiset",
+            "API-Set v6 entry table extends past schema bounds",
+        ));
+    }
+
+    // Validate optional hash table bounds when hash_offset is non-zero.
+    if hash_offset != 0 {
+        let hash_bytes = count
+            .checked_mul(8)
+            .ok_or_else(|| AlError::parse("pe64::apiset", "API-Set v6 hash table size overflow"))?;
+        let hash_end = hash_offset.checked_add(hash_bytes).ok_or_else(|| {
+            AlError::parse("pe64::apiset", "API-Set v6 hash table offset overflow")
+        })?;
+        if hash_end > schema.len() {
+            return Err(AlError::parse(
+                "pe64::apiset",
+                "API-Set v6 hash table extends past schema bounds",
+            ));
+        }
+    }
+
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(count).map_err(|_| {
+        AlError::parse(
+            "pe64::apiset",
+            format!("failed to reserve {count} API-Set v6 entries"),
+        )
+    })?;
+    let mut total_values = 0usize;
+
+    for idx in 0..count {
+        let off = entry_offset + idx * API_SET_V6_ENTRY_SIZE;
+        let entry_flags = read_u32(schema, off)?;
+        let name_offset = read_u32(schema, off + 4)? as usize;
+        let name_length = read_u32(schema, off + 8)? as usize;
+        let hashed_length = read_u32(schema, off + 12)?;
+        let value_offset = read_u32(schema, off + 16)? as usize;
+        let value_count = read_u32(schema, off + 20)? as usize;
+
+        if name_length == 0 {
+            return Err(AlError::parse(
+                "pe64::apiset",
+                format!("API-Set v6 entry #{idx} has empty contract name"),
+            ));
+        }
+        if (hashed_length as usize) > name_length || (hashed_length & 1) != 0 {
+            return Err(AlError::parse(
+                "pe64::apiset",
+                format!("API-Set v6 entry #{idx} has invalid hashed_length {hashed_length}"),
+            ));
+        }
+        let name = read_apiset_utf16le(schema, name_offset, name_length, "contract name")?;
+
+        if value_count > MAX_APISET_V6_VALUES_PER_ENTRY {
+            return Err(AlError::parse(
+                "pe64::apiset",
+                format!(
+                    "API-Set v6 entry #{idx} value count {value_count} exceeds cap ({MAX_APISET_V6_VALUES_PER_ENTRY})"
+                ),
+            ));
+        }
+        total_values = total_values
+            .checked_add(value_count)
+            .ok_or_else(|| AlError::parse("pe64::apiset", "API-Set v6 total value overflow"))?;
+        if total_values > MAX_APISET_V6_TOTAL_VALUES {
+            return Err(AlError::parse(
+                "pe64::apiset",
+                format!(
+                    "API-Set v6 total value count {total_values} exceeds cap ({MAX_APISET_V6_TOTAL_VALUES})"
+                ),
+            ));
+        }
+
+        let val_table_bytes = value_count
+            .checked_mul(API_SET_V6_VALUE_SIZE)
+            .ok_or_else(|| {
+                AlError::parse("pe64::apiset", "API-Set v6 value table size overflow")
+            })?;
+        let val_table_end = value_offset.checked_add(val_table_bytes).ok_or_else(|| {
+            AlError::parse("pe64::apiset", "API-Set v6 value table offset overflow")
+        })?;
+        if val_table_end > schema.len() {
+            return Err(AlError::parse(
+                "pe64::apiset",
+                format!("API-Set v6 entry #{idx} value table extends past schema bounds"),
+            ));
+        }
+
+        let mut values = Vec::new();
+        values.try_reserve_exact(value_count).map_err(|_| {
+            AlError::parse(
+                "pe64::apiset",
+                format!("failed to reserve {value_count} API-Set v6 values"),
+            )
+        })?;
+        for v_idx in 0..value_count {
+            let v_off = value_offset + v_idx * API_SET_V6_VALUE_SIZE;
+            let val_flags = read_u32(schema, v_off)?;
+            let alias_offset = read_u32(schema, v_off + 4)? as usize;
+            let alias_length = read_u32(schema, v_off + 8)? as usize;
+            let host_offset = read_u32(schema, v_off + 12)? as usize;
+            let host_length = read_u32(schema, v_off + 16)? as usize;
+
+            let alias_name = if alias_length == 0 {
+                String::new()
+            } else {
+                read_apiset_utf16le(schema, alias_offset, alias_length, "alias name")?
+            };
+            let host_dll = if host_length == 0 {
+                String::new()
+            } else {
+                read_apiset_utf16le(schema, host_offset, host_length, "host DLL name")?
+            };
+
+            values.push(ApiSetV6Value {
+                flags: val_flags,
+                alias_name,
+                host_dll,
+            });
+        }
+
+        entries.push(ApiSetV6Entry {
+            flags: entry_flags,
+            name,
+            hashed_length,
+            values,
+        });
+    }
+
+    Ok(ApiSetV6Schema {
+        version,
+        size,
+        flags,
+        hash_factor,
+        entries,
+    })
+}
+
+fn read_apiset_utf16le(
+    schema: &[u8],
+    offset: usize,
+    byte_len: usize,
+    what: &str,
+) -> Result<String, AlError> {
+    if byte_len > MAX_APISET_V6_NAME_BYTES {
+        return Err(AlError::parse(
+            "pe64::apiset",
+            format!(
+                "API-Set v6 {what} byte length {byte_len} exceeds cap ({MAX_APISET_V6_NAME_BYTES})"
+            ),
+        ));
+    }
+    if (byte_len & 1) != 0 {
+        return Err(AlError::parse(
+            "pe64::apiset",
+            format!("API-Set v6 {what} has odd UTF-16LE byte length {byte_len}"),
+        ));
+    }
+    let end = offset.checked_add(byte_len).ok_or_else(|| {
+        AlError::parse("pe64::apiset", format!("API-Set v6 {what} offset overflow"))
+    })?;
+    let raw = schema.get(offset..end).ok_or_else(|| {
+        AlError::parse(
+            "pe64::apiset",
+            format!("API-Set v6 {what} span 0x{offset:x}..0x{end:x} out of schema bounds"),
+        )
+    })?;
+    let mut units = Vec::with_capacity(byte_len / 2);
+    for chunk in raw.chunks_exact(2) {
+        units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    String::from_utf16(&units).map_err(|_| {
+        AlError::parse(
+            "pe64::apiset",
+            format!("invalid UTF-16LE in API-Set v6 {what}"),
+        )
+    })
 }
 
 #[cfg(test)]

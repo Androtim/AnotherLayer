@@ -652,7 +652,7 @@ pub fn scan_pdata_amd_isa(
             s.pointer_to_raw_data != 0
                 && s.size_of_raw_data != 0
                 && begin_rva >= s.virtual_address
-                && begin_rva < s.virtual_address.saturating_add(s.size_of_raw_data)
+                && (begin_rva - s.virtual_address) < s.size_of_raw_data
         }) else {
             continue;
         };

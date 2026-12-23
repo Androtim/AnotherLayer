@@ -234,8 +234,7 @@ pub fn parse_tls_directory(
                 ));
             }
             let mapped = pe.sections.iter().any(|s| {
-                start_rva >= s.virtual_address
-                    && start_rva < s.virtual_address.saturating_add(s.mapped_span())
+                start_rva >= s.virtual_address && (start_rva - s.virtual_address) < s.mapped_span()
             });
             if !mapped {
                 return Err(AlError::parse(
@@ -457,7 +456,7 @@ pub fn parse_static_tls(
                 .iter()
                 .find(|s| {
                     start_rva >= s.virtual_address
-                        && start_rva < s.virtual_address.saturating_add(s.mapped_span())
+                        && (start_rva - s.virtual_address) < s.mapped_span()
                 })
                 .ok_or_else(|| {
                     AlError::parse(
@@ -667,7 +666,9 @@ pub fn parse_static_tls_from_mapped(
             let slice = mapped.get(start_rva..end_rva).ok_or_else(|| {
                 AlError::parse("pe64::tls", "TLS raw template extends past mapped image")
             })?;
-            slice.to_vec()
+            let mut buf = crate::try_alloc_zeroed(template_len, "pe64::tls", "TLS template")?;
+            buf.copy_from_slice(slice);
+            buf
         }
     };
 

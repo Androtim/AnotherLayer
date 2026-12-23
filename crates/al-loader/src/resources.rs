@@ -8,7 +8,7 @@
 // Spec: https://learn.microsoft.com/en-us/windows/win32/menurc/vs-versioninfo
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/verrsrc/ns-verrsrc-vs_fixedfileinfo
 
-use crate::{rva_to_offset, DataDirectory, Pe64Image};
+use crate::{rva_raw_remaining, DataDirectory, Pe64Image};
 use al_core::AlError;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -325,30 +325,20 @@ fn rva_span_in_pe<'a>(
     size: u32,
     what: &str,
 ) -> Result<&'a [u8], AlError> {
-    let off = rva_to_offset(&pe.sections, rva).ok_or_else(|| {
+    let (off, remaining) = rva_raw_remaining(&pe.sections, rva).ok_or_else(|| {
         AlError::parse(
             "pe64::resources",
             format!("resource {what} RVA 0x{rva:08x} does not map to any PE section"),
         )
     })?;
     let len = size as usize;
-    if let Some(sec) = pe.sections.iter().find(|s| {
-        s.pointer_to_raw_data != 0
-            && s.size_of_raw_data != 0
-            && rva >= s.virtual_address
-            && rva - s.virtual_address < s.size_of_raw_data
-    }) {
-        let delta = (rva - sec.virtual_address) as usize;
-        let remaining = (sec.size_of_raw_data as usize).saturating_sub(delta);
-        if len > remaining {
-            return Err(AlError::parse(
-                "pe64::resources",
-                format!(
-                    "resource {what} size {size} exceeds section `{}` raw bounds ({remaining} bytes)",
-                    sec.name
-                ),
-            ));
-        }
+    if len > remaining {
+        return Err(AlError::parse(
+            "pe64::resources",
+            format!(
+                "resource {what} size {size} exceeds containing section raw bounds ({remaining} bytes)"
+            ),
+        ));
     }
     let end = off.checked_add(len).ok_or_else(|| {
         AlError::parse(
