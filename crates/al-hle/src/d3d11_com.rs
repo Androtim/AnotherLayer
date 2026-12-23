@@ -36,7 +36,7 @@ use al_rhi::{
 };
 use al_shader::{CompiledDxbcShader, DxbcBindingKind};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{c_void, CStr};
+use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -805,6 +805,103 @@ fn is_valid_mut_ptr<T>(p: *mut T) -> bool {
     (MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr)
 }
 
+const MAX_D3D11_PRIVATE_DATA_BYTES: usize = 16 * 1024 * 1024;
+const MAX_D3D11_BUFFER_BYTES: u32 = 256 * 1024 * 1024;
+const MAX_D3D11_TEXTURE_DIM: u32 = 16_384;
+const MAX_D3D11_TEXTURE3D_DIM: u32 = 2_048;
+const MAX_D3D11_MIP_LEVELS: u32 = 15;
+const MAX_D3D11_ARRAY_SIZE: u32 = 2_048;
+const MAX_D3D11_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_D3D11_DXGI_FORMAT: u32 = 256;
+const MAX_D3D11_INPUT_ELEMENTS: u32 = 32;
+const MAX_D3D11_BYTECODE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_D3D11_SEMANTIC_BYTES: usize = 1024;
+
+#[inline]
+fn is_valid_slice_range<T>(ptr: *const T, count: usize) -> bool {
+    if count == 0 {
+        return true;
+    }
+    let addr = ptr as usize;
+    if !(MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr) {
+        return false;
+    }
+    let Some(byte_len) = count.checked_mul(std::mem::size_of::<T>()) else {
+        return false;
+    };
+    let Some(last) = addr.checked_add(byte_len.saturating_sub(1)) else {
+        return false;
+    };
+    last <= MAX_VALID_GUEST_PTR
+}
+
+#[inline]
+fn is_valid_mut_slice_range<T>(ptr: *mut T, count: usize) -> bool {
+    is_valid_slice_range(ptr.cast_const(), count)
+}
+
+#[inline]
+fn range_exceeds(off: usize, len: usize, cap: usize) -> bool {
+    match off.checked_add(len) {
+        Some(end) => end > cap,
+        None => true,
+    }
+}
+
+#[inline]
+fn mip_dim(base: u32, mip: u32) -> u32 {
+    if mip >= 32 {
+        1
+    } else {
+        (base >> mip).max(1)
+    }
+}
+
+#[inline]
+fn same_device(a: &D3d11ComObject, b: &D3d11ComObject) -> bool {
+    Arc::ptr_eq(a.payload.state(), b.payload.state())
+}
+
+fn add_ref_saturating(rc: &AtomicU32) -> u32 {
+    let mut cur = rc.load(Ordering::Relaxed);
+    loop {
+        if cur == u32::MAX {
+            return u32::MAX;
+        }
+        let next = cur + 1;
+        match rc.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+fn try_alloc_zeroed(len: usize) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).ok()?;
+    buf.resize(len, 0);
+    Some(buf)
+}
+
+unsafe fn read_cstr_bounded(ptr: *const u8, max_bytes: usize) -> String {
+    if !is_valid_ptr(ptr) || max_bytes == 0 {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    for i in 0..max_bytes {
+        let p = ptr.add(i);
+        if !is_valid_ptr(p) {
+            break;
+        }
+        let b = ptr::read_unaligned(p);
+        if b == 0 {
+            break;
+        }
+        bytes.push(b);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 fn dxgi_format_row_bytes(format: u32, width: u32) -> u32 {
     let w = width.max(1);
     match format {
@@ -966,8 +1063,12 @@ fn generate_mips_cpu_texture2d(
                 break;
             }
             let src_mip = mip - 1;
-            let src_sub = slice * mips + src_mip;
-            let dst_sub = slice * mips + mip;
+            let Some(src_sub) = slice.checked_mul(mips).and_then(|v| v.checked_add(src_mip)) else {
+                break;
+            };
+            let Some(dst_sub) = slice.checked_mul(mips).and_then(|v| v.checked_add(mip)) else {
+                break;
+            };
             let (_, _, sw, sh) =
                 resolve_subresource_dims(desc.width, desc.height, mips, fmt, src_sub);
             let (_, _, dw, dh) =
@@ -987,17 +1088,33 @@ fn generate_mips_cpu_texture2d(
             let d_rp = dst_rp as usize;
 
             for dy in 0..dh as usize {
-                let sy0 = (dy * 2).min((sh as usize).saturating_sub(1));
-                let sy1 = (dy * 2 + 1).min((sh as usize).saturating_sub(1));
+                let sy0 = (dy.saturating_mul(2)).min((sh as usize).saturating_sub(1));
+                let sy1 =
+                    (dy.saturating_mul(2).saturating_add(1)).min((sh as usize).saturating_sub(1));
                 for dx in 0..dw as usize {
-                    let sx0 = (dx * 2).min((sw as usize).saturating_sub(1));
-                    let sx1 = (dx * 2 + 1).min((sw as usize).saturating_sub(1));
-                    let o00 = sy0 * s_rp + sx0 * bpp;
-                    let o10 = sy0 * s_rp + sx1 * bpp;
-                    let o01 = sy1 * s_rp + sx0 * bpp;
-                    let o11 = sy1 * s_rp + sx1 * bpp;
-                    let d_o = dy * d_rp + dx * bpp;
-                    if o11 + bpp > src_copy.len() || d_o + bpp > dst_slice.len() {
+                    let sx0 = (dx.saturating_mul(2)).min((sw as usize).saturating_sub(1));
+                    let sx1 = (dx.saturating_mul(2).saturating_add(1))
+                        .min((sw as usize).saturating_sub(1));
+                    let (Some(o00), Some(o10), Some(o01), Some(o11), Some(d_o)) = (
+                        sy0.checked_mul(s_rp)
+                            .and_then(|v| v.checked_add(sx0.checked_mul(bpp)?)),
+                        sy0.checked_mul(s_rp)
+                            .and_then(|v| v.checked_add(sx1.checked_mul(bpp)?)),
+                        sy1.checked_mul(s_rp)
+                            .and_then(|v| v.checked_add(sx0.checked_mul(bpp)?)),
+                        sy1.checked_mul(s_rp)
+                            .and_then(|v| v.checked_add(sx1.checked_mul(bpp)?)),
+                        dy.checked_mul(d_rp)
+                            .and_then(|v| v.checked_add(dx.checked_mul(bpp)?)),
+                    ) else {
+                        continue;
+                    };
+                    if range_exceeds(o11, bpp, src_copy.len())
+                        || range_exceeds(o00, bpp, src_copy.len())
+                        || range_exceeds(o10, bpp, src_copy.len())
+                        || range_exceeds(o01, bpp, src_copy.len())
+                        || range_exceeds(d_o, bpp, dst_slice.len())
+                    {
                         continue;
                     }
                     if is_unorm8_rgba {
@@ -1082,9 +1199,9 @@ fn tex3d_subresource_offset_and_pitch(
     let mut target_rp = 0u32;
     let mut target_dp = 0u32;
     for m in 0..mips {
-        let mw = (width >> m).max(1);
-        let mh = (height >> m).max(1);
-        let md = (depth >> m).max(1);
+        let mw = mip_dim(width, m);
+        let mh = mip_dim(height, m);
+        let md = mip_dim(depth, m);
         let rp = dxgi_format_row_bytes(format, mw);
         let rows = dxgi_format_row_count(format, mh);
         let dp = rp.saturating_mul(rows);
@@ -1141,8 +1258,8 @@ fn resolve_subresource_dims(
     let mips = mip_levels.max(1);
     let mip = subresource % mips;
     let slice = subresource / mips;
-    let mw = (width >> mip).max(1);
-    let mh = (height >> mip).max(1);
+    let mw = mip_dim(width, mip);
+    let mh = mip_dim(height, mip);
     let _ = dxgi_format_row_count(format, mh);
     (mip, slice, mw, mh)
 }
@@ -1162,8 +1279,8 @@ fn subresource_offset_and_pitch(
     let mut target_row_pitch = 0u32;
     let mut target_depth_pitch = 0u32;
     for m in 0..mips {
-        let mw = (width >> m).max(1);
-        let mh = (height >> m).max(1);
+        let mw = mip_dim(width, m);
+        let mh = mip_dim(height, m);
         let rp = dxgi_format_row_bytes(format, mw);
         let rows = dxgi_format_row_count(format, mh);
         let dp = rp.saturating_mul(rows);
@@ -1180,23 +1297,24 @@ fn subresource_offset_and_pitch(
     (off, target_row_pitch, target_depth_pitch)
 }
 
-fn total_texture_bytes(
+fn total_texture_bytes_checked(
     width: u32,
     height: u32,
     mip_levels: u32,
     array_size: u32,
     format: u32,
-) -> usize {
+) -> Option<usize> {
     let mips = mip_levels.max(1);
     let mut slice_bytes = 0usize;
     for m in 0..mips {
-        let mw = (width >> m).max(1);
-        let mh = (height >> m).max(1);
+        let mw = mip_dim(width, m);
+        let mh = mip_dim(height, m);
         let rp = dxgi_format_row_bytes(format, mw) as usize;
         let rows = dxgi_format_row_count(format, mh) as usize;
-        slice_bytes = slice_bytes.saturating_add(rp.saturating_mul(rows));
+        let mip_bytes = rp.checked_mul(rows)?;
+        slice_bytes = slice_bytes.checked_add(mip_bytes)?;
     }
-    slice_bytes.saturating_mul(array_size.max(1) as usize)
+    slice_bytes.checked_mul(array_size.max(1) as usize)
 }
 
 // ---- Fallback Vulkan bridge for standalone D3D11CreateDevice(NULL, ...) ----
@@ -1312,7 +1430,7 @@ impl D3d11ResourceEntry {
         let total = match self.meta {
             D3d11ResourceMeta::Buffer { .. } => 1usize,
             D3d11ResourceMeta::Texture2D { desc } => {
-                (desc.mip_levels.max(1) as usize) * (desc.array_size.max(1) as usize)
+                (desc.mip_levels.max(1) as usize).saturating_mul(desc.array_size.max(1) as usize)
             }
             D3d11ResourceMeta::Texture3D { desc } => desc.mip_levels.max(1) as usize,
         };
@@ -1812,9 +1930,9 @@ impl D3d11DeviceState {
             let mips = desc.mip_levels.max(1);
             let mut off = 0usize;
             for mip in 0..mips {
-                let mw = (desc.width >> mip).max(1);
-                let mh = (desc.height >> mip).max(1);
-                let md = (desc.depth >> mip).max(1);
+                let mw = mip_dim(desc.width, mip);
+                let mh = mip_dim(desc.height, mip);
+                let md = mip_dim(desc.depth, mip);
                 let rp = dxgi_format_row_bytes(desc.format, mw);
                 let rows = dxgi_format_row_count(desc.format, mh);
                 let mip_bytes = (rp as usize)
@@ -1847,10 +1965,10 @@ impl D3d11DeviceState {
                 .push((scratch_id, bytes, byte_len));
             for slice in 0..array_size {
                 for mip in 0..mips {
-                    let sub = slice * mips + mip;
+                    let sub = slice.saturating_mul(mips).saturating_add(mip);
                     let (off, rp, _dp) = subresource_offset_and_pitch(w, h, mips, format, sub);
-                    let mw = (w >> mip).max(1);
-                    let mh = (h >> mip).max(1);
+                    let mw = mip_dim(w, mip);
+                    let mh = mip_dim(h, mip);
                     upload_cmds.push(D3d12ExecCommand::CopyBufferToTexture {
                         dst_tex_id: res_id,
                         dst_mip: mip,
@@ -2018,9 +2136,9 @@ impl D3d11DeviceState {
                 ),
                 D3d11ResourceMeta::Texture3D { desc } => {
                     let mip = subresource.min(desc.mip_levels.max(1).saturating_sub(1));
-                    let mw = (desc.width >> mip).max(1);
-                    let mh = (desc.height >> mip).max(1);
-                    let md = (desc.depth >> mip).max(1);
+                    let mw = mip_dim(desc.width, mip);
+                    let mh = mip_dim(desc.height, mip);
+                    let md = mip_dim(desc.depth, mip);
                     let rp = dxgi_format_row_bytes(desc.format, mw);
                     let dp = rp.saturating_mul(dxgi_format_row_count(desc.format, mh));
                     let total = (dp as usize).saturating_mul(md as usize);
@@ -2598,7 +2716,7 @@ unsafe fn qi_impl(this: *mut D3d11ComObject, riid: *const Guid, ppv: *mut *mut c
     }
     let iid = ptr::read_unaligned(riid);
     if supports_iid(&obj.payload, &iid) {
-        obj.ref_count.fetch_add(1, Ordering::Relaxed);
+        add_ref_saturating(&obj.ref_count);
         *ppv = this.cast();
         return S_OK;
     }
@@ -2675,20 +2793,33 @@ unsafe fn add_ref_impl(this: *mut D3d11ComObject) -> u32 {
     let Some(obj) = valid_obj(this) else {
         return 0;
     };
-    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+    add_ref_saturating(&obj.ref_count)
 }
 
 unsafe fn release_impl(this: *mut D3d11ComObject) -> u32 {
     let Some(obj) = valid_obj(this) else {
         return 0;
     };
-    let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
-    if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        drop(Box::from_raw(this));
-        return 0;
+    let mut cur = obj.ref_count.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return 0;
+        }
+        let next = cur - 1;
+        match obj
+            .ref_count
+            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                if next == 0 {
+                    ptr::write_unaligned(ptr::addr_of_mut!((*this).magic), 0);
+                    drop(Box::from_raw(this));
+                }
+                return next;
+            }
+            Err(observed) => cur = observed,
+        }
     }
-    prev.saturating_sub(1)
 }
 
 unsafe fn child_get_device_impl(this: *mut D3d11ComObject, pp_device: *mut *mut c_void) {
@@ -2734,6 +2865,9 @@ unsafe fn get_private_data_impl(
         if avail < bytes.len() {
             return DXGI_ERROR_INVALID_CALL;
         }
+        if !is_valid_mut_slice_range(p_data.cast::<u8>(), bytes.len()) {
+            return E_INVALIDARG;
+        }
         ptr::copy_nonoverlapping(bytes.as_ptr(), p_data.cast::<u8>(), bytes.len());
     }
     S_OK
@@ -2762,7 +2896,14 @@ unsafe fn set_private_data_impl(
     if p_data.is_null() || data_size == 0 {
         inner.private_data.remove(&key);
     } else {
-        let slice = std::slice::from_raw_parts(p_data.cast::<u8>(), data_size as usize);
+        let len = data_size as usize;
+        if len > MAX_D3D11_PRIVATE_DATA_BYTES {
+            return E_OUTOFMEMORY;
+        }
+        if !is_valid_slice_range(p_data.cast::<u8>(), len) {
+            return E_INVALIDARG;
+        }
+        let slice = std::slice::from_raw_parts(p_data.cast::<u8>(), len);
         inner.private_data.insert(key, slice.to_vec());
     }
     S_OK
@@ -3392,6 +3533,9 @@ unsafe fn dev_create_buffer_impl(
     if desc.byte_width == 0 {
         return E_INVALIDARG;
     }
+    if desc.byte_width > MAX_D3D11_BUFFER_BYTES {
+        return E_OUTOFMEMORY;
+    }
     let s = Arc::clone(obj.payload.state());
     let id = s.alloc_id();
     let is_upload = desc.usage == D3D11_USAGE_DYNAMIC
@@ -3400,11 +3544,15 @@ unsafe fn dev_create_buffer_impl(
     let is_readback =
         desc.usage == D3D11_USAGE_STAGING || (desc.cpu_access_flags & D3D11_CPU_ACCESS_READ) != 0;
 
-    let mut cpu_bytes = vec![0u8; desc.byte_width as usize];
+    let Some(mut cpu_bytes) = try_alloc_zeroed(desc.byte_width as usize) else {
+        return E_OUTOFMEMORY;
+    };
     let mut cpu_dirty = false;
     if is_valid_ptr(p_init) {
         let init = ptr::read_unaligned(p_init);
-        if is_valid_ptr(init.p_sys_mem) {
+        if is_valid_slice_range(init.p_sys_mem.cast::<u8>(), desc.byte_width as usize)
+            && !init.p_sys_mem.is_null()
+        {
             let src =
                 std::slice::from_raw_parts(init.p_sys_mem.cast::<u8>(), desc.byte_width as usize);
             cpu_bytes.copy_from_slice(src);
@@ -3459,34 +3607,57 @@ unsafe fn dev_create_texture2d_impl(
         return E_INVALIDARG;
     };
     let mut desc = ptr::read_unaligned(p_desc);
-    if desc.width == 0 || desc.height == 0 {
+    if desc.width == 0
+        || desc.height == 0
+        || desc.width > MAX_D3D11_TEXTURE_DIM
+        || desc.height > MAX_D3D11_TEXTURE_DIM
+        || desc.format > MAX_D3D11_DXGI_FORMAT
+    {
         return E_INVALIDARG;
     }
     if desc.array_size == 0 {
         desc.array_size = 1;
+    } else if desc.array_size > MAX_D3D11_ARRAY_SIZE {
+        return E_INVALIDARG;
     }
+    let max_dim = desc.width.max(desc.height).max(1);
+    let max_possible_mips = 32 - max_dim.leading_zeros();
     if desc.mip_levels == 0 {
         // Direct3D 11 specifies MipLevels == 0 creates a full mipmap chain down to 1x1.
-        let max_dim = desc.width.max(desc.height).max(1);
-        desc.mip_levels = 32 - max_dim.leading_zeros();
+        desc.mip_levels = max_possible_mips;
+    } else if desc.mip_levels > max_possible_mips || desc.mip_levels > MAX_D3D11_MIP_LEVELS {
+        return E_INVALIDARG;
     }
     if desc.sample_desc.count == 0 {
         desc.sample_desc.count = 1;
     }
 
-    let s = Arc::clone(obj.payload.state());
-    let id = s.alloc_id();
-    let total = total_texture_bytes(
+    let Some(total) = total_texture_bytes_checked(
         desc.width,
         desc.height,
         desc.mip_levels,
         desc.array_size,
         desc.format,
-    );
-    let mut cpu_bytes = vec![0u8; total];
+    ) else {
+        return E_OUTOFMEMORY;
+    };
+    if total > MAX_D3D11_TEXTURE_BYTES {
+        return E_OUTOFMEMORY;
+    }
+    let Some(mut cpu_bytes) = try_alloc_zeroed(total) else {
+        return E_OUTOFMEMORY;
+    };
+    let s = Arc::clone(obj.payload.state());
+    let id = s.alloc_id();
     let mut cpu_dirty = false;
     if is_valid_ptr(p_init) {
-        let sub_count = (desc.mip_levels * desc.array_size) as usize;
+        let Some(sub_count_u32) = desc.mip_levels.checked_mul(desc.array_size) else {
+            return E_INVALIDARG;
+        };
+        let sub_count = sub_count_u32 as usize;
+        if !is_valid_slice_range(p_init, sub_count) {
+            return E_INVALIDARG;
+        }
         for sub in 0..sub_count {
             let init = ptr::read_unaligned(p_init.add(sub));
             if !is_valid_ptr(init.p_sys_mem) {
@@ -3516,11 +3687,27 @@ unsafe fn dev_create_texture2d_impl(
             let row_width = dxgi_format_row_bytes(desc.format, mw) as usize;
             let copy_w = copy_row.min(row_width);
             for y in 0..rows {
-                let s_ptr = init.p_sys_mem.cast::<u8>().add(y * src_rp);
-                let d_off = dst_off + y * dst_rp as usize;
-                if d_off + copy_w <= cpu_bytes.len() {
-                    ptr::copy_nonoverlapping(s_ptr, cpu_bytes.as_mut_ptr().add(d_off), copy_w);
+                let Some(s_off) = y.checked_mul(src_rp) else {
+                    break;
+                };
+                let Some(d_off) = y
+                    .checked_mul(dst_rp as usize)
+                    .and_then(|v| dst_off.checked_add(v))
+                else {
+                    break;
+                };
+                if range_exceeds(d_off, copy_w, cpu_bytes.len()) {
+                    break;
                 }
+                let s_ptr = (init.p_sys_mem as usize).checked_add(s_off);
+                let Some(s_addr) = s_ptr else {
+                    break;
+                };
+                let sp = s_addr as *const u8;
+                if !is_valid_slice_range(sp, copy_w) {
+                    break;
+                }
+                ptr::copy_nonoverlapping(sp, cpu_bytes.as_mut_ptr().add(d_off), copy_w);
             }
             cpu_dirty = true;
         }
@@ -3604,31 +3791,57 @@ unsafe fn dev_create_texture3d_impl(
         return E_INVALIDARG;
     }
     let mut desc = ptr::read_unaligned(p_desc);
-    if desc.width == 0 || desc.height == 0 || desc.depth == 0 {
+    if desc.width == 0
+        || desc.height == 0
+        || desc.depth == 0
+        || desc.width > MAX_D3D11_TEXTURE3D_DIM
+        || desc.height > MAX_D3D11_TEXTURE3D_DIM
+        || desc.depth > MAX_D3D11_TEXTURE3D_DIM
+        || desc.format > MAX_D3D11_DXGI_FORMAT
+    {
         return E_INVALIDARG;
     }
+    let max_dim = desc.width.max(desc.height).max(desc.depth);
+    let max_possible_mips = 32 - max_dim.leading_zeros();
     if desc.mip_levels == 0 {
-        let max_dim = desc.width.max(desc.height).max(desc.depth);
-        desc.mip_levels = 32 - max_dim.leading_zeros();
+        desc.mip_levels = max_possible_mips;
+    } else if desc.mip_levels > max_possible_mips || desc.mip_levels > MAX_D3D11_MIP_LEVELS {
+        return E_INVALIDARG;
     }
-    let s = Arc::clone(obj.payload.state());
-    let id = s.alloc_id();
 
     let mut total_bytes = 0usize;
     let mut mip_offsets = Vec::with_capacity(desc.mip_levels as usize);
     for mip in 0..desc.mip_levels {
-        let mw = (desc.width >> mip).max(1);
-        let mh = (desc.height >> mip).max(1);
-        let md = (desc.depth >> mip).max(1);
+        let mw = mip_dim(desc.width, mip);
+        let mh = mip_dim(desc.height, mip);
+        let md = mip_dim(desc.depth, mip);
         let rp = dxgi_format_row_bytes(desc.format, mw) as usize;
         let rows = dxgi_format_row_count(desc.format, mh) as usize;
-        let dp = rp.saturating_mul(rows);
+        let Some(dp) = rp.checked_mul(rows) else {
+            return E_OUTOFMEMORY;
+        };
+        let Some(mip_bytes) = dp.checked_mul(md as usize) else {
+            return E_OUTOFMEMORY;
+        };
         mip_offsets.push((total_bytes, rp, rows, dp, md as usize));
-        total_bytes = total_bytes.saturating_add(dp.saturating_mul(md as usize));
+        let Some(next_total) = total_bytes.checked_add(mip_bytes) else {
+            return E_OUTOFMEMORY;
+        };
+        total_bytes = next_total;
     }
-    let mut cpu_bytes = vec![0u8; total_bytes];
+    if total_bytes > MAX_D3D11_TEXTURE_BYTES {
+        return E_OUTOFMEMORY;
+    }
+    let Some(mut cpu_bytes) = try_alloc_zeroed(total_bytes) else {
+        return E_OUTOFMEMORY;
+    };
+    let s = Arc::clone(obj.payload.state());
+    let id = s.alloc_id();
     let mut cpu_dirty = false;
     if is_valid_ptr(p_init) {
+        if !is_valid_slice_range(p_init, mip_offsets.len()) {
+            return E_INVALIDARG;
+        }
         for (mip, &(dst_off, dst_rp, rows, dst_dp, md)) in mip_offsets.iter().enumerate() {
             let init = ptr::read_unaligned(p_init.add(mip));
             if !is_valid_ptr(init.p_sys_mem) {
@@ -3647,11 +3860,30 @@ unsafe fn dev_create_texture3d_impl(
             let copy_w = dst_rp.min(src_rp);
             for z in 0..md {
                 for y in 0..rows {
-                    let s_ptr = init.p_sys_mem.cast::<u8>().add(z * src_dp + y * src_rp);
-                    let d_off = dst_off + z * dst_dp + y * dst_rp;
-                    if d_off + copy_w <= cpu_bytes.len() {
-                        ptr::copy_nonoverlapping(s_ptr, cpu_bytes.as_mut_ptr().add(d_off), copy_w);
+                    let Some(s_off) = z
+                        .checked_mul(src_dp)
+                        .and_then(|v| v.checked_add(y.checked_mul(src_rp)?))
+                    else {
+                        break;
+                    };
+                    let Some(d_off) = z
+                        .checked_mul(dst_dp)
+                        .and_then(|v| v.checked_add(y.checked_mul(dst_rp)?))
+                        .and_then(|v| dst_off.checked_add(v))
+                    else {
+                        break;
+                    };
+                    if range_exceeds(d_off, copy_w, cpu_bytes.len()) {
+                        break;
                     }
+                    let Some(s_addr) = (init.p_sys_mem as usize).checked_add(s_off) else {
+                        break;
+                    };
+                    let sp = s_addr as *const u8;
+                    if !is_valid_slice_range(sp, copy_w) {
+                        break;
+                    }
+                    ptr::copy_nonoverlapping(sp, cpu_bytes.as_mut_ptr().add(d_off), copy_w);
                 }
             }
             cpu_dirty = true;
@@ -3710,6 +3942,9 @@ unsafe fn dev_create_rtv_impl(
     let Some(res_obj) = valid_obj(p_res) else {
         return E_INVALIDARG;
     };
+    if !same_device(obj, res_obj) {
+        return E_INVALIDARG;
+    }
     let Some(rid) = res_obj.payload.resource_id() else {
         return E_INVALIDARG;
     };
@@ -3790,6 +4025,9 @@ unsafe fn dev_create_srv_impl(
     let Some(res_obj) = valid_obj(p_res) else {
         return E_INVALIDARG;
     };
+    if !same_device(obj, res_obj) {
+        return E_INVALIDARG;
+    }
     let Some(rid) = res_obj.payload.resource_id() else {
         return E_INVALIDARG;
     };
@@ -3879,6 +4117,9 @@ unsafe fn dev_create_dsv_impl(
     let Some(res_obj) = valid_obj(p_res) else {
         return E_INVALIDARG;
     };
+    if !same_device(obj, res_obj) {
+        return E_INVALIDARG;
+    }
     let Some(rid) = res_obj.payload.resource_id() else {
         return E_INVALIDARG;
     };
@@ -3939,6 +4180,9 @@ unsafe fn dev_create_uav_impl(
     let Some(res_obj) = valid_obj(p_res) else {
         return E_INVALIDARG;
     };
+    if !same_device(obj, res_obj) {
+        return E_INVALIDARG;
+    }
     let Some(rid) = res_obj.payload.resource_id() else {
         return E_INVALIDARG;
     };
@@ -3997,7 +4241,10 @@ unsafe fn dev_create_input_layout_impl(
     if is_valid_mut_ptr(pp_layout) {
         *pp_layout = ptr::null_mut();
     }
-    if num_elems > 0 && !is_valid_ptr(p_elems) {
+    if num_elems > MAX_D3D11_INPUT_ELEMENTS {
+        return E_INVALIDARG;
+    }
+    if num_elems > 0 && !is_valid_slice_range(p_elems, num_elems as usize) {
         return E_INVALIDARG;
     }
     let Some(obj) = valid_obj(this) else {
@@ -4007,13 +4254,7 @@ unsafe fn dev_create_input_layout_impl(
     let mut slot_offsets = [0u32; 32];
     for i in 0..num_elems as usize {
         let e = ptr::read_unaligned(p_elems.add(i));
-        let semantic_name = if is_valid_ptr(e.semantic_name) {
-            CStr::from_ptr(e.semantic_name.cast())
-                .to_string_lossy()
-                .into_owned()
-        } else {
-            String::new()
-        };
+        let semantic_name = read_cstr_bounded(e.semantic_name, MAX_D3D11_SEMANTIC_BYTES);
         let slot = (e.input_slot as usize).min(31);
         let aligned_offset = if e.aligned_byte_offset == D3D11_APPEND_ALIGNED_ELEMENT {
             slot_offsets[slot]
@@ -4081,7 +4322,9 @@ unsafe fn compile_stage_shader(
     tag: &str,
     binding_offset: u32,
 ) -> Result<(u64, D3d11ShaderEntry), i32> {
-    if !is_valid_ptr(p_bytecode) || bytecode_len < 4 {
+    if !(4..=MAX_D3D11_BYTECODE_BYTES).contains(&bytecode_len)
+        || !is_valid_slice_range(p_bytecode.cast::<u8>(), bytecode_len)
+    {
         return Err(E_INVALIDARG);
     }
     let bytes = std::slice::from_raw_parts(p_bytecode.cast::<u8>(), bytecode_len);
@@ -5982,8 +6225,10 @@ unsafe fn ctx_rs_set_viewports_impl(
         ctx.viewports.clear();
         if num_vps > 0 && is_valid_ptr(p_vps) {
             let count = (num_vps as usize).min(16);
-            ctx.viewports
-                .extend_from_slice(std::slice::from_raw_parts(p_vps, count));
+            if is_valid_slice_range(p_vps, count) {
+                ctx.viewports
+                    .extend_from_slice(std::slice::from_raw_parts(p_vps, count));
+            }
         }
     });
 }
@@ -6000,8 +6245,10 @@ unsafe fn ctx_rs_set_scissors_impl(
         ctx.scissors.clear();
         if num_rects > 0 && is_valid_ptr(p_rects) {
             let count = (num_rects as usize).min(16);
-            ctx.scissors
-                .extend_from_slice(std::slice::from_raw_parts(p_rects, count));
+            if is_valid_slice_range(p_rects, count) {
+                ctx.scissors
+                    .extend_from_slice(std::slice::from_raw_parts(p_rects, count));
+            }
         }
     });
 }
@@ -6667,6 +6914,9 @@ unsafe fn ctx_update_subresource_impl(
     let Some(dst_obj) = valid_obj(p_dst) else {
         return;
     };
+    if !same_device(obj, dst_obj) {
+        return;
+    }
     let Some(dst_id) = dst_obj.payload.resource_id() else {
         return;
     };
@@ -6701,6 +6951,11 @@ unsafe fn ctx_update_subresource_impl(
                 };
                 if right > left {
                     let len = (right - left) as usize;
+                    if len > MAX_D3D11_BUFFER_BYTES as usize
+                        || !is_valid_slice_range(p_src_data.cast::<u8>(), len)
+                    {
+                        return;
+                    }
                     let bytes = std::slice::from_raw_parts(p_src_data.cast::<u8>(), len).to_vec();
                     let sid = s.alloc_id();
                     d.pending.referenced_res_ids.insert(dst_id);
@@ -6717,22 +6972,27 @@ unsafe fn ctx_update_subresource_impl(
             }
             D3d11ResourceMeta::Texture3D { desc } => {
                 let mip = dst_subresource.min(desc.mip_levels.max(1).saturating_sub(1));
-                let mw = (desc.width >> mip).max(1);
-                let mh = (desc.height >> mip).max(1);
-                let md = (desc.depth >> mip).max(1);
+                let mw = mip_dim(desc.width, mip);
+                let mh = mip_dim(desc.height, mip);
+                let md = mip_dim(desc.depth, mip);
                 let (bx, by, bz, bw, bh, bd) = match box_opt {
-                    Some(b) => (
-                        b.left.min(mw),
-                        b.top.min(mh),
-                        b.front.min(md),
-                        b.right
-                            .saturating_sub(b.left)
-                            .min(mw.saturating_sub(b.left)),
-                        b.bottom.saturating_sub(b.top).min(mh.saturating_sub(b.top)),
-                        b.back
-                            .saturating_sub(b.front)
-                            .min(md.saturating_sub(b.front)),
-                    ),
+                    Some(b) => {
+                        if b.right <= b.left || b.bottom <= b.top || b.back <= b.front {
+                            return;
+                        }
+                        (
+                            b.left.min(mw),
+                            b.top.min(mh),
+                            b.front.min(md),
+                            b.right
+                                .saturating_sub(b.left)
+                                .min(mw.saturating_sub(b.left)),
+                            b.bottom.saturating_sub(b.top).min(mh.saturating_sub(b.top)),
+                            b.back
+                                .saturating_sub(b.front)
+                                .min(md.saturating_sub(b.front)),
+                        )
+                    }
                     None => (0, 0, 0, mw, mh, md),
                 };
                 if bw == 0 || bh == 0 || bd == 0 {
@@ -6750,14 +7010,45 @@ unsafe fn ctx_update_subresource_impl(
                 } else {
                     src_depth_pitch as usize
                 };
-                let dst_dp = copy_w_bytes.saturating_mul(rows);
-                let mut bytes = vec![0u8; dst_dp.saturating_mul(bd as usize)];
+                let Some(dst_dp) = copy_w_bytes.checked_mul(rows) else {
+                    return;
+                };
+                let Some(total_upload) = dst_dp.checked_mul(bd as usize) else {
+                    return;
+                };
+                if total_upload > MAX_D3D11_TEXTURE_BYTES {
+                    return;
+                }
+                let Some(mut bytes) = try_alloc_zeroed(total_upload) else {
+                    return;
+                };
                 for z in 0..bd as usize {
                     for y in 0..rows {
-                        let s_ptr = p_src_data.cast::<u8>().add(z * src_dp + y * src_rp);
+                        let Some(s_off) = z
+                            .checked_mul(src_dp)
+                            .and_then(|v| v.checked_add(y.checked_mul(src_rp)?))
+                        else {
+                            return;
+                        };
+                        let Some(s_addr) = (p_src_data as usize).checked_add(s_off) else {
+                            return;
+                        };
+                        let s_ptr = s_addr as *const u8;
+                        if !is_valid_slice_range(s_ptr, copy_w_bytes) {
+                            return;
+                        }
+                        let Some(d_off) = z
+                            .checked_mul(dst_dp)
+                            .and_then(|v| v.checked_add(y.checked_mul(copy_w_bytes)?))
+                        else {
+                            return;
+                        };
+                        if range_exceeds(d_off, copy_w_bytes, bytes.len()) {
+                            return;
+                        }
                         ptr::copy_nonoverlapping(
                             s_ptr,
-                            bytes.as_mut_ptr().add(z * dst_dp + y * copy_w_bytes),
+                            bytes.as_mut_ptr().add(d_off),
                             copy_w_bytes,
                         );
                     }
@@ -6767,7 +7058,7 @@ unsafe fn ctx_update_subresource_impl(
                 d.dirty_gpu_res_ids.insert(dst_id);
                 d.pending
                     .scratch_uploads
-                    .push((sid, bytes, (dst_dp * bd as usize) as u64));
+                    .push((sid, bytes, total_upload as u64));
                 d.pending
                     .commands
                     .push(D3d12ExecCommand::CopyBufferToTexture {
@@ -6814,15 +7105,33 @@ unsafe fn ctx_update_subresource_impl(
                     src_row_pitch as usize
                 };
                 let rows = dxgi_format_row_count(desc.format, bh) as usize;
-                let packed_len = copy_w_bytes.saturating_mul(rows);
-                let mut bytes = vec![0u8; packed_len];
+                let Some(packed_len) = copy_w_bytes.checked_mul(rows) else {
+                    return;
+                };
+                if packed_len > MAX_D3D11_TEXTURE_BYTES {
+                    return;
+                }
+                let Some(mut bytes) = try_alloc_zeroed(packed_len) else {
+                    return;
+                };
                 for y in 0..rows {
-                    let s_ptr = p_src_data.cast::<u8>().add(y * src_rp);
-                    ptr::copy_nonoverlapping(
-                        s_ptr,
-                        bytes.as_mut_ptr().add(y * copy_w_bytes),
-                        copy_w_bytes,
-                    );
+                    let Some(s_off) = y.checked_mul(src_rp) else {
+                        return;
+                    };
+                    let Some(s_addr) = (p_src_data as usize).checked_add(s_off) else {
+                        return;
+                    };
+                    let s_ptr = s_addr as *const u8;
+                    if !is_valid_slice_range(s_ptr, copy_w_bytes) {
+                        return;
+                    }
+                    let Some(d_off) = y.checked_mul(copy_w_bytes) else {
+                        return;
+                    };
+                    if range_exceeds(d_off, copy_w_bytes, bytes.len()) {
+                        return;
+                    }
+                    ptr::copy_nonoverlapping(s_ptr, bytes.as_mut_ptr().add(d_off), copy_w_bytes);
                 }
                 let sid = s.alloc_id();
                 d.pending.referenced_res_ids.insert(dst_id);
@@ -6871,6 +7180,11 @@ unsafe fn ctx_update_subresource_impl(
             };
             if right > left {
                 let len = (right - left) as usize;
+                if !is_valid_slice_range(p_src_data.cast::<u8>(), len)
+                    || (right as usize) > res.cpu_bytes.len()
+                {
+                    return;
+                }
                 let src = std::slice::from_raw_parts(p_src_data.cast::<u8>(), len);
                 res.cpu_bytes[left as usize..right as usize].copy_from_slice(src);
                 res.cpu_dirty = true;
@@ -6878,17 +7192,18 @@ unsafe fn ctx_update_subresource_impl(
         }
         D3d11ResourceMeta::Texture3D { desc } => {
             let mip = dst_subresource.min(desc.mip_levels.max(1).saturating_sub(1));
-            let mw = (desc.width >> mip).max(1);
-            let mh = (desc.height >> mip).max(1);
-            let md = (desc.depth >> mip).max(1);
+            let mw = mip_dim(desc.width, mip);
+            let mh = mip_dim(desc.height, mip);
+            let md = mip_dim(desc.depth, mip);
             let mut base_off = 0usize;
             for m in 0..mip {
-                let pmw = (desc.width >> m).max(1);
-                let pmh = (desc.height >> m).max(1);
-                let pmd = (desc.depth >> m).max(1);
+                let pmw = mip_dim(desc.width, m);
+                let pmh = mip_dim(desc.height, m);
+                let pmd = mip_dim(desc.depth, m);
                 let prp = dxgi_format_row_bytes(desc.format, pmw) as usize;
                 let prows = dxgi_format_row_count(desc.format, pmh) as usize;
-                base_off = base_off.saturating_add(prp * prows * pmd as usize);
+                base_off =
+                    base_off.saturating_add(prp.saturating_mul(prows).saturating_mul(pmd as usize));
             }
             let dst_rp = dxgi_format_row_bytes(desc.format, mw) as usize;
             let dst_rows = dxgi_format_row_count(desc.format, mh) as usize;
@@ -6922,19 +7237,39 @@ unsafe fn ctx_update_subresource_impl(
                 src_depth_pitch as usize
             };
             let y0 = dxgi_format_row_offset(desc.format, by) as usize;
-            let x0_bytes = (bx as usize) * bpp;
+            let x0_bytes = (bx as usize).saturating_mul(bpp);
             for z in 0..bd as usize {
                 for y in 0..rows {
-                    let s_ptr = p_src_data.cast::<u8>().add(z * src_dp + y * src_rp);
-                    let d_off =
-                        base_off + (bz as usize + z) * dst_dp + (y0 + y) * dst_rp + x0_bytes;
-                    if d_off + copy_w_bytes <= res.cpu_bytes.len() {
-                        ptr::copy_nonoverlapping(
-                            s_ptr,
-                            res.cpu_bytes.as_mut_ptr().add(d_off),
-                            copy_w_bytes,
-                        );
+                    let Some(s_off) = z
+                        .checked_mul(src_dp)
+                        .and_then(|v| v.checked_add(y.checked_mul(src_rp)?))
+                    else {
+                        break;
+                    };
+                    let Some(s_addr) = (p_src_data as usize).checked_add(s_off) else {
+                        break;
+                    };
+                    let s_ptr = s_addr as *const u8;
+                    if !is_valid_slice_range(s_ptr, copy_w_bytes) {
+                        break;
                     }
+                    let Some(d_off) = (bz as usize)
+                        .checked_add(z)
+                        .and_then(|zz| zz.checked_mul(dst_dp))
+                        .and_then(|v| v.checked_add(y0.checked_add(y)?.checked_mul(dst_rp)?))
+                        .and_then(|v| v.checked_add(x0_bytes))
+                        .and_then(|v| base_off.checked_add(v))
+                    else {
+                        break;
+                    };
+                    if range_exceeds(d_off, copy_w_bytes, res.cpu_bytes.len()) {
+                        break;
+                    }
+                    ptr::copy_nonoverlapping(
+                        s_ptr,
+                        res.cpu_bytes.as_mut_ptr().add(d_off),
+                        copy_w_bytes,
+                    );
                 }
             }
             res.cpu_dirty = true;
@@ -6974,17 +7309,34 @@ unsafe fn ctx_update_subresource_impl(
             };
             let rows = dxgi_format_row_count(desc.format, bh) as usize;
             let y0 = dxgi_format_row_offset(desc.format, by) as usize;
-            let x0_bytes = (bx as usize) * bpp;
+            let x0_bytes = (bx as usize).saturating_mul(bpp);
             for y in 0..rows {
-                let s_ptr = p_src_data.cast::<u8>().add(y * src_rp);
-                let d_off = base_off + (y0 + y) * dst_rp as usize + x0_bytes;
-                if d_off + copy_w_bytes <= res.cpu_bytes.len() {
-                    ptr::copy_nonoverlapping(
-                        s_ptr,
-                        res.cpu_bytes.as_mut_ptr().add(d_off),
-                        copy_w_bytes,
-                    );
+                let Some(s_off) = y.checked_mul(src_rp) else {
+                    break;
+                };
+                let Some(s_addr) = (p_src_data as usize).checked_add(s_off) else {
+                    break;
+                };
+                let s_ptr = s_addr as *const u8;
+                if !is_valid_slice_range(s_ptr, copy_w_bytes) {
+                    break;
                 }
+                let Some(d_off) = y0
+                    .checked_add(y)
+                    .and_then(|yy| yy.checked_mul(dst_rp as usize))
+                    .and_then(|v| v.checked_add(x0_bytes))
+                    .and_then(|v| base_off.checked_add(v))
+                else {
+                    break;
+                };
+                if range_exceeds(d_off, copy_w_bytes, res.cpu_bytes.len()) {
+                    break;
+                }
+                ptr::copy_nonoverlapping(
+                    s_ptr,
+                    res.cpu_bytes.as_mut_ptr().add(d_off),
+                    copy_w_bytes,
+                );
             }
             res.cpu_dirty = true;
         }
@@ -7018,6 +7370,9 @@ unsafe fn ctx_map_impl(
     let Some(res_obj) = valid_obj(p_res) else {
         return E_INVALIDARG;
     };
+    if !same_device(obj, res_obj) {
+        return E_INVALIDARG;
+    }
     let Some(rid) = res_obj.payload.resource_id() else {
         return E_INVALIDARG;
     };
@@ -7044,9 +7399,9 @@ unsafe fn ctx_map_impl(
                 }
                 D3d11ResourceMeta::Texture3D { desc } => {
                     let mip = subresource.min(desc.mip_levels.max(1).saturating_sub(1));
-                    let mw = (desc.width >> mip).max(1);
-                    let mh = (desc.height >> mip).max(1);
-                    let md = (desc.depth >> mip).max(1);
+                    let mw = mip_dim(desc.width, mip);
+                    let mh = mip_dim(desc.height, mip);
+                    let md = mip_dim(desc.depth, mip);
                     let rp = dxgi_format_row_bytes(desc.format, mw);
                     let dp = rp.saturating_mul(dxgi_format_row_count(desc.format, mh));
                     (rp, dp, (dp as usize).saturating_mul(md as usize))
@@ -7063,7 +7418,7 @@ unsafe fn ctx_map_impl(
                 }
             }
         };
-        if len == 0 {
+        if len == 0 || len > MAX_D3D11_TEXTURE_BYTES {
             return E_OUTOFMEMORY;
         }
         let mut d = deferred
@@ -7073,10 +7428,20 @@ unsafe fn ctx_map_impl(
         let key = (rid, subresource);
         let data = if map_type == D3D11_MAP_WRITE_NO_OVERWRITE {
             let mut prev = d.shadow_bytes.get(&key).cloned().unwrap_or_default();
-            prev.resize(len, 0);
+            if prev.len() < len {
+                if prev.try_reserve_exact(len - prev.len()).is_err() {
+                    return E_OUTOFMEMORY;
+                }
+                prev.resize(len, 0);
+            } else {
+                prev.truncate(len);
+            }
             prev
         } else {
-            vec![0u8; len]
+            let Some(buf) = try_alloc_zeroed(len) else {
+                return E_OUTOFMEMORY;
+            };
+            buf
         };
         let entry = d.pending_maps.entry(key).or_insert(DeferredMapEntry {
             row_pitch: rp,
@@ -7121,15 +7486,15 @@ unsafe fn ctx_map_impl(
             let mip = subresource.min(desc.mip_levels.max(1).saturating_sub(1));
             let mut off = 0usize;
             for m in 0..mip {
-                let pmw = (desc.width >> m).max(1);
-                let pmh = (desc.height >> m).max(1);
-                let pmd = (desc.depth >> m).max(1);
+                let pmw = mip_dim(desc.width, m);
+                let pmh = mip_dim(desc.height, m);
+                let pmd = mip_dim(desc.depth, m);
                 let prp = dxgi_format_row_bytes(desc.format, pmw) as usize;
                 let prows = dxgi_format_row_count(desc.format, pmh) as usize;
-                off = off.saturating_add(prp * prows * pmd as usize);
+                off = off.saturating_add(prp.saturating_mul(prows).saturating_mul(pmd as usize));
             }
-            let mw = (desc.width >> mip).max(1);
-            let mh = (desc.height >> mip).max(1);
+            let mw = mip_dim(desc.width, mip);
+            let mh = mip_dim(desc.height, mip);
             let rp = dxgi_format_row_bytes(desc.format, mw);
             let dp = rp.saturating_mul(dxgi_format_row_count(desc.format, mh));
             (off, rp, dp)
@@ -7142,7 +7507,11 @@ unsafe fn ctx_map_impl(
             subresource,
         ),
     };
-    let ptr_out = res.cpu_bytes.as_mut_ptr().add(off.min(res.cpu_bytes.len()));
+    if off >= res.cpu_bytes.len() {
+        res.mapped_mode = None;
+        return E_INVALIDARG;
+    }
+    let ptr_out = res.cpu_bytes.as_mut_ptr().add(off);
     ptr::write_unaligned(
         p_mapped,
         D3d11MappedSubresource {
@@ -7201,9 +7570,9 @@ unsafe fn ctx_unmap_impl(this: *mut D3d11ComObject, p_res: *mut D3d11ComObject, 
                 }
                 D3d11ResourceMeta::Texture3D { desc } => {
                     let mip = subresource.min(desc.mip_levels.max(1).saturating_sub(1));
-                    let mw = (desc.width >> mip).max(1);
-                    let mh = (desc.height >> mip).max(1);
-                    let md = (desc.depth >> mip).max(1);
+                    let mw = mip_dim(desc.width, mip);
+                    let mh = mip_dim(desc.height, mip);
+                    let md = mip_dim(desc.depth, mip);
                     d.pending
                         .commands
                         .push(D3d12ExecCommand::CopyBufferToTexture {
@@ -7284,6 +7653,9 @@ unsafe fn ctx_copy_resource_impl(
     let (Some(dst_obj), Some(src_obj)) = (valid_obj(p_dst), valid_obj(p_src)) else {
         return;
     };
+    if !same_device(obj, dst_obj) || !same_device(obj, src_obj) {
+        return;
+    }
     let (Some(dst_id), Some(src_id)) =
         (dst_obj.payload.resource_id(), src_obj.payload.resource_id())
     else {
@@ -7403,6 +7775,9 @@ unsafe fn ctx_copy_subresource_region_impl(
     let (Some(dst_obj), Some(src_obj)) = (valid_obj(p_dst), valid_obj(p_src)) else {
         return;
     };
+    if !same_device(obj, dst_obj) || !same_device(obj, src_obj) {
+        return;
+    }
     let (Some(dst_id), Some(src_id)) =
         (dst_obj.payload.resource_id(), src_obj.payload.resource_id())
     else {
@@ -7598,9 +7973,25 @@ unsafe fn ctx_copy_subresource_region_impl(
                     let d_end = d_off.saturating_add(d_dp as usize);
                     if d_end <= dst_res.cpu_bytes.len() {
                         for row in 0..copy_rows {
-                            let s0 = (y_s_row + row) * s_rp as usize + x_s_off;
-                            let d0 = d_off + (y_d_row + row) * d_rp as usize + x_d_off;
-                            if s0 + copy_row_bytes <= src_sub.len() && d0 + copy_row_bytes <= d_end
+                            let Some(s0) = y_s_row
+                                .checked_add(row)
+                                .and_then(|r| r.checked_mul(s_rp as usize))
+                                .and_then(|v| v.checked_add(x_s_off))
+                            else {
+                                break;
+                            };
+                            let Some(d0) = y_d_row
+                                .checked_add(row)
+                                .and_then(|r| r.checked_mul(d_rp as usize))
+                                .and_then(|v| v.checked_add(x_d_off))
+                                .and_then(|v| d_off.checked_add(v))
+                            else {
+                                break;
+                            };
+                            if s0
+                                .checked_add(copy_row_bytes)
+                                .is_some_and(|e| e <= src_sub.len())
+                                && d0.checked_add(copy_row_bytes).is_some_and(|e| e <= d_end)
                             {
                                 dst_res.cpu_bytes[d0..d0 + copy_row_bytes]
                                     .copy_from_slice(&src_sub[s0..s0 + copy_row_bytes]);
@@ -7633,12 +8024,12 @@ unsafe fn ctx_copy_subresource_region_impl(
             if src_subresource >= smips || dst_subresource >= dmips {
                 return;
             }
-            let sw = (sd.width >> src_subresource).max(1);
-            let sh = (sd.height >> src_subresource).max(1);
-            let sdepth = (sd.depth >> src_subresource).max(1);
-            let dw = (dd.width >> dst_subresource).max(1);
-            let dh = (dd.height >> dst_subresource).max(1);
-            let ddepth = (dd.depth >> dst_subresource).max(1);
+            let sw = mip_dim(sd.width, src_subresource);
+            let sh = mip_dim(sd.height, src_subresource);
+            let sdepth = mip_dim(sd.depth, src_subresource);
+            let dw = mip_dim(dd.width, dst_subresource);
+            let dh = mip_dim(dd.height, dst_subresource);
+            let ddepth = mip_dim(dd.depth, dst_subresource);
             let (sx, sy, sz, ew, eh, ed) = match box_opt {
                 Some(b) => {
                     if b.right <= b.left || b.bottom <= b.top || b.back <= b.front {
@@ -7701,17 +8092,43 @@ unsafe fn ctx_copy_subresource_region_impl(
                 {
                     let d_end = d_off.saturating_add(d_total);
                     if d_end <= dst_res.cpu_bytes.len() {
-                        let copy_row = ew as usize * bpp;
+                        let Some(copy_row) = (ew as usize).checked_mul(bpp) else {
+                            return;
+                        };
                         for z in 0..ed as usize {
                             for y in 0..eh as usize {
-                                let s0 = (sz as usize + z) * s_dp as usize
-                                    + (sy as usize + y) * s_rp as usize
-                                    + sx as usize * bpp;
-                                let d0 = d_off
-                                    + (dst_z as usize + z) * d_dp as usize
-                                    + (dst_y as usize + y) * d_rp as usize
-                                    + dst_x as usize * bpp;
-                                if s0 + copy_row <= src_sub.len() && d0 + copy_row <= d_end {
+                                let Some(s0) = (sz as usize)
+                                    .checked_add(z)
+                                    .and_then(|zz| zz.checked_mul(s_dp as usize))
+                                    .and_then(|v| {
+                                        v.checked_add(
+                                            (sy as usize)
+                                                .checked_add(y)?
+                                                .checked_mul(s_rp as usize)?,
+                                        )
+                                    })
+                                    .and_then(|v| v.checked_add((sx as usize).checked_mul(bpp)?))
+                                else {
+                                    break;
+                                };
+                                let Some(d0) = (dst_z as usize)
+                                    .checked_add(z)
+                                    .and_then(|zz| zz.checked_mul(d_dp as usize))
+                                    .and_then(|v| {
+                                        v.checked_add(
+                                            (dst_y as usize)
+                                                .checked_add(y)?
+                                                .checked_mul(d_rp as usize)?,
+                                        )
+                                    })
+                                    .and_then(|v| v.checked_add((dst_x as usize).checked_mul(bpp)?))
+                                    .and_then(|v| d_off.checked_add(v))
+                                else {
+                                    break;
+                                };
+                                if s0.checked_add(copy_row).is_some_and(|e| e <= src_sub.len())
+                                    && d0.checked_add(copy_row).is_some_and(|e| e <= d_end)
+                                {
                                     dst_res.cpu_bytes[d0..d0 + copy_row]
                                         .copy_from_slice(&src_sub[s0..s0 + copy_row]);
                                 }
@@ -8304,8 +8721,8 @@ unsafe fn ctx_generate_mips_impl(this: *mut D3d11ComObject, p_srv: *mut D3d11Com
     for slice in first_slice..(first_slice + slice_count) {
         let mut chain: Vec<(u64, u32, u32, u32)> = Vec::with_capacity(mip_count as usize - 1);
         for mip in (first_mip + 1)..(first_mip + mip_count) {
-            let mw = (tex_desc.width >> mip).max(1);
-            let mh = (tex_desc.height >> mip).max(1);
+            let mw = mip_dim(tex_desc.width, mip);
+            let mh = mip_dim(tex_desc.height, mip);
             let tmp_id = s.alloc_id();
             pending.scratch_textures.push(D3d12ExecResourceSpec {
                 id: tmp_id,
@@ -9284,6 +9701,9 @@ unsafe fn ctx_resolve_subresource_impl(
     let Some(src_obj) = valid_obj(p_src) else {
         return;
     };
+    if !same_device(obj, dst_obj) || !same_device(obj, src_obj) {
+        return;
+    }
     let (Some(dst_id), Some(src_id)) =
         (dst_obj.payload.resource_id(), src_obj.payload.resource_id())
     else {
@@ -9376,17 +9796,23 @@ unsafe fn ctx_resolve_subresource_impl(
                         .filter(|r| r.is_sub_readback_valid(src_sub))
                         .and_then(|r| {
                             let packed_msaa_len = (sw as usize)
-                                .saturating_mul(sh as usize)
-                                .saturating_mul(sc)
-                                .saturating_mul(bpp);
-                            let len = if sc > 1 && r.cpu_bytes.len() >= s_off + packed_msaa_len {
-                                packed_msaa_len
-                            } else {
-                                s_dp as usize
+                                .checked_mul(sh as usize)
+                                .and_then(|v| v.checked_mul(sc))
+                                .and_then(|v| v.checked_mul(bpp));
+                            let (len, is_packed) = match packed_msaa_len {
+                                Some(plen)
+                                    if sc > 1
+                                        && s_off
+                                            .checked_add(plen)
+                                            .is_some_and(|e| e <= r.cpu_bytes.len()) =>
+                                {
+                                    (plen, true)
+                                }
+                                _ => (s_dp as usize, false),
                             };
                             r.cpu_bytes
                                 .get(s_off..s_off.saturating_add(len))
-                                .map(|slice| (slice.to_vec(), len == packed_msaa_len && sc > 1))
+                                .map(|slice| (slice.to_vec(), is_packed))
                         });
                     if let (Some((src_data, is_packed_msaa)), Some(dst_res)) =
                         (src_sub_opt, inner.resources.get_mut(&dst_id))
@@ -10002,8 +10428,11 @@ unsafe fn negotiate_feature_level(
     if !is_valid_ptr(p_feature_levels) || feature_level_count == 0 {
         return Some(D3D_FEATURE_LEVEL_11_0);
     }
-    let slice =
-        std::slice::from_raw_parts(p_feature_levels, (feature_level_count as usize).min(16));
+    let count = (feature_level_count as usize).min(16);
+    if !is_valid_slice_range(p_feature_levels, count) {
+        return None;
+    }
+    let slice = std::slice::from_raw_parts(p_feature_levels, count);
     slice
         .iter()
         .copied()
@@ -10300,10 +10729,10 @@ impl DxgiSurfaceTarget {
     pub fn write_pixels(&self, width: u32, height: u32, is_bgra: bool, pixels: &[u8]) -> bool {
         let w = self.width as usize;
         let h = self.height as usize;
-        let expected = w.saturating_mul(h).saturating_mul(4);
-        if w == 0 || h == 0 || expected == 0 {
-            return false;
-        }
+        let expected = match w.checked_mul(h).and_then(|p| p.checked_mul(4)) {
+            Some(v) if v > 0 && v <= MAX_D3D11_TEXTURE_BYTES => v,
+            _ => return false,
+        };
         let needs_flush = {
             let inner = self
                 .state
@@ -10328,7 +10757,9 @@ impl DxgiSurfaceTarget {
         if !matches!(res.meta, D3d11ResourceMeta::Texture2D { .. }) {
             return false;
         }
-        let mut out = vec![0u8; expected];
+        let Some(mut out) = try_alloc_zeroed(expected) else {
+            return false;
+        };
         let copy_w = w.min(width as usize);
         let copy_h = h.min(height as usize);
         let src_stride = (width as usize).saturating_mul(4);
@@ -13742,6 +14173,517 @@ mod dual_src_blend_tests {
             release_impl(rtv);
             release_impl(ds_tex.cast());
             release_impl(rt_tex.cast());
+            release_impl(ctx_raw);
+            release_impl(dev_raw);
+        }
+    }
+
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn next_u32(&mut self) -> u32 {
+            self.next_u64() as u32
+        }
+    }
+
+    fn make_entry723_bridge() -> Arc<D3D12ComBridge> {
+        use crate::SimulatedRhiDevice;
+        use al_core::{FlightRecorder, HostCpuFeatures, ProvenanceMetadata, RunKind};
+        use al_rhi::GraphicsDevice;
+
+        let sim = SimulatedRhiDevice::vulkan_baseline("AnotherLayer Sim", 4 * 1024 * 1024 * 1024);
+        let caps = sim.capabilities().clone();
+        let budget = sim.query_memory_budget().expect("budget");
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "d3d11-entry723-test",
+            "AnotherLayer",
+            "0.1.0",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        D3D12ComBridge::new(caps, budget, None, None, rec).expect("bridge")
+    }
+
+    #[test]
+    fn hardening_d3d11_refcount_saturation_and_stale_release() {
+        let bridge = make_entry723_bridge();
+        let (dev_raw, ctx_raw) =
+            create_d3d11_device_with_bridge(&bridge, 1, D3D_FEATURE_LEVEL_11_0, 0, 1);
+        unsafe {
+            // Saturate refcount at u32::MAX and verify AddRef / QI never wrap to 0.
+            let dev = &*dev_raw;
+            dev.ref_count.store(u32::MAX - 1, Ordering::Relaxed);
+            assert_eq!(add_ref_impl(dev_raw), u32::MAX);
+            assert_eq!(add_ref_impl(dev_raw), u32::MAX);
+            let mut qi_out: *mut c_void = ptr::null_mut();
+            assert_eq!(qi_impl(dev_raw, &IID_ID3D11_DEVICE, &mut qi_out), S_OK);
+            assert_eq!(qi_out.cast::<D3d11ComObject>(), dev_raw);
+            assert_eq!(dev.ref_count.load(Ordering::Relaxed), u32::MAX);
+
+            // Reset refcount to 1, release cleanly, and confirm stale handle is rejected.
+            dev.ref_count.store(1, Ordering::Relaxed);
+            assert_eq!(release_impl(dev_raw), 0);
+            assert_eq!(release_impl(ctx_raw), 0);
+            assert_eq!(release_impl(ptr::null_mut()), 0);
+            assert_eq!(
+                release_impl(0xFFFF_8000_0000_0000usize as *mut D3d11ComObject),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn hardening_d3d11_bounds_overflow_and_cross_device_checks() {
+        let bridge = make_entry723_bridge();
+        let (dev1, ctx1) =
+            create_d3d11_device_with_bridge(&bridge, 1, D3D_FEATURE_LEVEL_11_0, 0, 1);
+        let (dev2, ctx2) =
+            create_d3d11_device_with_bridge(&bridge, 1, D3D_FEATURE_LEVEL_11_0, 0, 1);
+        unsafe {
+            let mut out: *mut c_void = ptr::null_mut();
+            let non_canon = 0xFFFF_8000_0000_1000usize as *const c_void;
+
+            // Oversized buffer rejected with E_OUTOFMEMORY.
+            let huge_buf = D3d11BufferDesc {
+                byte_width: u32::MAX,
+                usage: 0,
+                bind_flags: 0,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+                structure_byte_stride: 0,
+            };
+            assert_eq!(
+                dev_create_buffer_impl(dev1, &huge_buf, ptr::null(), &mut out),
+                E_OUTOFMEMORY
+            );
+            assert!(out.is_null());
+
+            // Non-canonical p_desc / p_init pointers rejected safely.
+            assert_eq!(
+                dev_create_buffer_impl(dev1, non_canon.cast(), ptr::null(), &mut out),
+                E_INVALIDARG
+            );
+
+            // Oversized Texture2D dimensions / format / mip_levels / array_size rejected.
+            let bad_t2 = D3d11Texture2dDesc {
+                width: u32::MAX,
+                height: u32::MAX,
+                mip_levels: 1,
+                array_size: 1,
+                format: 28,
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                usage: 0,
+                bind_flags: 0,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+            };
+            assert_eq!(
+                dev_create_texture2d_impl(dev1, &bad_t2, ptr::null(), &mut out),
+                E_INVALIDARG
+            );
+            let mut bad_t2_mips = bad_t2;
+            bad_t2_mips.width = 4;
+            bad_t2_mips.height = 4;
+            bad_t2_mips.mip_levels = 40;
+            assert_eq!(
+                dev_create_texture2d_impl(dev1, &bad_t2_mips, ptr::null(), &mut out),
+                E_INVALIDARG
+            );
+            let mut bad_t2_fmt = bad_t2_mips;
+            bad_t2_fmt.mip_levels = 1;
+            bad_t2_fmt.format = 9999;
+            assert_eq!(
+                dev_create_texture2d_impl(dev1, &bad_t2_fmt, ptr::null(), &mut out),
+                E_INVALIDARG
+            );
+
+            // Oversized Texture3D rejected without overflow/OOM.
+            let bad_t3 = D3d11Texture3dDesc {
+                width: 2048,
+                height: 2048,
+                depth: 2048,
+                mip_levels: 1,
+                format: 28,
+                usage: 0,
+                bind_flags: 0,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+            };
+            assert_eq!(
+                dev_create_texture3d_impl(dev1, &bad_t3, ptr::null(), &mut out),
+                E_OUTOFMEMORY
+            );
+
+            // mip_dim never panics on shift >= 32.
+            assert_eq!(mip_dim(1024, 32), 1);
+            assert_eq!(mip_dim(1024, u32::MAX), 1);
+            assert_eq!(resolve_subresource_dims(16, 16, 100, 28, 99).2, 1);
+
+            // Excessive input layout element count rejected.
+            assert_eq!(
+                dev_create_input_layout_impl(dev1, ptr::null(), 100, ptr::null(), 0, &mut out),
+                E_INVALIDARG
+            );
+
+            // SetPrivateData rejects huge size and non-canonical pointer.
+            let g = Guid {
+                data1: 1,
+                data2: 2,
+                data3: 3,
+                data4: [4; 8],
+            };
+            assert_eq!(
+                set_private_data_impl(
+                    dev1,
+                    &g,
+                    (MAX_D3D11_PRIVATE_DATA_BYTES + 1) as u32,
+                    non_canon
+                ),
+                E_OUTOFMEMORY
+            );
+            assert_eq!(set_private_data_impl(dev1, &g, 16, non_canon), E_INVALIDARG);
+
+            // Cross-device view creation and Map rejected.
+            let ok_buf = D3d11BufferDesc {
+                byte_width: 64,
+                usage: D3D11_USAGE_DEFAULT,
+                bind_flags: D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
+                cpu_access_flags: D3D11_CPU_ACCESS_WRITE,
+                misc_flags: 0,
+                structure_byte_stride: 4,
+            };
+            let mut b1: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_buffer_impl(dev1, &ok_buf, ptr::null(), &mut b1),
+                S_OK
+            );
+            assert_eq!(
+                dev_create_rtv_impl(dev2, b1.cast(), ptr::null(), &mut out),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                dev_create_srv_impl(dev2, b1.cast(), ptr::null(), &mut out),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                dev_create_dsv_impl(dev2, b1.cast(), ptr::null(), &mut out),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                dev_create_uav_impl(dev2, b1.cast(), ptr::null(), &mut out),
+                E_INVALIDARG
+            );
+            let mut mapped = D3d11MappedSubresource {
+                p_data: ptr::null_mut(),
+                row_pitch: 0,
+                depth_pitch: 0,
+            };
+            assert_eq!(
+                ctx_map_impl(ctx2, b1.cast(), 0, D3D11_MAP_WRITE, 0, &mut mapped),
+                E_INVALIDARG
+            );
+            // Cross-device UpdateSubresource / CopyResource are no-ops without crashing.
+            let src_data = [0xAAu8; 64];
+            ctx_update_subresource_impl(
+                ctx2,
+                b1.cast(),
+                0,
+                ptr::null(),
+                src_data.as_ptr().cast(),
+                64,
+                0,
+            );
+            assert_eq!(
+                dev_create_buffer_impl(dev2, &ok_buf, ptr::null(), &mut out),
+                S_OK
+            );
+            ctx_copy_resource_impl(ctx1, b1.cast(), out.cast());
+            ctx_copy_subresource_region_impl(
+                ctx1,
+                b1.cast(),
+                0,
+                0,
+                0,
+                0,
+                out.cast(),
+                0,
+                ptr::null(),
+            );
+            release_impl(out.cast());
+
+            // Non-canonical feature levels slice safely falls back to 11_0 without dereferencing.
+            assert_eq!(
+                negotiate_feature_level(non_canon.cast(), 4),
+                Some(D3D_FEATURE_LEVEL_11_0)
+            );
+
+            // Shader bytecode cap enforced.
+            assert!(compile_stage_shader(
+                (*dev1).payload.state(),
+                non_canon,
+                MAX_D3D11_BYTECODE_BYTES + 1,
+                "ps",
+                0
+            )
+            .is_err());
+
+            release_impl(b1.cast());
+            release_impl(ctx2);
+            release_impl(dev2);
+            release_impl(ctx1);
+            release_impl(dev1);
+        }
+    }
+
+    #[test]
+    fn fuzz_1000_d3d11_com_sequences() {
+        let bridge = make_entry723_bridge();
+        let (dev_raw, ctx_raw) =
+            create_d3d11_device_with_bridge(&bridge, 1, D3D_FEATURE_LEVEL_11_0, 0, 1);
+        let mut rng = SplitMix64(0xD3D1_1723_0000_0723);
+        let mut objs: Vec<*mut D3d11ComObject> = Vec::new();
+        let scratch = vec![0x5Au8; 4096];
+        unsafe {
+            for _case in 0..1000 {
+                let op = rng.next_u32() % 11;
+                let mut out: *mut c_void = ptr::null_mut();
+                match op {
+                    0 => {
+                        let w = match rng.next_u32() % 5 {
+                            0 => 0,
+                            1 => u32::MAX,
+                            2 => MAX_D3D11_BUFFER_BYTES + 1,
+                            _ => (rng.next_u32() % 1024).max(1),
+                        };
+                        let desc = D3d11BufferDesc {
+                            byte_width: w,
+                            usage: rng.next_u32() % 4,
+                            bind_flags: rng.next_u32() & 0xFF,
+                            cpu_access_flags: rng.next_u32() & 0x30000,
+                            misc_flags: 0,
+                            structure_byte_stride: rng.next_u32() % 64,
+                        };
+                        if dev_create_buffer_impl(dev_raw, &desc, ptr::null(), &mut out) == S_OK
+                            && !out.is_null()
+                        {
+                            objs.push(out.cast());
+                        }
+                    }
+                    1 => {
+                        let w = match rng.next_u32() % 5 {
+                            0 => 0,
+                            1 => u32::MAX,
+                            2 => 16_385,
+                            _ => (rng.next_u32() % 64).max(1),
+                        };
+                        let h = match rng.next_u32() % 5 {
+                            0 => 0,
+                            1 => 20_000,
+                            _ => (rng.next_u32() % 64).max(1),
+                        };
+                        let mips = match rng.next_u32() % 4 {
+                            0 => 0,
+                            1 => 50,
+                            _ => 1,
+                        };
+                        let arr = match rng.next_u32() % 4 {
+                            0 => 0,
+                            1 => 4096,
+                            _ => 1,
+                        };
+                        let fmt = match rng.next_u32() % 4 {
+                            0 => 28,
+                            1 => 87,
+                            2 => 71,
+                            _ => rng.next_u32(),
+                        };
+                        let desc = D3d11Texture2dDesc {
+                            width: w,
+                            height: h,
+                            mip_levels: mips,
+                            array_size: arr,
+                            format: fmt,
+                            sample_desc: DxgiSampleDesc {
+                                count: (rng.next_u32() % 4).max(1),
+                                quality: 0,
+                            },
+                            usage: rng.next_u32() % 4,
+                            bind_flags: rng.next_u32() & 0xFF,
+                            cpu_access_flags: 0,
+                            misc_flags: 0,
+                        };
+                        if dev_create_texture2d_impl(dev_raw, &desc, ptr::null(), &mut out) == S_OK
+                            && !out.is_null()
+                        {
+                            objs.push(out.cast());
+                        }
+                    }
+                    2 => {
+                        let desc = D3d11Texture3dDesc {
+                            width: (rng.next_u32() % 20).wrapping_sub(2),
+                            height: (rng.next_u32() % 20).wrapping_sub(2),
+                            depth: (rng.next_u32() % 20).wrapping_sub(2),
+                            mip_levels: rng.next_u32() % 40,
+                            format: if rng.next_u32() % 2 == 0 { 28 } else { 999 },
+                            usage: 0,
+                            bind_flags: 0,
+                            cpu_access_flags: 0,
+                            misc_flags: 0,
+                        };
+                        if dev_create_texture3d_impl(dev_raw, &desc, ptr::null(), &mut out) == S_OK
+                            && !out.is_null()
+                        {
+                            objs.push(out.cast());
+                        }
+                    }
+                    3 => {
+                        let target = if !objs.is_empty() && rng.next_u32() % 4 != 0 {
+                            objs[rng.next_u32() as usize % objs.len()]
+                        } else {
+                            0xFFFF_8000_0000_0000usize as *mut D3d11ComObject
+                        };
+                        let _ = dev_create_rtv_impl(dev_raw, target, ptr::null(), &mut out);
+                        if !out.is_null() {
+                            objs.push(out.cast());
+                        }
+                    }
+                    4 => {
+                        if !objs.is_empty() {
+                            let target = objs[rng.next_u32() as usize % objs.len()];
+                            let mut mapped = D3d11MappedSubresource {
+                                p_data: ptr::null_mut(),
+                                row_pitch: 0,
+                                depth_pitch: 0,
+                            };
+                            let sub = rng.next_u32() % 64;
+                            if ctx_map_impl(
+                                ctx_raw,
+                                target,
+                                sub,
+                                (rng.next_u32() % 5) + 1,
+                                0,
+                                &mut mapped,
+                            ) == S_OK
+                            {
+                                ctx_unmap_impl(ctx_raw, target, sub);
+                            }
+                        }
+                    }
+                    5 => {
+                        if !objs.is_empty() {
+                            let target = objs[rng.next_u32() as usize % objs.len()];
+                            let b = D3d11Box {
+                                left: rng.next_u32() % 16,
+                                top: rng.next_u32() % 16,
+                                front: rng.next_u32() % 4,
+                                right: rng.next_u32() % 16,
+                                bottom: rng.next_u32() % 16,
+                                back: rng.next_u32() % 4,
+                            };
+                            let p_data = if rng.next_u32() % 4 == 0 {
+                                0xFFFF_8000_0000_0000usize as *const c_void
+                            } else {
+                                scratch.as_ptr().cast()
+                            };
+                            ctx_update_subresource_impl(
+                                ctx_raw,
+                                target,
+                                rng.next_u32() % 64,
+                                &b,
+                                p_data,
+                                64,
+                                1024,
+                            );
+                        }
+                    }
+                    6 => {
+                        if objs.len() >= 2 {
+                            let dst = objs[rng.next_u32() as usize % objs.len()];
+                            let src = objs[rng.next_u32() as usize % objs.len()];
+                            let b = D3d11Box {
+                                left: rng.next_u32() % 64,
+                                top: rng.next_u32() % 64,
+                                front: rng.next_u32() % 8,
+                                right: rng.next_u32() % 64,
+                                bottom: rng.next_u32() % 64,
+                                back: rng.next_u32() % 8,
+                            };
+                            ctx_copy_subresource_region_impl(
+                                ctx_raw,
+                                dst,
+                                rng.next_u32() % 40,
+                                rng.next_u32() % 64,
+                                rng.next_u32() % 64,
+                                rng.next_u32() % 8,
+                                src,
+                                rng.next_u32() % 40,
+                                &b,
+                            );
+                        }
+                    }
+                    7 => {
+                        if objs.len() >= 2 {
+                            let dst = objs[rng.next_u32() as usize % objs.len()];
+                            let src = objs[rng.next_u32() as usize % objs.len()];
+                            ctx_resolve_subresource_impl(
+                                ctx_raw,
+                                dst,
+                                rng.next_u32() % 32,
+                                src,
+                                rng.next_u32() % 32,
+                                rng.next_u32() % 120,
+                            );
+                        }
+                    }
+                    8 => {
+                        let _ = mip_dim(rng.next_u32(), rng.next_u32());
+                        let _ = resolve_subresource_dims(
+                            rng.next_u32(),
+                            rng.next_u32(),
+                            rng.next_u32() % 32,
+                            rng.next_u32() % 120,
+                            rng.next_u32(),
+                        );
+                        let _ = total_texture_bytes_checked(
+                            rng.next_u32(),
+                            rng.next_u32(),
+                            rng.next_u32() % 16,
+                            rng.next_u32() % 16,
+                            rng.next_u32() % 120,
+                        );
+                    }
+                    9 => {
+                        let _ = dev_create_input_layout_impl(
+                            dev_raw,
+                            0xFFFF_8000_0000_0000usize as *const D3d11InputElementDesc,
+                            rng.next_u32() % 64,
+                            ptr::null(),
+                            0,
+                            &mut out,
+                        );
+                    }
+                    _ => {
+                        if objs.len() > 24 {
+                            let idx = rng.next_u32() as usize % objs.len();
+                            let p = objs.swap_remove(idx);
+                            release_impl(p);
+                        }
+                    }
+                }
+            }
+            for p in objs {
+                release_impl(p);
+            }
             release_impl(ctx_raw);
             release_impl(dev_raw);
         }

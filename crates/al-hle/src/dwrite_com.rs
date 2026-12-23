@@ -12,7 +12,7 @@
 use crate::d3d12_com::{
     Guid, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, IID_IUNKNOWN, S_OK,
 };
-use crate::win64_os_ext::{default_os_ext, read_guid_unaligned, read_wstr_bounded};
+use crate::win64_os_ext::{default_os_ext, read_guid_unaligned};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::io::{Read, Seek, SeekFrom};
@@ -774,14 +774,82 @@ struct DwriteBezierSegment {
 
 // ---- Pointer & String Helpers ----
 
+#[cfg(target_arch = "x86_64")]
+const MAX_VALID_GUEST_PTR: usize = 0x0000_7FFF_FFFF_FFFF;
+#[cfg(not(target_arch = "x86_64"))]
+const MAX_VALID_GUEST_PTR: usize = usize::MAX;
+
+const MAX_DWRITE_FONT_SIZE: f32 = 16_384.0;
+const MAX_DWRITE_GLYPH_INDICES_BATCH: u32 = 65_536;
+
 #[inline]
 fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
-    !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
+    let addr = ptr as usize;
+    (MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr)
 }
 
 #[inline]
 fn is_valid_guest_mut_ptr<T>(ptr: *mut T) -> bool {
-    !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
+    let addr = ptr as usize;
+    (MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr)
+}
+
+#[inline]
+fn is_valid_slice_range<T>(ptr: *const T, count: usize) -> bool {
+    if count == 0 {
+        return true;
+    }
+    let addr = ptr as usize;
+    if !(MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr) {
+        return false;
+    }
+    let Some(byte_len) = count.checked_mul(std::mem::size_of::<T>()) else {
+        return false;
+    };
+    let Some(last) = addr.checked_add(byte_len.saturating_sub(1)) else {
+        return false;
+    };
+    last <= MAX_VALID_GUEST_PTR
+}
+
+#[inline]
+fn is_valid_mut_slice_range<T>(ptr: *mut T, count: usize) -> bool {
+    is_valid_slice_range(ptr.cast_const(), count)
+}
+
+unsafe fn read_wstr_bounded(ptr: *const u16, max_units: usize) -> Option<String> {
+    if !is_valid_guest_ptr(ptr) || max_units == 0 {
+        return None;
+    }
+    let base = ptr as usize;
+    let mut units = Vec::new();
+    for i in 0..max_units {
+        let addr = i.checked_mul(2).and_then(|off| base.checked_add(off))?;
+        let p = addr as *const u16;
+        if !is_valid_slice_range(p, 1) {
+            return None;
+        }
+        let u = unsafe { ptr::read_unaligned(p) };
+        if u == 0 {
+            return Some(String::from_utf16_lossy(&units));
+        }
+        units.push(u);
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn add_ref_saturating(rc: &AtomicU32) -> u32 {
+    let mut cur = rc.load(Ordering::Relaxed);
+    loop {
+        if cur == u32::MAX {
+            return u32::MAX;
+        }
+        let next = cur + 1;
+        match rc.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(observed) => cur = observed,
+        }
+    }
 }
 
 unsafe fn write_wide_str_buf(s: &str, buf: *mut u16, size: u32) -> i32 {
@@ -789,8 +857,14 @@ unsafe fn write_wide_str_buf(s: &str, buf: *mut u16, size: u32) -> i32 {
         return E_POINTER;
     }
     let units: Vec<u16> = s.encode_utf16().collect();
-    if size == 0 || (size as usize) < units.len() + 1 {
+    let Some(needed) = units.len().checked_add(1) else {
+        return E_OUTOFMEMORY;
+    };
+    if size == 0 || (size as usize) < needed {
         return E_NOT_SUFFICIENT_BUFFER;
+    }
+    if !is_valid_mut_slice_range(buf, needed) {
+        return E_INVALIDARG;
     }
     for (idx, u) in units.iter().copied().enumerate() {
         unsafe { ptr::write_unaligned(buf.add(idx), u) };
@@ -4530,8 +4604,15 @@ unsafe fn valid_dwrite_obj<'a>(ptr: *mut c_void) -> Option<&'a DWriteComObject> 
     if !is_valid_guest_mut_ptr(ptr) {
         return None;
     }
-    let obj = unsafe { &*ptr.cast::<DWriteComObject>() };
-    (obj.magic == DWRITE_COM_MAGIC).then_some(obj)
+    let p = ptr.cast::<DWriteComObject>();
+    if !p.is_aligned() {
+        return None;
+    }
+    let magic = unsafe { ptr::read_unaligned(ptr::addr_of!((*p).magic)) };
+    if magic != DWRITE_COM_MAGIC {
+        return None;
+    }
+    Some(unsafe { &*p })
 }
 
 fn supports_iid(payload: &DWritePayload, iid: &Guid) -> bool {
@@ -4643,7 +4724,7 @@ unsafe fn dw_query_interface_impl(
         if dwrite_trace_enabled() {
             eprintln!("[dwrite] QI OK iid={}", format_guid(&iid));
         }
-        obj.ref_count.fetch_add(1, Ordering::Relaxed);
+        add_ref_saturating(&obj.ref_count);
         unsafe { ptr::write_unaligned(ppv, this) };
         S_OK
     } else {
@@ -4658,22 +4739,35 @@ unsafe fn dw_add_ref_impl(this: *mut c_void) -> u32 {
     let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
         return 0;
     };
-    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+    add_ref_saturating(&obj.ref_count)
 }
 
 unsafe fn dw_release_impl(this: *mut c_void) -> u32 {
     let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
         return 0;
     };
-    let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
-    if prev <= 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        let ptr = this.cast::<DWriteComObject>();
-        obj.tracker.unregister(ptr);
-        unsafe { drop(Box::from_raw(ptr)) };
-        0
-    } else {
-        prev - 1
+    let mut cur = obj.ref_count.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return 0;
+        }
+        let next = cur - 1;
+        match obj
+            .ref_count
+            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                if next == 0 {
+                    let ptr = this.cast::<DWriteComObject>();
+                    let tracker = Arc::clone(&obj.tracker);
+                    unsafe { ptr::write_unaligned(ptr::addr_of_mut!((*ptr).magic), 0) };
+                    tracker.unregister(ptr);
+                    unsafe { drop(Box::from_raw(ptr)) };
+                }
+                return next;
+            }
+            Err(observed) => cur = observed,
+        }
     }
 }
 
@@ -4861,6 +4955,9 @@ unsafe fn dw_factory_create_custom_font_file_ref_impl(
         return if hr < 0 { hr } else { DWRITE_E_FILEFORMAT };
     }
     let s_vtbl = unsafe { *stream.cast::<*const *const c_void>() };
+    if !is_valid_guest_ptr(s_vtbl) {
+        return DWRITE_E_FILEFORMAT;
+    }
     let get_size: FnGetSize = unsafe { std::mem::transmute_copy(&*s_vtbl.add(5)) };
     let read_frag: FnReadFrag = unsafe { std::mem::transmute_copy(&*s_vtbl.add(3)) };
     let rel_frag: FnRelFrag = unsafe { std::mem::transmute_copy(&*s_vtbl.add(4)) };
@@ -4886,6 +4983,13 @@ unsafe fn dw_factory_create_custom_font_file_ref_impl(
         } else {
             DWRITE_E_FILEACCESS
         };
+    }
+    if !is_valid_slice_range(frag_ptr, file_size as usize)
+        || !is_valid_slice_range(ref_key.cast::<u8>(), ref_key_size as usize)
+    {
+        unsafe { rel_frag(stream, frag_ctx) };
+        let _ = unsafe { rel_stream(stream) };
+        return DWRITE_E_FILEACCESS;
     }
     let raw = unsafe { std::slice::from_raw_parts(frag_ptr, file_size as usize) }.to_vec();
     unsafe { rel_frag(stream, frag_ctx) };
@@ -5129,7 +5233,11 @@ unsafe fn dw_factory_create_text_format_impl(
         return E_POINTER;
     }
     unsafe { ptr::write_unaligned(pp_text_format, ptr::null_mut()) };
-    if unsafe { valid_dwrite_obj(this) }.is_none() || !font_size.is_finite() || font_size <= 0.0 {
+    if unsafe { valid_dwrite_obj(this) }.is_none()
+        || !font_size.is_finite()
+        || font_size <= 0.0
+        || font_size > MAX_DWRITE_FONT_SIZE
+    {
         return E_INVALIDARG;
     }
     let Some(family) = (unsafe { read_wstr_bounded(font_family_name, 1024) }) else {
@@ -5212,14 +5320,19 @@ unsafe fn dw_factory_create_text_layout_impl(
         return E_POINTER;
     }
     unsafe { ptr::write_unaligned(pp_text_layout, ptr::null_mut()) };
-    if unsafe { valid_dwrite_obj(this) }.is_none() || max_width.is_nan() || max_height.is_nan() {
+    if unsafe { valid_dwrite_obj(this) }.is_none()
+        || max_width.is_nan()
+        || max_height.is_nan()
+        || max_width == f32::NEG_INFINITY
+        || max_height == f32::NEG_INFINITY
+    {
         return E_INVALIDARG;
     }
     let len = string_length as usize;
     if len > DWRITE_MAX_TEXT_UNITS {
         return E_OUTOFMEMORY;
     }
-    if len > 0 && !is_valid_guest_ptr(string) {
+    if len > 0 && !is_valid_slice_range(string, len) {
         return E_INVALIDARG;
     }
     let Some(tf_obj) = (unsafe { valid_dwrite_obj(text_format) }) else {
@@ -5237,7 +5350,10 @@ unsafe fn dw_factory_create_text_layout_impl(
             .clone(),
         _ => return E_INVALIDARG,
     };
-    let mut text_utf16 = Vec::with_capacity(len);
+    let mut text_utf16 = Vec::new();
+    if text_utf16.try_reserve_exact(len).is_err() {
+        return E_OUTOFMEMORY;
+    }
     for idx in 0..len {
         text_utf16.push(unsafe { ptr::read_unaligned(string.add(idx)) });
     }
@@ -5307,7 +5423,7 @@ unsafe fn dw_factory_create_ellipsis_impl(
         }
         _ => return E_INVALIDARG,
     };
-    let scale = size / f32::from(font.units_per_em);
+    let scale = size / f32::from(font.units_per_em.max(1));
     let gid = font.glyph_index(0x2026);
     let (width, use_gid, glyph_count, single_adv, fallback_char) = if gid != 0 {
         let adv = f32::from(font.h_metric(gid).0) * scale;
@@ -5319,7 +5435,7 @@ unsafe fn dw_factory_create_ellipsis_impl(
     };
     let metrics = DwriteInlineObjectMetrics {
         width,
-        height: f32::from(font.metrics.ascent + font.metrics.descent) * scale,
+        height: (u32::from(font.metrics.ascent) + u32::from(font.metrics.descent)) as f32 * scale,
         baseline: f32::from(font.metrics.ascent) * scale,
         supports_sideways: 0,
     };
@@ -6029,11 +6145,18 @@ unsafe fn rasterize_glyph_run_to_bitmap(
     if !is_valid_guest_ptr(glyph_run) {
         return Err(E_INVALIDARG);
     }
-    if !pixels_per_dip.is_finite() || pixels_per_dip <= 0.0 {
+    if !pixels_per_dip.is_finite()
+        || pixels_per_dip <= 0.0
+        || !baseline_origin_x.is_finite()
+        || !baseline_origin_y.is_finite()
+    {
         return Err(E_INVALIDARG);
     }
     let run = unsafe { ptr::read_unaligned(glyph_run) };
-    if !run.font_em_size.is_finite() || run.font_em_size < 0.0 {
+    if !run.font_em_size.is_finite()
+        || run.font_em_size < 0.0
+        || run.font_em_size > MAX_DWRITE_FONT_SIZE
+    {
         return Err(E_INVALIDARG);
     }
     if run.glyph_count as usize > DWRITE_MAX_ANALYSIS_GLYPHS {
@@ -6062,7 +6185,7 @@ unsafe fn rasterize_glyph_run_to_bitmap(
     if run.glyph_count == 0 {
         return Ok(glyph::GlyphBitmap::default());
     }
-    if !is_valid_guest_ptr(run.glyph_indices) {
+    if !is_valid_slice_range(run.glyph_indices, run.glyph_count as usize) {
         return Err(E_INVALIDARG);
     }
 
@@ -6084,7 +6207,7 @@ unsafe fn rasterize_glyph_run_to_bitmap(
             gids
         );
     }
-    let scale = run.font_em_size / f32::from(sfnt.units_per_em);
+    let scale = run.font_em_size / f32::from(sfnt.units_per_em.max(1));
     let is_sideways = run.is_sideways != 0;
     let is_rtl = (run.bidi_level & 1) != 0;
     let mut pen_x = 0.0f32;
@@ -6093,12 +6216,29 @@ unsafe fn rasterize_glyph_run_to_bitmap(
     for i in 0..run.glyph_count as usize {
         let gid = unsafe { ptr::read_unaligned(run.glyph_indices.add(i)) };
         let adv = if is_valid_guest_ptr(run.glyph_advances) {
-            unsafe { ptr::read_unaligned(run.glyph_advances.add(i)) }
+            let v = unsafe { ptr::read_unaligned(run.glyph_advances.add(i)) };
+            if v.is_finite() {
+                v
+            } else {
+                0.0
+            }
         } else {
             f32::from(sfnt.h_metric(gid).0) * scale
         };
         let off = if is_valid_guest_ptr(run.glyph_offsets) {
-            unsafe { ptr::read_unaligned(run.glyph_offsets.add(i)) }
+            let o = unsafe { ptr::read_unaligned(run.glyph_offsets.add(i)) };
+            DwriteGlyphOffset {
+                advance_offset: if o.advance_offset.is_finite() {
+                    o.advance_offset
+                } else {
+                    0.0
+                },
+                ascender_offset: if o.ascender_offset.is_finite() {
+                    o.ascender_offset
+                } else {
+                    0.0
+                },
+            }
         } else {
             DwriteGlyphOffset::default()
         };
@@ -6283,6 +6423,9 @@ unsafe fn dw_gra_create_alpha_texture_impl(
         return S_OK;
     }
 
+    if !is_valid_mut_slice_range(alpha_values, needed) {
+        return E_INVALIDARG;
+    }
     let out = unsafe { std::slice::from_raw_parts_mut(alpha_values, needed) };
     out.fill(0);
 
@@ -7292,9 +7435,9 @@ unsafe fn dw_imffl_create_in_memory_ref_impl(
     let DWritePayload::InMemoryFontFileLoader(ref loader_mutex) = obj.payload else {
         return E_INVALIDARG;
     };
-    if !is_valid_guest_ptr(font_data)
-        || font_data_size == 0
+    if font_data_size == 0
         || font_data_size as usize > DWRITE_MAX_FONT_BYTES
+        || !is_valid_slice_range(font_data.cast::<u8>(), font_data_size as usize)
     {
         return E_INVALIDARG;
     }
@@ -8594,7 +8737,12 @@ unsafe fn dw_face_get_glyph_indices_impl(
     if code_point_count == 0 {
         return S_OK;
     }
-    if !is_valid_guest_ptr(code_points) || !is_valid_guest_mut_ptr(glyph_indices) {
+    if code_point_count > MAX_DWRITE_GLYPH_INDICES_BATCH {
+        return E_INVALIDARG;
+    }
+    if !is_valid_slice_range(code_points, code_point_count as usize)
+        || !is_valid_mut_slice_range(glyph_indices, code_point_count as usize)
+    {
         return E_INVALIDARG;
     }
     let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
@@ -8699,16 +8847,16 @@ unsafe fn dw_face_get_glyph_run_outline_impl(
     is_right_to_left: i32,
     geometry_sink: *mut c_void,
 ) -> i32 {
-    if !em_size.is_finite() || em_size < 0.0 {
+    if !em_size.is_finite() || em_size < 0.0 || em_size > MAX_DWRITE_FONT_SIZE {
         return E_INVALIDARG;
     }
     if !is_valid_guest_mut_ptr(geometry_sink) {
         return E_POINTER;
     }
-    if glyph_count > 0 && !is_valid_guest_ptr(glyph_indices) {
+    if glyph_count as usize > DWRITE_MAX_ANALYSIS_GLYPHS {
         return E_INVALIDARG;
     }
-    if glyph_count as usize > DWRITE_MAX_ANALYSIS_GLYPHS {
+    if glyph_count > 0 && !is_valid_slice_range(glyph_indices, glyph_count as usize) {
         return E_INVALIDARG;
     }
     let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
@@ -8757,7 +8905,7 @@ unsafe fn dw_face_get_glyph_run_outline_impl(
     // TrueType outlines use non-zero winding fill mode (`D2D1_FILL_MODE_WINDING = 1`).
     unsafe { set_fill_mode(geometry_sink, 1) };
 
-    let scale = em_size / f32::from(sfnt.units_per_em);
+    let scale = em_size / f32::from(sfnt.units_per_em.max(1));
     let sideways = is_sideways != 0;
     let rtl = is_right_to_left != 0;
     let mut pen_x = 0.0f32;
@@ -10142,7 +10290,7 @@ fn push_range_override(
 }
 
 unsafe fn dw_tl_set_max_width_impl(this: *mut c_void, max_width: f32) -> i32 {
-    if max_width.is_nan() {
+    if max_width.is_nan() || max_width == f32::NEG_INFINITY {
         return E_INVALIDARG;
     }
     with_layout(this, |tl| {
@@ -10152,7 +10300,7 @@ unsafe fn dw_tl_set_max_width_impl(this: *mut c_void, max_width: f32) -> i32 {
     .map_or(E_INVALIDARG, |_| S_OK)
 }
 unsafe fn dw_tl_set_max_height_impl(this: *mut c_void, max_height: f32) -> i32 {
-    if max_height.is_nan() {
+    if max_height.is_nan() || max_height == f32::NEG_INFINITY {
         return E_INVALIDARG;
     }
     with_layout(this, |tl| {
@@ -10322,7 +10470,7 @@ unsafe fn dw_tl_set_stretch_impl(this: *mut c_void, sr: u32, range: DwriteTextRa
     .map_or(E_INVALIDARG, |_| S_OK)
 }
 unsafe fn dw_tl_set_size_impl(this: *mut c_void, sz: f32, range: DwriteTextRange) -> i32 {
-    if !sz.is_finite() || sz <= 0.0 {
+    if !sz.is_finite() || sz <= 0.0 || sz > MAX_DWRITE_FONT_SIZE {
         return E_INVALIDARG;
     }
     with_layout(this, |tl| {
@@ -11495,7 +11643,7 @@ unsafe fn dw_tl_get_line_metrics_impl(
         if count == 0 {
             return S_OK;
         }
-        if !is_valid_guest_mut_ptr(line_metrics) || max_line_count < count {
+        if !is_valid_mut_slice_range(line_metrics, count as usize) || max_line_count < count {
             return E_NOT_SUFFICIENT_BUFFER;
         }
         for (idx, line) in computed.lines.iter().enumerate() {
@@ -11557,7 +11705,7 @@ unsafe fn dw_tl_get_cluster_metrics_impl(
         if count == 0 {
             return S_OK;
         }
-        if !is_valid_guest_mut_ptr(cluster_metrics) || max_cluster_count < count {
+        if !is_valid_mut_slice_range(cluster_metrics, count as usize) || max_cluster_count < count {
             return E_NOT_SUFFICIENT_BUFFER;
         }
         for (idx, c) in computed.clusters.iter().enumerate() {
@@ -11608,23 +11756,33 @@ unsafe fn dw_tl_hit_test_point_impl(
     with_layout(this, |tl| {
         let text_len = tl.text_utf16.len() as u32;
         let computed = tl.ensure_computed();
+        if computed.lines.is_empty() {
+            unsafe {
+                ptr::write_unaligned(is_trailing_hit, 0);
+                ptr::write_unaligned(is_inside, 0);
+                ptr::write_unaligned(hit_metrics, DwriteHitTestMetrics::default());
+            }
+            return S_OK;
+        }
         let line_idx = computed
             .lines
             .iter()
             .position(|l| point_y < l.top + l.height)
-            .unwrap_or_else(|| computed.lines.len().saturating_sub(1));
+            .unwrap_or(computed.lines.len() - 1);
         let line = &computed.lines[line_idx];
         let inside_y = point_y >= line.top && point_y <= line.top + line.height;
         let inside_x = point_x >= line.left && point_x <= line.left + line.full_width;
         unsafe { ptr::write_unaligned(is_inside, i32::from(inside_x && inside_y)) };
 
         // Collect non-newline clusters on this line.
-        let non_nl_end = if line.newline_utf16 > 0 && line.cluster_end > line.cluster_start {
-            line.cluster_end - 1
+        let c_start = line.cluster_start.min(computed.clusters.len());
+        let c_end = line.cluster_end.min(computed.clusters.len()).max(c_start);
+        let non_nl_end = if line.newline_utf16 > 0 && c_end > c_start {
+            c_end - 1
         } else {
-            line.cluster_end
+            c_end
         };
-        if non_nl_end == line.cluster_start {
+        if non_nl_end == c_start {
             unsafe {
                 ptr::write_unaligned(is_trailing_hit, 0);
                 ptr::write_unaligned(
@@ -11896,7 +12054,7 @@ unsafe fn dw_tl_hit_test_text_range_impl(
         if count == 0 {
             return S_OK;
         }
-        if !is_valid_guest_mut_ptr(hit_metrics) || max_count < count {
+        if !is_valid_mut_slice_range(hit_metrics, count as usize) || max_count < count {
             return E_NOT_SUFFICIENT_BUFFER;
         }
         for (idx, b) in boxes.into_iter().enumerate() {
@@ -20223,6 +20381,419 @@ mod tests {
                 assert_eq!(rel(p), 0);
             }
             assert_none_tracked(&[tl_h, tl, ellipsis, tf, coll_ptr, fac]);
+        }
+    }
+
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn next_u32(&mut self) -> u32 {
+            self.next_u64() as u32
+        }
+    }
+
+    #[test]
+    fn hardening_dwrite_refcount_saturation_and_stale_release() {
+        let fac = alloc_dwrite_com(DWritePayload::Factory).cast::<c_void>();
+        assert!(!fac.is_null());
+        unsafe {
+            let obj = &*fac.cast::<DWriteComObject>();
+            obj.ref_count.store(u32::MAX - 1, Ordering::Relaxed);
+            assert_eq!(dw_add_ref_impl(fac), u32::MAX);
+            assert_eq!(dw_add_ref_impl(fac), u32::MAX);
+            let mut out: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dw_query_interface_impl(fac, &IID_IDWRITE_FACTORY, &mut out),
+                S_OK
+            );
+            assert_eq!(out, fac);
+            assert_eq!(obj.ref_count.load(Ordering::Relaxed), u32::MAX);
+
+            obj.ref_count.store(1, Ordering::Relaxed);
+            assert_eq!(dw_release_impl(fac), 0);
+            assert_eq!(dw_release_impl(ptr::null_mut()), 0);
+            assert_eq!(
+                dw_release_impl(0xFFFF_8000_0000_0000usize as *mut c_void),
+                0
+            );
+            assert_eq!(dw_release_impl((fac as usize + 1) as *mut c_void), 0);
+        }
+    }
+
+    #[test]
+    fn hardening_dwrite_bounds_nan_utf16_and_non_canonical_ptrs() {
+        let fac = alloc_dwrite_com(DWritePayload::Factory).cast::<c_void>();
+        assert!(!fac.is_null());
+        let non_canon = 0xFFFF_8000_0000_1000usize as *const c_void;
+        let family: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+        unsafe {
+            let mut out: *mut c_void = ptr::null_mut();
+            // Reject NaN, Inf, zero, negative, and oversized font sizes.
+            for bad_sz in [
+                0.0f32,
+                -12.0,
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                MAX_DWRITE_FONT_SIZE + 1.0,
+            ] {
+                assert_eq!(
+                    dw_factory_create_text_format_impl(
+                        fac,
+                        family.as_ptr(),
+                        ptr::null_mut(),
+                        400,
+                        0,
+                        5,
+                        bad_sz,
+                        ptr::null(),
+                        &mut out,
+                    ),
+                    E_INVALIDARG
+                );
+            }
+            // Reject non-canonical family name pointer.
+            assert_eq!(
+                dw_factory_create_text_format_impl(
+                    fac,
+                    non_canon.cast(),
+                    ptr::null_mut(),
+                    400,
+                    0,
+                    5,
+                    14.0,
+                    ptr::null(),
+                    &mut out,
+                ),
+                E_INVALIDARG
+            );
+            // Valid format for layout edge tests.
+            let mut tf: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dw_factory_create_text_format_impl(
+                    fac,
+                    family.as_ptr(),
+                    ptr::null_mut(),
+                    400,
+                    0,
+                    5,
+                    14.0,
+                    ptr::null(),
+                    &mut tf,
+                ),
+                S_OK
+            );
+            // Reject NaN / -Inf layout dims, huge UTF-16 length, and non-canonical string pointer.
+            assert_eq!(
+                dw_factory_create_text_layout_impl(
+                    fac,
+                    ptr::null(),
+                    0,
+                    tf,
+                    f32::NAN,
+                    100.0,
+                    &mut out
+                ),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                dw_factory_create_text_layout_impl(
+                    fac,
+                    ptr::null(),
+                    0,
+                    tf,
+                    100.0,
+                    f32::NEG_INFINITY,
+                    &mut out
+                ),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                dw_factory_create_text_layout_impl(
+                    fac,
+                    non_canon.cast(),
+                    (DWRITE_MAX_TEXT_UNITS + 1) as u32,
+                    tf,
+                    100.0,
+                    100.0,
+                    &mut out
+                ),
+                E_OUTOFMEMORY
+            );
+            assert_eq!(
+                dw_factory_create_text_layout_impl(
+                    fac,
+                    non_canon.cast(),
+                    4,
+                    tf,
+                    100.0,
+                    100.0,
+                    &mut out
+                ),
+                E_INVALIDARG
+            );
+            // Create empty layout and verify hit-test guards + setters.
+            let mut tl: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dw_factory_create_text_layout_impl(fac, ptr::null(), 0, tf, 100.0, 50.0, &mut tl),
+                S_OK
+            );
+            assert_eq!(dw_tl_set_max_width_impl(tl, f32::NAN), E_INVALIDARG);
+            assert_eq!(
+                dw_tl_set_max_width_impl(tl, f32::NEG_INFINITY),
+                E_INVALIDARG
+            );
+            assert_eq!(dw_tl_set_max_height_impl(tl, f32::NAN), E_INVALIDARG);
+            assert_eq!(
+                dw_tl_set_size_impl(
+                    tl,
+                    MAX_DWRITE_FONT_SIZE + 1.0,
+                    DwriteTextRange {
+                        start_position: 0,
+                        length: 1
+                    }
+                ),
+                E_INVALIDARG
+            );
+            let mut tr = 0i32;
+            let mut inside = 0i32;
+            let mut hm = DwriteHitTestMetrics::default();
+            assert_eq!(
+                dw_tl_hit_test_point_impl(tl, f32::NAN, 0.0, &mut tr, &mut inside, &mut hm),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                dw_tl_hit_test_point_impl(tl, 0.0, f32::INFINITY, &mut tr, &mut inside, &mut hm),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                dw_tl_hit_test_point_impl(tl, 0.0, 0.0, &mut tr, &mut inside, &mut hm),
+                S_OK
+            );
+            let mut actual_cnt = 0u32;
+            assert_eq!(
+                dw_tl_hit_test_text_range_impl(
+                    tl,
+                    0,
+                    10,
+                    f32::NAN,
+                    0.0,
+                    ptr::null_mut(),
+                    0,
+                    &mut actual_cnt
+                ),
+                E_INVALIDARG
+            );
+            // write_wide_str_buf rejects non-canonical destination.
+            assert_eq!(
+                write_wide_str_buf("hi", 0xFFFF_8000_0000_1000usize as *mut u16, 10),
+                E_POINTER
+            );
+            assert_eq!(dw_release_impl(tl), 0);
+            assert_eq!(dw_release_impl(tf), 0);
+            assert_eq!(dw_release_impl(fac), 0);
+        }
+    }
+
+    #[test]
+    fn fuzz_1000_dwrite_com_sequences() {
+        let fac = alloc_dwrite_com(DWritePayload::Factory).cast::<c_void>();
+        assert!(!fac.is_null());
+        let family: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+        let sample_u16: Vec<u16> = "Hello world\nLine 2\u{2026}".encode_utf16().collect();
+        let mut rng = SplitMix64(0xD717_E723_0000_0723);
+        let mut layouts: Vec<*mut c_void> = Vec::new();
+        let mut formats: Vec<*mut c_void> = Vec::new();
+        unsafe {
+            let mut tf0: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dw_factory_create_text_format_impl(
+                    fac,
+                    family.as_ptr(),
+                    ptr::null_mut(),
+                    400,
+                    0,
+                    5,
+                    14.0,
+                    ptr::null(),
+                    &mut tf0,
+                ),
+                S_OK
+            );
+            formats.push(tf0);
+
+            for _case in 0..1000 {
+                let op = rng.next_u32() % 9;
+                let mut out: *mut c_void = ptr::null_mut();
+                let weird_f32 = |r: &mut SplitMix64| -> f32 {
+                    match r.next_u32() % 8 {
+                        0 => f32::NAN,
+                        1 => f32::INFINITY,
+                        2 => f32::NEG_INFINITY,
+                        3 => -10.0,
+                        4 => 0.0,
+                        5 => MAX_DWRITE_FONT_SIZE * 2.0,
+                        _ => (r.next_u32() % 500) as f32,
+                    }
+                };
+                match op {
+                    0 => {
+                        let sz = weird_f32(&mut rng);
+                        if dw_factory_create_text_format_impl(
+                            fac,
+                            family.as_ptr(),
+                            ptr::null_mut(),
+                            rng.next_u32() % 1000,
+                            rng.next_u32() % 4,
+                            rng.next_u32() % 10,
+                            sz,
+                            ptr::null(),
+                            &mut out,
+                        ) == S_OK
+                            && !out.is_null()
+                        {
+                            formats.push(out);
+                        }
+                    }
+                    1 => {
+                        let tf = formats[rng.next_u32() as usize % formats.len()];
+                        let len = match rng.next_u32() % 6 {
+                            0 => 0,
+                            1 => u32::MAX,
+                            2 => (DWRITE_MAX_TEXT_UNITS + 1) as u32,
+                            _ => (rng.next_u32() as usize % (sample_u16.len() + 1)) as u32,
+                        };
+                        let s_ptr = if len as usize <= sample_u16.len() {
+                            sample_u16.as_ptr()
+                        } else {
+                            0xFFFF_8000_0000_0000usize as *const u16
+                        };
+                        if dw_factory_create_text_layout_impl(
+                            fac,
+                            s_ptr,
+                            len,
+                            tf,
+                            weird_f32(&mut rng),
+                            weird_f32(&mut rng),
+                            &mut out,
+                        ) == S_OK
+                            && !out.is_null()
+                        {
+                            layouts.push(out);
+                        }
+                    }
+                    2 => {
+                        if !layouts.is_empty() {
+                            let tl = layouts[rng.next_u32() as usize % layouts.len()];
+                            let _ = dw_tl_set_max_width_impl(tl, weird_f32(&mut rng));
+                            let _ = dw_tl_set_max_height_impl(tl, weird_f32(&mut rng));
+                            let _ = dw_tl_set_size_impl(
+                                tl,
+                                weird_f32(&mut rng),
+                                DwriteTextRange {
+                                    start_position: rng.next_u32(),
+                                    length: rng.next_u32(),
+                                },
+                            );
+                        }
+                    }
+                    3 => {
+                        if !layouts.is_empty() {
+                            let tl = layouts[rng.next_u32() as usize % layouts.len()];
+                            let mut tr = 0i32;
+                            let mut inside = 0i32;
+                            let mut hm = DwriteHitTestMetrics::default();
+                            let _ = dw_tl_hit_test_point_impl(
+                                tl,
+                                weird_f32(&mut rng),
+                                weird_f32(&mut rng),
+                                &mut tr,
+                                &mut inside,
+                                &mut hm,
+                            );
+                        }
+                    }
+                    4 => {
+                        if !layouts.is_empty() {
+                            let tl = layouts[rng.next_u32() as usize % layouts.len()];
+                            let mut px = 0.0f32;
+                            let mut py = 0.0f32;
+                            let mut hm = DwriteHitTestMetrics::default();
+                            let _ = dw_tl_hit_test_text_pos_impl(
+                                tl,
+                                rng.next_u32(),
+                                (rng.next_u32() % 2) as i32,
+                                &mut px,
+                                &mut py,
+                                &mut hm,
+                            );
+                        }
+                    }
+                    5 => {
+                        if !layouts.is_empty() {
+                            let tl = layouts[rng.next_u32() as usize % layouts.len()];
+                            let mut actual = 0u32;
+                            let mut buf = [DwriteHitTestMetrics::default(); 8];
+                            let _ = dw_tl_hit_test_text_range_impl(
+                                tl,
+                                rng.next_u32(),
+                                rng.next_u32(),
+                                weird_f32(&mut rng),
+                                weird_f32(&mut rng),
+                                buf.as_mut_ptr(),
+                                8,
+                                &mut actual,
+                            );
+                        }
+                    }
+                    6 => {
+                        if !layouts.is_empty() {
+                            let tl = layouts[rng.next_u32() as usize % layouts.len()];
+                            let mut actual = 0u32;
+                            let mut lines = [DwriteLineMetrics::default(); 8];
+                            let _ =
+                                dw_tl_get_line_metrics_impl(tl, lines.as_mut_ptr(), 8, &mut actual);
+                            let mut tm = DwriteTextMetrics::default();
+                            let _ = dw_tl_get_metrics_impl(tl, &mut tm);
+                        }
+                    }
+                    7 => {
+                        let _ = dw_tf_set_tab_stop_impl(
+                            formats[rng.next_u32() as usize % formats.len()],
+                            weird_f32(&mut rng),
+                        );
+                        let _ = dw_tf_set_line_spacing_impl(
+                            formats[rng.next_u32() as usize % formats.len()],
+                            rng.next_u32() % 4,
+                            weird_f32(&mut rng),
+                            weird_f32(&mut rng),
+                        );
+                    }
+                    _ => {
+                        if layouts.len() > 16 {
+                            let p = layouts.swap_remove(rng.next_u32() as usize % layouts.len());
+                            assert_eq!(dw_release_impl(p), 0);
+                        } else if formats.len() > 8 {
+                            let idx = 1 + (rng.next_u32() as usize % (formats.len() - 1));
+                            let p = formats.swap_remove(idx);
+                            assert_eq!(dw_release_impl(p), 0);
+                        }
+                    }
+                }
+            }
+            for p in layouts {
+                assert_eq!(dw_release_impl(p), 0);
+            }
+            for p in formats {
+                assert_eq!(dw_release_impl(p), 0);
+            }
+            assert_eq!(dw_release_impl(fac), 0);
         }
     }
 }
