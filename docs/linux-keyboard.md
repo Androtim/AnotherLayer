@@ -25,6 +25,116 @@ cancels a pending or active [Wayland pointer lock](wayland-mouse.md).
 The guest still receives Escape. The bridge reads events for its own
 windows. It uses no global keyboard hooks or physical input device files.
 
+## Raw keyboard input
+
+Register the Generic Desktop keyboard (usage page 1, usage 6) with
+[RegisterRawInputDevices](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerrawinputdevices)
+to receive `WM_INPUT` from the guest's visible, non-minimized window with
+keyboard focus. A null target follows focus. An explicit target can be
+another live window in the same guest. Keyboard registration works
+independently of [relative mouse input](wayland-mouse.md). The last valid
+record for each class wins. A failed batch leaves both registrations intact,
+and `RIDEV_REMOVE` requires a null target.
+
+`RIDEV_INPUTSINK` and `RIDEV_EXINPUTSINK` are accepted for compatibility
+with an explicit target, one at a time. Delivery still requires foreground
+keyboard input. `RIDEV_DEVNOTIFY`, `RIDEV_NOHOTKEYS` and
+`RIDEV_APPKEYS` do not enable device notifications or host shortcut control.
+`RIDEV_APPKEYS` requires `RIDEV_NOLEGACY`.
+
+A Win64 keyboard record has a 24-byte `RAWINPUTHEADER` and a 16-byte
+[RAWKEYBOARD](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawkeyboard)
+payload. The make code is the low scan byte. The flags carry E0 or E1 for
+an extended make, and `RI_KEY_BREAK` for a release. Ctrl, Shift and Alt
+use the generic legacy virtual keys. The make code and prefix identify
+the physical side. A release or repeat keeps the virtual key of its admitted
+press across layout changes. The synthetic left Ctrl used for legacy AltGr
+messages produces no raw packet.
+
+Use [GetRawInputData](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputdata)
+with the `WM_INPUT` handle on the receiving window's thread. `RID_HEADER`
+reads 24 bytes and `RID_INPUT` reads the full 40-byte keyboard record.
+Pass a null output pointer to query the size for the selected command.
+To process a record on a worker thread, copy the bytes on the receiving
+thread and pass the copy to the worker.
+
+AnotherLayer retains up to 128 removed records awaiting cleanup, shared
+by both device classes and all threads in the guest. The next removal
+at that limit invalidates the oldest retained handle. `GetRawInputData`
+returns `UINT_MAX` and sets `ERROR_INVALID_HANDLE` for a stale handle
+or one owned by another thread. Call `DefWindowProc` after processing a
+removed message to retire its handle.
+
+[GetRawInputBuffer](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputbuffer)
+reads pending records for the calling thread in arrival order. In a mixed
+buffer, each keyboard record occupies 40 bytes and each mouse record
+occupies 48 bytes. Both sizes preserve eight-byte stride alignment.
+
+For both calls, AnotherLayer requires a `cbSizeHeader` of 24 bytes.
+`pcbSize` and any non-null output pointer must be DWORD-aligned (4 bytes).
+An invalid header size or misaligned pointer returns `UINT_MAX` with
+`ERROR_INVALID_PARAMETER`. Use eight-byte-aligned storage when accessing
+the bytes as typed Win64 records.
+
+When combining the two read paths, retrieve the current `WM_INPUT` with
+`GetMessage` or with `PeekMessage` and `PM_REMOVE`. Read that handle with
+`GetRawInputData`, then drain the remaining records with
+`GetRawInputBuffer`. Removing the message takes its record out of the
+buffer and keeps the handle readable within the limits above. With
+`PM_NOREMOVE`, both the message and its record stay pending even after a
+handle read. If a subsequent buffer read returns that record, the preview
+handle becomes invalid.
+
+In AnotherLayer, calling `GetRawInputBuffer` with a null output pointer
+returns zero and sets `*pcbSize` to the size of the first pending record
+in bytes. If that record cannot fit in the supplied buffer, the call
+returns `UINT_MAX` with `ERROR_INSUFFICIENT_BUFFER` and sets `*pcbSize`
+to the required bytes.
+The queue stays intact for a retry. If at least one record fits, the call
+reads the longest prefix of complete records that fits, returns the
+number of records read and sets `*pcbSize` to the bytes written. An empty
+queue returns zero for both values.
+
+For example, after removing a keyboard message ahead of a mouse record,
+a `GetRawInputData` size query with `RID_INPUT` reports 40 bytes for the
+removed handle. A `GetRawInputBuffer` size query reports 48 bytes for the
+pending mouse record.
+
+Synthetic Linux guest tests cover the mixed-read and short-buffer
+behavior described here. Native Windows comparison remains open.
+
+Without keyboard `RIDEV_NOLEGACY`, the bridge continues to post ordinary
+and system key messages for text translation. With this flag, an admitted
+raw press suppresses those legacy messages for the press and its matching
+repeats and release. This decision follows the held key through a
+registration change. The mouse registration and physical key polling each
+retain their own behavior. A held-key snapshot restores polling state.
+A newly restored held position or orphan repeat follows the current
+legacy suppression rule without starting a raw sequence or reserving a
+raw release.
+
+The guest shares 1,024 pending raw slots between the keyboard and mouse.
+Each admitted press reserves space for its release. A new keyboard press
+that cannot reserve both slots uses the classic path for that key. Keyboard
+repeats can be dropped under load. A matching focus-loss release can still
+reach its original target after the source hides. The subsequent focus
+reset clears any remaining reservations for that source.
+
+A registration update preserves an admitted press when its effective
+recipient stays the same. The new flags apply to future presses. In
+AnotherLayer, unregistering the keyboard or changing the effective
+recipient cancels outstanding raw breaks for both the old recipient and
+any new recipient. Queued records stay with the original recipient. If
+your application tracks held keys, process or discard those queued
+keyboard records before clearing the held-key state for the old
+registration.
+
+Destroying a source window uses the reserved slot to send one matching
+release for each admitted press still held on a surviving target. The
+release keeps the original make code and virtual key and uses the matching
+key-up or system-key-up message. Destroying the recipient removes its
+pending records and retires its handles.
+
 ## Positions, layouts and characters
 
 A physical position has a Windows make code. The key message carries the low
@@ -195,12 +305,16 @@ repeats `+`, or `*` with Shift. This rule uses the built-in mappings
 for supported positions.
 
 Losing focus, hiding or minimizing the source, or replacing its swapchain
-ends the old input sequence. The window drops pending repeats and clears
-the held and recent-press bits. Hiding a window stops polling from reporting
-its keys immediately. The bridge keeps the original virtual keys long enough
-to deliver their releases. A focus snapshot restores held state silently.
-Reading an old message cannot make a released key appear held again
-after a focus change.
+ends the old input sequence. The window drops pending classic key repeats
+and clears the held and recent-press bits. Hiding a window stops polling
+from reporting its keys immediately. The bridge keeps the original virtual
+keys long enough to deliver their releases. A focus snapshot restores held
+state silently. Reading an old message cannot make a released key appear
+held again after a focus change.
+
+In AnotherLayer, already queued `WM_INPUT` records, including raw repeats,
+keep their order after focus loss. Previewed records stay protected from
+queue pressure and remain subject to the same handle and buffer rules.
 
 When a window gains focus, [Wayland](https://wayland.freedesktop.org/docs/html/apa.html#protocol-spec-wl_keyboard-event-enter)
 and [X11](https://xorg.freedesktop.org/archive/current/doc/xproto/x11protocol.html)
@@ -245,9 +359,12 @@ If the guest selects US with ActivateKeyboardLayout while German AltGr
 is down, a new Q uses system messages with Alt context unless a physical
 Ctrl key is down. Activation leaves the last synchronous state intact.
 Removing the new Q message updates that state using the US layout.
-If AltGr sent a synthetic left Ctrl press, releasing right Alt still
-sends one Ctrl release for scan 0x1D. Holding physical left Ctrl delays
-that release until you let go of it.
+If AnotherLayer sent a synthetic classic left Ctrl press for AltGr,
+releasing right Alt sends the matching classic Ctrl release for scan
+0x1D. A held physical left Ctrl that also sent a classic press delays
+that key-up until you release Ctrl. For a raw-only physical Ctrl press,
+the classic Ctrl key-up accompanies AltGr's release. The physical key
+produces its own raw break when released.
 
 When you release AltGr alone, GetAsyncKeyState reports right Alt up
 as soon as the bridge receives the release. If you read the messages
@@ -318,8 +435,8 @@ space for a complete result gives zero.
 
 Composition covers common vowels and Y with acute, grave, circumflex and
 diaeresis, plus selected tilde combinations. There is no general Compose
-sequence engine, IME preedit or candidate UI. This path does not add raw
-keyboard devices, background shortcuts or clipboard handling.
+sequence engine, IME preedit, candidate UI, background shortcut handling
+or clipboard handling in the text path.
 
 ## Host protocols and repeat
 
@@ -453,6 +570,29 @@ These are per-window project limits. Applications should drain input regularly.
   outside that history cannot recover the original translation.
 
 ## Checks
+
+### Win64 Raw Input demo
+
+Run the demo from the repository root on Linux x86-64.
+
+```sh
+cargo test -p al-runtime --lib keyboard_raw_mixed_reads -- --nocapture
+```
+
+The demo feeds synthetic input through the Win64 exports without a host
+window session. Each read path prints the same sequence in order. A goes
+down, the mouse moves `(+3, -2)`, then A goes up. The test reads the sequence
+through messages, through the buffer, and through one message followed by
+buffer reads.
+
+Run the full [synthetic guest raw input suite](../crates/al-runtime/src/linux64_exec/keyboard_tests/raw_input.rs)
+to check registration, single-message reads and mixed buffered reads.
+
+```sh
+cargo test -p al-runtime --lib keyboard_raw_ -- --nocapture
+```
+
+### Layout and keyboard checks
 
 From the repository root on Linux x86-64, run the focused Rust tests with
 the system XKB libraries and layout data available.

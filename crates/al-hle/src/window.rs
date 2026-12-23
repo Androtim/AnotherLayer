@@ -1070,7 +1070,7 @@ impl WindowRuntime {
                 });
             }
             windows.clear_keys(hwnd);
-            windows.raw.destroy(hwnd);
+            windows.destroy_raw_input(hwnd, now_ms);
             true
         };
 

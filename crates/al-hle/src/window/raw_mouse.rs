@@ -2,10 +2,15 @@
 //! with that lock held. Each PE64 thread runs on its own host thread.
 use super::{WindowMessage, WindowQueues, WindowRuntime};
 use crate::win64_os_ext::{
-    engine_ui_sys::RIDEV_NOLEGACY, godot_user32_batch6::VIRTUAL_RAW_MOUSE_HANDLE,
+    engine_ui_sys::RIDEV_NOLEGACY,
+    godot_batch3::normalize_generic_vk,
+    godot_user32_batch6::{
+        RIM_TYPEKEYBOARD, VIRTUAL_RAW_KEYBOARD_HANDLE, VIRTUAL_RAW_MOUSE_HANDLE,
+    },
     sdl3_raylib_wgpu::QS_RAWINPUT,
 };
-use std::collections::{BTreeSet, VecDeque};
+use al_rhi::wsi_presenter::{HostKey, KeyAction};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, ThreadId};
 
@@ -16,7 +21,69 @@ pub const WM_INPUT: u32 = 0xff;
 const MAX_PENDING: usize = 1024;
 const MAX_DELIVERED: usize = 128;
 const RAW_TAG: u64 = 0x5241;
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawinputheader
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawmouse
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawkeyboard
+// A 24-byte Win64 header followed by the device data. Both sizes are aligned to 8 bytes.
+const MOUSE_PACKET_SIZE: usize = 48;
+const KEYBOARD_PACKET_SIZE: usize = 40;
 static NEXT_ID: AtomicU64 = AtomicU64::new(RAW_TAG << 48);
+
+#[derive(Debug, Clone, Copy)]
+enum PacketKind {
+    MouseMotion,
+    MouseDown(usize),
+    MouseUp { button: usize, press: Option<u64> },
+    Keyboard,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RawInputPacket {
+    bytes: [u8; MOUSE_PACKET_SIZE],
+    kind: PacketKind,
+}
+
+impl RawInputPacket {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        let size = match self.kind {
+            PacketKind::Keyboard => KEYBOARD_PACKET_SIZE,
+            _ => MOUSE_PACKET_SIZE,
+        };
+        &self.bytes[..size]
+    }
+
+    fn keyboard(scan: u16, vkey: u16, up: bool, message: u32) -> Self {
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawkeyboard
+        let flags: u16 = u16::from(up)
+            | match scan >> 8 {
+                0xe0 => 2,
+                0xe1 => 4,
+                _ => 0,
+            };
+        let mut bytes = [0; MOUSE_PACKET_SIZE];
+        bytes[..4].copy_from_slice(&RIM_TYPEKEYBOARD.to_le_bytes());
+        bytes[4..8].copy_from_slice(&(KEYBOARD_PACKET_SIZE as u32).to_le_bytes());
+        bytes[8..16].copy_from_slice(&(VIRTUAL_RAW_KEYBOARD_HANDLE as u64).to_le_bytes());
+        bytes[24..26].copy_from_slice(&(scan & 255).to_le_bytes());
+        bytes[26..28].copy_from_slice(&flags.to_le_bytes());
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/about-keyboard-input
+        // Legacy VKs share the generic modifier value. The scan identifies the side.
+        bytes[30..32].copy_from_slice(&normalize_generic_vk(vkey).to_le_bytes());
+        bytes[32..36].copy_from_slice(&message.to_le_bytes());
+        Self {
+            bytes,
+            kind: PacketKind::Keyboard,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct KeyPress {
+    target: u64,
+    vkey: u16,
+    no_legacy: bool,
+    break_message: u32,
+}
 
 #[derive(Debug)]
 struct Packet {
@@ -25,7 +92,7 @@ struct Packet {
     owner: ThreadId,
     target: u64,
     id: u64,
-    bytes: [u8; 48],
+    data: RawInputPacket,
 }
 
 #[derive(Default, Debug)]
@@ -33,8 +100,10 @@ pub(super) struct RawMouse {
     registration: Option<(u64, u32)>,
     source: Option<u64>,
     remainder: [i64; 2],
-    held: u16,
+    held: [Option<u64>; 3],
     legacy: u16,
+    keyboard_registration: Option<(u64, u32)>,
+    keys: BTreeMap<(u64, u16), KeyPress>,
     pending: VecDeque<Packet>,
     delivered: VecDeque<Packet>,
 }
@@ -46,11 +115,11 @@ pub(super) fn system_input(message: u32, lparam: u64) -> bool {
 impl RawMouse {
     fn reset_delivery(&mut self) {
         self.remainder = [0; 2];
-        self.held = 0;
+        self.held = [None; 3];
         self.legacy = 0;
     }
 
-    pub(super) fn destroy(&mut self, hwnd: u64) {
+    fn destroy_target(&mut self, hwnd: u64) {
         if self.source == Some(hwnd) {
             self.source = None;
             self.reset_delivery();
@@ -59,6 +128,13 @@ impl RawMouse {
             self.registration = None;
             self.reset_delivery();
         }
+        if self
+            .keyboard_registration
+            .is_some_and(|(target, _)| target == hwnd)
+        {
+            self.keyboard_registration = None;
+        }
+        self.keys.retain(|_, press| press.target != hwnd);
         self.pending.retain(|p| p.target != hwnd);
         self.delivered.retain(|p| p.target != hwnd);
     }
@@ -67,6 +143,14 @@ impl RawMouse {
         if self.source == Some(hwnd) {
             self.reset_delivery();
         }
+    }
+
+    pub(super) fn reset_keyboard(&mut self, source: u64) {
+        self.keys.retain(|&(hwnd, _), _| hwnd != source);
+    }
+
+    fn reserved_releases(&self) -> usize {
+        self.held.iter().flatten().count() + self.keys.len()
     }
 
     pub(super) fn has_pending(&self, owner: ThreadId) -> bool {
@@ -103,6 +187,30 @@ impl RawMouse {
 }
 
 impl WindowQueues {
+    pub(super) fn destroy_raw_input(&mut self, hwnd: u64, time_ms: u32) {
+        self.raw.destroy_target(hwnd);
+
+        // A destroyed source cannot deliver later host releases. Transfer
+        // each live recipient's existing reservation to a single break.
+        let mut releases = Vec::new();
+        self.raw.keys.retain(|&(source, scan), press| {
+            if source != hwnd {
+                return true;
+            }
+            releases.push((press.target, scan, press.vkey, press.break_message));
+            false
+        });
+        for (target, scan, vkey, message) in releases {
+            if self.entries.get(&target).is_some_and(|win| !win.destroyed) {
+                self.enqueue(
+                    target,
+                    time_ms,
+                    RawInputPacket::keyboard(scan, vkey, true, message),
+                );
+            }
+        }
+    }
+
     fn destination(&self, source: u64) -> Option<(u64, u32)> {
         let (target, flags) = self.raw.registration?;
         let win = self.entries.get(&source)?;
@@ -120,16 +228,20 @@ impl WindowQueues {
             if p.target != target || p.observed {
                 continue;
             }
-            let flag = p.bytes[28];
-            if flag == 0 {
-                discard = Some(i); // motion or wheel
-                break;
-            }
-            let bit = flag.trailing_zeros() as usize;
-            if bit % 2 == 0 {
-                down[bit / 2] = Some(i);
-            } else if let Some(press) = down[bit / 2].take() {
-                pair = Some((press, i));
+            match p.data.kind {
+                PacketKind::MouseMotion => {
+                    discard = Some(i);
+                    break;
+                }
+                PacketKind::MouseDown(button) => down[button] = Some((i, p.id)),
+                PacketKind::MouseUp { button, press } => {
+                    if let Some((index, id)) = down[button].take() {
+                        if press == Some(id) {
+                            pair = Some((index, i));
+                        }
+                    }
+                }
+                PacketKind::Keyboard => {}
             }
         }
         let (one, two) = if let Some(i) = discard {
@@ -147,7 +259,7 @@ impl WindowQueues {
         true
     }
 
-    fn enqueue(
+    fn enqueue_mouse(
         &mut self,
         target: u64,
         time_ms: u32,
@@ -155,51 +267,145 @@ impl WindowQueues {
         buttons: u16,
         data: u16,
     ) -> bool {
-        // Reserve the last 64 entries for transitions. A button can also
-        // displace unobserved motion or a complete click at capacity.
-        if matches!(buttons, 1..=0x20) {
+        if !self.entries.get(&target).is_some_and(|win| !win.destroyed) {
+            return false;
+        }
+        let reserved = self.raw.reserved_releases();
+        let kind = if matches!(buttons, 1..=0x20) {
             // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawmouse
             // A release flag is the corresponding press flag shifted left once.
-            // Reserve room for every admitted press's eventual release, even
-            // when older packets for other targets occupy the whole queue.
-            let down = matches!(buttons, 1 | 4 | 16);
-            let held = if down {
-                self.raw.legacy &= !buttons;
-                self.raw.held | buttons
-            } else {
-                let press = buttons >> 1;
-                if self.raw.legacy & press != 0 {
-                    self.raw.legacy &= !press;
-                    return false;
-                }
-                self.raw.held & !press
-            };
-            while self.raw.pending.len() >= MAX_PENDING - held.count_ones() as usize {
+            let bit = buttons.trailing_zeros() as usize;
+            let button = bit / 2;
+            let down = bit % 2 == 0;
+            let mask = 1 << (button * 2);
+            let press = self.raw.held[button];
+            if down {
+                self.raw.legacy &= !mask;
+            } else if self.raw.legacy & mask != 0 {
+                self.raw.legacy &= !mask;
+                return false;
+            }
+            let reserved = reserved - usize::from(press.is_some()) + usize::from(down);
+            while self.raw.pending.len() >= MAX_PENDING - reserved {
                 if !self.make_button_room(target) {
-                    if down {
-                        self.raw.legacy |= buttons;
+                    if down && press.is_none() {
+                        self.raw.legacy |= mask;
                     }
                     return false;
                 }
             }
-            self.raw.held = held;
-        } else if self.raw.pending.len() >= MAX_PENDING - 64 {
-            return false;
-        }
-        let Some(win) = self.entries.get_mut(&target).filter(|win| !win.destroyed) else {
-            return false;
+            if down {
+                PacketKind::MouseDown(button)
+            } else {
+                PacketKind::MouseUp { button, press }
+            }
+        } else {
+            // Preserve the last 64 entries for edges without using a slot
+            // already reserved by any admitted press in this guest.
+            if self.raw.pending.len() >= MAX_PENDING - reserved.max(64) {
+                return false;
+            }
+            PacketKind::MouseMotion
         };
-        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawinputheader
         // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawmouse
-        // Win64: two 24-byte records. RIM_TYPEMOUSE, RIM_INPUT, relative
-        // movement, unused fields and alignment padding all have value zero.
-        let mut bytes = [0; 48];
-        bytes[4..8].copy_from_slice(&48u32.to_le_bytes());
+        // RIM_TYPEMOUSE, RIM_INPUT, relative motion and unused fields are zero.
+        let mut bytes = [0; MOUSE_PACKET_SIZE];
+        bytes[4..8].copy_from_slice(&(MOUSE_PACKET_SIZE as u32).to_le_bytes());
         bytes[8..16].copy_from_slice(&(VIRTUAL_RAW_MOUSE_HANDLE as u64).to_le_bytes());
         bytes[28..30].copy_from_slice(&buttons.to_le_bytes());
         bytes[30..32].copy_from_slice(&data.to_le_bytes());
         bytes[36..40].copy_from_slice(&x.to_le_bytes());
         bytes[40..44].copy_from_slice(&y.to_le_bytes());
+        let id = self.enqueue(target, time_ms, RawInputPacket { bytes, kind });
+        match kind {
+            PacketKind::MouseDown(button) => self.raw.held[button] = Some(id),
+            PacketKind::MouseUp { button, .. } => self.raw.held[button] = None,
+            _ => {}
+        }
+        true
+    }
+
+    fn keyboard_destination(&self, source: u64) -> Option<(u64, bool)> {
+        let (target, flags) = self.raw.keyboard_registration?;
+        let win = self.entries.get(&source)?;
+        (!win.destroyed && win.visible && !win.minimized).then_some((
+            if target == 0 { source } else { target },
+            flags & RIDEV_NOLEGACY == RIDEV_NOLEGACY,
+        ))
+    }
+
+    pub(super) fn keyboard_suppresses_legacy(&self, source: u64) -> bool {
+        self.keyboard_destination(source)
+            .is_some_and(|(_, no_legacy)| no_legacy)
+    }
+
+    // Only the ordered guest-window keyboard path calls this. The host
+    // bridge reports focus loss as matching Ups followed by Reset.
+    pub(super) fn route_raw_keyboard(
+        &mut self,
+        source: u64,
+        key: HostKey,
+        time_ms: u32,
+        message: u32,
+    ) -> bool {
+        let identity = (source, key.scan);
+        if key.action == KeyAction::Up {
+            // Use the admitted make even after a layout change or a visibility
+            // request. Its target stays live until removal, change or Reset.
+            let Some(press) = self.raw.keys.remove(&identity) else {
+                return false;
+            };
+            self.enqueue(
+                press.target,
+                time_ms,
+                RawInputPacket::keyboard(key.scan, press.vkey, true, message),
+            );
+            return press.no_legacy;
+        }
+        let Some((target, no_legacy)) = self.keyboard_destination(source) else {
+            return false;
+        };
+        if let Some(press) = self.raw.keys.get(&identity) {
+            if matches!(key.action, KeyAction::Down | KeyAction::Repeat) {
+                let (target, no_legacy) = (press.target, press.no_legacy);
+                if self.raw.pending.len() < MAX_PENDING - self.raw.reserved_releases().max(64) {
+                    self.enqueue(
+                        target,
+                        time_ms,
+                        RawInputPacket::keyboard(key.scan, press.vkey, false, message),
+                    );
+                }
+                return no_legacy;
+            }
+            return false;
+        }
+        if key.action != KeyAction::Down
+            || self.raw.pending.len() + self.raw.reserved_releases() + 2 > MAX_PENDING
+        {
+            return false;
+        }
+        self.enqueue(
+            target,
+            time_ms,
+            RawInputPacket::keyboard(key.scan, key.vkey, false, message),
+        );
+        self.raw.keys.insert(
+            identity,
+            KeyPress {
+                target,
+                vkey: key.vkey,
+                no_legacy,
+                // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/about-keyboard-input
+                // WM_KEYDOWN and WM_SYSKEYDOWN precede their matching up IDs.
+                break_message: message + 1,
+            },
+        );
+        no_legacy
+    }
+
+    // The target was validated under this lock by registration or routing.
+    fn enqueue(&mut self, target: u64, time_ms: u32, data: RawInputPacket) -> u64 {
+        let win = self.entries.get_mut(&target).unwrap();
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         self.raw.pending.push_back(Packet {
             changed: true,
@@ -207,7 +413,7 @@ impl WindowQueues {
             owner: win.owner,
             target,
             id,
-            bytes,
+            data,
         });
         win.messages.push_back(WindowMessage {
             hwnd: target,
@@ -216,7 +422,7 @@ impl WindowQueues {
             lparam: id,
             time_ms,
         });
-        true
+        id
     }
 }
 
@@ -241,19 +447,36 @@ impl WindowRuntime {
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn register_raw_mouse(&self, registration: Option<(u64, u32)>) -> bool {
+        self.register_raw_devices(Some(registration), None)
+    }
+
+    pub(crate) fn register_raw_devices(
+        &self,
+        mouse: Option<Option<(u64, u32)>>,
+        keyboard: Option<Option<(u64, u32)>>,
+    ) -> bool {
         if !self.accepts_raw_input() {
             return false;
         }
         let mut q = self.queues();
-        if let Some((target, _)) = registration {
+        for (target, _) in [mouse, keyboard].into_iter().flatten().flatten() {
             if target != 0 && !q.entries.get(&target).is_some_and(|w| !w.destroyed) {
                 return false;
             }
         }
-        if q.raw.registration != registration {
+        if let Some(registration) = mouse.filter(|&value| value != q.raw.registration) {
             q.raw.registration = registration;
             q.raw.reset_delivery();
+        }
+        if let Some(registration) = keyboard.filter(|&value| value != q.raw.keyboard_registration) {
+            q.raw.keyboard_registration = registration;
+            q.raw.keys.retain(|&(source, _), press| match registration {
+                Some((0, _)) => press.target == source,
+                Some((target, _)) => press.target == target,
+                None => false,
+            });
         }
         true
     }
@@ -310,7 +533,7 @@ impl WindowRuntime {
         };
         let (x, y) = (axis(0, dx), axis(1, dy));
         if x != 0 || y != 0 {
-            q.enqueue(target, self.elapsed_ms(), (x, y), 0, 0);
+            q.enqueue_mouse(target, self.elapsed_ms(), (x, y), 0, 0);
         }
     }
 
@@ -336,7 +559,7 @@ impl WindowRuntime {
             0x020e => (0x0800, (wparam >> 16) as u16),
             _ => return false,
         };
-        q.enqueue(target, self.elapsed_ms(), (0, 0), buttons, data) && no_legacy
+        q.enqueue_mouse(target, self.elapsed_ms(), (0, 0), buttons, data) && no_legacy
     }
 
     pub(crate) fn raw_queue_status(&self, clear_changed: bool) -> u32 {
@@ -346,34 +569,53 @@ impl WindowRuntime {
         self.queues().raw.status(clear_changed)
     }
 
+    pub(crate) fn raw_input_buffer_size(&self) -> usize {
+        if !self.accepts_raw_input() {
+            return 0;
+        }
+        let owner = thread::current().id();
+        self.queues()
+            .raw
+            .pending
+            .iter()
+            .find(|p| p.owner == owner)
+            .map_or(0, |p| p.data.as_slice().len())
+    }
+
     /// Take whole packets in arrival order, across all windows of this thread.
-    /// No guest memory access or callbacks under the queue lock.
-    pub(crate) fn drain_raw_input(&self, max_packets: usize) -> Vec<[u8; 48]> {
-        if !self.accepts_raw_input() || max_packets == 0 {
-            return Vec::new();
+    /// If the first packet cannot fit, report its size without removing it.
+    pub(crate) fn drain_raw_input(&self, capacity: usize) -> Result<Vec<RawInputPacket>, usize> {
+        if !self.accepts_raw_input() {
+            return Ok(Vec::new());
         }
         let owner = thread::current().id();
         let mut q = self.queues();
         let mut ids = BTreeSet::new();
         let mut packets = Vec::new();
-        q.raw.pending.retain(|p| {
-            if p.owner != owner || packets.len() >= max_packets {
-                return true;
+        let mut remaining = capacity;
+        for packet in q.raw.pending.iter().filter(|p| p.owner == owner) {
+            let size = packet.data.as_slice().len();
+            if size > remaining {
+                if packets.is_empty() {
+                    return Err(size);
+                }
+                break;
             }
-            ids.insert(p.id);
-            packets.push(p.bytes);
-            false
-        });
+            remaining -= size;
+            ids.insert(packet.id);
+            packets.push(packet.data);
+        }
         if !ids.is_empty() {
+            q.raw.pending.retain(|p| !ids.contains(&p.id));
             for win in q.entries.values_mut().filter(|w| w.owner == owner) {
                 win.messages
                     .retain(|m| m.message != WM_INPUT || !ids.contains(&m.lparam));
             }
         }
-        packets
+        Ok(packets)
     }
 
-    pub(crate) fn raw_input_data(&self, id: u64) -> Option<[u8; 48]> {
+    pub(crate) fn raw_input_data(&self, id: u64) -> Option<RawInputPacket> {
         if !self.accepts_raw_input() {
             return None;
         }
@@ -386,7 +628,7 @@ impl WindowRuntime {
             .rev()
             .find(|p| p.id == id && p.owner == owner)
         {
-            return Some(p.bytes);
+            return Some(p.data);
         }
         let p = q
             .raw
@@ -394,7 +636,7 @@ impl WindowRuntime {
             .iter_mut()
             .find(|p| p.id == id && p.owner == owner)?;
         p.observed = true;
-        Some(p.bytes)
+        Some(p.data)
     }
 
     /// DefWindowProc can retire a removed message, never a queued one.

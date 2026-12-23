@@ -160,6 +160,9 @@ fn get(hwnd: u64, flags: u32) -> Option<Win64Msg> {
     }
 }
 
+#[path = "keyboard_tests/raw_input.rs"]
+mod raw_input;
+
 #[test]
 fn keyboard_host_snapshot_and_dequeue() {
     run_keyboard(|env, w| {
