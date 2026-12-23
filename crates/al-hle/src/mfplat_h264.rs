@@ -3251,7 +3251,9 @@ fn decode_cavlc_block_inner(
         } else {
             0
         };
-        let mut level_code = (level_prefix.min(15) << suffix_length) + level_suffix;
+        let mut level_code = (level_prefix.min(15) << suffix_length)
+            .checked_add(level_suffix)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         if level_prefix >= 15 && suffix_length == 0 {
             level_code = level_code
                 .checked_add(15)
@@ -4127,26 +4129,43 @@ fn predict_intra_16x16(
 ) {
     let dc_def = 1i32 << (bit_depth - 1);
     let max_val = (1i32 << bit_depth) - 1;
+    let has_left = avail_left && px > 0;
+    let has_top = avail_top && py > 0;
+    let has_tl = avail_tl && px > 0 && py > 0;
     match mode {
         // Vertical
         0 => {
-            for y in 0..16 {
-                let row_off = (py + y) * stride + px;
-                let top_off = (py - 1) * stride + px;
-                plane.copy_within(top_off..top_off + 16, row_off);
+            if has_top {
+                for y in 0..16 {
+                    let row_off = (py + y) * stride + px;
+                    let top_off = (py - 1) * stride + px;
+                    plane.copy_within(top_off..top_off + 16, row_off);
+                }
+            } else {
+                for y in 0..16 {
+                    let row_off = (py + y) * stride + px;
+                    plane[row_off..row_off + 16].fill(dc_def as u16);
+                }
             }
         }
         // Horizontal
         1 => {
-            for y in 0..16 {
-                let val = plane[(py + y) * stride + (px - 1)];
-                let row_off = (py + y) * stride + px;
-                plane[row_off..row_off + 16].fill(val);
+            if has_left {
+                for y in 0..16 {
+                    let val = plane[(py + y) * stride + (px - 1)];
+                    let row_off = (py + y) * stride + px;
+                    plane[row_off..row_off + 16].fill(val);
+                }
+            } else {
+                for y in 0..16 {
+                    let row_off = (py + y) * stride + px;
+                    plane[row_off..row_off + 16].fill(dc_def as u16);
+                }
             }
         }
         // DC
         2 => {
-            let dc = match (avail_left, avail_top) {
+            let dc = match (has_left, has_top) {
                 (true, true) => {
                     let mut sum = 0i32;
                     for i in 0..16 {
@@ -4181,24 +4200,28 @@ fn predict_intra_16x16(
         _ => {
             let top_p = |x: isize| -> i32 {
                 if x == -1 {
-                    if avail_tl {
+                    if has_tl {
                         i32::from(plane[(py - 1) * stride + (px - 1)])
                     } else {
                         dc_def
                     }
-                } else {
+                } else if has_top {
                     i32::from(plane[(py - 1) * stride + (px + x as usize)])
+                } else {
+                    dc_def
                 }
             };
             let left_p = |y: isize| -> i32 {
                 if y == -1 {
-                    if avail_tl {
+                    if has_tl {
                         i32::from(plane[(py - 1) * stride + (px - 1)])
                     } else {
                         dc_def
                     }
-                } else {
+                } else if has_left {
                     i32::from(plane[(py + y as usize) * stride + (px - 1)])
+                } else {
+                    dc_def
                 }
             };
             let mut h_sum = 0i32;
@@ -4236,6 +4259,9 @@ fn predict_intra_chroma_8x8(
 ) {
     let dc_def = 1i32 << (bit_depth - 1);
     let max_val = (1i32 << bit_depth) - 1;
+    let has_left = avail_left && px > 0;
+    let has_top = avail_top && py > 0;
+    let has_tl = avail_tl && px > 0 && py > 0;
     match mode {
         // DC (per 4x4 subblock availability per ITU-T H.264 8.3.4.1)
         0 => {
@@ -4243,39 +4269,39 @@ fn predict_intra_chroma_8x8(
             let mut sum_t1 = 0i32;
             let mut sum_l0 = 0i32;
             let mut sum_l1 = 0i32;
-            if avail_top {
+            if has_top {
                 for x in 0..4 {
                     sum_t0 += i32::from(plane[(py - 1) * stride + px + x]);
                     sum_t1 += i32::from(plane[(py - 1) * stride + px + 4 + x]);
                 }
             }
-            if avail_left {
+            if has_left {
                 for y in 0..4 {
                     sum_l0 += i32::from(plane[(py + y) * stride + (px - 1)]);
                     sum_l1 += i32::from(plane[(py + 4 + y) * stride + (px - 1)]);
                 }
             }
-            let dc00 = match (avail_left, avail_top) {
+            let dc00 = match (has_left, has_top) {
                 (true, true) => (sum_l0 + sum_t0 + 4) >> 3,
                 (true, false) => (sum_l0 + 2) >> 2,
                 (false, true) => (sum_t0 + 2) >> 2,
                 (false, false) => dc_def,
             } as u16;
-            let dc40 = if avail_top {
+            let dc40 = if has_top {
                 (sum_t1 + 2) >> 2
-            } else if avail_left {
+            } else if has_left {
                 (sum_l0 + 2) >> 2
             } else {
                 dc_def
             } as u16;
-            let dc04 = if avail_left {
+            let dc04 = if has_left {
                 (sum_l1 + 2) >> 2
-            } else if avail_top {
+            } else if has_top {
                 (sum_t0 + 2) >> 2
             } else {
                 dc_def
             } as u16;
-            let dc44 = match (avail_left, avail_top) {
+            let dc44 = match (has_left, has_top) {
                 (true, true) => (sum_l1 + sum_t1 + 4) >> 3,
                 (true, false) => (sum_l1 + 2) >> 2,
                 (false, true) => (sum_t1 + 2) >> 2,
@@ -4292,42 +4318,60 @@ fn predict_intra_chroma_8x8(
         }
         // Horizontal
         1 => {
-            for y in 0..8 {
-                let val = plane[(py + y) * stride + (px - 1)];
-                let row_off = (py + y) * stride + px;
-                plane[row_off..row_off + 8].fill(val);
+            if has_left {
+                for y in 0..8 {
+                    let val = plane[(py + y) * stride + (px - 1)];
+                    let row_off = (py + y) * stride + px;
+                    plane[row_off..row_off + 8].fill(val);
+                }
+            } else {
+                for y in 0..8 {
+                    let row_off = (py + y) * stride + px;
+                    plane[row_off..row_off + 8].fill(dc_def as u16);
+                }
             }
         }
         // Vertical
         2 => {
-            for y in 0..8 {
-                let row_off = (py + y) * stride + px;
-                let top_off = (py - 1) * stride + px;
-                plane.copy_within(top_off..top_off + 8, row_off);
+            if has_top {
+                for y in 0..8 {
+                    let row_off = (py + y) * stride + px;
+                    let top_off = (py - 1) * stride + px;
+                    plane.copy_within(top_off..top_off + 8, row_off);
+                }
+            } else {
+                for y in 0..8 {
+                    let row_off = (py + y) * stride + px;
+                    plane[row_off..row_off + 8].fill(dc_def as u16);
+                }
             }
         }
         // Plane
         _ => {
             let top_p = |x: isize| -> i32 {
                 if x == -1 {
-                    if avail_tl {
+                    if has_tl {
                         i32::from(plane[(py - 1) * stride + (px - 1)])
                     } else {
                         dc_def
                     }
-                } else {
+                } else if has_top {
                     i32::from(plane[(py - 1) * stride + (px + x as usize)])
+                } else {
+                    dc_def
                 }
             };
             let left_p = |y: isize| -> i32 {
                 if y == -1 {
-                    if avail_tl {
+                    if has_tl {
                         i32::from(plane[(py - 1) * stride + (px - 1)])
                     } else {
                         dc_def
                     }
-                } else {
+                } else if has_left {
                     i32::from(plane[(py + y as usize) * stride + (px - 1)])
+                } else {
+                    dc_def
                 }
             };
             let mut h_sum = 0i32;
@@ -4559,13 +4603,13 @@ fn compute_edge_bs(
             return 1;
         }
         let direct_mv_diff = (pr0 != 0
-            && ((mv_l0_x[p] - mv_l0_x[q]).abs() >= 4 || (mv_l0_y[p] - mv_l0_y[q]).abs() >= 4))
+            && (mv_l0_x[p].abs_diff(mv_l0_x[q]) >= 4 || mv_l0_y[p].abs_diff(mv_l0_y[q]) >= 4))
             || (pr1 != 0
-                && ((mv_l1_x[p] - mv_l1_x[q]).abs() >= 4 || (mv_l1_y[p] - mv_l1_y[q]).abs() >= 4));
+                && (mv_l1_x[p].abs_diff(mv_l1_x[q]) >= 4 || mv_l1_y[p].abs_diff(mv_l1_y[q]) >= 4));
         let swapped_mv_diff = (pr0 != 0
-            && ((mv_l0_x[p] - mv_l1_x[q]).abs() >= 4 || (mv_l0_y[p] - mv_l1_y[q]).abs() >= 4))
+            && (mv_l0_x[p].abs_diff(mv_l1_x[q]) >= 4 || mv_l0_y[p].abs_diff(mv_l1_y[q]) >= 4))
             || (pr1 != 0
-                && ((mv_l1_x[p] - mv_l0_x[q]).abs() >= 4 || (mv_l1_y[p] - mv_l0_y[q]).abs() >= 4));
+                && (mv_l1_x[p].abs_diff(mv_l0_x[q]) >= 4 || mv_l1_y[p].abs_diff(mv_l0_y[q]) >= 4));
         if direct_ref_match && swapped_ref_match {
             if direct_mv_diff && swapped_mv_diff {
                 1
@@ -5521,8 +5565,8 @@ fn implicit_bipred_weights(cur_poc: i32, r0: &RefPic, r1: &RefPic) -> (i32, i32)
     if r0.is_long_term || r1.is_long_term {
         return (32, 32);
     }
-    let tb = (cur_poc - r0.poc).clamp(-128, 127);
-    let td = (r1.poc - r0.poc).clamp(-128, 127);
+    let tb = (i64::from(cur_poc) - i64::from(r0.poc)).clamp(-128, 127) as i32;
+    let td = (i64::from(r1.poc) - i64::from(r0.poc)).clamp(-128, 127) as i32;
     if td == 0 {
         return (32, 32);
     }
@@ -6302,12 +6346,16 @@ fn is_col_zero(col_pic: &RefPic, cx: usize, cy: usize) -> bool {
         return false;
     }
     let w4 = col_pic.mb_w * 4;
+    let h4 = col_pic.mb_h * 4;
+    if cx >= w4 || cy >= h4 {
+        return false;
+    }
     let idx = cy * w4 + cx;
     let r0 = col_pic.ref_idx_l0[idx];
     if r0 == 0 {
-        col_pic.mv_l0_x[idx].abs() <= 1 && col_pic.mv_l0_y[idx].abs() <= 1
+        col_pic.mv_l0_x[idx].unsigned_abs() <= 1 && col_pic.mv_l0_y[idx].unsigned_abs() <= 1
     } else if r0 < 0 && col_pic.ref_idx_l1[idx] == 0 {
-        col_pic.mv_l1_x[idx].abs() <= 1 && col_pic.mv_l1_y[idx].abs() <= 1
+        col_pic.mv_l1_x[idx].unsigned_abs() <= 1 && col_pic.mv_l1_y[idx].unsigned_abs() <= 1
     } else {
         false
     }
@@ -6321,8 +6369,14 @@ fn derive_temporal_direct_block(
     cx: usize,
     cy: usize,
 ) -> (i8, i8, (i32, i32), (i32, i32)) {
-    let col = &ref_list1[0];
+    let Some(col) = ref_list1.first() else {
+        return (0, 0, (0, 0), (0, 0));
+    };
     let w4 = col.mb_w * 4;
+    let h4 = col.mb_h * 4;
+    if cx >= w4 || cy >= h4 {
+        return (0, 0, (0, 0), (0, 0));
+    }
     let idx = cy * w4 + cx;
     let (col_mv_x, col_mv_y, col_ref_uid) = if col.ref_idx_l0[idx] >= 0 {
         (col.mv_l0_x[idx], col.mv_l0_y[idx], col.ref_uid_l0[idx])
@@ -6337,21 +6391,25 @@ fn derive_temporal_direct_block(
         .iter()
         .position(|p| p.uid == col_ref_uid)
         .unwrap_or(0);
-    let r0 = &ref_list0[ref_idx_l0];
+    let Some(r0) = ref_list0.get(ref_idx_l0) else {
+        return (0, 0, (0, 0), (0, 0));
+    };
     if r0.is_long_term {
         return (ref_idx_l0 as i8, 0, (col_mv_x, col_mv_y), (0, 0));
     }
-    let tb = (cur_poc - r0.poc).clamp(-128, 127);
-    let td = (col.poc - r0.poc).clamp(-128, 127);
+    let tb = (i64::from(cur_poc) - i64::from(r0.poc)).clamp(-128, 127) as i32;
+    let td = (i64::from(col.poc) - i64::from(r0.poc)).clamp(-128, 127) as i32;
     if td == 0 {
         return (ref_idx_l0 as i8, 0, (col_mv_x, col_mv_y), (0, 0));
     }
     let tx = (16_384 + (td.abs() >> 1)) / td;
-    let dist_scale_factor = ((tb * tx + 32) >> 6).clamp(-1024, 1023);
-    let mv_l0_x = (dist_scale_factor * col_mv_x + 128) >> 8;
-    let mv_l0_y = (dist_scale_factor * col_mv_y + 128) >> 8;
-    let mv_l1_x = mv_l0_x - col_mv_x;
-    let mv_l1_y = mv_l0_y - col_mv_y;
+    let dist_scale_factor = i64::from(((tb * tx + 32) >> 6).clamp(-1024, 1023));
+    let mv_l0_x = ((dist_scale_factor * i64::from(col_mv_x) + 128) >> 8)
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let mv_l0_y = ((dist_scale_factor * i64::from(col_mv_y) + 128) >> 8)
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let mv_l1_x = mv_l0_x.wrapping_sub(col_mv_x);
+    let mv_l1_y = mv_l0_y.wrapping_sub(col_mv_y);
     (ref_idx_l0 as i8, 0, (mv_l0_x, mv_l0_y), (mv_l1_x, mv_l1_y))
 }
 
@@ -6389,7 +6447,9 @@ fn apply_direct_region(
                 if zero_flag {
                     (0, 0, (0, 0), (0, 0))
                 } else {
-                    let cz = is_col_zero(&ref_list1[0], cx, cy);
+                    let cz = ref_list1
+                        .first()
+                        .is_some_and(|col| is_col_zero(col, cx, cy));
                     let m0 = if br0 == 0 && cz { (0, 0) } else { bmv0 };
                     let m1 = if br1 == 0 && cz { (0, 0) } else { bmv1 };
                     (br0, br1, m0, m1)
@@ -7076,7 +7136,7 @@ impl H264Decoder {
         // Determine display-order reorder depth.
         // Zero extra latency when no B-slices have been seen and VUI does not request reordering.
         let effective_reorder = if let Some(r) = sps_reorder {
-            usize::from(r)
+            usize::from(r).min(MAX_DPB_FRAMES)
         } else if self.seen_b_slice {
             sps_max_refs.clamp(2, MAX_DPB_FRAMES)
         } else {
@@ -7264,6 +7324,14 @@ impl H264Decoder {
                 top_poc,
                 bottom_poc,
             ));
+        } else if let Some(active) = self.active_frame.as_ref() {
+            if active.mb_w != sps.pic_width_in_mbs as usize
+                || active.mb_h != sps.pic_height_in_map_units as usize
+                || active.sps.bit_depth_y() != sps.bit_depth_y()
+                || active.sps.bit_depth_c() != sps.bit_depth_c()
+            {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
         }
 
         let cur_poc = self.active_frame.as_ref().expect("initialized above").poc;
@@ -8515,7 +8583,10 @@ fn decode_cabac_p_mb_pred(
                 let my = cabac.decode_mvd(true, sum_y)?;
                 store_mvd_rect(frame, mb_x, mb_y, lx, ly, bw, bh, mx, my, 0);
                 let ridx = refs[i] as i8;
-                let ruid = ref_list0[refs[i] as usize].uid;
+                let ruid = ref_list0
+                    .get(refs[i] as usize)
+                    .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?
+                    .uid;
                 let (pmvx, pmvy) = predict_mv_list(
                     frame,
                     mb_addr,
@@ -8609,7 +8680,10 @@ fn decode_cabac_p_mb_pred(
                 let sx = (sm & 1) * 2;
                 let sy = (sm >> 1) * 2;
                 let ridx = refs[sm] as i8;
-                let ruid = ref_list0[refs[sm] as usize].uid;
+                let ruid = ref_list0
+                    .get(refs[sm] as usize)
+                    .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?
+                    .uid;
                 let sub_parts: &[(usize, usize, usize, usize)] = match sub_mb_types[sm] {
                     0 => &[(0, 0, 2, 2)],
                     1 => &[(0, 0, 2, 1), (0, 1, 2, 1)],
@@ -9834,7 +9908,10 @@ fn decode_p_mb_pred(
             }
             for (i, &(lx, ly, bw, bh)) in parts.iter().enumerate() {
                 let ridx = refs[i] as i8;
-                let ruid = ref_list0[refs[i] as usize].uid;
+                let ruid = ref_list0
+                    .get(refs[i] as usize)
+                    .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?
+                    .uid;
                 let (pmvx, pmvy) = predict_mv_l0(
                     frame,
                     mb_addr,
@@ -9905,7 +9982,10 @@ fn decode_p_mb_pred(
                 let sx = (sm & 1) * 2;
                 let sy = (sm >> 1) * 2;
                 let ridx = refs[sm] as i8;
-                let ruid = ref_list0[refs[sm] as usize].uid;
+                let ruid = ref_list0
+                    .get(refs[sm] as usize)
+                    .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?
+                    .uid;
                 let sub_parts: &[(usize, usize, usize, usize)] = match sub_mb_types[sm] {
                     0 => &[(0, 0, 2, 2)],
                     1 => &[(0, 0, 2, 1), (0, 1, 2, 1)],

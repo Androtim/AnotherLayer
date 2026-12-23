@@ -376,6 +376,8 @@ pub const DWRITE_TEXTURE_ALIASED_1X1: u32 = 0;
 pub const DWRITE_TEXTURE_CLEARTYPE_3X1: u32 = 1;
 const DWRITE_MAX_ANALYSIS_GLYPHS: usize = 4096;
 const DWRITE_MAX_ANALYSIS_PIXELS: usize = 16 * 1024 * 1024;
+const DWRITE_MAX_IN_MEMORY_FONT_FILES: usize = 4096;
+const DWRITE_MAX_FALLBACK_MAPPINGS: usize = 4096;
 
 // ---- DirectWrite Enums & ABI Structs (`dwrite.h`) ----
 
@@ -1877,6 +1879,7 @@ fn parse_cmap_subtable(sub: &[u8]) -> Option<CmapMapping> {
                     groups.push((s_cp, e_cp, s_gid));
                 }
             }
+            groups.sort_unstable_by_key(|g| g.0);
             Some(CmapMapping::Format12 { groups })
         }
         _ => None,
@@ -2854,7 +2857,7 @@ fn font_match_key(
     target_weight: u32,
     target_stretch: u32,
     target_style: u32,
-) -> (i32, i32, i32) {
+) -> (u32, u32, u32) {
     let norm_stretch = if target_stretch == 0 {
         DWRITE_FONT_STRETCH_NORMAL
     } else {
@@ -2865,7 +2868,7 @@ fn font_match_key(
     } else {
         target_weight
     };
-    let stretch_d = (stretch as i32 - norm_stretch as i32).abs();
+    let stretch_d = stretch.abs_diff(norm_stretch);
     let style_d = if style == target_style {
         0
     } else if style != DWRITE_FONT_STYLE_NORMAL && target_style != DWRITE_FONT_STYLE_NORMAL {
@@ -2873,7 +2876,7 @@ fn font_match_key(
     } else {
         2
     };
-    let weight_d = (weight as i32 - norm_weight as i32).abs();
+    let weight_d = weight.abs_diff(norm_weight);
     (stretch_d, style_d, weight_d)
 }
 
@@ -5832,8 +5835,8 @@ unsafe fn dw_factory5_analyze_container_type_impl(
     file_data_size: u32,
 ) -> u32 {
     if unsafe { valid_dwrite_obj(this) }.is_none()
-        || !is_valid_guest_ptr(file_data)
         || file_data_size < 4
+        || !is_valid_slice_range(file_data.cast::<u8>(), 4)
     {
         return DWRITE_CONTAINER_TYPE_UNKNOWN;
     }
@@ -5857,9 +5860,9 @@ unsafe fn dw_factory5_unpack_font_file_impl(
     }
     unsafe { ptr::write_unaligned(pp_stream, ptr::null_mut()) };
     if unsafe { valid_dwrite_obj(this) }.is_none()
-        || !is_valid_guest_ptr(file_data)
         || file_data_size == 0
         || file_data_size as usize > DWRITE_MAX_FONT_BYTES
+        || !is_valid_slice_range(file_data.cast::<u8>(), file_data_size as usize)
     {
         return E_INVALIDARG;
     }
@@ -5971,7 +5974,7 @@ unsafe fn dw_fallback_map_characters_impl(
         return E_INVALIDARG;
     }
     let src_vtbl = unsafe { *analysis_source.cast::<*const *const c_void>() };
-    if !is_valid_guest_ptr(src_vtbl) {
+    if !is_valid_slice_range(src_vtbl, 4) {
         return E_INVALIDARG;
     }
     #[cfg(target_arch = "x86_64")]
@@ -5996,7 +5999,7 @@ unsafe fn dw_fallback_map_characters_impl(
         return hr;
     }
     let clamped_len = avail_len.min(text_length).min(DWRITE_MAX_TEXT_UNITS as u32) as usize;
-    if clamped_len == 0 || !is_valid_guest_ptr(text_ptr) {
+    if clamped_len == 0 || !is_valid_slice_range(text_ptr, clamped_len) {
         return S_OK;
     }
     let mut utf16 = Vec::with_capacity(clamped_len);
@@ -6188,6 +6191,14 @@ unsafe fn rasterize_glyph_run_to_bitmap(
     if !is_valid_slice_range(run.glyph_indices, run.glyph_count as usize) {
         return Err(E_INVALIDARG);
     }
+    let has_advances = !run.glyph_advances.is_null();
+    if has_advances && !is_valid_slice_range(run.glyph_advances, run.glyph_count as usize) {
+        return Err(E_INVALIDARG);
+    }
+    let has_offsets = !run.glyph_offsets.is_null();
+    if has_offsets && !is_valid_slice_range(run.glyph_offsets, run.glyph_count as usize) {
+        return Err(E_INVALIDARG);
+    }
 
     if dwrite_trace_enabled() {
         let gids: Vec<u16> = (0..(run.glyph_count as usize).min(8))
@@ -6215,7 +6226,7 @@ unsafe fn rasterize_glyph_run_to_bitmap(
 
     for i in 0..run.glyph_count as usize {
         let gid = unsafe { ptr::read_unaligned(run.glyph_indices.add(i)) };
-        let adv = if is_valid_guest_ptr(run.glyph_advances) {
+        let adv = if has_advances {
             let v = unsafe { ptr::read_unaligned(run.glyph_advances.add(i)) };
             if v.is_finite() {
                 v
@@ -6225,7 +6236,7 @@ unsafe fn rasterize_glyph_run_to_bitmap(
         } else {
             f32::from(sfnt.h_metric(gid).0) * scale
         };
-        let off = if is_valid_guest_ptr(run.glyph_offsets) {
+        let off = if has_offsets {
             let o = unsafe { ptr::read_unaligned(run.glyph_offsets.add(i)) };
             DwriteGlyphOffset {
                 advance_offset: if o.advance_offset.is_finite() {
@@ -7024,10 +7035,10 @@ unsafe fn dw_fs_get_matching_fonts_props_impl(
     let DWritePayload::FontSet(ref fs) = obj.payload else {
         return E_INVALIDARG;
     };
-    if property_count > 0 && !is_valid_guest_ptr(properties) {
+    let count = (property_count as usize).min(64);
+    if count > 0 && !is_valid_slice_range(properties, count) {
         return E_INVALIDARG;
     }
-    let count = (property_count as usize).min(64);
     let mut filters: Vec<(u32, String, Option<String>)> = Vec::with_capacity(count);
     for i in 0..count {
         let prop = unsafe { ptr::read_unaligned(properties.add(i)) };
@@ -7401,7 +7412,7 @@ unsafe fn dw_imffl_create_stream_impl(
     let DWritePayload::InMemoryFontFileLoader(ref loader_mutex) = obj.payload else {
         return E_INVALIDARG;
     };
-    if !is_valid_guest_ptr(ref_key) || ref_key_size != 4 {
+    if ref_key_size != 4 || !is_valid_slice_range(ref_key.cast::<u8>(), 4) {
         return E_INVALIDARG;
     }
     let key_bytes = unsafe { std::slice::from_raw_parts(ref_key.cast::<u8>(), 4) };
@@ -7452,6 +7463,9 @@ unsafe fn dw_imffl_create_in_memory_ref_impl(
     let mut guard = loader_mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.files.len() >= DWRITE_MAX_IN_MEMORY_FONT_FILES {
+        return E_OUTOFMEMORY;
+    }
     let id = guard.next_key;
     guard.next_key = guard.next_key.wrapping_add(1);
     let state = Arc::new(FontFileState {
@@ -7667,21 +7681,23 @@ unsafe fn dw_ffb_add_mapping_impl(
     let DWritePayload::FontFallbackBuilder(ref mutex) = obj.payload else {
         return E_INVALIDARG;
     };
+    let capped_ranges = (ranges_count as usize).min(4096);
+    let capped_fams = (target_family_names_count as usize).min(128);
     if ranges_count == 0
-        || !is_valid_guest_ptr(ranges)
+        || !is_valid_slice_range(ranges, capped_ranges)
         || target_family_names_count == 0
-        || !is_valid_guest_ptr(target_family_names)
+        || !is_valid_slice_range(target_family_names, capped_fams)
         || !scale.is_finite()
         || scale <= 0.0
     {
         return E_INVALIDARG;
     }
-    let mut r_vec = Vec::with_capacity((ranges_count as usize).min(4096));
-    for i in 0..(ranges_count as usize).min(4096) {
+    let mut r_vec = Vec::with_capacity(capped_ranges);
+    for i in 0..capped_ranges {
         r_vec.push(unsafe { ptr::read_unaligned(ranges.add(i)) });
     }
-    let mut fam_vec = Vec::with_capacity((target_family_names_count as usize).min(128));
-    for i in 0..(target_family_names_count as usize).min(128) {
+    let mut fam_vec = Vec::with_capacity(capped_fams);
+    for i in 0..capped_fams {
         let name_ptr = unsafe { ptr::read_unaligned(target_family_names.add(i)) };
         if let Some(name) = unsafe { read_wstr_bounded(name_ptr, 1024) } {
             if !name.is_empty() {
@@ -7704,6 +7720,9 @@ unsafe fn dw_ffb_add_mapping_impl(
     let mut guard = mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.mappings.len() >= DWRITE_MAX_FALLBACK_MAPPINGS {
+        return E_OUTOFMEMORY;
+    }
     guard.mappings.push(FallbackMapping {
         ranges: r_vec,
         target_families: fam_vec,
@@ -7730,6 +7749,9 @@ unsafe fn dw_ffb_add_mappings_impl(this: *mut c_void, font_fallback: *mut c_void
     let mut guard = mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.mappings.len().saturating_add(fb.mappings.len()) > DWRITE_MAX_FALLBACK_MAPPINGS {
+        return E_OUTOFMEMORY;
+    }
     for m in &fb.mappings {
         guard.mappings.push(m.clone());
     }
@@ -8503,20 +8525,16 @@ unsafe fn dw_ffs_read_fragment_impl(
     let Some(slice) = bytes.get(start..end) else {
         return DWRITE_E_FILEFORMAT;
     };
-    let ctx = Box::into_raw(Box::new(FontTableContext {
-        _bytes: Arc::clone(bytes),
-    }));
+    let ctx = alloc_font_table_context(Arc::clone(bytes));
     unsafe {
         ptr::write_unaligned(fragment_start, slice.as_ptr().cast());
-        ptr::write_unaligned(fragment_context, ctx.cast());
+        ptr::write_unaligned(fragment_context, ctx);
     }
     S_OK
 }
 
 unsafe fn dw_ffs_release_fragment_impl(_this: *mut c_void, fragment_context: *mut c_void) {
-    if is_valid_guest_mut_ptr(fragment_context) {
-        unsafe { drop(Box::from_raw(fragment_context.cast::<FontTableContext>())) };
-    }
+    release_font_table_context(fragment_context);
 }
 
 unsafe fn dw_ffs_get_file_size_impl(this: *mut c_void, file_size: *mut u64) -> i32 {
@@ -8561,6 +8579,33 @@ dwrite_com_fn!(dw_ffl_get_last_write_time(this: *mut c_void, k: *const c_void, k
 
 struct FontTableContext {
     _bytes: Arc<Vec<u8>>,
+}
+
+fn live_font_table_contexts() -> &'static Mutex<BTreeSet<usize>> {
+    static LIVE: OnceLock<Mutex<BTreeSet<usize>>> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+fn alloc_font_table_context(bytes: Arc<Vec<u8>>) -> *mut c_void {
+    let ctx = Box::into_raw(Box::new(FontTableContext { _bytes: bytes }));
+    live_font_table_contexts()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(ctx as usize);
+    ctx.cast()
+}
+
+fn release_font_table_context(ctx: *mut c_void) {
+    if !is_valid_guest_mut_ptr(ctx) {
+        return;
+    }
+    let removed = live_font_table_contexts()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(ctx as usize));
+    if removed {
+        unsafe { drop(Box::from_raw(ctx.cast::<FontTableContext>())) };
+    }
 }
 
 unsafe fn dw_face_get_type_impl(this: *mut c_void) -> u32 {
@@ -8685,7 +8730,12 @@ unsafe fn dw_face_get_design_glyph_metrics_impl(
     if glyph_count == 0 {
         return S_OK;
     }
-    if !is_valid_guest_ptr(glyph_indices) || !is_valid_guest_mut_ptr(glyph_metrics) {
+    if glyph_count > MAX_DWRITE_GLYPH_INDICES_BATCH {
+        return E_INVALIDARG;
+    }
+    if !is_valid_slice_range(glyph_indices, glyph_count as usize)
+        || !is_valid_mut_slice_range(glyph_metrics, glyph_count as usize)
+    {
         return E_INVALIDARG;
     }
     let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
@@ -8814,14 +8864,12 @@ unsafe fn dw_face_try_get_font_table_impl(
         );
     }
     if let Some(&(off, len)) = f.tables.get(&tag) {
-        if let Some(slice) = f.bytes.get(off..off + len) {
-            let ctx = Box::into_raw(Box::new(FontTableContext {
-                _bytes: Arc::clone(&f.bytes),
-            }));
+        if let Some(slice) = off.checked_add(len).and_then(|end| f.bytes.get(off..end)) {
+            let ctx = alloc_font_table_context(Arc::clone(&f.bytes));
             unsafe {
                 ptr::write_unaligned(table_data, slice.as_ptr().cast());
                 ptr::write_unaligned(table_size, len as u32);
-                ptr::write_unaligned(table_context, ctx.cast());
+                ptr::write_unaligned(table_context, ctx);
                 ptr::write_unaligned(exists, 1);
             }
         }
@@ -8830,9 +8878,7 @@ unsafe fn dw_face_try_get_font_table_impl(
 }
 
 unsafe fn dw_face_release_font_table_impl(_this: *mut c_void, table_context: *mut c_void) {
-    if is_valid_guest_mut_ptr(table_context) {
-        unsafe { drop(Box::from_raw(table_context.cast::<FontTableContext>())) };
-    }
+    release_font_table_context(table_context);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8859,6 +8905,14 @@ unsafe fn dw_face_get_glyph_run_outline_impl(
     if glyph_count > 0 && !is_valid_slice_range(glyph_indices, glyph_count as usize) {
         return E_INVALIDARG;
     }
+    let has_advances = glyph_count > 0 && !glyph_advances.is_null();
+    if has_advances && !is_valid_slice_range(glyph_advances, glyph_count as usize) {
+        return E_INVALIDARG;
+    }
+    let has_offsets = glyph_count > 0 && !glyph_offsets.is_null();
+    if has_offsets && !is_valid_slice_range(glyph_offsets, glyph_count as usize) {
+        return E_INVALIDARG;
+    }
     let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
         return E_INVALIDARG;
     };
@@ -8866,7 +8920,7 @@ unsafe fn dw_face_get_glyph_run_outline_impl(
         return E_INVALIDARG;
     };
     let vtbl = unsafe { *geometry_sink.cast::<*const *const c_void>() };
-    if !is_valid_guest_ptr(vtbl) {
+    if !is_valid_slice_range(vtbl, 10) {
         return E_INVALIDARG;
     }
 
@@ -8914,13 +8968,30 @@ unsafe fn dw_face_get_glyph_run_outline_impl(
 
     for i in 0..glyph_count as usize {
         let gid = unsafe { ptr::read_unaligned(glyph_indices.add(i)) };
-        let adv = if is_valid_guest_ptr(glyph_advances) {
-            unsafe { ptr::read_unaligned(glyph_advances.add(i)) }
+        let adv = if has_advances {
+            let v = unsafe { ptr::read_unaligned(glyph_advances.add(i)) };
+            if v.is_finite() {
+                v
+            } else {
+                0.0
+            }
         } else {
             f32::from(sfnt.h_metric(gid).0) * scale
         };
-        let off = if is_valid_guest_ptr(glyph_offsets) {
-            unsafe { ptr::read_unaligned(glyph_offsets.add(i)) }
+        let off = if has_offsets {
+            let o = unsafe { ptr::read_unaligned(glyph_offsets.add(i)) };
+            DwriteGlyphOffset {
+                advance_offset: if o.advance_offset.is_finite() {
+                    o.advance_offset
+                } else {
+                    0.0
+                },
+                ascender_offset: if o.ascender_offset.is_finite() {
+                    o.ascender_offset
+                } else {
+                    0.0
+                },
+            }
         } else {
             DwriteGlyphOffset::default()
         };

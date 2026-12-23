@@ -810,6 +810,29 @@ pub(crate) fn is_valid_guest_mut_ptr<T>(ptr: *mut T) -> bool {
     !ptr.is_null() && addr >= MIN_VALID_GUEST_PTR && is_canonical_addr(addr)
 }
 
+#[inline]
+pub(crate) fn is_valid_slice_range<T>(ptr: *const T, count: usize) -> bool {
+    if count == 0 {
+        return true;
+    }
+    let addr = ptr as usize;
+    if ptr.is_null() || addr < MIN_VALID_GUEST_PTR || !is_canonical_addr(addr) {
+        return false;
+    }
+    let Some(byte_len) = count.checked_mul(size_of::<T>()) else {
+        return false;
+    };
+    let Some(last) = addr.checked_add(byte_len.saturating_sub(1)) else {
+        return false;
+    };
+    is_canonical_addr(last)
+}
+
+#[inline]
+pub(crate) fn is_valid_mut_slice_range<T>(ptr: *mut T, count: usize) -> bool {
+    is_valid_slice_range(ptr.cast_const(), count)
+}
+
 pub(crate) unsafe fn init_out_ptr<T>(out: *mut *mut T) -> Result<(), i32> {
     if !is_valid_guest_mut_ptr(out) {
         return Err(E_POINTER);
@@ -831,10 +854,18 @@ pub(crate) unsafe fn read_wstr_bounded(ptr: *const u16, max_units: usize) -> Res
     if !is_valid_guest_ptr(ptr) {
         return Err(E_INVALIDARG);
     }
+    let base = ptr as usize;
     let mut units = Vec::new();
     for i in 0..=max_units {
-        // SAFETY: Caller provides a NUL-terminated UTF-16LE buffer.
-        let unit = unsafe { ptr::read_unaligned(ptr.add(i)) };
+        let Some(addr) = i.checked_mul(2).and_then(|off| base.checked_add(off)) else {
+            return Err(E_INVALIDARG);
+        };
+        let p = addr as *const u16;
+        if !is_valid_slice_range(p, 1) {
+            return Err(E_INVALIDARG);
+        }
+        // SAFETY: Caller provides a NUL-terminated UTF-16LE buffer within canonical bounds.
+        let unit = unsafe { ptr::read_unaligned(p) };
         if unit == 0 {
             return Ok(units);
         }
@@ -915,21 +946,21 @@ pub unsafe fn mf_prop_variant_clear(pvar: *mut MfPropVariant) -> i32 {
     match pv.vt {
         VT_LPWSTR | VT_CLSID => {
             let addr = pv.ptr_at(0);
-            if addr >= MIN_VALID_GUEST_PTR {
+            if addr >= MIN_VALID_GUEST_PTR && is_canonical_addr(addr) {
                 // SAFETY: Allocated via `CoTaskMem` when written by `GetItem`.
                 unsafe { mf_task_mem_free(addr as *mut c_void) };
             }
         }
         VT_VECTOR_UI1 => {
             let addr = pv.ptr_at(1);
-            if addr >= MIN_VALID_GUEST_PTR {
+            if addr >= MIN_VALID_GUEST_PTR && is_canonical_addr(addr) {
                 // SAFETY: Allocated via `CoTaskMem` when written by `GetItem`.
                 unsafe { mf_task_mem_free(addr as *mut c_void) };
             }
         }
         VT_UNKNOWN => {
             let addr = pv.ptr_at(0);
-            if addr >= MIN_VALID_GUEST_PTR {
+            if addr >= MIN_VALID_GUEST_PTR && is_canonical_addr(addr) {
                 // SAFETY: `punkVal` was AddRef'd when stored into `MfPropVariant`.
                 unsafe { com_release_raw(addr as *mut c_void) };
             }
@@ -959,11 +990,16 @@ pub(crate) unsafe fn com_vtable_slot(raw: *mut c_void, index: usize) -> Option<*
     }
     // SAFETY: Valid COM objects store `lpVtbl` at offset 0.
     let vtbl = unsafe { *raw.cast::<*const *const c_void>() };
-    if !is_valid_guest_ptr(vtbl) {
+    let needed = index.checked_add(1)?;
+    if !is_valid_slice_range(vtbl, needed) {
         return None;
     }
-    // SAFETY: `IUnknown` guarantees slots 0..=2 exist on valid COM vtables.
-    Some(unsafe { *vtbl.add(index) })
+    // SAFETY: `vtbl` range covers `index` slots within canonical user-space bounds.
+    let slot = unsafe { *vtbl.add(index) };
+    if !is_valid_guest_ptr(slot) {
+        return None;
+    }
+    Some(slot)
 }
 
 pub(crate) unsafe fn com_add_ref_raw(raw: *mut c_void) -> u32 {
@@ -1162,7 +1198,7 @@ impl MfAttrValue {
                     return Ok(Self::Blob(Vec::new()));
                 }
                 let p = var.ptr_at(1) as *const u8;
-                if !is_valid_guest_ptr(p) {
+                if !is_valid_slice_range(p, len) {
                     return Err(E_INVALIDARG);
                 }
                 // SAFETY: Caller provided `len` readable bytes at `caub.pElems`.
@@ -5325,9 +5361,10 @@ impl MfSourceReaderState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &self.source {
             ParsedMediaSource::Wav(wav) => {
-                let target_frame =
-                    ((pos_100ns as u128 * u128::from(wav.sample_rate)) / 10_000_000u128) as usize;
-                guard.streams[0].cursor = target_frame.min(wav.total_frames);
+                let target_frame = ((pos_100ns as u128 * u128::from(wav.sample_rate))
+                    / 10_000_000u128)
+                    .min(wav.total_frames as u128) as usize;
+                guard.streams[0].cursor = target_frame;
             }
             ParsedMediaSource::CompressedWav(cw) => {
                 guard.streams[0].cursor = cw.seek_cursor(pos_100ns);
@@ -5988,6 +6025,9 @@ unsafe fn mf_attr_get_string_impl(
     if (cch_buf_size as usize) < char_len + 1 {
         return E_NOT_SUFFICIENT_BUFFER;
     }
+    if !is_valid_mut_slice_range(pwsz_value, char_len + 1) {
+        return E_POINTER;
+    }
     if !units.is_empty() {
         // SAFETY: `cch_buf_size >= char_len + 1` ensures writable buffer capacity.
         unsafe { ptr::copy_nonoverlapping(units.as_ptr(), pwsz_value, char_len) };
@@ -6090,7 +6130,7 @@ unsafe fn mf_attr_get_blob_impl(
         return E_NOT_SUFFICIENT_BUFFER;
     }
     if !bytes.is_empty() {
-        if !is_valid_guest_mut_ptr(p_buf) {
+        if !is_valid_mut_slice_range(p_buf, bytes.len()) {
             return E_POINTER;
         }
         // SAFETY: `cb_buf_size >= bytes.len()` and `p_buf` is valid writable guest memory.
@@ -6292,7 +6332,7 @@ unsafe fn mf_attr_set_blob_impl(
     if len == 0 {
         return store.set_value(key, MfAttrValue::Blob(Vec::new()));
     }
-    if !is_valid_guest_ptr(p_buf) {
+    if !is_valid_slice_range(p_buf, len) {
         return E_INVALIDARG;
     }
     // SAFETY: Caller passed `len` readable bytes at `p_buf`.
@@ -6718,7 +6758,7 @@ unsafe fn append_buffer_bytes(buf_ref: &ComUnknownRef, out: &mut Vec<u8>) -> Res
         Ok(())
     } else if out.len().saturating_add(cur_len as usize) > MF_MAX_BUFFER_BYTES {
         Err(E_OUTOFMEMORY)
-    } else if !is_valid_guest_ptr(ptr_data) {
+    } else if !is_valid_slice_range(ptr_data, cur_len as usize) {
         Err(E_POINTER)
     } else {
         // SAFETY: `Lock` guarantees `cur_len` readable bytes at `ptr_data` until `Unlock`.
@@ -7193,7 +7233,7 @@ unsafe fn mf_bs_read_impl(this: *mut MfComObject, pb: *mut u8, cb: u32, pcb_read
         // SAFETY: `pcb_read` was validated writable above.
         unsafe { ptr::write_unaligned(pcb_read, 0) };
     }
-    if cb > 0 && !is_valid_guest_mut_ptr(pb) {
+    if cb > 0 && !is_valid_mut_slice_range(pb, cb as usize) {
         return E_POINTER;
     }
     let Ok(bs) = (unsafe { byte_stream_of(this) }) else {
@@ -7247,7 +7287,7 @@ unsafe fn mf_bs_write_impl(
         // SAFETY: `pcb_written` was validated writable above.
         unsafe { ptr::write_unaligned(pcb_written, 0) };
     }
-    if cb > 0 && !is_valid_guest_ptr(pb) {
+    if cb > 0 && !is_valid_slice_range(pb, cb as usize) {
         return E_POINTER;
     }
     let Ok(bs) = (unsafe { byte_stream_of(this) }) else {
@@ -9445,19 +9485,35 @@ unsafe fn mf_dxgibuf_set_unknown_impl(
         return E_INVALIDARG;
     };
     let key = GuidKey::from(key);
-    let mut guard = buf
-        .unknowns
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if p_unk_data.is_null() {
-        guard.remove(&key);
-        return S_OK;
-    }
-    let unk = match unsafe { ComUnknownRef::from_borrowed(p_unk_data) } {
-        Ok(u) => u,
-        Err(hr) => return hr,
+    let prev = {
+        let mut guard = buf
+            .unknowns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if p_unk_data.is_null() {
+            guard.remove(&key)
+        } else {
+            if !guard.contains_key(&key) && guard.len() >= MF_MAX_ATTRIBUTES_PER_STORE {
+                return E_OUTOFMEMORY;
+            }
+            drop(guard);
+            let unk = match unsafe { ComUnknownRef::from_borrowed(p_unk_data) } {
+                Ok(u) => u,
+                Err(hr) => return hr,
+            };
+            let mut guard = buf
+                .unknowns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !guard.contains_key(&key) && guard.len() >= MF_MAX_ATTRIBUTES_PER_STORE {
+                drop(guard);
+                drop(unk);
+                return E_OUTOFMEMORY;
+            }
+            guard.insert(key, unk)
+        }
     };
-    guard.insert(key, unk);
+    drop(prev);
     S_OK
 }
 
@@ -9557,6 +9613,9 @@ unsafe fn mf_buf2d_contiguous_copy_to_impl(
         return MF_E_BUFFERTOOSMALL;
     }
     if !bytes.is_empty() {
+        if !is_valid_mut_slice_range(pb_dest, bytes.len()) {
+            return E_POINTER;
+        }
         // SAFETY: `pb_dest` is non-null and `cb_dest >= bytes.len()`.
         unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), pb_dest, bytes.len()) };
     }
@@ -9577,6 +9636,9 @@ unsafe fn mf_buf2d_contiguous_copy_from_impl(
     let len = cb_src as usize;
     if len > buf.backing.max_length() {
         return E_INVALIDARG;
+    }
+    if len > 0 && !is_valid_slice_range(pb_src, len) {
+        return E_POINTER;
     }
     // SAFETY: `pb_src` is valid for `len` bytes per caller contract.
     let src = unsafe { std::slice::from_raw_parts(pb_src, len) };
