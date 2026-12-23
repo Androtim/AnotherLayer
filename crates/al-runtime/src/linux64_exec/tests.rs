@@ -12448,3 +12448,162 @@ fn entry676_set_file_attributes_and_posix_rename() {
     let _ = fs::remove_dir_all(&vfs_dir);
     let _ = fs::remove_dir_all(&ext_dir);
 }
+
+#[test]
+fn backslash_posix_paths_and_sandboxed_subdir_child_targets() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let ws_dir = std::env::temp_dir().join(format!("al_e680_ws_{stamp}"));
+    let bin_dir = ws_dir.join("bin");
+    let fix_dir = ws_dir.join("fixtures");
+    let tools_dir = fix_dir.join("tools");
+    let ext_dir = std::env::temp_dir().join(format!("al_e680_ext_{stamp}"));
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&tools_dir).unwrap();
+    fs::create_dir_all(&ext_dir).unwrap();
+
+    // 1. Pure helper checks.
+    assert_eq!(
+        normalize_backslash_posix_path(r"\tmp\.yq-inplace-123"),
+        Ok("/tmp/.yq-inplace-123".to_owned())
+    );
+    assert_eq!(
+        normalize_backslash_posix_path(r"\mnt\d\proj\out\.yq-inplace-456"),
+        Ok("/mnt/d/proj/out/.yq-inplace-456".to_owned())
+    );
+    assert!(normalize_backslash_posix_path(r"\\server\share\file").is_err());
+    assert!(normalize_backslash_posix_path(r"//server/share/file").is_err());
+    assert!(normalize_backslash_posix_path(r"relative\file.yaml").is_err());
+    assert!(normalize_backslash_posix_path(r"\tmp\..\..\etc\passwd").is_err());
+
+    // 2. Adaptive path resolution with D:\ mounted at ws_dir and T:\ at bin_dir.
+    let env = build_unit_test_exec_env(&bin_dir);
+    env.vfs.mount_root("D:\\", &ws_dir).unwrap();
+    env.vfs.set_guest_cwd("D:\\");
+    *env.guest_cwd
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = "D:\\".to_owned();
+
+    // Go-converted backslash POSIX path whose parent exists outside D:\.
+    let ext_existing = ext_dir.join("sample.yaml");
+    fs::write(&ext_existing, b"a: 1\n").unwrap();
+    let ext_tmp_bs = ext_dir
+        .join(".yq-inplace-999")
+        .to_string_lossy()
+        .replace('/', "\\");
+    let ext_existing_bs = ext_existing.to_string_lossy().replace('/', "\\");
+    assert_eq!(
+        resolve_linux_path(&env, &ext_existing_bs),
+        ext_existing,
+        "existing backslash-converted POSIX path must resolve to host POSIX path"
+    );
+    assert_eq!(
+        resolve_linux_path(&env, &ext_tmp_bs),
+        ext_dir.join(".yq-inplace-999"),
+        "sibling temp backslash-converted POSIX path must resolve via existing host parent"
+    );
+    assert_eq!(
+        guest_full_path_str(&env, &ext_tmp_bs),
+        ext_dir.join(".yq-inplace-999").to_string_lossy().as_ref(),
+        "GetFullPathName must preserve resolved POSIX path instead of prefixing D:\\"
+    );
+
+    // Genuine Win32 rooted path under D:\ stays on D:\ (even if same leaf exists elsewhere).
+    let win_local = ws_dir.join("fixtures");
+    assert_eq!(
+        resolve_linux_path(&env, r"\fixtures\new_file.txt"),
+        win_local.join("new_file.txt")
+    );
+
+    // Traversal, UNC, and unmounted drives remain strictly rejected.
+    for bad in [
+        r"\tmp\..\..\etc\passwd",
+        r"\\server\share\file",
+        "//server/share/file",
+        r"\\?\UNC\server\share\file",
+        r"Z:\missing\file.yaml",
+    ] {
+        assert_eq!(
+            resolve_linux_path(&env, bad),
+            Path::new(INVALID_GUEST_HOST_PATH),
+            "expected INVALID_GUEST_HOST_PATH for {bad:?}"
+        );
+    }
+
+    // 3. Sandboxed PE32+ child resolution across Win32 -C subdir, POSIX -C subdir, and direct POSIX target.
+    let make_pe64 = || -> Vec<u8> {
+        let mut buf = vec![0u8; 128];
+        buf[0] = b'M';
+        buf[1] = b'Z';
+        buf[0x3c..0x40].copy_from_slice(&64u32.to_le_bytes());
+        buf[64..68].copy_from_slice(b"PE\0\0");
+        buf[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+        buf[84..86].copy_from_slice(&24u16.to_le_bytes());
+        buf[88..90].copy_from_slice(&0x020bu16.to_le_bytes());
+        buf
+    };
+    let tool_pe = tools_dir.join("lua54.exe");
+    fs::write(&tool_pe, make_pe64()).unwrap();
+    let ext_pe = ext_dir.join("outside.exe");
+    fs::write(&ext_pe, make_pe64()).unwrap();
+    let symlink_escape = tools_dir.join("escape_link.exe");
+    let _ = std::os::unix::fs::symlink(&ext_pe, &symlink_escape);
+
+    // Relative -C fixtures -> guest CWD is D:\fixtures (inside D:\ workspace root).
+    set_guest_cwd(&env, "fixtures").expect("set guest cwd to D:\\fixtures");
+    let (resolved_rel, rel_args) =
+        resolve_sandboxed_pe64_target(&env, None, Some(r"tools\lua54.exe gen.lua"))
+            .expect("relative tool inside D:\\fixtures should resolve");
+    assert_eq!(resolved_rel, fs::canonicalize(&tool_pe).unwrap());
+    assert_eq!(rel_args, vec!["gen.lua"]);
+    assert_eq!(
+        resolve_sandboxed_child_cwd(&env, None).unwrap(),
+        fs::canonicalize(&fix_dir).unwrap()
+    );
+
+    // Absolute POSIX -C <ws_dir>/fixtures -> guest CWD is POSIX path inside D:\.
+    let fix_posix = fix_dir.to_string_lossy().into_owned();
+    set_guest_cwd(&env, &fix_posix).expect("set guest cwd to POSIX fixtures");
+    let (resolved_posix_cwd, posix_args) =
+        resolve_sandboxed_pe64_target(&env, None, Some(r"tools\lua54.exe gen.lua"))
+            .expect("relative tool inside POSIX guest cwd within D:\\ should resolve");
+    assert_eq!(resolved_posix_cwd, fs::canonicalize(&tool_pe).unwrap());
+    assert_eq!(posix_args, vec!["gen.lua"]);
+    assert_eq!(
+        resolve_sandboxed_child_cwd(&env, None).unwrap(),
+        fs::canonicalize(&fix_dir).unwrap()
+    );
+
+    // Direct POSIX target inside D:\ is allowed.
+    let tool_posix = tool_pe.to_string_lossy().into_owned();
+    let (resolved_direct, _) =
+        resolve_sandboxed_pe64_target(&env, None, Some(&format!("\"{tool_posix}\" arg1")))
+            .expect("direct POSIX PE32+ target inside D:\\ should resolve");
+    assert_eq!(resolved_direct, fs::canonicalize(&tool_pe).unwrap());
+
+    // Outside-root binaries, symlinks escaping root, traversals, and UNC remain denied.
+    let ext_posix = ext_pe.to_string_lossy().into_owned();
+    let ext_bs = ext_posix.replace('/', "\\");
+    let traversal_posix = format!("{fix_posix}/../ext/outside.exe");
+    for denied in [
+        ext_posix.as_str(),
+        ext_bs.as_str(),
+        "/bin/sh -c id",
+        traversal_posix.as_str(),
+        r"..\outside.exe",
+        r"tools\escape_link.exe",
+        r"\\server\share\tool.exe",
+        r"\\?\UNC\server\share\tool.exe",
+    ] {
+        assert_eq!(
+            resolve_sandboxed_pe64_target(&env, None, Some(denied)),
+            Err(ERROR_ACCESS_DENIED),
+            "expected ERROR_ACCESS_DENIED for {denied:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&ws_dir);
+    let _ = fs::remove_dir_all(&ext_dir);
+}

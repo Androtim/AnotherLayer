@@ -1690,20 +1690,75 @@ fn resolve_normalized_to_host(env: &LinuxExecEnv, normalized: &NormalizedGuestPa
     }
 }
 
-fn resolve_linux_path(env: &LinuxExecEnv, raw: &str) -> PathBuf {
+fn normalize_backslash_posix_path(raw: &str) -> Result<String, ()> {
+    let trimmed = raw.trim_end_matches('\0').trim();
+    if trimmed.is_empty() || trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err(());
+    }
+    if !trimmed.starts_with('\\') {
+        return Err(());
+    }
+    let mut posix_parts: Vec<&str> = Vec::new();
+    push_posix_segments(&mut posix_parts, trimmed)?;
+    Ok(format!("/{}", posix_parts.join("/")))
+}
+
+fn is_single_leading_backslash_path(raw: &str) -> bool {
+    let trimmed = raw.trim_end_matches('\0').trim();
+    trimmed.starts_with('\\') && !trimmed.starts_with(r"\\") && !trimmed.starts_with(r"\??\")
+}
+
+fn path_exists_or_parent_is_dir(path: &Path, require_non_root_parent: bool) -> bool {
+    if path.exists() {
+        return true;
+    }
+    path.parent().is_some_and(|parent| {
+        (!require_non_root_parent || parent.components().count() >= 2) && parent.is_dir()
+    })
+}
+
+fn resolve_guest_path_adaptive(
+    env: &LinuxExecEnv,
+    raw: &str,
+) -> Result<(NormalizedGuestPath, PathBuf), ()> {
     let cwd = current_guest_cwd(env);
-    match normalize_guest_path(&cwd, raw) {
-        Ok(norm) => resolve_normalized_to_host(env, &norm),
+    let norm = normalize_guest_path(&cwd, raw)?;
+    let host = resolve_normalized_to_host(env, &norm);
+    // Win64 runtimes such as Go's `filepath` normalize POSIX paths (`/mnt/d/...`, `/tmp/...`)
+    // into single-leading-backslash form (`\mnt\d\...`, `\tmp\...`) when building sibling temp
+    // filenames for atomic `-i` replacement. When the active guest CWD is a Win32 drive (`D:\`),
+    // `normalize_guest_path` treats that as drive-relative (`D:\mnt\d\...`). If the Win32 target
+    // and its parent do not exist on the mounted drive, fall back to the normalized host POSIX
+    // path when it or its non-root parent exists (traversal `..`, UNC, and unmounted drives
+    // remain strictly rejected).
+    if matches!(norm, NormalizedGuestPath::Win32 { .. })
+        && !cwd.starts_with('/')
+        && is_single_leading_backslash_path(raw)
+        && host != Path::new(INVALID_GUEST_HOST_PATH)
+        && !path_exists_or_parent_is_dir(&host, false)
+    {
+        if let Ok(posix) = normalize_backslash_posix_path(raw) {
+            let posix_norm = NormalizedGuestPath::Posix(posix);
+            let posix_host = resolve_normalized_to_host(env, &posix_norm);
+            if path_exists_or_parent_is_dir(&posix_host, true) {
+                return Ok((posix_norm, posix_host));
+            }
+        }
+    }
+    Ok((norm, host))
+}
+
+fn resolve_linux_path(env: &LinuxExecEnv, raw: &str) -> PathBuf {
+    match resolve_guest_path_adaptive(env, raw) {
+        Ok((_norm, host)) => host,
         Err(()) => PathBuf::from(INVALID_GUEST_HOST_PATH),
     }
 }
 
 fn set_guest_cwd(env: &LinuxExecEnv, raw: &str) -> Result<(), u32> {
-    let cwd = current_guest_cwd(env);
-    let Ok(norm) = normalize_guest_path(&cwd, raw) else {
+    let Ok((norm, host)) = resolve_guest_path_adaptive(env, raw) else {
         return Err(ERROR_FILE_NOT_FOUND);
     };
-    let host = resolve_normalized_to_host(env, &norm);
     if !host.is_dir() {
         return Err(ERROR_FILE_NOT_FOUND);
     }
@@ -1735,19 +1790,21 @@ fn guest_temp_dir_str(env: Option<&LinuxExecEnv>) -> String {
 }
 
 fn guest_full_path_str(env: &LinuxExecEnv, raw: &str) -> String {
-    let cwd = current_guest_cwd(env);
-    match normalize_guest_path(&cwd, raw) {
-        Ok(NormalizedGuestPath::Win32 {
-            mut canonical,
-            trailing_sep,
-        }) => {
+    match resolve_guest_path_adaptive(env, raw) {
+        Ok((
+            NormalizedGuestPath::Win32 {
+                mut canonical,
+                trailing_sep,
+            },
+            _,
+        )) => {
             if trailing_sep && !canonical.ends_with('\\') {
                 canonical.push('\\');
             }
             canonical
         }
-        Ok(NormalizedGuestPath::Posix(posix)) => posix,
-        Ok(NormalizedGuestPath::DeviceNull) => r"\\.\NUL".to_owned(),
+        Ok((NormalizedGuestPath::Posix(posix), _)) => posix,
+        Ok((NormalizedGuestPath::DeviceNull, _)) => r"\\.\NUL".to_owned(),
         Err(()) => raw.to_owned(),
     }
 }
@@ -24941,6 +24998,20 @@ fn has_traversal_segment(raw: &str) -> bool {
     })
 }
 
+fn canonical_sandbox_mount_roots(env: &LinuxExecEnv) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for drive in ["T:\\", "D:\\", "C:\\"] {
+        if let Ok((root, _)) = env.vfs.resolve_guest_path(drive) {
+            let canon = fs::canonicalize(&root).unwrap_or(root);
+            // Never treat the host filesystem root `/` as a sandbox workspace root.
+            if canon.components().count() >= 2 && !roots.contains(&canon) {
+                roots.push(canon);
+            }
+        }
+    }
+    roots
+}
+
 fn resolve_strict_sandbox_win32_path(env: &LinuxExecEnv, raw: &str) -> Option<(PathBuf, PathBuf)> {
     let trimmed = raw.trim_end_matches('\0').trim();
     if trimmed.is_empty()
@@ -24955,16 +25026,56 @@ fn resolve_strict_sandbox_win32_path(env: &LinuxExecEnv, raw: &str) -> Option<(P
         return None;
     }
     let (mount_root, host_candidate) = env.vfs.resolve_guest_path(stripped).ok()?;
+    let mount_canon = fs::canonicalize(&mount_root).unwrap_or(mount_root);
+    if mount_canon.components().count() < 2 {
+        return None;
+    }
     let resolved = if host_candidate.exists() {
         host_candidate
     } else {
         resolve_case_insensitive_linux_path(host_candidate)
     };
     let canon = fs::canonicalize(&resolved).ok()?;
-    if !canon.starts_with(&mount_root) {
+    if !canon.starts_with(&mount_canon) {
         return None;
     }
-    Some((mount_root, canon))
+    Some((mount_canon, canon))
+}
+
+fn resolve_strict_sandbox_posix_path(env: &LinuxExecEnv, raw: &str) -> Option<(PathBuf, PathBuf)> {
+    let trimmed = raw.trim_end_matches('\0').trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CREATE_PROCESS_STR_LEN
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || has_traversal_segment(trimmed)
+        || !trimmed.starts_with('/')
+    {
+        return None;
+    }
+    let mut posix_parts: Vec<&str> = Vec::new();
+    push_posix_segments(&mut posix_parts, trimmed).ok()?;
+    let posix_norm = format!("/{}", posix_parts.join("/"));
+    let candidate = PathBuf::from(posix_norm);
+    let resolved = if candidate.exists() {
+        candidate
+    } else {
+        resolve_case_insensitive_linux_path(candidate)
+    };
+    let canon = fs::canonicalize(&resolved).ok()?;
+    for mount_root in canonical_sandbox_mount_roots(env) {
+        if canon.starts_with(&mount_root) {
+            return Some((mount_root, canon));
+        }
+    }
+    None
+}
+
+fn resolve_strict_sandbox_path(env: &LinuxExecEnv, raw: &str) -> Option<(PathBuf, PathBuf)> {
+    resolve_strict_sandbox_win32_path(env, raw)
+        .or_else(|| resolve_strict_sandbox_posix_path(env, raw))
 }
 
 fn resolve_sandboxed_pe64_target(
@@ -25006,7 +25117,7 @@ fn resolve_sandboxed_pe64_target(
     let Some(stripped) = strip_safe_win32_device_prefix(target_trimmed) else {
         return Err(ERROR_ACCESS_DENIED);
     };
-    if stripped.starts_with('/') || has_traversal_segment(stripped) {
+    if has_traversal_segment(stripped) {
         return Err(ERROR_ACCESS_DENIED);
     }
 
@@ -25027,23 +25138,47 @@ fn resolve_sandboxed_pe64_target(
 
     if has_drive {
         push_with_exe(&mut candidates, stripped.to_owned());
+    } else if stripped.starts_with('/') {
+        push_with_exe(&mut candidates, stripped.replace('\\', "/"));
     } else if stripped.starts_with('\\') {
         let cwd = current_guest_cwd(env);
-        let drive = if cwd.len() >= 2 && cwd.as_bytes()[1] == b':' {
-            cwd.as_bytes()[0].to_ascii_uppercase() as char
+        if cwd.starts_with('/') {
+            push_with_exe(
+                &mut candidates,
+                format!("/{}", stripped.trim_start_matches('\\').replace('\\', "/")),
+            );
         } else {
-            'T'
-        };
-        push_with_exe(&mut candidates, format!("{drive}:{stripped}"));
+            let drive = if cwd.len() >= 2 && cwd.as_bytes()[1] == b':' {
+                cwd.as_bytes()[0].to_ascii_uppercase() as char
+            } else {
+                'T'
+            };
+            push_with_exe(&mut candidates, format!("{drive}:{stripped}"));
+            push_with_exe(
+                &mut candidates,
+                format!("/{}", stripped.trim_start_matches('\\').replace('\\', "/")),
+            );
+        }
     } else {
         let cwd = current_guest_cwd(env);
-        if cwd.len() >= 2 && cwd.as_bytes()[0].is_ascii_alphabetic() && cwd.as_bytes()[1] == b':' {
+        if cwd.starts_with('/') {
+            let cwd_trim = cwd.trim_end_matches('/');
+            let rel_posix = stripped.replace('\\', "/");
+            push_with_exe(&mut candidates, format!("{cwd_trim}/{rel_posix}"));
+        } else if cwd.len() >= 2
+            && cwd.as_bytes()[0].is_ascii_alphabetic()
+            && cwd.as_bytes()[1] == b':'
+        {
             let cwd_trim = cwd.trim_end_matches(['\\', '/']);
             push_with_exe(&mut candidates, format!("{cwd_trim}\\{stripped}"));
         }
         if let Some(pos) = env.guest_exe_path.rfind(['\\', '/']) {
             let exe_dir = &env.guest_exe_path[..pos];
-            if exe_dir.len() >= 2
+            if exe_dir.starts_with('/') {
+                let dir_trim = exe_dir.trim_end_matches('/');
+                let rel_posix = stripped.replace('\\', "/");
+                push_with_exe(&mut candidates, format!("{dir_trim}/{rel_posix}"));
+            } else if exe_dir.len() >= 2
                 && exe_dir.as_bytes()[0].is_ascii_alphabetic()
                 && exe_dir.as_bytes()[1] == b':'
             {
@@ -25055,7 +25190,7 @@ fn resolve_sandboxed_pe64_target(
     }
 
     for cand in candidates {
-        let Some((_root, canon)) = resolve_strict_sandbox_win32_path(env, &cand) else {
+        let Some((_root, canon)) = resolve_strict_sandbox_path(env, &cand) else {
             continue;
         };
         if canon.is_file() && is_valid_win64_pe32_plus_file(&canon) {
@@ -25070,7 +25205,7 @@ fn resolve_sandboxed_child_cwd(
     current_dir: Option<&str>,
 ) -> Result<PathBuf, u32> {
     if let Some(dir) = current_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        let Some((_root, canon)) = resolve_strict_sandbox_win32_path(env, dir) else {
+        let Some((_root, canon)) = resolve_strict_sandbox_path(env, dir) else {
             return Err(ERROR_ACCESS_DENIED);
         };
         if !canon.is_dir() {
@@ -25079,7 +25214,7 @@ fn resolve_sandboxed_child_cwd(
         return Ok(canon);
     }
     let cwd = current_guest_cwd(env);
-    if let Some((_root, canon)) = resolve_strict_sandbox_win32_path(env, &cwd) {
+    if let Some((_root, canon)) = resolve_strict_sandbox_path(env, &cwd) {
         if canon.is_dir() {
             return Ok(canon);
         }
