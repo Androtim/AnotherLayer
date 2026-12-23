@@ -4162,6 +4162,97 @@ unsafe extern "win64" fn hle_virtual_alloc2(
     vmem_alloc_impl_aligned(&env, base_addr, size, alloc_type, protect, align)
 }
 
+fn overlaps_guest_heap_alloc(
+    shards: &[Mutex<BTreeMap<usize, HeapAllocEntry>>],
+    page_start: u64,
+    page_end: u64,
+) -> bool {
+    for shard in shards {
+        let map = shard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((&alloc_start, entry)) = map.range(..page_end as usize).next_back() {
+            let alloc_len = entry.layout.size().max(entry.requested_size);
+            let alloc_end = (alloc_start as u64).saturating_add(alloc_len as u64);
+            if alloc_end > page_start {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parse_proc_maps_safe_guest_heap_prot(
+    maps: &str,
+    page_start: u64,
+    page_end: u64,
+    max_user_addr: u64,
+) -> Option<u32> {
+    const KUSER_SHARED_DATA_START: u64 = 0x7FFE_0000;
+    const KUSER_SHARED_DATA_END: u64 = KUSER_SHARED_DATA_START + PAGE_SIZE as u64;
+    if page_start < PAGE_SIZE as u64 || page_start >= page_end || page_end > max_user_addr {
+        return None;
+    }
+    if page_start < KUSER_SHARED_DATA_END && page_end > KUSER_SHARED_DATA_START {
+        return None;
+    }
+    let mut cursor = page_start;
+    let mut first_old_prot = None;
+    for line in maps.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(range) = parts.next() else {
+            continue;
+        };
+        let Some(perms) = parts.next() else {
+            continue;
+        };
+        let _offset = parts.next();
+        let _dev = parts.next();
+        let _inode = parts.next();
+        let pathname = parts.next();
+        let Some((start_s, end_s)) = range.split_once('-') else {
+            continue;
+        };
+        let Ok(start) = u64::from_str_radix(start_s, 16) else {
+            continue;
+        };
+        let Ok(end) = u64::from_str_radix(end_s, 16) else {
+            continue;
+        };
+        if end <= cursor {
+            continue;
+        }
+        if start > cursor {
+            return None;
+        }
+        let is_anon_or_heap = matches!(pathname, None | Some("[heap]"));
+        let p = perms.as_bytes();
+        if p.len() < 4 || p[3] != b'p' || !is_anon_or_heap {
+            return None;
+        }
+        let r = p[0] == b'r';
+        let w = p[1] == b'w';
+        let x = p[2] == b'x';
+        if !r || (w && x) {
+            return None;
+        }
+        let seg_prot = match (x, w) {
+            (true, false) => 0x20, // PAGE_EXECUTE_READ
+            (false, true) => PAGE_READWRITE,
+            (false, false) => 0x02, // PAGE_READONLY
+            (true, true) => return None,
+        };
+        if first_old_prot.is_none() {
+            first_old_prot = Some(seg_prot);
+        }
+        cursor = end;
+        if cursor >= page_end {
+            return first_old_prot;
+        }
+    }
+    None
+}
+
 unsafe extern "win64" fn hle_virtual_protect(
     lp_address: *mut c_void,
     dw_size: usize,
@@ -4255,6 +4346,20 @@ unsafe extern "win64" fn hle_virtual_protect(
                     .saturating_add(m.image_size.next_multiple_of(PAGE_SIZE as u64));
                 page_start >= m.base_addr && page_end <= m_end
             });
+    }
+
+    if !owned_by_guest && overlaps_guest_heap_alloc(&env.heap_allocs, page_start, page_end) {
+        if let Ok(maps) = fs::read_to_string("/proc/self/maps") {
+            if let Some(heap_old_prot) = parse_proc_maps_safe_guest_heap_prot(
+                &maps,
+                page_start,
+                page_end,
+                GUEST_MAX_USER_ADDR,
+            ) {
+                owned_by_guest = true;
+                old_prot = heap_old_prot;
+            }
+        }
     }
 
     if !owned_by_guest {

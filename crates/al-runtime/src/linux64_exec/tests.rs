@@ -11845,3 +11845,169 @@ fn kuser_shared_data_is_read_only_and_advances_clocks_monotonically() {
         "KUSER_SHARED_DATA should be unmapped on drop"
     );
 }
+
+#[test]
+fn parse_proc_maps_safe_guest_heap_prot_accepts_anon_and_heap_only() {
+    let maps = "\
+00400000-00410000 r-xp 00000000 08:02 100 /usr/bin/al-run
+55f3a1200000-55f3a1221000 rw-p 00000000 00:00 0                          [heap]
+786764000000-786764010000 rw-p 00000000 00:00 0
+786764010000-786764014000 r-xp 00000000 00:00 0
+786764014000-786764015000 ---p 00000000 00:00 0
+786764015000-786764016000 rwxp 00000000 00:00 0
+786764016000-786764017000 rw-s 00000000 00:00 0
+7ffc12340000-7ffc12361000 rw-p 00000000 00:00 0                          [stack]
+7ffc123ff000-7ffc12400000 r-xp 00000000 00:00 0                          [vdso]
+";
+    // Safe anonymous and [heap] mappings succeed and report old Win32 protection.
+    assert_eq!(
+        parse_proc_maps_safe_guest_heap_prot(
+            maps,
+            0x55f3_a120_0000,
+            0x55f3_a120_2000,
+            GUEST_MAX_USER_ADDR,
+        ),
+        Some(PAGE_READWRITE)
+    );
+    assert_eq!(
+        parse_proc_maps_safe_guest_heap_prot(
+            maps,
+            0x7867_6400_e000,
+            0x7867_6401_2000,
+            GUEST_MAX_USER_ADDR,
+        ),
+        Some(PAGE_READWRITE)
+    );
+    assert_eq!(
+        parse_proc_maps_safe_guest_heap_prot(
+            maps,
+            0x7867_6401_0000,
+            0x7867_6401_1000,
+            GUEST_MAX_USER_ADDR,
+        ),
+        Some(0x20)
+    );
+    // Reject file-backed host code, guard pages, pre-existing RWX, shared mappings, stack, vdso,
+    // gaps, null page, and KUSER_SHARED_DATA.
+    assert_eq!(
+        parse_proc_maps_safe_guest_heap_prot(maps, 0x0040_0000, 0x0040_1000, GUEST_MAX_USER_ADDR),
+        None
+    );
+    assert_eq!(
+        parse_proc_maps_safe_guest_heap_prot(
+            maps,
+            0x7867_6401_4000,
+            0x7867_6401_5000,
+            GUEST_MAX_USER_ADDR,
+        ),
+        None
+    );
+    assert_eq!(
+        parse_proc_maps_safe_guest_heap_prot(
+            maps,
+            0x7867_6401_5000,
+            0x7867_6401_6000,
+            GUEST_MAX_USER_ADDR,
+        ),
+        None
+    );
+    assert_eq!(
+        parse_proc_maps_safe_guest_heap_prot(
+            maps,
+            0x7867_6401_6000,
+            0x7867_6401_7000,
+            GUEST_MAX_USER_ADDR,
+        ),
+        None
+    );
+    assert_eq!(
+        parse_proc_maps_safe_guest_heap_prot(
+            maps,
+            0x7ffc_1234_0000,
+            0x7ffc_1234_1000,
+            GUEST_MAX_USER_ADDR,
+        ),
+        None
+    );
+    assert_eq!(
+        parse_proc_maps_safe_guest_heap_prot(
+            maps,
+            0x7ffc_123f_f000,
+            0x7ffc_1240_0000,
+            GUEST_MAX_USER_ADDR,
+        ),
+        None
+    );
+    assert_eq!(
+        parse_proc_maps_safe_guest_heap_prot(maps, 0x0, 0x1000, GUEST_MAX_USER_ADDR),
+        None
+    );
+    assert_eq!(
+        parse_proc_maps_safe_guest_heap_prot(
+            "7ffd0000-7fff0000 rw-p 00000000 00:00 0\n",
+            0x7FFE_0000,
+            0x7FFE_1000,
+            GUEST_MAX_USER_ADDR,
+        ),
+        None
+    );
+    assert_eq!(
+        parse_proc_maps_safe_guest_heap_prot(
+            maps,
+            0x7867_6400_f000,
+            0x7867_6401_5000,
+            GUEST_MAX_USER_ADDR,
+        ),
+        None
+    );
+}
+
+#[test]
+fn overlaps_guest_heap_alloc_matches_interior_and_page_aligned_spans() {
+    let shards: Vec<Mutex<BTreeMap<usize, HeapAllocEntry>>> = (0..HEAP_ALLOC_SHARDS)
+        .map(|_| Mutex::new(BTreeMap::new()))
+        .collect();
+    let layout = Layout::from_size_align(128, 16).expect("valid layout");
+    let raw = unsafe { alloc(layout) };
+    let nn = NonNull::new(raw).expect("alloc non-null");
+    let addr = raw as usize;
+    let addr_u64 = addr as u64;
+    shards[heap_shard_index(addr)]
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            addr,
+            HeapAllocEntry {
+                ptr: nn,
+                layout,
+                requested_size: 128,
+            },
+        );
+
+    let page_start = addr_u64 & !((PAGE_SIZE - 1) as u64);
+    let page_end = addr_u64
+        .saturating_add(128)
+        .next_multiple_of(PAGE_SIZE as u64);
+
+    assert!(overlaps_guest_heap_alloc(&shards, page_start, page_end));
+    assert!(overlaps_guest_heap_alloc(&shards, addr_u64, addr_u64 + 16));
+    assert!(overlaps_guest_heap_alloc(
+        &shards,
+        addr_u64 + 64,
+        addr_u64 + 128
+    ));
+    assert!(!overlaps_guest_heap_alloc(&shards, 0x1000, 0x2000));
+    assert!(!overlaps_guest_heap_alloc(
+        &shards,
+        addr_u64 + 128,
+        addr_u64 + 256
+    ));
+
+    let removed = shards[heap_shard_index(addr)]
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&addr)
+        .expect("entry present");
+    unsafe { dealloc(removed.ptr.as_ptr(), removed.layout) };
+    assert!(!overlaps_guest_heap_alloc(&shards, addr_u64, addr_u64 + 16));
+}
