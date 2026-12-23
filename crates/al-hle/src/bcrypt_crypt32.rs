@@ -684,6 +684,10 @@ pub fn parse_der_tlv(input: &[u8]) -> Option<DerTlv<'_>> {
         for &b in len_slice {
             val = val.checked_shl(8)?.checked_add(b as usize)?;
         }
+        // X.690 §10.1: DER lengths < 128 must use short form.
+        if val < 0x80 {
+            return None;
+        }
         (2 + num_octets, val)
     };
     let end = header_len.checked_add(value_len)?;
@@ -721,6 +725,23 @@ pub fn encode_der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Decodes a DER base-128 unsigned subidentifier, rejecting non-minimal encodings.
+fn decode_base128(bytes: &[u8], idx: &mut usize) -> Option<u64> {
+    if *idx >= bytes.len() || bytes[*idx] == 0x80 {
+        return None;
+    }
+    let mut val = 0u64;
+    while *idx < bytes.len() {
+        let b = bytes[*idx];
+        *idx += 1;
+        val = val.checked_shl(7)?.checked_add(u64::from(b & 0x7F))?;
+        if (b & 0x80) == 0 {
+            return Some(val);
+        }
+    }
+    None
+}
+
 /// Decodes a DER OBJECT IDENTIFIER value slice into dotted-decimal form (e.g. `"2.5.4.3"`).
 #[must_use]
 pub fn decode_der_oid(bytes: &[u8]) -> Option<String> {
@@ -728,31 +749,18 @@ pub fn decode_der_oid(bytes: &[u8]) -> Option<String> {
         return None;
     }
     use std::fmt::Write as _;
-    let first = bytes[0];
+    let mut i = 0usize;
+    let first = decode_base128(bytes, &mut i)?;
     let (arc0, arc1) = if first < 40 {
-        (0u64, u64::from(first))
+        (0u64, first)
     } else if first < 80 {
-        (1u64, u64::from(first - 40))
+        (1u64, first - 40)
     } else {
-        (2u64, u64::from(first - 80))
+        (2u64, first - 80)
     };
     let mut out = format!("{arc0}.{arc1}");
-    let mut i = 1usize;
     while i < bytes.len() {
-        let mut val = 0u64;
-        let mut terminated = false;
-        while i < bytes.len() {
-            let b = bytes[i];
-            i += 1;
-            val = val.checked_shl(7)?.checked_add(u64::from(b & 0x7F))?;
-            if (b & 0x80) == 0 {
-                terminated = true;
-                break;
-            }
-        }
-        if !terminated {
-            return None;
-        }
+        let val = decode_base128(bytes, &mut i)?;
         let _ = write!(out, ".{val}");
     }
     Some(out)
@@ -807,6 +815,9 @@ pub fn encode_spki_der(
     }
     let alg_id_tlv = encode_der_tlv(0x30, &alg_seq_body);
 
+    if unused_bits > 7 {
+        return None;
+    }
     let mut bit_body = Vec::with_capacity(1 + pub_key_bytes.len());
     bit_body.push(unused_bits);
     bit_body.extend_from_slice(pub_key_bytes);
@@ -939,7 +950,7 @@ fn parse_asn1_time_to_filetime(tag: u8, bytes: &[u8]) -> Option<u64> {
     let (year, rest) = match tag {
         // UTCTime: YYMMDDHHMMSSZ
         0x17 => {
-            if bytes.len() < 13 {
+            if bytes.len() != 13 || bytes[12] != b'Z' {
                 return None;
             }
             let yy = parse_two_digits(&bytes[0..2])? as i64;
@@ -948,7 +959,7 @@ fn parse_asn1_time_to_filetime(tag: u8, bytes: &[u8]) -> Option<u64> {
         }
         // GeneralizedTime: YYYYMMDDHHMMSSZ
         0x18 => {
-            if bytes.len() < 15 {
+            if bytes.len() != 15 || bytes[14] != b'Z' {
                 return None;
             }
             let c = parse_two_digits(&bytes[0..2])? as i64;
@@ -1021,10 +1032,10 @@ impl ParsedX509Cert {
         let first = parse_der_tlv(cur)?;
         let (version, serial_tlv) = if first.tag == 0xA0 {
             let ver_tlv = parse_der_tlv(first.value)?;
-            if ver_tlv.tag != 0x02 || ver_tlv.value.is_empty() {
+            if ver_tlv.tag != 0x02 || ver_tlv.value.len() != 1 {
                 return None;
             }
-            let ver = u32::from(ver_tlv.value[ver_tlv.value.len() - 1]);
+            let ver = u32::from(ver_tlv.value[0]);
             let ser = parse_der_tlv(first.rest)?;
             (ver, ser)
         } else {
@@ -1085,8 +1096,10 @@ impl ParsedX509Cert {
                     }
                     if let Some(bit_tlv) = parse_der_tlv(alg_seq.rest).filter(|t| t.tag == 0x03) {
                         if let Some((&u, rest)) = bit_tlv.value.split_first() {
-                            unused = u32::from(u);
-                            key_bytes = rest.to_vec();
+                            if u <= 7 {
+                                unused = u32::from(u);
+                                key_bytes = rest.to_vec();
+                            }
                         }
                     }
                 }
@@ -1481,5 +1494,185 @@ mod tests {
         assert!(ParsedX509Cert::parse(&[]).is_none());
         assert!(ParsedX509Cert::parse(&[0x30, 0x82, 0xFF, 0xFF]).is_none());
         assert!(ParsedX509Cert::parse(&[0x30, 0x03, 0x02, 0x01, 0x01]).is_none());
+    }
+
+    #[test]
+    fn bcrypt_crypt32_kat_streaming_duplicate_and_aead_validation() {
+        // 1. MD5 & HMAC-MD5 streaming chunking and clone independence
+        let payload = b"The quick brown fox jumps over the lazy dog";
+        let mut whole = Md5::new();
+        whole.update(payload);
+        let expected_md5 = whole.finalize();
+
+        let mut streamed = Md5::new();
+        for b in payload {
+            streamed.update(std::slice::from_ref(b));
+        }
+        let mut dup = streamed.clone();
+        dup.update(b"!");
+        assert_eq!(streamed.finalize(), expected_md5);
+        assert_ne!(dup.finalize(), expected_md5);
+
+        // HMAC-MD5 empty message with 16-byte key, empty key, and exact block-size (64-byte) key
+        assert_eq!(
+            to_hex(&HmacMd5::mac(&[0x0Bu8; 16], b"")),
+            "c9e99a43cd8fa24a840aa85c7cca0061"
+        );
+        assert_eq!(
+            to_hex(&HmacMd5::mac(b"", b"")),
+            "74e6f7298a9c2d168935f58c001bad88"
+        );
+        let mut hmac_stream = HmacMd5::new(&[0xAAu8; 64]);
+        hmac_stream.update(b"hello ");
+        let mut hmac_dup = hmac_stream.clone();
+        hmac_stream.update(b"world");
+        hmac_dup.update(b"other");
+        assert_eq!(
+            hmac_stream.finalize(),
+            HmacMd5::mac(&[0xAAu8; 64], b"hello world")
+        );
+        assert_eq!(
+            hmac_dup.finalize(),
+            HmacMd5::mac(&[0xAAu8; 64], b"hello other")
+        );
+
+        // 2. AES-GCM round-trip, auth-tag mismatch, and AAD mismatch rejection
+        let key = AesKey::new(&[0x42u8; 32]).unwrap();
+        let nonce = [0x01u8; 12];
+        let aad = b"header-aad";
+        let msg = b"authenticated payload";
+        let (ct, mut tag) = aes_gcm_encrypt(&key, &nonce, aad, msg, 16).unwrap();
+        assert_eq!(aes_gcm_decrypt(&key, &nonce, aad, &ct, &tag).unwrap(), msg);
+        assert_eq!(
+            aes_gcm_decrypt(&key, &nonce, b"wrong-aad", &ct, &tag),
+            Err(CryptoError::AuthTagMismatch)
+        );
+        tag[0] ^= 0x80;
+        assert_eq!(
+            aes_gcm_decrypt(&key, &nonce, aad, &ct, &tag),
+            Err(CryptoError::AuthTagMismatch)
+        );
+
+        // 3. AES-CBC PKCS#7 padding validation
+        let iv0 = [0x00u8; 16];
+        let mut iv_e = iv0;
+        let cbc_ct = aes_cbc_encrypt(&key, &mut iv_e, b"short", true).unwrap();
+        let mut iv_d = iv0;
+        assert_eq!(
+            aes_cbc_decrypt(&key, &mut iv_d, &cbc_ct, true).unwrap(),
+            b"short"
+        );
+        let mut bad_pad = cbc_ct.clone();
+        let last = bad_pad.len() - 1;
+        bad_pad[last] ^= 0x01;
+        let mut iv_d2 = iv0;
+        assert!(aes_cbc_decrypt(&key, &mut iv_d2, &bad_pad, true).is_err());
+
+        // 4. AES-CFB invalid feedback size rejection and streaming equivalence
+        let mut iv_cfb = iv0;
+        assert_eq!(
+            aes_cfb_encrypt(&key, &mut iv_cfb, b"abc", 0),
+            Err(CryptoError::InvalidParameter)
+        );
+        assert_eq!(
+            aes_cfb_decrypt(&key, &mut iv_cfb, b"abc", 17),
+            Err(CryptoError::InvalidParameter)
+        );
+        let mut iv_cfb_one = iv0;
+        let full = aes_cfb_encrypt(&key, &mut iv_cfb_one, b"0123456789abcdefXYZ", 1).unwrap();
+        let mut iv_cfb_split = iv0;
+        let mut part = aes_cfb_encrypt(&key, &mut iv_cfb_split, b"01234567", 1).unwrap();
+        part.extend_from_slice(
+            &aes_cfb_encrypt(&key, &mut iv_cfb_split, b"89abcdefXYZ", 1).unwrap(),
+        );
+        assert_eq!(full, part);
+
+        // 5. DER strictness: non-minimal length, multi-byte OID first arc, non-UTC time, unused_bits
+        assert!(parse_der_tlv(&[0x04, 0x81, 0x05, 1, 2, 3, 4, 5]).is_none());
+        let encoded_oid = encode_der_oid("2.999.1").expect("valid OID");
+        let oid_tlv = parse_der_tlv(&encoded_oid).expect("valid OID TLV");
+        assert_eq!(decode_der_oid(oid_tlv.value).as_deref(), Some("2.999.1"));
+        assert!(decode_der_oid(&[0x80, 0x01]).is_none());
+        assert!(encode_spki_der("1.2.840.113549.1.1.1", &[], &[0x01], 8).is_none());
+
+        assert!(parse_asn1_time_to_filetime(0x17, b"260101000000X").is_none());
+        assert!(parse_asn1_time_to_filetime(0x18, b"20260101000000+0200").is_none());
+        assert!(parse_asn1_time_to_filetime(0x18, b"20250229000000Z").is_none());
+        assert!(parse_asn1_time_to_filetime(0x18, b"20240229000000Z").is_some());
+
+        // 6. DPAPI edge cases: empty payload/description, odd descr_len, truncated, trailing byte
+        let master = [0x99u8; 32];
+        let empty_env = dpapi_protect(&master, &[], &[], &[], 0).unwrap();
+        let dec = dpapi_unprotect(&master, &empty_env, &[]).unwrap();
+        assert!(dec.plaintext.is_empty());
+        assert!(dec.description_utf16.is_empty());
+
+        let mut odd_descr = empty_env.clone();
+        odd_descr[28..32].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            dpapi_unprotect(&master, &odd_descr, &[]),
+            Err(CryptoError::InvalidInputLength)
+        );
+        assert_eq!(
+            dpapi_unprotect(&master, &empty_env[..empty_env.len() - 1], &[]),
+            Err(CryptoError::InvalidInputLength)
+        );
+        let mut trailing = empty_env;
+        trailing.push(0xAA);
+        assert_eq!(
+            dpapi_unprotect(&master, &trailing, &[]),
+            Err(CryptoError::InvalidInputLength)
+        );
+    }
+
+    #[test]
+    fn bcrypt_crypt32_fuzz_1000_malformed_and_truncated_no_panics() {
+        let mut seed: u64 = 0x682B_C2A7_55AA_1234;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let master = [0x33u8; 32];
+        let aes_key = AesKey::new(&[0x55u8; 16]).unwrap();
+
+        for i in 0..1000usize {
+            let len = (next_u64() as usize) % 192;
+            let mut buf = vec![0u8; len];
+            for b in &mut buf {
+                *b = (next_u64() & 0xFF) as u8;
+            }
+
+            let _ = parse_der_tlv(&buf);
+            let _ = decode_der_oid(&buf);
+            let _ = ParsedX509Cert::parse(&buf);
+            let _ = decode_key_data_blob(&buf);
+            let _ = dpapi_unprotect(&master, &buf, &buf[..len.min(8)]);
+            let _ = hash_public_key_info(CALG_SHA_256, &buf);
+            let _ = hash_public_key_info((i as u32) | 0x8000, &buf);
+
+            let feedback = (next_u64() as usize) % 20;
+            let mut iv_e = [0u8; 16];
+            let mut iv_d = [0u8; 16];
+            if let Ok(ct) = aes_cfb_encrypt(&aes_key, &mut iv_e, &buf, feedback) {
+                let pt = aes_cfb_decrypt(&aes_key, &mut iv_d, &ct, feedback).unwrap();
+                assert_eq!(pt, buf);
+            }
+
+            // Verify MD5 incremental chunking matches single-shot for arbitrary splits.
+            let mut h1 = Md5::new();
+            h1.update(&buf);
+            let mut h2 = Md5::new();
+            let mut off = 0usize;
+            while off < buf.len() {
+                let step = 1 + ((next_u64() as usize) % 37);
+                let end = (off + step).min(buf.len());
+                h2.update(&buf[off..end]);
+                off = end;
+            }
+            assert_eq!(h1.finalize(), h2.finalize());
+        }
     }
 }

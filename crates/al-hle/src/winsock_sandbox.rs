@@ -471,8 +471,22 @@ impl WinsockSandbox {
         }
         g.wsa_refcount -= 1;
         if g.wsa_refcount == 0 {
+            for state in g.sockets.values() {
+                if let Some(ref tx) = state.tx_stream {
+                    tx.closed.store(true, Ordering::Release);
+                }
+                if let Some(ref rx) = state.rx_stream {
+                    rx.closed.store(true, Ordering::Release);
+                }
+                for pending in &state.accept_queue {
+                    pending.server_rx.closed.store(true, Ordering::Release);
+                    pending.server_tx.closed.store(true, Ordering::Release);
+                }
+            }
             g.sockets.clear();
             g.bound_ports.clear();
+            g.bound_unix_paths.clear();
+            self.cv.notify_all();
         }
         self.set_last_error(WSA_SUCCESS);
         WSA_SUCCESS
@@ -568,6 +582,10 @@ impl WinsockSandbox {
         }
         if let Some(rx) = state.rx_stream {
             rx.closed.store(true, Ordering::Release);
+        }
+        for pending in state.accept_queue {
+            pending.server_rx.closed.store(true, Ordering::Release);
+            pending.server_tx.closed.store(true, Ordering::Release);
         }
         if state.owns_port_binding {
             if let Some(bound) = state.bound_addr {
@@ -1216,6 +1234,10 @@ impl WinsockSandbox {
             self.set_last_error(WSAENOTCONN);
             return SOCKET_ERROR;
         }
+        if data.len() > i32::MAX as usize {
+            self.set_last_error(WSAEINVAL);
+            return SOCKET_ERROR;
+        }
         // Hold `self.inner` across buffer write + notify_all so `recv`/`select` cannot miss wakeups.
         tx.buf
             .lock()
@@ -1336,6 +1358,10 @@ impl WinsockSandbox {
             g.external_blocked_calls += 1;
             self.set_last_error(WSAEHOSTUNREACH);
             self.emit_blocked_event(recorder, "sendto", &format!("{to:?}"));
+            return SOCKET_ERROR;
+        }
+        if data.len() > i32::MAX as usize {
+            self.set_last_error(WSAEINVAL);
             return SOCKET_ERROR;
         }
         let sender_addr = sender.bound_addr.unwrap_or_else(|| match sender.family {
@@ -1648,7 +1674,7 @@ impl WinsockSandbox {
 
         let allowed_v4 = is_local_name || parsed_v4.is_some_and(|ip| ip.octets()[0] == 127);
         let allowed_v6 = is_local_name
-            || parsed_v6.is_some_and(|ip| ip.octets() == Ipv6Addr::LOCALHOST.octets());
+            || parsed_v6.is_some_and(|ip| SandboxSockAddr::ipv6(ip.octets(), 0).is_loopback());
 
         if !allowed_v4 && !allowed_v6 {
             g.external_blocked_calls += 1;
@@ -2353,5 +2379,151 @@ mod tests {
         let _ = ws.closesocket(server, &rec);
         let _ = ws.closesocket(client, &rec);
         let _ = ws.closesocket(listener, &rec);
+    }
+
+    #[test]
+    fn winsock_cleanup_releases_unix_paths_and_listener_close_wakes_pending_client() {
+        let rec = test_recorder();
+        let ws = WinsockSandbox::new();
+
+        // 1. WSACleanup releases AF_UNIX paths so re-init can bind the same path.
+        ws.wsa_startup(WINSOCK_VERSION_2_2, &rec).unwrap();
+        let u1 = ws.socket(AF_UNIX, SOCK_STREAM, 0, &rec);
+        assert_eq!(ws.bind_unix_path(u1, "reinit.sock", &rec), WSA_SUCCESS);
+        assert_eq!(ws.wsa_cleanup(&rec), WSA_SUCCESS);
+
+        ws.wsa_startup(WINSOCK_VERSION_2_2, &rec).unwrap();
+        let u2 = ws.socket(AF_UNIX, SOCK_STREAM, 0, &rec);
+        assert_eq!(ws.bind_unix_path(u2, "reinit.sock", &rec), WSA_SUCCESS);
+        assert_eq!(ws.closesocket(u2, &rec), WSA_SUCCESS);
+
+        // 2. Closing a listener with an unaccepted queued client signals EOF instead of hanging.
+        let listener = ws.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP, &rec);
+        assert_eq!(
+            ws.bind(listener, SandboxSockAddr::ipv4([127, 0, 0, 1], 0), &rec),
+            WSA_SUCCESS
+        );
+        let laddr = ws.bound_addr(listener).unwrap();
+        assert_eq!(ws.listen(listener, 2, &rec), WSA_SUCCESS);
+        let client = ws.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP, &rec);
+        assert_eq!(ws.connect(client, laddr, &rec), WSA_SUCCESS);
+        assert_eq!(ws.closesocket(listener, &rec), WSA_SUCCESS);
+        assert_eq!(ws.recv(client, 32, &rec), Ok(Vec::new()));
+        assert_eq!(ws.closesocket(client, &rec), WSA_SUCCESS);
+
+        // 3. IPv6 ::1 TCP and UDP loopback parity, FIONREAD, WSAPoll, and socket options.
+        let s6 = ws.socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP, &rec);
+        assert_eq!(
+            ws.bind(
+                s6,
+                SandboxSockAddr::ipv6(Ipv6Addr::LOCALHOST.octets(), 0),
+                &rec
+            ),
+            WSA_SUCCESS
+        );
+        let addr6 = ws.bound_addr(s6).unwrap();
+        assert_eq!(ws.listen(s6, 1, &rec), WSA_SUCCESS);
+        let c6 = ws.socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP, &rec);
+        assert_eq!(ws.connect(c6, addr6, &rec), WSA_SUCCESS);
+        let (a6, _) = ws.accept(s6, &rec).unwrap();
+        assert_eq!(ws.send(c6, b"ipv6-ok", &rec), 7);
+        assert_eq!(ws.ioctlsocket(a6, FIONREAD, 0, &rec), Ok(7));
+
+        let mut poll_fds = [
+            (INVALID_SOCKET, POLLIN, 0i16),
+            (0xDEAD_BEEF, POLLIN, 0i16),
+            (a6, POLLIN | POLLOUT, 0i16),
+        ];
+        assert_eq!(ws.poll(&mut poll_fds, 0, &rec), Ok(2));
+        assert_eq!(poll_fds[0].2, 0);
+        assert_eq!(poll_fds[1].2, POLLNVAL);
+        assert_eq!(poll_fds[2].2 & (POLLIN | POLLOUT), POLLIN | POLLOUT);
+
+        let proto_info = ws.get_sock_opt(a6, 0xFFFF, 0x2005, &rec).unwrap();
+        assert_eq!(proto_info.len(), 628);
+        assert_eq!(ws.recv(a6, 16, &rec).unwrap(), b"ipv6-ok");
+
+        // getaddrinfo parity for ::ffff:127.0.0.1 vs ::ffff:8.8.8.8 and service names
+        let mapped = ws
+            .getaddrinfo(
+                Some("::ffff:127.0.0.1"),
+                Some("https"),
+                AF_INET6,
+                SOCK_STREAM,
+                &rec,
+            )
+            .expect("mapped loopback allowed");
+        assert_eq!(mapped[0].addr.port(), 443);
+        assert_eq!(
+            ws.getaddrinfo(
+                Some("::ffff:8.8.8.8"),
+                Some("http"),
+                AF_UNSPEC,
+                SOCK_STREAM,
+                &rec
+            ),
+            Err(WSAEHOSTUNREACH)
+        );
+        assert_eq!(
+            ws.getaddrinfo(
+                Some("localhost"),
+                Some("not-a-port"),
+                AF_UNSPEC,
+                SOCK_STREAM,
+                &rec
+            ),
+            Err(WSAEINVAL)
+        );
+
+        let _ = ws.closesocket(a6, &rec);
+        let _ = ws.closesocket(c6, &rec);
+        let _ = ws.closesocket(s6, &rec);
+        assert_eq!(ws.wsa_cleanup(&rec), WSA_SUCCESS);
+    }
+
+    #[test]
+    fn winsock_fuzz_1000_malformed_sockaddr_and_buffers_no_panics() {
+        let rec = test_recorder();
+        let ws = WinsockSandbox::new();
+        ws.wsa_startup(WINSOCK_VERSION_2_2, &rec).unwrap();
+        let sock = ws.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP, &rec);
+
+        let mut seed: u64 = 0x682F_1000_CAFE_BABE;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for _ in 0..1000usize {
+            let len = (next_u64() as usize) % 130;
+            let mut raw = vec![0u8; len];
+            for b in &mut raw {
+                *b = (next_u64() & 0xFF) as u8;
+            }
+            if let Ok(addr) = SandboxSockAddr::from_sockaddr_bytes(&raw) {
+                let _ = addr.is_loopback();
+                let _ = addr.is_unspecified();
+                let _ = addr.to_ipv4_mapped();
+                let _ = addr.to_v6_mapped();
+            }
+            let _ = parse_sockaddr_un_path(&raw);
+            let mut out_un = vec![0u8; (next_u64() as usize) % 120];
+            let s = String::from_utf8_lossy(&raw);
+            let _ = write_sockaddr_un_path(&mut out_un, &s);
+
+            let bogus_handle = next_u64();
+            let _ = ws.set_sock_opt(bogus_handle, 0xFFFF, 0x1001, &raw, &rec);
+            let _ = ws.get_sock_opt(bogus_handle, 0xFFFF, 0x1007, &rec);
+            let _ = ws.ioctlsocket(bogus_handle, FIONREAD, 0, &rec);
+            let _ = ws.shutdown(bogus_handle, (next_u64() % 5) as i32, &rec);
+            let _ = ws.set_sock_opt(sock, 0xFFFF, 0x0004, &raw[..len.min(8)], &rec);
+            let _ = ws.get_sock_opt(sock, 0xFFFF, 0x0004, &rec);
+            let _ = ws.getaddrinfo(Some(&s), None, AF_UNSPEC, SOCK_STREAM, &rec);
+        }
+
+        let _ = ws.closesocket(sock, &rec);
+        let _ = ws.wsa_cleanup(&rec);
     }
 }
