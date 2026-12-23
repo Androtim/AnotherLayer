@@ -6,8 +6,10 @@
 //!   - `ExtEscape`, `SetPolyFillMode`, `BeginPath`, `CloseFigure`, `EndPath`,
 //!     `FillPath`, `SelectClipPath`, `SetMiterLimit`, `StrokePath`, `WidenPath`,
 //!     `PolyBezierTo`
-//! - `ucrtbase.dll` / `msvcrt.dll` (2 exports for `gio-2.0-0.dll` & `libgd.dll`):
-//!   - `_rmtmp`, `__stdio_common_vswscanf`
+//! - `ucrtbase.dll` / `msvcrt.dll` (4 exports for `gio-2.0-0.dll`, `libgd.dll`, & `libtcc.dll`/`tcc.exe`):
+//!   - `_rmtmp`, `__stdio_common_vswscanf`, `_snprintf`, `_vsnprintf`
+//! - `msvcrt.dll` (1 forwarding export for TinyCC-compiled Win64 executables):
+//!   - `_controlfp` (forwarding to `gui_apps_batch7`'s `ucrtbase.dll!_controlfp`)
 //! - `shlwapi.dll` (1 ordinal export for `gio-2.0-0.dll`):
 //!   - `#487` (`SHLoadIndirectString`, forwarding to `godot_batch5`)
 //! - `msvcp140.dll` (4 exports for `libgd.dll`):
@@ -928,6 +930,90 @@ b25_abi_fn!(pub hle_crt_stdio_common_vswscanf(
     unsafe { vswscanf_impl(buffer, buffer_count, format, arglist) }
 });
 
+const MAX_CSTR_LEN: usize = 65_536;
+
+unsafe fn read_cstr_bounded(p: *const u8, max_len: usize) -> Option<String> {
+    if !is_valid_ptr(p) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    for i in 0..max_len {
+        let b = unsafe { *p.add(i) };
+        if b == 0 {
+            return Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        bytes.push(b);
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Legacy MSVCRT `_vsnprintf` / `_snprintf` writer.
+///
+/// Matches Microsoft's legacy `_snprintf` contract:
+/// - If `len < count`, writes `len` bytes plus a NUL terminator and returns `len`.
+/// - If `len == count`, writes `count` bytes (no room for NUL terminator) and returns `count`.
+/// - If `len > count`, writes `count` bytes (no room for NUL terminator) and returns `-1`.
+/// - If `count == 0`, does not dereference `buffer`; returns `0` for empty output or `-1` otherwise.
+unsafe fn legacy_vsnprintf_impl(
+    buffer: *mut u8,
+    count: usize,
+    format: *const u8,
+    arglist: *const u64,
+) -> i32 {
+    if count > 0 && !is_valid_mut_ptr(buffer) {
+        default_os_ext().cli_batch2_ext.set_errno(EINVAL);
+        return -1;
+    }
+    let Some(fmt) = (unsafe { read_cstr_bounded(format, MAX_CSTR_LEN) }) else {
+        default_os_ext().cli_batch2_ext.set_errno(EINVAL);
+        return -1;
+    };
+    let formatted = unsafe { super::ucrt_cli_ext::format_ucrt_printf(&fmt, arglist) };
+    let bytes = formatted.as_bytes();
+    if count > 0 {
+        let copy_n = bytes.len().min(count);
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, copy_n);
+            if copy_n < count {
+                ptr::write_unaligned(buffer.add(copy_n), 0);
+            }
+        }
+    }
+    if bytes.len() <= count {
+        i32::try_from(bytes.len()).unwrap_or(-1)
+    } else {
+        -1
+    }
+}
+
+b25_abi_fn!(pub hle_crt_vsnprintf(
+    buffer: *mut u8,
+    count: usize,
+    format: *const u8,
+    arglist: *const u64,
+) -> i32 {
+    unsafe { legacy_vsnprintf_impl(buffer, count, format, arglist) }
+});
+
+b25_abi_fn!(pub hle_crt_snprintf(
+    buffer: *mut u8,
+    count: usize,
+    format: *const u8,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+    a8: u64,
+    a9: u64,
+) -> i32 {
+    let args = [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9];
+    unsafe { legacy_vsnprintf_impl(buffer, count, format, args.as_ptr()) }
+});
+
 // ---- msvcp140.dll exports (libgd.dll) ----
 
 b25_abi_fn!(pub hle_ios_base_bad(this: *const u8) -> u8 {
@@ -971,7 +1057,11 @@ pub fn classify_export(module_stem: &str, name: &str) -> Option<ImportResolution
             "ExtEscape" | "SetPolyFillMode" | "BeginPath" | "CloseFigure" | "EndPath" | "FillPath"
             | "SelectClipPath" | "SetMiterLimit" | "StrokePath" | "WidenPath" | "PolyBezierTo",
         )
-        | (UCRTBASE_DLL | MSVCRT_DLL, "_rmtmp" | "__stdio_common_vswscanf")
+        | (
+            UCRTBASE_DLL | MSVCRT_DLL,
+            "_rmtmp" | "__stdio_common_vswscanf" | "_snprintf" | "_vsnprintf",
+        )
+        | (MSVCRT_DLL, "_controlfp")
         | (SHLWAPI_DLL, "#487")
         | (
             MSVCP140_DLL,
@@ -999,6 +1089,11 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         (UCRTBASE_DLL | MSVCRT_DLL, "_rmtmp") => hle_crt_rmtmp as *const () as usize,
         (UCRTBASE_DLL | MSVCRT_DLL, "__stdio_common_vswscanf") => {
             hle_crt_stdio_common_vswscanf as *const () as usize
+        }
+        (UCRTBASE_DLL | MSVCRT_DLL, "_snprintf") => hle_crt_snprintf as *const () as usize,
+        (UCRTBASE_DLL | MSVCRT_DLL, "_vsnprintf") => hle_crt_vsnprintf as *const () as usize,
+        (MSVCRT_DLL, "_controlfp") => {
+            return super::gui_apps_batch7::lookup_export(UCRTBASE_DLL, "_controlfp");
         }
         (SHLWAPI_DLL, "#487") => {
             return super::godot_batch5::lookup_export(SHLWAPI_DLL, "SHLoadIndirectString");
@@ -1033,6 +1128,11 @@ mod tests {
             ("gdi32.dll", "PolyBezierTo"),
             ("api-ms-win-crt-stdio-l1-1-0.dll", "_rmtmp"),
             ("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswscanf"),
+            ("msvcrt.dll", "_snprintf"),
+            ("msvcrt.dll", "_vsnprintf"),
+            ("msvcrt.dll", "_controlfp"),
+            ("ucrtbase.dll", "_snprintf"),
+            ("ucrtbase.dll", "_vsnprintf"),
             ("shlwapi.dll", "#487"),
             ("msvcp140.dll", SYM_IOS_BAD),
             ("msvcp140.dll", SYM_ISTREAM_GCOUNT),
@@ -1053,6 +1153,10 @@ mod tests {
         assert_eq!(
             lookup_win64_os_export("shlwapi.dll", "#487"),
             lookup_win64_os_export("shlwapi.dll", "SHLoadIndirectString")
+        );
+        assert_eq!(
+            lookup_win64_os_export("msvcrt.dll", "_controlfp"),
+            lookup_win64_os_export("ucrtbase.dll", "_controlfp")
         );
     }
 
@@ -1212,6 +1316,161 @@ mod tests {
                 hle_ostream_seekp_fpos(fake.as_mut_ptr().cast(), &fpos),
                 fake.as_mut_ptr().cast()
             );
+        }
+    }
+
+    #[test]
+    fn msvcrt_snprintf_and_vsnprintf_legacy_semantics() {
+        unsafe {
+            // Invalid args.
+            assert_eq!(
+                hle_crt_snprintf(
+                    ptr::null_mut(),
+                    8,
+                    c"hi".as_ptr().cast(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                ),
+                -1
+            );
+            let mut small = [0xAAu8; 16];
+            assert_eq!(
+                hle_crt_snprintf(
+                    small.as_mut_ptr(),
+                    8,
+                    ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                ),
+                -1
+            );
+
+            // count == 0 with NULL buffer: empty -> 0, non-empty -> -1.
+            assert_eq!(
+                hle_crt_snprintf(
+                    ptr::null_mut(),
+                    0,
+                    c"".as_ptr().cast(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                ),
+                0
+            );
+            assert_eq!(
+                hle_crt_snprintf(
+                    ptr::null_mut(),
+                    0,
+                    c"abc".as_ptr().cast(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                ),
+                -1
+            );
+
+            // Normal fit: NUL-terminated and returns formatted length.
+            let mut buf = [0xCCu8; 64];
+            let s = b"tcc\0";
+            let n = hle_crt_snprintf(
+                buf.as_mut_ptr(),
+                buf.len(),
+                c"%s %d 0x%x".as_ptr().cast(),
+                s.as_ptr() as usize as u64,
+                927,
+                0x2a,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
+            assert_eq!(n, 12);
+            assert_eq!(&buf[..13], b"tcc 927 0x2a\0");
+
+            // Exact fit (len == count): writes count bytes, returns count, no NUL written past end.
+            let mut exact = [0xEEu8; 8];
+            let ne = hle_crt_snprintf(
+                exact.as_mut_ptr(),
+                5,
+                c"hello".as_ptr().cast(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
+            assert_eq!(ne, 5);
+            assert_eq!(&exact[..6], b"hello\xEE");
+
+            // Truncation (len > count): writes count bytes, returns -1.
+            let mut trunc = [0xDDu8; 8];
+            let nt = hle_crt_snprintf(
+                trunc.as_mut_ptr(),
+                4,
+                c"abcdef".as_ptr().cast(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
+            assert_eq!(nt, -1);
+            assert_eq!(&trunc[..5], b"abcd\xDD");
+
+            // _vsnprintf roundtrip with va_list slots.
+            let name = b"fib\0";
+            let va = [name.as_ptr() as usize as u64, 55u64];
+            let nv = hle_crt_vsnprintf(
+                buf.as_mut_ptr(),
+                buf.len(),
+                c"%s=%u".as_ptr().cast(),
+                va.as_ptr(),
+            );
+            assert_eq!(nv, 6);
+            assert_eq!(&buf[..7], b"fib=55\0");
         }
     }
 }
