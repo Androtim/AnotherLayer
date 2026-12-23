@@ -150,15 +150,7 @@ impl GuestMemReader for SafeGuestMemory {
 
 impl GuestMemAccess for SafeGuestMemory {
     fn can_write(&self, addr: u64, len: usize) -> bool {
-        if len == 0 {
-            return true;
-        }
-        if len <= WIN64_CONTEXT_SIZE {
-            let mut stack_probe = [0u8; WIN64_CONTEXT_SIZE];
-            return self.read_bytes(addr, &mut stack_probe[..len]);
-        }
-        let mut heap_probe = vec![0u8; len];
-        self.read_bytes(addr, &mut heap_probe)
+        self.with_read(|map| map.contains_range(addr, len))
     }
 
     fn write_bytes(&self, addr: u64, src: &[u8]) -> bool {
@@ -638,7 +630,9 @@ impl SehDispatcher {
         entry_count: u32,
         base_address: u64,
     ) -> bool {
-        if function_table_addr == 0 || entry_count > MAX_DYNAMIC_FUNCTION_ENTRIES {
+        if !(MIN_VALID_GUEST_ADDR..MAX_VALID_USER_ADDR).contains(&function_table_addr)
+            || entry_count > MAX_DYNAMIC_FUNCTION_ENTRIES
+        {
             return false;
         }
         if entry_count == 0 {
@@ -652,17 +646,41 @@ impl SehDispatcher {
         else {
             return false;
         };
-        let mut raw = vec![0u8; byte_len];
-        if !mem.read_bytes(function_table_addr, &mut raw) {
+        let Some(end_addr) = function_table_addr.checked_add(byte_len as u64) else {
+            return false;
+        };
+        if end_addr > MAX_VALID_USER_ADDR {
             return false;
         }
+        // Probe the first and last entries before allocating `Vec::with_capacity` so
+        // an unmapped or truncated large table fails immediately with zero heap allocation.
+        let mut probe = [0u8; RUNTIME_FUNCTION_SIZE];
+        let last_entry_addr = end_addr - (RUNTIME_FUNCTION_SIZE as u64);
+        if !mem.read_bytes(function_table_addr, &mut probe)
+            || !mem.read_bytes(last_entry_addr, &mut probe)
+        {
+            return false;
+        }
+        const CHUNK_ENTRIES: usize = 256;
+        let mut chunk_buf = [0u8; CHUNK_ENTRIES * RUNTIME_FUNCTION_SIZE];
         let mut funcs = Vec::with_capacity(entry_count as usize);
-        for chunk in raw.chunks_exact(RUNTIME_FUNCTION_SIZE) {
-            funcs.push(RuntimeFunction {
-                begin_rva: read_u32_le(chunk, 0),
-                end_rva: read_u32_le(chunk, 4),
-                unwind_info_rva: read_u32_le(chunk, 8),
-            });
+        let mut remaining = entry_count as usize;
+        let mut cur_addr = function_table_addr;
+        while remaining > 0 {
+            let batch = remaining.min(CHUNK_ENTRIES);
+            let batch_bytes = batch * RUNTIME_FUNCTION_SIZE;
+            if !mem.read_bytes(cur_addr, &mut chunk_buf[..batch_bytes]) {
+                return false;
+            }
+            for chunk in chunk_buf[..batch_bytes].chunks_exact(RUNTIME_FUNCTION_SIZE) {
+                funcs.push(RuntimeFunction {
+                    begin_rva: read_u32_le(chunk, 0),
+                    end_rva: read_u32_le(chunk, 4),
+                    unwind_info_rva: read_u32_le(chunk, 8),
+                });
+            }
+            cur_addr += batch_bytes as u64;
+            remaining -= batch;
         }
         self.registry
             .rtl_add_function_table(function_table_addr, &funcs, base_address)
@@ -727,7 +745,13 @@ impl SehDispatcher {
         let Some((base, rf)) = self.registry.lookup(control_pc) else {
             return ptr::null();
         };
-        if image_base_out != 0 && !mem.write_u64(image_base_out, base) {
+        if image_base_out != 0
+            && (image_base_out < MIN_VALID_GUEST_ADDR
+                || !image_base_out
+                    .checked_add(8)
+                    .is_some_and(|end| end <= MAX_VALID_USER_ADDR)
+                || !mem.write_u64(image_base_out, base))
+        {
             return ptr::null();
         }
         self.pin_runtime_function(base, rf)
@@ -759,20 +783,35 @@ impl SehDispatcher {
         handler_data_out: u64,
         establisher_frame_out: u64,
     ) -> u64 {
+        let is_valid_range = |addr: u64, len: usize| -> bool {
+            addr >= MIN_VALID_GUEST_ADDR
+                && addr
+                    .checked_add(len as u64)
+                    .is_some_and(|end| end <= MAX_VALID_USER_ADDR)
+        };
         let clear_outputs = || {
-            if handler_data_out != 0 && mem.can_write(handler_data_out, 8) {
+            if handler_data_out != 0
+                && is_valid_range(handler_data_out, 8)
+                && mem.can_write(handler_data_out, 8)
+            {
                 let _ = mem.write_u64(handler_data_out, 0);
             }
-            if establisher_frame_out != 0 && mem.can_write(establisher_frame_out, 8) {
+            if establisher_frame_out != 0
+                && is_valid_range(establisher_frame_out, 8)
+                && mem.can_write(establisher_frame_out, 8)
+            {
                 let _ = mem.write_u64(establisher_frame_out, 0);
             }
         };
 
         if function_entry_addr == 0
-            || context_addr == 0
+            || !is_valid_range(context_addr, WIN64_CONTEXT_SIZE)
             || !mem.can_write(context_addr, WIN64_CONTEXT_SIZE)
-            || (handler_data_out != 0 && !mem.can_write(handler_data_out, 8))
-            || (establisher_frame_out != 0 && !mem.can_write(establisher_frame_out, 8))
+            || (handler_data_out != 0
+                && (!is_valid_range(handler_data_out, 8) || !mem.can_write(handler_data_out, 8)))
+            || (establisher_frame_out != 0
+                && (!is_valid_range(establisher_frame_out, 8)
+                    || !mem.can_write(establisher_frame_out, 8)))
         {
             clear_outputs();
             return 0;
@@ -806,13 +845,17 @@ impl SehDispatcher {
                 let matches_flags = resolve_terminal_unwind_flags(mem, image_base, rf)
                     .is_some_and(|flags| (flags & want_mask) != 0);
                 if matches_flags {
-                    let Some(h_va) = image_base.checked_add(u64::from(h_rva)) else {
+                    let Some(h_va) = image_base
+                        .checked_add(u64::from(h_rva))
+                        .filter(|&va| (MIN_VALID_GUEST_ADDR..MAX_VALID_USER_ADDR).contains(&va))
+                    else {
                         clear_outputs();
                         return 0;
                     };
                     let hdata_va = step
                         .handler_data_rva
                         .and_then(|rva| image_base.checked_add(u64::from(rva)))
+                        .filter(|&va| (MIN_VALID_GUEST_ADDR..MAX_VALID_USER_ADDR).contains(&va))
                         .unwrap_or(0);
                     (h_va, hdata_va)
                 } else {

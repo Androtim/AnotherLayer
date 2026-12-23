@@ -48,6 +48,10 @@ pub const UWOP_PUSH_MACHFRAME: u8 = 10;
 const RUNTIME_FUNCTION_SIZE: usize = 12;
 const MAX_INDIRECTION_DEPTH: usize = 16;
 const MAX_CHAININFO_DEPTH: usize = 32;
+/// Hard ceiling on frames collected by [`unwind_stack_trace`] to prevent unbounded allocations.
+pub const MAX_UNWIND_TRACE_FRAMES: usize = 4_096;
+const MAX_REGISTERED_TABLES: usize = 4_096;
+const MAX_TOTAL_FUNCTION_ENTRIES: usize = 4_000_000;
 
 /// Safe reader abstraction over guest virtual address space for unwinding.
 pub trait GuestMemReader {
@@ -148,6 +152,33 @@ impl GuestMemoryMap {
     pub fn write_u128(&mut self, addr: u64, val: u128) -> bool {
         self.write_bytes(addr, &val.to_le_bytes())
     }
+
+    /// Returns `true` if `[addr, addr + len)` lies completely within a mapped region
+    /// without allocating any temporary buffer.
+    #[must_use]
+    pub fn contains_range(&self, addr: u64, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        if addr.checked_add(len as u64).is_none() {
+            return false;
+        }
+        for (base, data) in &self.regions {
+            let Some(off) = addr.checked_sub(*base) else {
+                continue;
+            };
+            let Ok(start) = usize::try_from(off) else {
+                continue;
+            };
+            let Some(end) = start.checked_add(len) else {
+                continue;
+            };
+            if end <= data.len() {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 impl GuestMemReader for GuestMemoryMap {
@@ -227,6 +258,32 @@ impl FunctionTableRegistry {
         size_of_image: u64,
         functions: &[RuntimeFunction],
     ) -> usize {
+        let already_exists = self
+            .static_tables
+            .iter()
+            .any(|t| t.image_base == image_base);
+        if !already_exists
+            && self
+                .static_tables
+                .len()
+                .saturating_add(self.dynamic_tables.len())
+                >= MAX_REGISTERED_TABLES
+        {
+            return 0;
+        }
+        let existing_other: usize = self
+            .static_tables
+            .iter()
+            .filter(|t| t.image_base != image_base)
+            .map(|t| t.entries.len())
+            .fold(0usize, usize::saturating_add)
+            .saturating_add(
+                self.dynamic_tables
+                    .iter()
+                    .map(|t| t.entries.len())
+                    .fold(0usize, usize::saturating_add),
+            );
+        let remaining_budget = MAX_TOTAL_FUNCTION_ENTRIES.saturating_sub(existing_other);
         let mut filtered: Vec<RuntimeFunction> = functions
             .iter()
             .copied()
@@ -236,7 +293,11 @@ impl FunctionTableRegistry {
                         || (u64::from(rf.end_rva) <= size_of_image
                             && u64::from(rf.unwind_info_rva & !1) < size_of_image))
                     && image_base.checked_add(u64::from(rf.end_rva)).is_some()
+                    && image_base
+                        .checked_add(u64::from(rf.unwind_info_rva & !1))
+                        .is_some()
             })
+            .take(remaining_budget)
             .collect();
         normalize_runtime_functions(&mut filtered);
         let count = filtered.len();
@@ -277,12 +338,40 @@ impl FunctionTableRegistry {
         if table_id == 0 {
             return false;
         }
+        let already_exists = self.dynamic_tables.iter().any(|t| t.table_id == table_id);
+        if !already_exists
+            && self
+                .static_tables
+                .len()
+                .saturating_add(self.dynamic_tables.len())
+                >= MAX_REGISTERED_TABLES
+        {
+            return false;
+        }
+        let existing_other: usize = self
+            .static_tables
+            .iter()
+            .map(|t| t.entries.len())
+            .fold(0usize, usize::saturating_add)
+            .saturating_add(
+                self.dynamic_tables
+                    .iter()
+                    .filter(|t| t.table_id != table_id)
+                    .map(|t| t.entries.len())
+                    .fold(0usize, usize::saturating_add),
+            );
+        if existing_other.saturating_add(functions.len()) > MAX_TOTAL_FUNCTION_ENTRIES {
+            return false;
+        }
         let mut filtered: Vec<RuntimeFunction> = functions
             .iter()
             .copied()
             .filter(|rf| {
                 rf.begin_rva < rf.end_rva
                     && base_address.checked_add(u64::from(rf.end_rva)).is_some()
+                    && base_address
+                        .checked_add(u64::from(rf.unwind_info_rva & !1))
+                        .is_some()
             })
             .collect();
         normalize_runtime_functions(&mut filtered);
@@ -388,12 +477,14 @@ impl FunctionTableRegistry {
             .static_tables
             .iter()
             .map(|t| t.entries.len())
-            .sum::<usize>()
-            + self
-                .dynamic_tables
-                .iter()
-                .map(|t| t.entries.len())
-                .sum::<usize>();
+            .fold(0usize, usize::saturating_add)
+            .saturating_add(
+                self.dynamic_tables
+                    .iter()
+                    .map(|t| t.entries.len())
+                    .fold(0usize, usize::saturating_add),
+            )
+            .min(MAX_TOTAL_FUNCTION_ENTRIES);
         let mut flat = Vec::with_capacity(total);
 
         for tbl in &self.static_tables {
@@ -402,9 +493,7 @@ impl FunctionTableRegistry {
                     tbl.image_base.checked_add(u64::from(entry.begin_rva)),
                     tbl.image_base.checked_add(u64::from(entry.end_rva)),
                 ) {
-                    if tbl.size_of_image == 0
-                        || end_va <= tbl.image_base.saturating_add(tbl.size_of_image)
-                    {
+                    if tbl.size_of_image == 0 || u64::from(entry.end_rva) <= tbl.size_of_image {
                         flat.push(IndexedRuntimeFunction {
                             begin_va,
                             end_va,
@@ -752,17 +841,12 @@ fn resolve_guest_unwind_info<M: GuestMemReader + ?Sized>(
     }
 
     if exceeded {
-        // Pack a self-referential indirect record so al_loader::resolve_unwind_info enforces its guard.
-        let mut cycle_buf = [0u8; RUNTIME_FUNCTION_SIZE];
-        cycle_buf[0..4].copy_from_slice(&rf.begin_rva.to_le_bytes());
-        cycle_buf[4..8].copy_from_slice(&rf.end_rva.to_le_bytes());
-        cycle_buf[8..12].copy_from_slice(&1u32.to_le_bytes());
-        let cycle_rf = RuntimeFunction {
-            unwind_info_rva: 1,
-            ..rf
-        };
-        let header = resolve_unwind_info(&cycle_buf, cycle_rf)?;
-        return Ok((cur_rva, header));
+        return Err(AlError::parse(
+            "runtime::seh_unwind",
+            format!(
+                "indirect RUNTIME_FUNCTION indirection depth exceeded limit ({MAX_INDIRECTION_DEPTH})"
+            ),
+        ));
     }
 
     let final_rva = cur_rva;
@@ -793,6 +877,12 @@ fn resolve_guest_unwind_info<M: GuestMemReader + ?Sized>(
     } else {
         4 + code_count.div_ceil(2) * 4 + trailing_bytes
     };
+    if info_addr.checked_add(info_len as u64).is_none() {
+        return Err(AlError::parse(
+            "runtime::seh_unwind",
+            "UNWIND_INFO span overflows 64-bit guest address space",
+        ));
+    }
 
     let hops_bytes = hops.len() * RUNTIME_FUNCTION_SIZE;
     let mut buf = vec![0u8; hops_bytes + info_len];
@@ -844,7 +934,14 @@ fn compute_establisher_frame(
             format!("invalid UNWIND_INFO frame_register {}", info.frame_register),
         )
     })?;
-    Ok(fp_val.wrapping_sub(u64::from(info.frame_offset) * 16))
+    fp_val
+        .checked_sub(u64::from(info.frame_offset) * 16)
+        .ok_or_else(|| {
+            AlError::parse(
+                "runtime::seh_unwind",
+                "UNWIND_INFO establisher frame pointer underflow",
+            )
+        })
 }
 
 fn read_guest_u64<M: GuestMemReader + ?Sized>(
@@ -893,7 +990,9 @@ fn apply_unwind_codes<M: GuestMemReader + ?Sized>(
                 let val = read_guest_u64(mem, ctx.rsp, "UWOP_PUSH_NONVOL slot")?;
                 ctx.set_gp(code.op_info, val)?;
                 if code.op_info != 4 {
-                    ctx.rsp = ctx.rsp.wrapping_add(8);
+                    ctx.rsp = ctx.rsp.checked_add(8).ok_or_else(|| {
+                        AlError::parse("runtime::seh_unwind", "UWOP_PUSH_NONVOL RSP overflow")
+                    })?;
                 }
             }
             UWOP_ALLOC_LARGE => {
@@ -907,11 +1006,15 @@ fn apply_unwind_codes<M: GuestMemReader + ?Sized>(
                         ));
                     }
                 };
-                ctx.rsp = ctx.rsp.wrapping_add(alloc_bytes);
+                ctx.rsp = ctx.rsp.checked_add(alloc_bytes).ok_or_else(|| {
+                    AlError::parse("runtime::seh_unwind", "UWOP_ALLOC_LARGE RSP overflow")
+                })?;
             }
             UWOP_ALLOC_SMALL => {
                 let alloc_bytes = (u64::from(code.op_info) * 8) + 8;
-                ctx.rsp = ctx.rsp.wrapping_add(alloc_bytes);
+                ctx.rsp = ctx.rsp.checked_add(alloc_bytes).ok_or_else(|| {
+                    AlError::parse("runtime::seh_unwind", "UWOP_ALLOC_SMALL RSP overflow")
+                })?;
             }
             UWOP_SET_FPREG => {
                 if info.frame_register == 0 {
@@ -926,25 +1029,51 @@ fn apply_unwind_codes<M: GuestMemReader + ?Sized>(
                         format!("invalid frame_register {}", info.frame_register),
                     )
                 })?;
-                ctx.rsp = fp_val.wrapping_sub(u64::from(info.frame_offset) * 16);
+                ctx.rsp = fp_val
+                    .checked_sub(u64::from(info.frame_offset) * 16)
+                    .ok_or_else(|| {
+                        AlError::parse("runtime::seh_unwind", "UWOP_SET_FPREG RSP underflow")
+                    })?;
             }
             UWOP_SAVE_NONVOL => {
-                let addr = frame_base.wrapping_add(u64::from(code.operand) * 8);
+                let addr = frame_base
+                    .checked_add(u64::from(code.operand) * 8)
+                    .ok_or_else(|| {
+                        AlError::parse("runtime::seh_unwind", "UWOP_SAVE_NONVOL address overflow")
+                    })?;
                 let val = read_guest_u64(mem, addr, "UWOP_SAVE_NONVOL slot")?;
                 ctx.set_gp(code.op_info, val)?;
             }
             UWOP_SAVE_NONVOL_FAR => {
-                let addr = frame_base.wrapping_add(u64::from(code.operand));
+                let addr = frame_base
+                    .checked_add(u64::from(code.operand))
+                    .ok_or_else(|| {
+                        AlError::parse(
+                            "runtime::seh_unwind",
+                            "UWOP_SAVE_NONVOL_FAR address overflow",
+                        )
+                    })?;
                 let val = read_guest_u64(mem, addr, "UWOP_SAVE_NONVOL_FAR slot")?;
                 ctx.set_gp(code.op_info, val)?;
             }
             UWOP_SAVE_XMM128 => {
-                let addr = frame_base.wrapping_add(u64::from(code.operand) * 16);
+                let addr = frame_base
+                    .checked_add(u64::from(code.operand) * 16)
+                    .ok_or_else(|| {
+                        AlError::parse("runtime::seh_unwind", "UWOP_SAVE_XMM128 address overflow")
+                    })?;
                 let val = read_guest_u128(mem, addr, "UWOP_SAVE_XMM128 slot")?;
                 ctx.set_xmm(code.op_info, val)?;
             }
             UWOP_SAVE_XMM128_FAR => {
-                let addr = frame_base.wrapping_add(u64::from(code.operand));
+                let addr = frame_base
+                    .checked_add(u64::from(code.operand))
+                    .ok_or_else(|| {
+                        AlError::parse(
+                            "runtime::seh_unwind",
+                            "UWOP_SAVE_XMM128_FAR address overflow",
+                        )
+                    })?;
                 let val = read_guest_u128(mem, addr, "UWOP_SAVE_XMM128_FAR slot")?;
                 ctx.set_xmm(code.op_info, val)?;
             }
@@ -963,13 +1092,20 @@ fn apply_unwind_codes<M: GuestMemReader + ?Sized>(
                 // preceded by an 8-byte error code when op_info == 1.
                 // Matches Windows RtlVirtualUnwind: restores RIP and RSP and preserves EFLAGS.
                 let frame_addr = if has_error_code {
-                    ctx.rsp.wrapping_add(8)
+                    ctx.rsp.checked_add(8).ok_or_else(|| {
+                        AlError::parse("runtime::seh_unwind", "UWOP_PUSH_MACHFRAME RSP overflow")
+                    })?
                 } else {
                     ctx.rsp
                 };
+                let rsp_slot_addr = frame_addr.checked_add(24).ok_or_else(|| {
+                    AlError::parse(
+                        "runtime::seh_unwind",
+                        "UWOP_PUSH_MACHFRAME RSP slot overflow",
+                    )
+                })?;
                 let mach_rip = read_guest_u64(mem, frame_addr, "UWOP_PUSH_MACHFRAME RIP")?;
-                let mach_rsp =
-                    read_guest_u64(mem, frame_addr.wrapping_add(24), "UWOP_PUSH_MACHFRAME RSP")?;
+                let mach_rsp = read_guest_u64(mem, rsp_slot_addr, "UWOP_PUSH_MACHFRAME RSP")?;
                 ctx.rip = mach_rip;
                 ctx.rsp = mach_rsp;
                 *machine_frame_unwound = true;
@@ -1029,7 +1165,8 @@ pub fn virtual_unwind_step<M: GuestMemReader + ?Sized>(
         u8::MAX
     };
 
-    let frame_base = compute_establisher_frame(&primary_info, primary_prolog_offset, ctx)?;
+    let mut working_ctx = *ctx;
+    let frame_base = compute_establisher_frame(&primary_info, primary_prolog_offset, &working_ctx)?;
     let establisher_frame = frame_base;
 
     let mut cur_rf = function;
@@ -1059,7 +1196,7 @@ pub fn virtual_unwind_step<M: GuestMemReader + ?Sized>(
             &cur_info,
             cur_prolog_offset,
             frame_base,
-            ctx,
+            &mut working_ctx,
             &mut machine_frame_unwound,
         )?;
 
@@ -1105,10 +1242,17 @@ pub fn virtual_unwind_step<M: GuestMemReader + ?Sized>(
     };
 
     if !machine_frame_unwound {
-        let ret_addr = read_guest_u64(mem, ctx.rsp, "caller return address")?;
-        ctx.rsp = ctx.rsp.wrapping_add(8);
-        ctx.rip = ret_addr;
+        let ret_addr = read_guest_u64(mem, working_ctx.rsp, "caller return address")?;
+        working_ctx.rsp = working_ctx.rsp.checked_add(8).ok_or_else(|| {
+            AlError::parse(
+                "runtime::seh_unwind",
+                "caller return address pop RSP overflow",
+            )
+        })?;
+        working_ctx.rip = ret_addr;
     }
+
+    *ctx = working_ctx;
 
     Ok(UnwindStepResult {
         caller_rip: ctx.rip,
@@ -1127,7 +1271,8 @@ pub fn unwind_stack_trace<M: GuestMemReader + ?Sized>(
     initial_context: &UnwindContext,
     max_frames: usize,
 ) -> Result<UnwindTrace, AlError> {
-    if max_frames == 0 {
+    let effective_max = max_frames.min(MAX_UNWIND_TRACE_FRAMES);
+    if effective_max == 0 {
         return Ok(UnwindTrace {
             frames: Vec::new(),
             stop_reason: UnwindStopReason::MaxFramesReached,
@@ -1135,7 +1280,7 @@ pub fn unwind_stack_trace<M: GuestMemReader + ?Sized>(
     }
 
     let mut ctx = *initial_context;
-    let mut frames = Vec::with_capacity(max_frames.min(64));
+    let mut frames = Vec::with_capacity(effective_max.min(64));
     let mut visited = BTreeSet::new();
 
     loop {
@@ -1151,7 +1296,7 @@ pub fn unwind_stack_trace<M: GuestMemReader + ?Sized>(
                 stop_reason: UnwindStopReason::CycleDetected,
             });
         }
-        if frames.len() >= max_frames {
+        if frames.len() >= effective_max {
             return Ok(UnwindTrace {
                 frames,
                 stop_reason: UnwindStopReason::MaxFramesReached,

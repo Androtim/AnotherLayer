@@ -87,6 +87,8 @@ pub const EXCEPTION_EXECUTE_HANDLER: i32 = 1;
 
 /// Default step budget for [`execute_rtl_unwind_ex`] protecting against cyclic stacks or handlers.
 pub const MAX_UNWIND_EX_FRAMES: usize = 256;
+/// Hard ceiling on caller-supplied `max_frames` for [`execute_rtl_unwind_ex`] / [`execute_rtl_unwind`].
+pub const MAX_UNWIND_EX_FRAMES_HARD_CAP: usize = 4_096;
 /// Sanity cap on `SCOPE_TABLE::Count` to prevent integer overflow or OOM from malformed tables.
 pub const MAX_SCOPE_TABLE_ENTRIES: u32 = 65_536;
 
@@ -110,6 +112,14 @@ fn read_u16_le(buf: &[u8], off: usize) -> u16 {
 
 fn is_plausible_guest_addr(addr: u64) -> bool {
     (MIN_VALID_GUEST_ADDR..MAX_VALID_USER_ADDR).contains(&addr)
+}
+
+fn is_plausible_guest_range(addr: u64, len: usize) -> bool {
+    if addr < MIN_VALID_GUEST_ADDR {
+        return false;
+    }
+    addr.checked_add(len as u64)
+        .is_some_and(|end| end <= MAX_VALID_USER_ADDR)
 }
 
 /// Complete Win64 register snapshot captured by [`rtl_capture_context`].
@@ -270,7 +280,9 @@ pub fn rtl_capture_context<M: GuestMemAccess + ?Sized>(
     context_addr: u64,
     snapshot: &CaptureContextSnapshot,
 ) -> bool {
-    if context_addr == 0 || !mem.can_write(context_addr, WIN64_CONTEXT_SIZE) {
+    if !is_plausible_guest_range(context_addr, WIN64_CONTEXT_SIZE)
+        || !mem.can_write(context_addr, WIN64_CONTEXT_SIZE)
+    {
         return false;
     }
     let mut raw = [0u8; WIN64_CONTEXT_SIZE];
@@ -284,7 +296,7 @@ pub fn read_captured_context_snapshot<M: GuestMemReader + ?Sized>(
     mem: &M,
     context_addr: u64,
 ) -> Option<(u32, CaptureContextSnapshot)> {
-    if context_addr == 0 {
+    if !is_plausible_guest_range(context_addr, WIN64_CONTEXT_SIZE) {
         return None;
     }
     let mut raw = [0u8; WIN64_CONTEXT_SIZE];
@@ -381,7 +393,7 @@ impl Win64ExceptionRecord {
     /// Safely reads a 152-byte Win64 `EXCEPTION_RECORD` from guest address `addr`.
     #[must_use]
     pub fn read_from_guest<M: GuestMemReader + ?Sized>(mem: &M, addr: u64) -> Option<Self> {
-        if addr == 0 {
+        if !is_plausible_guest_range(addr, WIN64_EXCEPTION_RECORD_SIZE) {
             return None;
         }
         let mut raw = [0u8; WIN64_EXCEPTION_RECORD_SIZE];
@@ -393,7 +405,9 @@ impl Win64ExceptionRecord {
 
     /// Safely writes this 152-byte Win64 `EXCEPTION_RECORD` to guest address `addr`.
     pub fn write_to_guest<M: GuestMemAccess + ?Sized>(&self, mem: &M, addr: u64) -> bool {
-        if addr == 0 || !mem.can_write(addr, WIN64_EXCEPTION_RECORD_SIZE) {
+        if !is_plausible_guest_range(addr, WIN64_EXCEPTION_RECORD_SIZE)
+            || !mem.can_write(addr, WIN64_EXCEPTION_RECORD_SIZE)
+        {
             return false;
         }
         mem.write_bytes(addr, &self.to_bytes())
@@ -606,11 +620,15 @@ fn resolve_uhandler_va<M: GuestMemReader + ?Sized>(
     if !has_uhandler {
         return (0, 0);
     }
-    let Some(handler_va) = image_base.checked_add(u64::from(h_rva)) else {
+    let Some(handler_va) = image_base
+        .checked_add(u64::from(h_rva))
+        .filter(|&va| is_plausible_guest_addr(va))
+    else {
         return (0, 0);
     };
     let hdata_va = handler_data_rva
         .and_then(|rva| image_base.checked_add(u64::from(rva)))
+        .filter(|&va| is_plausible_guest_addr(va))
         .unwrap_or(0);
     (handler_va, hdata_va)
 }
@@ -658,7 +676,9 @@ where
     P: FnMut(u64, RuntimeFunction) -> *const RuntimeFunctionEntry,
     F: FnMut(&mut UnwindHandlerInvocation<'_>) -> ExceptionDisposition,
 {
-    if context_record_addr == 0 || !mem.can_write(context_record_addr, WIN64_CONTEXT_SIZE) {
+    if !is_plausible_guest_range(context_record_addr, WIN64_CONTEXT_SIZE)
+        || !mem.can_write(context_record_addr, WIN64_CONTEXT_SIZE)
+    {
         return finish_report(
             RtlUnwindExStopReason::InvalidPointer,
             0,
@@ -756,8 +776,10 @@ where
     P: FnMut(u64, RuntimeFunction) -> *const RuntimeFunctionEntry,
     F: FnMut(&mut UnwindHandlerInvocation<'_>) -> ExceptionDisposition,
 {
+    let max_frames = max_frames.min(MAX_UNWIND_EX_FRAMES_HARD_CAP);
     if exception_record_addr != 0
-        && !mem.can_write(exception_record_addr, WIN64_EXCEPTION_RECORD_SIZE)
+        && (!is_plausible_guest_range(exception_record_addr, WIN64_EXCEPTION_RECORD_SIZE)
+            || !mem.can_write(exception_record_addr, WIN64_EXCEPTION_RECORD_SIZE))
     {
         return finish_report(
             RtlUnwindExStopReason::InvalidPointer,
@@ -769,7 +791,8 @@ where
         );
     }
     if history_table_addr != 0
-        && !mem.can_write(history_table_addr, WIN64_UNWIND_HISTORY_TABLE_SIZE)
+        && (!is_plausible_guest_range(history_table_addr, WIN64_UNWIND_HISTORY_TABLE_SIZE)
+            || !mem.can_write(history_table_addr, WIN64_UNWIND_HISTORY_TABLE_SIZE))
     {
         return finish_report(
             RtlUnwindExStopReason::InvalidPointer,
@@ -1248,7 +1271,12 @@ impl CScopeTable {
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let count = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
-        let mut out = Vec::with_capacity(4 + self.entries.len() * SCOPE_ENTRY_SIZE);
+        let cap = self
+            .entries
+            .len()
+            .saturating_mul(SCOPE_ENTRY_SIZE)
+            .saturating_add(4);
+        let mut out = Vec::with_capacity(cap);
         out.extend_from_slice(&count.to_le_bytes());
         for entry in &self.entries {
             out.extend_from_slice(&entry.begin_address.to_le_bytes());
@@ -1401,6 +1429,7 @@ where
                 let Some(filter_va) = dispatcher
                     .image_base
                     .checked_add(u64::from(entry.handler_address))
+                    .filter(|&va| is_plausible_guest_addr(va))
                 else {
                     continue;
                 };
@@ -1418,6 +1447,7 @@ where
                     let Some(jump_target_va) = dispatcher
                         .image_base
                         .checked_add(u64::from(entry.jump_target))
+                        .filter(|&va| is_plausible_guest_addr(va))
                     else {
                         return CSpecificHandlerOutcome::Disposition(
                             ExceptionDisposition::ExceptionContinueSearch,
@@ -1473,10 +1503,11 @@ where
         }
 
         dispatcher.scope_index = (idx + 1) as u32;
-        if entry.jump_target == 0 && entry.handler_address != 0 {
+        if entry.jump_target == 0 && entry.handler_address > 1 {
             let Some(term_va) = dispatcher
                 .image_base
                 .checked_add(u64::from(entry.handler_address))
+                .filter(|&va| is_plausible_guest_addr(va))
             else {
                 continue;
             };

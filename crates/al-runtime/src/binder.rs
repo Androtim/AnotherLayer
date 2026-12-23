@@ -85,6 +85,10 @@ pub struct PerThreadStaticTls {
 
 /// Safety cap for materialized per-thread static TLS slots (64 MiB).
 const MAX_STATIC_TLS_SLOT_BYTES: usize = 64 * 1024 * 1024;
+/// Safety cap on total eager + delay-load IAT symbols bound per PE64 image.
+const MAX_BOUND_IMPORT_SYMBOLS: usize = 65_536;
+/// Safety cap on delay-load staging buffer size (64 MiB).
+const MAX_DELAY_IMPORT_STAGE_BYTES: usize = 64 * 1024 * 1024;
 
 impl PerThreadStaticTls {
     #[must_use]
@@ -195,6 +199,9 @@ pub struct RuntimeExecutionReport {
     pub entry_return_value: u64,
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+type PinnedPdataMap = BTreeMap<(u64, u32, u32, u32), Pin<Box<[u32; 3]>>>;
+
 struct RuntimeEnv {
     hle: Arc<Mutex<HleRuntimeContext>>,
     rhi: Arc<Mutex<Option<SimulatedRhiDevice>>>,
@@ -207,7 +214,7 @@ struct RuntimeEnv {
     #[cfg(all(windows, target_arch = "x86_64"))]
     cmdline_w: Pin<Box<[u16]>>,
     #[cfg(all(windows, target_arch = "x86_64"))]
-    pinned_pdata: Mutex<BTreeMap<u64, Pin<Box<[u32; 3]>>>>,
+    pinned_pdata: Mutex<PinnedPdataMap>,
 }
 
 impl RuntimeEnv {
@@ -503,8 +510,9 @@ impl Pe64Runtime {
                 .sections
                 .iter()
                 .find(|s| {
-                    rva >= s.virtual_address
-                        && slot_end <= s.virtual_address.saturating_add(s.mapped_span())
+                    s.virtual_address
+                        .checked_add(s.mapped_span())
+                        .is_some_and(|sec_end| rva >= s.virtual_address && slot_end <= sec_end)
                 })
                 .cloned()
                 .ok_or_else(|| {
@@ -527,30 +535,66 @@ impl Pe64Runtime {
             None
         };
 
-        let stage_end = {
-            let iat_end = (iat_section.virtual_address as usize)
-                .saturating_add(iat_section.mapped_span() as usize);
-            let hmod_end = hmod_section.as_ref().map_or(0, |s| {
-                (s.virtual_address as usize).saturating_add(s.mapped_span() as usize)
-            });
-            iat_end.max(hmod_end)
+        let checked_sec_bounds = |s: &al_loader::SectionHeader| -> Result<(usize, usize), AlError> {
+            let start = s.virtual_address as usize;
+            let len = s.mapped_span() as usize;
+            let end = start.checked_add(len).ok_or_else(|| {
+                AlError::parse("runtime::binder", "delay-load section span overflows usize")
+            })?;
+            if end > self.mapped.image_size() {
+                return Err(AlError::parse(
+                    "runtime::binder",
+                    "delay-load section span exceeds mapped PE64 image size",
+                ));
+            }
+            Ok((start, end))
         };
+
+        let (iat_start, iat_end) = checked_sec_bounds(&iat_section)?;
+        let hmod_bounds = match hmod_section.as_ref() {
+            Some(sec) => Some(checked_sec_bounds(sec)?),
+            None => None,
+        };
+        let stage_end = iat_end.max(hmod_bounds.map_or(0, |(_, end)| end));
+        if stage_end > MAX_DELAY_IMPORT_STAGE_BYTES {
+            return Err(AlError::parse(
+                "runtime::binder",
+                format!(
+                    "delay-load staging size {stage_end} exceeds limit {MAX_DELAY_IMPORT_STAGE_BYTES}"
+                ),
+            ));
+        }
+
         let mut stage = vec![0u8; stage_end];
         {
-            let sec_start = iat_section.virtual_address as usize;
-            let sec_len = iat_section.mapped_span() as usize;
+            let sec_len = iat_end - iat_start;
             let cur_rw = self
                 .mapped
                 .writable_section_mut_slice(iat_section.virtual_address, sec_len)?;
-            stage[sec_start..sec_start + sec_len].copy_from_slice(cur_rw);
+            stage
+                .get_mut(iat_start..iat_end)
+                .ok_or_else(|| {
+                    AlError::parse(
+                        "runtime::binder",
+                        "delay-load IAT staging range out of bounds",
+                    )
+                })?
+                .copy_from_slice(cur_rw);
         }
-        if let Some(ref sec) = hmod_section {
-            let sec_start = sec.virtual_address as usize;
-            let sec_len = sec.mapped_span() as usize;
+        if let (Some(ref sec), Some((sec_start, sec_end))) = (&hmod_section, hmod_bounds) {
+            let sec_len = sec_end - sec_start;
             let cur_rw = self
                 .mapped
                 .writable_section_mut_slice(sec.virtual_address, sec_len)?;
-            stage[sec_start..sec_start + sec_len].copy_from_slice(cur_rw);
+            stage
+                .get_mut(sec_start..sec_end)
+                .ok_or_else(|| {
+                    AlError::parse(
+                        "runtime::binder",
+                        "delay-load HMODULE staging range out of bounds",
+                    )
+                })?
+                .copy_from_slice(cur_rw);
         }
 
         let dyn_loader = self.hle_context().dynamic_loader_handle();
@@ -559,20 +603,30 @@ impl Pe64Runtime {
         })?;
 
         {
-            let sec_start = iat_section.virtual_address as usize;
-            let sec_len = iat_section.mapped_span() as usize;
+            let sec_len = iat_end - iat_start;
             let cur_rw = self
                 .mapped
                 .writable_section_mut_slice(iat_section.virtual_address, sec_len)?;
-            cur_rw.copy_from_slice(&stage[sec_start..sec_start + sec_len]);
+            let src = stage.get(iat_start..iat_end).ok_or_else(|| {
+                AlError::parse(
+                    "runtime::binder",
+                    "delay-load IAT commit range out of bounds",
+                )
+            })?;
+            cur_rw.copy_from_slice(src);
         }
-        if let Some(ref sec) = hmod_section {
-            let sec_start = sec.virtual_address as usize;
-            let sec_len = sec.mapped_span() as usize;
+        if let (Some(ref sec), Some((sec_start, sec_end))) = (&hmod_section, hmod_bounds) {
+            let sec_len = sec_end - sec_start;
             let cur_rw = self
                 .mapped
                 .writable_section_mut_slice(sec.virtual_address, sec_len)?;
-            cur_rw.copy_from_slice(&stage[sec_start..sec_start + sec_len]);
+            let src = stage.get(sec_start..sec_end).ok_or_else(|| {
+                AlError::parse(
+                    "runtime::binder",
+                    "delay-load HMODULE commit range out of bounds",
+                )
+            })?;
+            cur_rw.copy_from_slice(src);
         }
 
         self.env.recorder.record_hle_call(
@@ -670,8 +724,15 @@ pub fn bind_and_prepare_pe64(
         let callback_vas_rebased = plan
             .callback_rvas
             .iter()
-            .map(|&rva| actual_base.wrapping_add(u64::from(rva)))
-            .collect();
+            .map(|&rva| {
+                actual_base.checked_add(u64::from(rva)).ok_or_else(|| {
+                    AlError::parse(
+                        "runtime::binder",
+                        format!("TLS callback RVA 0x{rva:08x} overflows actual image base"),
+                    )
+                })
+            })
+            .collect::<Result<Vec<u64>, AlError>>()?;
         let thread_slot_bytes = plan.total_slot_bytes();
         let per_thread = Arc::new(PerThreadStaticTls::new(
             plan.template_data.clone(),
@@ -781,11 +842,32 @@ pub fn bind_and_prepare_pe64(
         pinned_pdata: Mutex::new(BTreeMap::new()),
     });
 
-    let eager_symbols: usize = pe.imports.iter().map(|d| d.symbols.len()).sum();
-    let delay_symbols: usize = pe.delay_imports.iter().map(|d| d.symbols.len()).sum();
-    let total_symbols = eager_symbols + delay_symbols;
+    let eager_symbols = pe
+        .imports
+        .iter()
+        .try_fold(0usize, |acc, d| acc.checked_add(d.symbols.len()))
+        .ok_or_else(|| AlError::parse("runtime::binder", "eager import symbol count overflow"))?;
+    let delay_symbols = pe
+        .delay_imports
+        .iter()
+        .try_fold(0usize, |acc, d| acc.checked_add(d.symbols.len()))
+        .ok_or_else(|| AlError::parse("runtime::binder", "delay import symbol count overflow"))?;
+    let total_symbols = eager_symbols
+        .checked_add(delay_symbols)
+        .ok_or_else(|| AlError::parse("runtime::binder", "total import symbol count overflow"))?;
+    if total_symbols > MAX_BOUND_IMPORT_SYMBOLS {
+        return Err(AlError::parse(
+            "runtime::binder",
+            format!("import symbol count {total_symbols} exceeds limit {MAX_BOUND_IMPORT_SYMBOLS}"),
+        ));
+    }
+    let arena_bytes = total_symbols
+        .max(1)
+        .checked_mul(64)
+        .ok_or_else(|| AlError::parse("runtime::binder", "IAT thunk arena size overflow"))?
+        .max(4096);
     let mut slot_contexts_vec = Vec::with_capacity(total_symbols);
-    let mut thunk_arena = ExecutableThunkArena::new((total_symbols.max(1) * 64).max(4096))?;
+    let mut thunk_arena = ExecutableThunkArena::new(arena_bytes)?;
 
     for desc in &pe.imports {
         for sym in &desc.symbols {
@@ -836,21 +918,32 @@ pub fn bind_and_prepare_pe64(
                 ));
             }
             for (sym_idx, sym) in desc.symbols.iter().enumerate() {
-                let slot_rva = desc
-                    .first_thunk_rva
-                    .saturating_add(u32::try_from(sym_idx).unwrap_or(u32::MAX).saturating_mul(8));
-                let slot_off = slot_rva as usize;
-                let slot_dst = mapped_slice
-                    .get_mut(slot_off..slot_off + 8)
+                let slot_rva = u32::try_from(sym_idx)
+                    .ok()
+                    .and_then(|idx| idx.checked_mul(8))
+                    .and_then(|off| desc.first_thunk_rva.checked_add(off))
                     .ok_or_else(|| {
                         AlError::parse(
                             "runtime::binder",
                             format!(
-                                "IAT slot RVA 0x{slot_rva:08x} for `{}!{}` out of image bounds",
+                                "IAT slot RVA overflow for `{}!{}`",
                                 desc.dll_name, slot_contexts[flat_idx].symbol_name
                             ),
                         )
                     })?;
+                let slot_off = slot_rva as usize;
+                let slot_end = slot_off.checked_add(8).ok_or_else(|| {
+                    AlError::parse("runtime::binder", "IAT slot offset overflows usize")
+                })?;
+                let slot_dst = mapped_slice.get_mut(slot_off..slot_end).ok_or_else(|| {
+                    AlError::parse(
+                        "runtime::binder",
+                        format!(
+                            "IAT slot RVA 0x{slot_rva:08x} for `{}!{}` out of image bounds",
+                            desc.dll_name, slot_contexts[flat_idx].symbol_name
+                        ),
+                    )
+                })?;
 
                 let ctx_ptr: *const IatSlotContext = &slot_contexts[flat_idx];
                 let thunk_addr = emit_iat_thunk(&mut thunk_arena, ctx_ptr, flat_idx)?;
@@ -961,23 +1054,26 @@ fn find_exec_trampoline_cursor(pe: &Pe64Image, mapped: &[u8]) -> Option<u32> {
         .iter()
         .find(|s| (s.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0)?;
     let start = exec_sec.virtual_address as usize;
+    if start >= mapped.len() {
+        return None;
+    }
     let end = start
         .saturating_add(exec_sec.mapped_span() as usize)
         .min(mapped.len());
-    if end <= start + 64 {
+    if end <= start.checked_add(64)? {
         return None;
     }
-    let slice = &mapped[start..end];
+    let slice = mapped.get(start..end)?;
     let mut run = 0usize;
     for (idx, &b) in slice.iter().enumerate() {
         if b == 0xCC || b == 0x00 {
             run += 1;
             if run >= 128 {
-                let raw_rva = start + idx + 1 - run;
+                let raw_rva = start.checked_add(idx)?.checked_add(1)?.checked_sub(run)?;
                 // Reserve at least 16 bytes ahead of the stub cursor for short-jump relays.
-                let aligned = (raw_rva + 16 + 15) & !15;
-                if aligned + 96 <= end {
-                    return Some(aligned as u32);
+                let aligned = raw_rva.checked_add(31)? & !15;
+                if aligned.checked_add(96)? <= end {
+                    return u32::try_from(aligned).ok();
                 }
             }
         } else {
@@ -1088,13 +1184,29 @@ const fn device_type_code(dt: XSystemDeviceType) -> u64 {
 mod win64_abi_mem {
     use al_hle::{VfsFileAttributeData, VfsFindData};
 
+    const MIN_VALID_USER_ADDR: u64 = 0x1_0000;
+    const MAX_VALID_USER_ADDR: u64 = 0x0100_0000_0000_0000;
+
+    #[inline]
+    pub fn is_canonical_user_range(ptr_val: u64, len: usize) -> bool {
+        if ptr_val < MIN_VALID_USER_ADDR {
+            return false;
+        }
+        ptr_val
+            .checked_add(len as u64)
+            .is_some_and(|end| end <= MAX_VALID_USER_ADDR)
+    }
+
     pub fn read_c_str(ptr_val: u64) -> Option<String> {
-        if ptr_val < 0x10000 {
+        if !is_canonical_user_range(ptr_val, 1) {
             return None;
         }
         let ptr = ptr_val as usize as *const u8;
         let mut bytes = Vec::new();
         for i in 0..4096usize {
+            if !is_canonical_user_range(ptr_val, i + 1) {
+                return None;
+            }
             let b = unsafe { *ptr.add(i) };
             if b == 0 {
                 return Some(String::from_utf8_lossy(&bytes).into_owned());
@@ -1105,12 +1217,15 @@ mod win64_abi_mem {
     }
 
     pub fn read_utf16_str(ptr_val: u64) -> Option<String> {
-        if ptr_val < 0x10000 {
+        if !is_canonical_user_range(ptr_val, 2) {
             return None;
         }
         let ptr = ptr_val as usize as *const u16;
         let mut units = Vec::new();
         for i in 0..2048usize {
+            if !is_canonical_user_range(ptr_val, (i + 1) * 2) {
+                return None;
+            }
             let u = unsafe { *ptr.add(i) };
             if u == 0 {
                 return Some(String::from_utf16_lossy(&units));
@@ -1121,14 +1236,14 @@ mod win64_abi_mem {
     }
 
     pub fn read_u32(ptr_val: u64) -> Option<u32> {
-        if ptr_val < 0x10000 {
+        if !is_canonical_user_range(ptr_val, 4) {
             return None;
         }
         Some(unsafe { std::ptr::read_unaligned(ptr_val as usize as *const u32) })
     }
 
     pub fn write_u32(ptr_val: u64, val: u32) {
-        if ptr_val >= 0x10000 {
+        if is_canonical_user_range(ptr_val, 4) {
             unsafe {
                 std::ptr::write_unaligned(ptr_val as usize as *mut u32, val);
             }
@@ -1136,7 +1251,7 @@ mod win64_abi_mem {
     }
 
     pub fn write_u64(ptr_val: u64, val: u64) {
-        if ptr_val >= 0x10000 {
+        if is_canonical_user_range(ptr_val, 8) {
             unsafe {
                 std::ptr::write_unaligned(ptr_val as usize as *mut u64, val);
             }
@@ -1144,7 +1259,7 @@ mod win64_abi_mem {
     }
 
     pub fn copy_to_guest(ptr_val: u64, data: &[u8]) -> bool {
-        if ptr_val < 0x10000 {
+        if !is_canonical_user_range(ptr_val, data.len()) {
             return false;
         }
         unsafe {
@@ -1154,38 +1269,47 @@ mod win64_abi_mem {
     }
 
     pub fn guest_mut_slice<'a>(ptr_val: u64, len: usize) -> Option<&'a mut [u8]> {
-        if ptr_val < 0x10000 || len == 0 || len > 16 * 1024 * 1024 {
+        if len == 0 || len > 16 * 1024 * 1024 || !is_canonical_user_range(ptr_val, len) {
             return None;
         }
         Some(unsafe { std::slice::from_raw_parts_mut(ptr_val as usize as *mut u8, len) })
     }
 
     pub fn write_c_str_nul(ptr_val: u64, max_bytes: usize, value: &str) -> u32 {
-        if ptr_val < 0x10000 || max_bytes == 0 {
+        if max_bytes == 0 {
             return 0;
         }
         let raw = value.as_bytes();
         let copy_len = raw.len().min(max_bytes - 1);
+        if !is_canonical_user_range(ptr_val, copy_len + 1) {
+            return 0;
+        }
         let dst = ptr_val as usize as *mut u8;
         unsafe {
             std::ptr::copy_nonoverlapping(raw.as_ptr(), dst, copy_len);
             *dst.add(copy_len) = 0;
         }
-        copy_len as u32
+        u32::try_from(copy_len).unwrap_or(u32::MAX)
     }
 
     pub fn write_utf16_str_nul(ptr_val: u64, max_chars: usize, value: &str) -> u32 {
-        if ptr_val < 0x10000 || max_chars == 0 {
+        if max_chars == 0 {
             return 0;
         }
         let units: Vec<u16> = value.encode_utf16().collect();
         let copy_chars = units.len().min(max_chars - 1);
+        let Some(byte_len) = (copy_chars + 1).checked_mul(2) else {
+            return 0;
+        };
+        if !is_canonical_user_range(ptr_val, byte_len) {
+            return 0;
+        }
         let dst = ptr_val as usize as *mut u16;
         unsafe {
             std::ptr::copy_nonoverlapping(units.as_ptr(), dst, copy_chars);
             *dst.add(copy_chars) = 0;
         }
-        copy_chars as u32
+        u32::try_from(copy_chars).unwrap_or(u32::MAX)
     }
 
     // Spec: https://learn.microsoft.com/en-us/windows/win32/api/minwinbase/ns-minwinbase-win32_find_dataa
@@ -1243,7 +1367,7 @@ mod win64_abi_mem {
     }
 
     pub fn read_u64_slice(ptr_val: u64, count: usize) -> Option<Vec<u64>> {
-        if ptr_val < 0x10000 || count == 0 || count > 64 {
+        if count == 0 || count > 64 || !is_canonical_user_range(ptr_val, count * 8) {
             return None;
         }
         let ptr = ptr_val as usize as *const u64;
@@ -1761,7 +1885,7 @@ fn dispatch_iat_call(
                     return Ok(0);
                 };
                 win64_abi_mem::write_u64(arg1, image_base);
-                let key = image_base ^ u64::from(rf.begin_rva);
+                let key = (image_base, rf.begin_rva, rf.end_rva, rf.unwind_info_rva);
                 let mut map = env
                     .pinned_pdata
                     .lock()
@@ -1992,7 +2116,7 @@ fn dispatch_iat_call(
         "CreateThread" => {
             #[cfg(all(windows, target_arch = "x86_64"))]
             {
-                if arg2 < 0x10000 {
+                if !win64_abi_mem::is_canonical_user_range(arg2, 1) {
                     return Ok(0);
                 }
                 let start_addr = arg2;
@@ -2165,7 +2289,10 @@ fn dispatch_iat_call(
             #[cfg(all(windows, target_arch = "x86_64"))]
             {
                 let size = arg2 as usize;
-                if arg0 == 0 || arg1 == 0 || !matches!(size, 1 | 2 | 4 | 8) {
+                if !matches!(size, 1 | 2 | 4 | 8)
+                    || !win64_abi_mem::is_canonical_user_range(arg0, size)
+                    || !win64_abi_mem::is_canonical_user_range(arg1, size)
+                {
                     return Ok(0);
                 }
                 let compare_bytes =
@@ -2239,7 +2366,7 @@ fn dispatch_iat_call(
             // `lpflOldProtect` (arg3) is required; writes previous protection and returns BOOL.
             #[cfg(all(windows, target_arch = "x86_64"))]
             {
-                if arg3 < 0x10000 {
+                if !win64_abi_mem::is_canonical_user_range(arg3, 4) {
                     return Ok(0);
                 }
                 let outcome = HleDispatchTable::dispatch_shared(
@@ -2328,7 +2455,7 @@ fn dispatch_iat_call(
             // Spec: https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-setwaitabletimer
             // `lpDueTime` (arg1) is `const LARGE_INTEGER*`, not a by-value i64.
             #[cfg(all(windows, target_arch = "x86_64"))]
-            let due_time_100ns = if arg1 >= 0x10000 {
+            let due_time_100ns = if win64_abi_mem::is_canonical_user_range(arg1, 8) {
                 unsafe { std::ptr::read_unaligned(arg1 as usize as *const i64) }
             } else {
                 return Ok(0);
