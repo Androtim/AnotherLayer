@@ -250,12 +250,10 @@ impl AviStreamInfo {
                 duration_100ns,
                 ..
             } => {
-                if samples.is_empty()
-                    || (*duration_100ns > 0 && (pos_100ns as u64) >= *duration_100ns)
-                {
-                    samples.len()
-                } else if pos_100ns <= 0 {
+                if samples.is_empty() || pos_100ns <= 0 {
                     0
+                } else if *duration_100ns > 0 && (pos_100ns as u64) >= *duration_100ns {
+                    samples.len()
                 } else {
                     samples
                         .iter()
@@ -487,29 +485,33 @@ pub struct ParsedAvi {
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, i32> {
+    let end = off.checked_add(2).ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     bytes
-        .get(off..off + 2)
+        .get(off..end)
         .map(|s| u16::from_le_bytes([s[0], s[1]]))
         .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
 }
 
 fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, i32> {
+    let end = off.checked_add(4).ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     bytes
-        .get(off..off + 4)
+        .get(off..end)
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
         .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
 }
 
 fn read_i32_le(bytes: &[u8], off: usize) -> Result<i32, i32> {
+    let end = off.checked_add(4).ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     bytes
-        .get(off..off + 4)
+        .get(off..end)
         .map(|s| i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
         .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
 }
 
 fn read_fourcc(bytes: &[u8], off: usize) -> Result<[u8; 4], i32> {
+    let end = off.checked_add(4).ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     bytes
-        .get(off..off + 4)
+        .get(off..end)
         .map(|s| [s[0], s[1], s[2], s[3]])
         .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
 }
@@ -767,7 +769,9 @@ fn parse_idx1_keyframes(
 ) -> HashMap<usize, bool> {
     let mut map = HashMap::new();
     let mut pos = idx_start;
-    while pos.saturating_add(16) <= idx_end {
+    let mut count = 0usize;
+    while pos.saturating_add(16) <= idx_end && count < MAX_AVI_CHUNKS {
+        count += 1;
         let Ok(ckid) = read_fourcc(bytes, pos) else {
             break;
         };
@@ -783,14 +787,20 @@ fn parse_idx1_keyframes(
         let mut matched_offset: Option<usize> = None;
         for &base in movi_fourcc_offsets {
             if let Some(abs) = base.checked_add(off_usize) {
-                if bytes.get(abs..abs + 4) == Some(&ckid) {
-                    matched_offset = Some(abs);
-                    break;
+                if let Some(abs_end) = abs.checked_add(4) {
+                    if bytes.get(abs..abs_end) == Some(&ckid) {
+                        matched_offset = Some(abs);
+                        break;
+                    }
                 }
             }
         }
-        if matched_offset.is_none() && bytes.get(off_usize..off_usize + 4) == Some(&ckid) {
-            matched_offset = Some(off_usize);
+        if matched_offset.is_none() {
+            if let Some(off_end) = off_usize.checked_add(4) {
+                if bytes.get(off_usize..off_end) == Some(&ckid) {
+                    matched_offset = Some(off_usize);
+                }
+            }
         }
         if let Some(abs) = matched_offset {
             map.insert(abs, is_key);
@@ -976,15 +986,16 @@ pub fn parse_avi(bytes: &[u8]) -> Result<ParsedAvi, i32> {
                 let (subtype, compressed) =
                     video_subtype_for_fourcc(effective_fourcc, bits_per_sample);
                 let (fps_num, fps_den) = resolve_video_fps(&avih, &decl.header);
-                let frame_dur =
-                    ((u128::from(fps_den) * 10_000_000u128) / u128::from(fps_num)) as i64;
+                let frame_dur = ((u128::from(fps_den) * 10_000_000u128) / u128::from(fps_num))
+                    .min(i64::MAX as u128) as i64;
                 let mut samples = Vec::with_capacity(chunks.len());
                 for (i, ch) in chunks.iter().enumerate() {
                     if !matches!(&ch.kind, b"dc" | b"db") {
                         continue;
                     }
                     let ts = ((i as u128 * u128::from(fps_den) * 10_000_000u128)
-                        / u128::from(fps_num)) as i64;
+                        / u128::from(fps_num))
+                    .min(i64::MAX as u128) as i64;
                     let is_keyframe = idx1_keyframes
                         .get(&ch.chunk_header_offset)
                         .copied()
@@ -1034,8 +1045,11 @@ pub fn parse_avi(bytes: &[u8]) -> Result<ParsedAvi, i32> {
                     let total_audio_bytes: usize = chunks
                         .iter()
                         .filter(|c| &c.kind == b"wb")
-                        .map(|c| c.payload_size)
-                        .sum();
+                        .try_fold(0usize, |acc, c| acc.checked_add(c.payload_size))
+                        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+                    if total_audio_bytes > MF_MAX_BUFFER_BYTES {
+                        return Err(crate::d3d12_com::E_OUTOFMEMORY);
+                    }
                     let mut audio_buf = Vec::with_capacity(total_audio_bytes);
                     for ch in chunks.iter().filter(|c| &c.kind == b"wb") {
                         audio_buf.extend_from_slice(
@@ -1069,6 +1083,9 @@ pub fn parse_avi(bytes: &[u8]) -> Result<ParsedAvi, i32> {
                     } else {
                         block_align
                     };
+                    if effective_align == 0 {
+                        return Err(MF_E_INVALIDMEDIATYPE);
+                    }
                     let effective_avg = if avg_bytes_per_sec > 0 {
                         avg_bytes_per_sec
                     } else {
@@ -1614,6 +1631,119 @@ mod tests {
                 parse_avi(bad).unwrap_err(),
                 MF_E_UNSUPPORTED_BYTESTREAM_TYPE
             );
+        }
+
+        // Negative seek_cursor must clamp to 0 instead of jumping to EOS.
+        let s = AviStreamInfo::Video {
+            codec_fourcc: *b"H264",
+            subtype: MF_VIDEO_FORMAT_H264,
+            compressed: true,
+            width: 64,
+            height: 64,
+            bits_per_sample: 24,
+            fps_num: 30,
+            fps_den: 1,
+            duration_100ns: 1_000_000,
+            samples: vec![DemuxedSample {
+                offset: 0,
+                size: 4,
+                timestamp_100ns: 0,
+                duration_100ns: 333_333,
+                is_keyframe: true,
+            }],
+        };
+        assert_eq!(s.seek_cursor(-100), 0);
+        assert_eq!(s.seek_cursor(0), 0);
+        assert_eq!(s.seek_cursor(2_000_000), 1);
+
+        // Odd-size zero/small chunks inside movi advance cleanly without looping.
+        let mut odd_movi = riff_chunk(b"JUNK", &[0xAA]);
+        odd_movi.extend_from_slice(&riff_chunk(b"00dc", &[0x01, 0x02, 0x03]));
+        let mut recs = Vec::new();
+        scan_movi_list(&odd_movi, 0, odd_movi.len(), 0, &mut recs).expect("odd chunk scan");
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].payload_size, 3);
+
+        // Depth cap enforced on nested LIST rec.
+        assert_eq!(
+            scan_movi_list(
+                &odd_movi,
+                0,
+                odd_movi.len(),
+                MAX_AVI_LIST_DEPTH + 1,
+                &mut recs
+            )
+            .unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+
+        // idx1 with out-of-range offset does not panic or overflow.
+        let mut idx1 = Vec::new();
+        idx1.extend_from_slice(b"00dc");
+        idx1.extend_from_slice(&AVIIF_KEYFRAME.to_le_bytes());
+        idx1.extend_from_slice(&u32::MAX.to_le_bytes());
+        idx1.extend_from_slice(&4u32.to_le_bytes());
+        let map = parse_idx1_keyframes(&idx1, 0, idx1.len(), &[0usize, usize::MAX - 2]);
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn avi_malformed_fuzz_1000_iterations_no_panic() {
+        let mut strl0 = make_strh(b"vids", b"H264", 1, 10, 1, 0);
+        strl0.extend_from_slice(&make_bitmap_info(64, 64, 24, b"H264"));
+        let mut hdrl = make_avih(64, 64, 100_000, 1, 1);
+        hdrl.extend_from_slice(&riff_list(b"strl", &strl0));
+        let movi = riff_list(b"movi", &riff_chunk(b"00dc", b"\x00\x00\x00\x01\x65abc"));
+        let mut body = riff_list(b"hdrl", &hdrl);
+        body.extend_from_slice(&movi);
+        let mut seed = Vec::new();
+        seed.extend_from_slice(b"RIFF");
+        seed.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+        seed.extend_from_slice(b"AVI ");
+        seed.extend_from_slice(&body);
+
+        let mut state: u64 = 0x5EED_0702_A710_0003;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for i in 0..1_000usize {
+            let mut buf = if i % 2 == 0 {
+                seed.clone()
+            } else {
+                let len = (next_u64() as usize) % 256;
+                let mut v = Vec::with_capacity(len + 12);
+                v.extend_from_slice(b"RIFF");
+                v.extend_from_slice(&((4 + len) as u32).to_le_bytes());
+                v.extend_from_slice(b"AVI ");
+                for _ in 0..len {
+                    v.push((next_u64() & 0xFF) as u8);
+                }
+                v
+            };
+
+            let mutations = 1 + ((next_u64() as usize) % 8);
+            for _ in 0..mutations {
+                if buf.is_empty() {
+                    break;
+                }
+                let idx = (next_u64() as usize) % buf.len();
+                match next_u64() % 4 {
+                    0 => buf[idx] = (next_u64() & 0xFF) as u8,
+                    1 => buf[idx] = 0xFF,
+                    2 => buf[idx] = 0x00,
+                    _ => buf[idx] ^= 1u8 << (next_u64() % 8),
+                }
+            }
+            if i % 5 == 0 && buf.len() > 12 {
+                let new_len = (next_u64() as usize) % buf.len();
+                buf.truncate(new_len);
+            }
+
+            let _ = parse_avi(&buf);
         }
     }
 }

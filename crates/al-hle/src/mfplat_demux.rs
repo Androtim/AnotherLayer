@@ -18,6 +18,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 const MAX_BOX_DEPTH: usize = 16;
+const MAX_MP4_TRACKS: usize = 64;
 const MAX_MP4_SAMPLES_PER_TRACK: usize = 1_000_000;
 const MAX_Y4M_HEADER_BYTES: usize = 4096;
 const MAX_Y4M_FRAME_HEADER_BYTES: usize = 1024;
@@ -294,7 +295,7 @@ fn ticks_to_100ns(ticks: u64, timescale: u64) -> u64 {
     if timescale == 0 {
         return 0;
     }
-    ((u128::from(ticks) * 10_000_000u128) / u128::from(timescale)) as u64
+    ((u128::from(ticks) * 10_000_000u128) / u128::from(timescale)).min(u128::from(u64::MAX)) as u64
 }
 
 #[inline]
@@ -302,7 +303,8 @@ fn signed_ticks_to_100ns(ticks: i64, timescale: u64) -> i64 {
     if timescale == 0 {
         return 0;
     }
-    ((i128::from(ticks) * 10_000_000i128) / i128::from(timescale)) as i64
+    ((i128::from(ticks) * 10_000_000i128) / i128::from(timescale))
+        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
 fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
@@ -315,22 +317,25 @@ fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
 }
 
 fn read_u16_be(slice: &[u8], off: usize) -> Result<u16, i32> {
+    let end = off.checked_add(2).ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     let bytes = slice
-        .get(off..off + 2)
+        .get(off..end)
         .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
 }
 
 fn read_u32_be(slice: &[u8], off: usize) -> Result<u32, i32> {
+    let end = off.checked_add(4).ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     let bytes = slice
-        .get(off..off + 4)
+        .get(off..end)
         .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
 fn read_u64_be(slice: &[u8], off: usize) -> Result<u64, i32> {
+    let end = off.checked_add(8).ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     let bytes = slice
-        .get(off..off + 8)
+        .get(off..end)
         .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     Ok(u64::from_be_bytes([
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
@@ -338,8 +343,9 @@ fn read_u64_be(slice: &[u8], off: usize) -> Result<u64, i32> {
 }
 
 fn read_fourcc(slice: &[u8], off: usize) -> Result<[u8; 4], i32> {
+    let end = off.checked_add(4).ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     let bytes = slice
-        .get(off..off + 4)
+        .get(off..end)
         .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     Ok([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
@@ -623,6 +629,9 @@ fn parse_stts(payload: &[u8]) -> Result<Vec<(u32, u32)>, i32> {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
     let count = read_u32_be(payload, 4)? as usize;
+    if count > MAX_MP4_SAMPLES_PER_TRACK {
+        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+    }
     let needed = count
         .checked_mul(8)
         .and_then(|n| n.checked_add(8))
@@ -646,6 +655,9 @@ fn parse_ctts(payload: &[u8]) -> Result<Vec<(u32, i64)>, i32> {
     }
     let version = payload[0];
     let count = read_u32_be(payload, 4)? as usize;
+    if count > MAX_MP4_SAMPLES_PER_TRACK {
+        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+    }
     let needed = count
         .checked_mul(8)
         .and_then(|n| n.checked_add(8))
@@ -704,7 +716,7 @@ fn parse_stsc(payload: &[u8]) -> Result<Vec<StscRun>, i32> {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
     let count = read_u32_be(payload, 4)? as usize;
-    if count == 0 {
+    if count == 0 || count > MAX_MP4_SAMPLES_PER_TRACK {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
     let needed = count
@@ -738,6 +750,9 @@ fn parse_chunk_offsets(stco: Option<&[u8]>, co64: Option<&[u8]>) -> Result<Vec<u
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
         let count = read_u32_be(payload, 4)? as usize;
+        if count > MAX_MP4_SAMPLES_PER_TRACK {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         let needed = count
             .checked_mul(4)
             .and_then(|n| n.checked_add(8))
@@ -756,6 +771,9 @@ fn parse_chunk_offsets(stco: Option<&[u8]>, co64: Option<&[u8]>) -> Result<Vec<u
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
         let count = read_u32_be(payload, 4)? as usize;
+        if count > MAX_MP4_SAMPLES_PER_TRACK {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         let needed = count
             .checked_mul(8)
             .and_then(|n| n.checked_add(8))
@@ -777,6 +795,9 @@ fn parse_stss(payload: &[u8]) -> Result<BTreeSet<u32>, i32> {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
     let count = read_u32_be(payload, 4)? as usize;
+    if count > MAX_MP4_SAMPLES_PER_TRACK {
+        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+    }
     let needed = count
         .checked_mul(4)
         .and_then(|n| n.checked_add(8))
@@ -925,8 +946,10 @@ fn parse_trak(
             samples.push(DemuxedSample {
                 offset: cur_offset,
                 size,
-                timestamp_100ns: ticks_to_100ns(dts_ticks, u64::from(mdhd_timescale)) as i64,
-                duration_100ns: ticks_to_100ns(delta, u64::from(mdhd_timescale)) as i64,
+                timestamp_100ns: ticks_to_100ns(dts_ticks, u64::from(mdhd_timescale))
+                    .min(i64::MAX as u64) as i64,
+                duration_100ns: ticks_to_100ns(delta, u64::from(mdhd_timescale))
+                    .min(i64::MAX as u64) as i64,
                 is_keyframe,
             });
             dts_ticks = dts_ticks
@@ -1021,6 +1044,9 @@ pub fn parse_mp4(bytes: &[u8]) -> Result<ParsedMp4, i32> {
     let mut streams = Vec::new();
     for b in &moov_boxes {
         if &b.box_type == b"trak" {
+            if streams.len() >= MAX_MP4_TRACKS {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
             if let Some(stream) = parse_trak(b.payload, bytes.len(), 2)? {
                 streams.push(stream);
             }
@@ -1071,21 +1097,25 @@ pub fn parse_y4m(bytes: &[u8]) -> Result<ParsedY4m, i32> {
         if token.is_empty() {
             continue;
         }
-        let (tag, val) = token.split_at(1);
+        let mut chars = token.chars();
+        let Some(tag) = chars.next() else {
+            continue;
+        };
+        let val = chars.as_str();
         match tag {
-            "W" => {
+            'W' => {
                 let w = val
                     .parse::<u32>()
                     .map_err(|_| MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
                 width = Some(w);
             }
-            "H" => {
+            'H' => {
                 let h = val
                     .parse::<u32>()
                     .map_err(|_| MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
                 height = Some(h);
             }
-            "F" => {
+            'F' => {
                 let (num_s, den_s) = val
                     .split_once(':')
                     .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
@@ -1100,13 +1130,13 @@ pub fn parse_y4m(bytes: &[u8]) -> Result<ParsedY4m, i32> {
                 }
                 fps = (num, den);
             }
-            "C" => {
+            'C' => {
                 supported_420 = matches!(val, "420" | "420jpeg" | "420paldv" | "420mpeg2");
                 if !supported_420 {
                     return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
                 }
             }
-            "I" | "A" | "X" => {}
+            'I' | 'A' | 'X' => {}
             _ => return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE),
         }
     }
@@ -1166,4 +1196,204 @@ pub fn parse_y4m(bytes: &[u8]) -> Result<ParsedY4m, i32> {
         frame_bytes,
         frame_offsets,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mp4_box(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let total = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(&total.to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn mp4_full_box(tag: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(4 + payload.len());
+        body.push(version);
+        body.extend_from_slice(&flags.to_be_bytes()[1..4]);
+        body.extend_from_slice(payload);
+        mp4_box(tag, &body)
+    }
+
+    #[test]
+    fn mp4_box_header_edge_cases_and_depth_cap() {
+        // Invalid size < 8 (size = 0..7 except 0 EOF-extending and 1 largesize).
+        for sz in 2u32..8 {
+            let mut b = Vec::new();
+            b.extend_from_slice(&sz.to_be_bytes());
+            b.extend_from_slice(b"ftyp");
+            assert_eq!(
+                parse_boxes(&b, 0).unwrap_err(),
+                MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+            );
+        }
+
+        // size == 1 (64-bit largesize) truncated header and largesize < 16.
+        let mut large_trunc = Vec::new();
+        large_trunc.extend_from_slice(&1u32.to_be_bytes());
+        large_trunc.extend_from_slice(b"mdat");
+        large_trunc.extend_from_slice(&[0u8; 4]); // only 12 bytes total
+        assert_eq!(
+            parse_boxes(&large_trunc, 0).unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+
+        let mut large_too_small = Vec::new();
+        large_too_small.extend_from_slice(&1u32.to_be_bytes());
+        large_too_small.extend_from_slice(b"mdat");
+        large_too_small.extend_from_slice(&12u64.to_be_bytes());
+        assert_eq!(
+            parse_boxes(&large_too_small, 0).unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+
+        let mut large_overflow = Vec::new();
+        large_overflow.extend_from_slice(&1u32.to_be_bytes());
+        large_overflow.extend_from_slice(b"mdat");
+        large_overflow.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(
+            parse_boxes(&large_overflow, 0).unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+
+        // size == 0 extends to EOF cleanly.
+        let mut eof_box = Vec::new();
+        eof_box.extend_from_slice(&0u32.to_be_bytes());
+        eof_box.extend_from_slice(b"mdat");
+        eof_box.extend_from_slice(&[1, 2, 3, 4]);
+        let parsed = parse_boxes(&eof_box, 0).expect("size==0 EOF box");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].box_type, *b"mdat");
+        assert_eq!(parsed[0].payload, &[1, 2, 3, 4]);
+
+        // Depth cap rejection.
+        assert_eq!(
+            parse_boxes(&eof_box, MAX_BOX_DEPTH + 1).unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+    }
+
+    #[test]
+    fn mp4_table_caps_and_overflow_guards() {
+        // Huge counts in stts, ctts, stsz, stsc, stco, co64, stss must fail cleanly without OOM.
+        let huge = (MAX_MP4_SAMPLES_PER_TRACK as u32) + 1;
+        let mut hdr8 = vec![0u8; 8];
+        hdr8[4..8].copy_from_slice(&huge.to_be_bytes());
+        assert_eq!(
+            parse_stts(&hdr8).unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+        assert_eq!(
+            parse_ctts(&hdr8).unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+        assert_eq!(
+            parse_stsc(&hdr8).unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+        assert_eq!(
+            parse_chunk_offsets(Some(&hdr8), None).unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+        assert_eq!(
+            parse_chunk_offsets(None, Some(&hdr8)).unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+        assert_eq!(
+            parse_stss(&hdr8).unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+
+        let mut stsz_hdr = vec![0u8; 12];
+        stsz_hdr[4..8].copy_from_slice(&4u32.to_be_bytes()); // fixed_size = 4
+        stsz_hdr[8..12].copy_from_slice(&huge.to_be_bytes());
+        assert_eq!(
+            parse_stsz(&stsz_hdr).unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+
+        // Zero-count stsc and non-increasing first_chunk rejected.
+        let zero_stsc = [0u8; 8];
+        assert_eq!(
+            parse_stsc(&zero_stsc).unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+        let mut bad_stsc = vec![0u8; 8 + 24];
+        bad_stsc[4..8].copy_from_slice(&2u32.to_be_bytes());
+        bad_stsc[8..12].copy_from_slice(&2u32.to_be_bytes());
+        bad_stsc[20..24].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(
+            parse_stsc(&bad_stsc).unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+
+        // ticks_to_100ns and signed_ticks_to_100ns saturate safely.
+        assert_eq!(ticks_to_100ns(u64::MAX, 1), u64::MAX);
+        assert_eq!(ticks_to_100ns(100, 0), 0);
+        assert_eq!(signed_ticks_to_100ns(i64::MAX, 1), i64::MAX);
+        assert_eq!(signed_ticks_to_100ns(i64::MIN, 1), i64::MIN);
+        assert_eq!(signed_ticks_to_100ns(42, 0), 0);
+
+        // Y4M multi-byte UTF-8 header token must not panic.
+        let bad_y4m = "YUV4MPEG2 \u{00E9}foo W4 H4\n".as_bytes();
+        assert_eq!(
+            parse_y4m(bad_y4m).unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+    }
+
+    #[test]
+    fn mp4_malformed_fuzz_1000_iterations_no_panic() {
+        let mut seed_mp4 = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isom");
+        let mvhd = mp4_full_box(b"mvhd", 0, 0, &[0u8; 16]);
+        let moov = mp4_box(b"moov", &mvhd);
+        seed_mp4.extend_from_slice(&moov);
+
+        let mut state: u64 = 0x5EED_0702_CAFE_0001;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for i in 0..1_000usize {
+            let mut buf = if i % 2 == 0 {
+                seed_mp4.clone()
+            } else {
+                let len = (next_u64() as usize) % 256;
+                let mut v = Vec::with_capacity(len + 8);
+                v.extend_from_slice(&mp4_box(b"ftyp", b"isom\x00\x00\x00\x00"));
+                for _ in 0..len {
+                    v.push((next_u64() & 0xFF) as u8);
+                }
+                v
+            };
+
+            let mutations = 1 + ((next_u64() as usize) % 6);
+            for _ in 0..mutations {
+                if buf.is_empty() {
+                    break;
+                }
+                let idx = (next_u64() as usize) % buf.len();
+                match next_u64() % 4 {
+                    0 => buf[idx] = (next_u64() & 0xFF) as u8,
+                    1 => buf[idx] = 0xFF,
+                    2 => buf[idx] = 0x00,
+                    _ => buf[idx] ^= 1u8 << (next_u64() % 8),
+                }
+            }
+            if i % 5 == 0 && buf.len() > 4 {
+                let new_len = (next_u64() as usize) % buf.len();
+                buf.truncate(new_len);
+            }
+
+            let _ = parse_mp4(&buf);
+            let _ = parse_y4m(&buf);
+        }
+    }
 }

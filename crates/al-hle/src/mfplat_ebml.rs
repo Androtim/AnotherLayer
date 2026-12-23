@@ -484,9 +484,10 @@ fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
 }
 
 fn next_known_element(bytes: &[u8], pos: usize, end: usize) -> Result<(u32, usize, usize), i32> {
-    let (id, id_len) = read_ebml_id(bytes, pos)?;
+    let window = bytes.get(..end).ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+    let (id, id_len) = read_ebml_id(window, pos)?;
     let size_pos = pos + id_len;
-    let (size_opt, size_len) = read_ebml_size(bytes, size_pos)?;
+    let (size_opt, size_len) = read_ebml_size(window, size_pos)?;
     let payload_start = size_pos + size_len;
     let size = size_opt.ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     let size_usize = usize::try_from(size).map_err(|_| MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
@@ -948,7 +949,10 @@ fn parse_laced_frames(
     if payload_start >= payload_end {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
-    let frame_count = usize::from(bytes[payload_start]) + 1;
+    let window = bytes
+        .get(..payload_end)
+        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+    let frame_count = usize::from(window[payload_start]) + 1;
     let mut pos = payload_start + 1;
     let mut frames = Vec::with_capacity(frame_count);
 
@@ -959,7 +963,7 @@ fn parse_laced_frames(
             for _ in 0..(frame_count - 1) {
                 let mut sz = 0usize;
                 loop {
-                    let b = *bytes.get(pos).ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+                    let b = *window.get(pos).ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
                     pos += 1;
                     sz = sz
                         .checked_add(usize::from(b))
@@ -998,14 +1002,14 @@ fn parse_laced_frames(
             // EBML lacing: first size is unsigned VINT, middle sizes are signed VINT deltas.
             let mut sizes = Vec::with_capacity(frame_count - 1);
             if frame_count > 1 {
-                let (first_opt, len0) = read_ebml_size(bytes, pos)?;
+                let (first_opt, len0) = read_ebml_size(window, pos)?;
                 let first_u64 = first_opt.ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
                 let mut prev =
                     i64::try_from(first_u64).map_err(|_| MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
                 pos += len0;
                 sizes.push(usize::try_from(prev).map_err(|_| MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?);
                 for _ in 1..(frame_count - 1) {
-                    let (delta_opt, d_len) = read_ebml_size(bytes, pos)?;
+                    let (delta_opt, d_len) = read_ebml_size(window, pos)?;
                     let delta_raw = delta_opt.ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
                     pos += d_len;
                     let bias = (1i64 << (7 * d_len - 1)) - 1;
@@ -1050,20 +1054,27 @@ fn emit_block_samples(
     discard_padding_ns: i64,
     tracks: &mut [RawTrackBuilder],
 ) -> Result<(), i32> {
-    let (track_opt, tn_len) = read_ebml_size(bytes, block_start)?;
+    let window = bytes
+        .get(..block_end)
+        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+    let (track_opt, tn_len) = read_ebml_size(window, block_start)?;
     let track_num = track_opt.ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     if track_num == 0 {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
-    let header_pos = block_start + tn_len;
-    if header_pos + 3 > block_end {
+    let header_pos = block_start
+        .checked_add(tn_len)
+        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+    let payload_start = header_pos
+        .checked_add(3)
+        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+    if payload_start > block_end {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
-    let rel_ts = i16::from_be_bytes([bytes[header_pos], bytes[header_pos + 1]]);
-    let flags = bytes[header_pos + 2];
+    let rel_ts = i16::from_be_bytes([window[header_pos], window[header_pos + 1]]);
+    let flags = window[header_pos + 2];
     let is_keyframe = force_keyframe.unwrap_or((flags & 0x80) != 0);
     let lacing_mode = (flags >> 1) & 0x03;
-    let payload_start = header_pos + 3;
 
     let Some(track) = tracks
         .iter_mut()
@@ -1089,7 +1100,7 @@ fn emit_block_samples(
         if track.samples.len() >= MAX_EBML_SAMPLES_PER_TRACK {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
-        let frame_ts_ns = base_ts_ns + (idx as i128) * per_frame_ns;
+        let frame_ts_ns = base_ts_ns.saturating_add((idx as i128).saturating_mul(per_frame_ns));
         let ts_100ns = ns_to_100ns_i64(frame_ts_ns);
         let dur_100ns = if per_frame_ns > 0 {
             ns_to_100ns_i64(per_frame_ns)
@@ -1156,7 +1167,7 @@ fn parse_block_group(
     }
     if let Some((b_start, b_end)) = block_range {
         let dur_100ns = block_duration_ticks.map(|ticks| {
-            let ns = i128::from(ticks) * i128::from(timestamp_scale_ns);
+            let ns = i128::from(ticks).saturating_mul(i128::from(timestamp_scale_ns));
             ns_to_100ns_i64(ns)
         });
         emit_block_samples(
@@ -1200,13 +1211,16 @@ fn parse_cluster(
     let mut cluster_timestamp = 0u64;
     let mut pos = start;
     let end_limit = known_end.unwrap_or(limit_end);
+    let window = bytes
+        .get(..end_limit)
+        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     while pos < end_limit {
-        let (id, id_len) = read_ebml_id(bytes, pos)?;
+        let (id, id_len) = read_ebml_id(window, pos)?;
         if known_end.is_none() && is_segment_top_level_id(id) {
             return Ok(pos);
         }
         let size_pos = pos + id_len;
-        let (size_opt, size_len) = read_ebml_size(bytes, size_pos)?;
+        let (size_opt, size_len) = read_ebml_size(window, size_pos)?;
         let p_start = size_pos + size_len;
         let size = size_opt.ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         let sz_usize = usize::try_from(size).map_err(|_| MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
@@ -1374,10 +1388,9 @@ fn finalize_track(
             }
             let (subtype, compressed) = map_ebml_video_codec(&codec_id);
             let (fps_num, fps_den) = compute_fps_from_track(raw.default_duration_ns, &raw.samples);
-            let sample_end = raw
-                .samples
-                .last()
-                .map_or(0, |s| (s.timestamp_100ns + s.duration_100ns).max(0) as u64);
+            let sample_end = raw.samples.last().map_or(0, |s| {
+                s.timestamp_100ns.saturating_add(s.duration_100ns).max(0) as u64
+            });
             let duration_100ns = if sample_end > 0 {
                 sample_end
             } else {
@@ -1450,10 +1463,9 @@ fn finalize_track(
                     }
                 }
             }
-            let sample_end = raw
-                .samples
-                .last()
-                .map_or(0, |s| (s.timestamp_100ns + s.duration_100ns).max(0) as u64);
+            let sample_end = raw.samples.last().map_or(0, |s| {
+                s.timestamp_100ns.saturating_add(s.duration_100ns).max(0) as u64
+            });
             let duration_100ns = if sample_end > 0 {
                 sample_end
             } else {
@@ -1534,14 +1546,17 @@ pub fn parse_ebml(bytes: &[u8]) -> Result<ParsedEbml, i32> {
     let mut depth_steps = 0usize;
 
     pos = seg_start;
+    let seg_window = bytes
+        .get(..seg_end)
+        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     while pos < seg_end {
         depth_steps += 1;
         if depth_steps > MAX_EBML_DEPTH * 65_536 {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
-        let (id, id_len) = read_ebml_id(bytes, pos)?;
+        let (id, id_len) = read_ebml_id(seg_window, pos)?;
         let size_pos = pos + id_len;
-        let (size_opt, size_len) = read_ebml_size(bytes, size_pos)?;
+        let (size_opt, size_len) = read_ebml_size(seg_window, size_pos)?;
         let p_start = size_pos + size_len;
 
         if id == ID_CLUSTER {
@@ -2584,5 +2599,130 @@ mod tests {
         bad_colour.extend_from_slice(&ebml_elem(ID_MASTERING_METADATA, &bad_mastering));
         bad_colour.extend_from_slice(&[0x55, 0xBA, 0x84, 0x01]); // truncated uint
         let _ = parse_video_colour(&bad_colour, 0, bad_colour.len());
+    }
+
+    #[test]
+    fn ebml_truncated_lacing_and_timestamp_overflow_guards() {
+        // Xiph lacing that would read past payload_end must fail cleanly.
+        let xiph_trunc = [
+            0x01, // 2 frames
+            0xFF, 0xFF, // unterminated Xiph size inside block
+            0xAA, // trailing byte outside payload_end
+        ];
+        assert_eq!(
+            parse_laced_frames(&xiph_trunc, 0, 3, 1).unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+
+        // EBML lacing that would read past payload_end must fail cleanly.
+        let ebml_trunc = [
+            0x01, // 2 frames
+            0x40, // 2-byte VINT truncated by payload_end
+            0x01, // byte outside payload_end
+        ];
+        assert_eq!(
+            parse_laced_frames(&ebml_trunc, 0, 2, 3).unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+
+        // Block track number VINT truncated inside block_end must fail cleanly.
+        let block_trunc = [0x40, 0x01, 0x00, 0x00, 0x80];
+        let mut tracks = Vec::new();
+        assert_eq!(
+            emit_block_samples(&block_trunc, 0, 1, 0, 1_000_000, None, None, 0, &mut tracks)
+                .unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+
+        // Invalid VINT leading zero byte and >8-byte size sentinel rejected.
+        assert_eq!(
+            read_ebml_size(&[0x00, 0x01], 0).unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+        assert_eq!(
+            read_ebml_id(&[0x00, 0x01], 0).unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+        assert_eq!(
+            read_ebml_id(&[0x08, 0x01, 0x02, 0x03, 0x04], 0).unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+
+        // Track number 0 rejected cleanly.
+        let zero_tn_block = [0x80, 0x00, 0x00, 0x80, 0xAA];
+        assert_eq!(
+            emit_block_samples(
+                &zero_tn_block,
+                0,
+                zero_tn_block.len(),
+                0,
+                1_000_000,
+                None,
+                None,
+                0,
+                &mut tracks
+            )
+            .unwrap_err(),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+
+        // Huge BlockDuration * TimestampScale in BlockGroup must not panic.
+        let mut bg = ebml_elem(ID_BLOCK, &[0x81, 0x00, 0x00, 0x80, 0xAA]);
+        bg.extend_from_slice(&ebml_uint(ID_BLOCK_DURATION, u64::MAX));
+        let video_track = RawTrackBuilder {
+            track_number: Some(1),
+            track_type: Some(TRACK_TYPE_VIDEO),
+            codec_id: Some("V_VP9".to_owned()),
+            pixel_width: 16,
+            pixel_height: 16,
+            ..Default::default()
+        };
+        let _ = parse_block_group(&bg, 0, bg.len(), 0, u64::MAX, &mut [video_track]);
+    }
+
+    #[test]
+    fn ebml_malformed_fuzz_1000_iterations_no_panic() {
+        let seed = build_pcm_mkv("webm", "A_PCM/INT/LIT", 48_000.0, 2, 16, false);
+        let mut state: u64 = 0x5EED_0702_EB31_0002;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for i in 0..1_000usize {
+            let mut buf = if i % 2 == 0 {
+                seed.clone()
+            } else {
+                let len = (next_u64() as usize) % 256;
+                let mut v = Vec::with_capacity(len + 4);
+                v.extend_from_slice(&[0x1A, 0x45, 0xDF, 0xA3]);
+                for _ in 0..len {
+                    v.push((next_u64() & 0xFF) as u8);
+                }
+                v
+            };
+
+            let mutations = 1 + ((next_u64() as usize) % 8);
+            for _ in 0..mutations {
+                if buf.is_empty() {
+                    break;
+                }
+                let idx = (next_u64() as usize) % buf.len();
+                match next_u64() % 4 {
+                    0 => buf[idx] = (next_u64() & 0xFF) as u8,
+                    1 => buf[idx] = 0xFF,
+                    2 => buf[idx] = 0x00,
+                    _ => buf[idx] ^= 1u8 << (next_u64() % 8),
+                }
+            }
+            if i % 5 == 0 && buf.len() > 4 {
+                let new_len = (next_u64() as usize) % buf.len();
+                buf.truncate(new_len);
+            }
+
+            let _ = parse_ebml(&buf);
+        }
     }
 }
