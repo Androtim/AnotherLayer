@@ -717,8 +717,7 @@ fn classify_gdk_symbol_by_prefix(module_stem: &str, name: &str) -> ImportResolut
         || name.starts_with("Xbl")
         || name.starts_with("HC")
         || name.starts_with("PIX")
-        || module_stem.starts_with("pix")
-        || module_stem.starts_with("winpix")
+        || is_microsoft_pix_dll(module_stem)
         || module_stem.starts_with("libhttpclient")
     {
         return ImportResolution::HleStubbed;
@@ -795,6 +794,12 @@ fn is_native_win32_dll(module_stem: &str) -> bool {
     )
 }
 
+fn is_microsoft_pix_dll(module_stem: &str) -> bool {
+    matches!(module_stem, "pix" | "pix32" | "pix64")
+        || module_stem.starts_with("pixeventruntime")
+        || module_stem.starts_with("winpix")
+}
+
 fn is_gdk_or_dx_dll(module_stem: &str) -> bool {
     module_stem == "xgameruntime"
         || module_stem.starts_with("xgameruntime")
@@ -809,8 +814,7 @@ fn is_gdk_or_dx_dll(module_stem: &str) -> bool {
         || module_stem.starts_with("d3d12")
         || module_stem == "dxgi"
         || module_stem.starts_with("dstorage")
-        || module_stem.starts_with("pix")
-        || module_stem.starts_with("winpix")
+        || is_microsoft_pix_dll(module_stem)
         || module_stem == "kernelx"
         || module_stem == "xboxbvhbuilder"
         || matches!(module_stem, "xg_xs" | "xg_x" | "xg")
@@ -1033,5 +1037,48 @@ mod tests {
             ),
             ImportResolution::HleImplemented
         );
+    }
+
+    #[test]
+    fn pixman_is_not_misclassified_as_microsoft_pix() {
+        for (dll, sym) in [
+            ("pixman-1-0.dll", "pixman_image_create_bits"),
+            ("pixman.dll", "pixman_image_composite32"),
+            ("pixmap.dll", "pixmap_create"),
+        ] {
+            assert_eq!(
+                classify_import(
+                    dll,
+                    &ImportSymbol::ByName {
+                        hint: 0,
+                        name: sym.to_owned(),
+                    },
+                ),
+                ImportResolution::Unsupported,
+                "{dll}!{sym} must not be classified as Microsoft PIX"
+            );
+        }
+
+        for (dll, sym) in [
+            ("WinPixEventRuntime.dll", "PIXBeginEvent"),
+            ("WinPixEventRuntime.dll", "BeginEventOnCommandList"),
+            ("WinPixEventRuntime_UAP.dll", "SetMarkerOnCommandList"),
+            ("pixeventruntime.dll", "EndEventOnCommandList"),
+            ("pix32.dll", "EndEventOnCommandList"),
+            ("pix64.dll", "EndEventOnCommandList"),
+            ("pix.dll", "PIXSetMarker"),
+        ] {
+            assert_eq!(
+                classify_import(
+                    dll,
+                    &ImportSymbol::ByName {
+                        hint: 0,
+                        name: sym.to_owned(),
+                    },
+                ),
+                ImportResolution::HleStubbed,
+                "{dll}!{sym} should still be classified as HleStubbed"
+            );
+        }
     }
 }
