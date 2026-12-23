@@ -185,7 +185,21 @@ struct AsyncReadTask {
 #[derive(Default)]
 struct WorkQueueInner {
     shutdown: bool,
+    #[cfg(test)]
+    paused: bool,
     tasks: VecDeque<AsyncReadTask>,
+}
+
+#[cfg(test)]
+#[inline]
+fn queue_is_paused(q: &WorkQueueInner) -> bool {
+    q.paused
+}
+
+#[cfg(not(test))]
+#[inline]
+fn queue_is_paused(_q: &WorkQueueInner) -> bool {
+    false
 }
 
 /// Thread-safe Win32 IOCP + Async Overlapped I/O runtime layered strictly over [`VfsRouter`].
@@ -312,6 +326,18 @@ impl AsyncIoManager {
     #[must_use]
     pub fn live_worker_count(&self) -> usize {
         self.live_worker_threads.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn set_workers_paused(&self, paused: bool) {
+        let (lock, cv) = &*self.work_queue;
+        let mut q = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.paused = paused;
+        if !paused {
+            cv.notify_all();
+        }
     }
 
     /// Returns the clamped concurrency limit configured on an open completion port.
@@ -1218,14 +1244,16 @@ fn worker_loop(
             let mut q = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while q.tasks.is_empty() && !q.shutdown {
+            while !q.shutdown && (q.tasks.is_empty() || queue_is_paused(&q)) {
                 q = cv
                     .wait(q)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
+            if q.shutdown && (q.tasks.is_empty() || queue_is_paused(&q)) {
+                break;
+            }
             match q.tasks.pop_front() {
                 Some(t) => t,
-                None if q.shutdown => break,
                 None => continue,
             }
         };
@@ -1378,8 +1406,9 @@ mod tests {
 
         let rec = test_recorder();
         let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_id)));
-        // Single worker so queued trailing reads are deterministically pending before cancellation.
+        // Single worker paused while requests are queued so cancellation is 100% deterministic.
         let mgr = AsyncIoManager::with_workers(Arc::clone(&next_id), Arc::clone(&threading), 1);
+        mgr.set_workers_paused(true);
         let live_workers_ref = Arc::clone(&mgr.live_worker_threads);
 
         let fh = vfs.create_file("T:\\big.bin", false, &rec).unwrap();
@@ -1388,7 +1417,7 @@ mod tests {
             .unwrap();
         let ev = threading.create_event(true, false, &rec);
 
-        // Queue several large reads so the trailing target request sits in the queue.
+        // Queue several large reads plus the trailing target request while the worker is paused.
         let mut filler_ids = Vec::new();
         for idx in 0..8u64 {
             let id = mgr
@@ -1411,6 +1440,9 @@ mod tests {
 
         let canceled = mgr.cancel_io_ex(fh, Some(target_ptr), &rec).unwrap();
         assert_eq!(canceled, 1);
+
+        // Unpause the worker so it skips the canceled target and executes the 8 filler reads.
+        mgr.set_workers_paused(false);
 
         let res = mgr
             .get_overlapped_result(target_id, true, INFINITE, &rec)
@@ -1657,12 +1689,20 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        // Closing port wakes blocked waiter with ERROR_ABANDONED_WAIT_0
+        // Closing port wakes blocked waiter with ERROR_ABANDONED_WAIT_0.
+        // Hold a probe Arc clone so strong_count reaches >= 3 once the waiter passes lookup_port.
+        let port_probe = mgr.lookup_port(p_default).unwrap();
         let mgr_w = Arc::clone(&mgr);
         let rec_w = rec.clone();
         let waiter =
             thread::spawn(move || mgr_w.get_queued_completion_status(p_default, INFINITE, &rec_w));
-        thread::sleep(Duration::from_millis(25));
+        for _ in 0..500 {
+            if Arc::strong_count(&port_probe) >= 3 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(port_probe);
         assert!(mgr.close_port(p_default, &rec));
         let wait_err = waiter.join().unwrap().unwrap_err();
         assert!(wait_err
@@ -1682,12 +1722,15 @@ mod tests {
         assert!(!mgr.close_port(p_default, &rec));
         assert!(mgr.close_port(p_clamped, &rec));
 
-        // CancelIo only cancels requests issued by the calling thread
+        // CancelIo only cancels requests issued by the calling thread.
+        // Pause the worker while queuing and checking thread ownership so fast runners
+        // cannot drain the queue before cancel_io runs.
         let mgr_s = Arc::new(AsyncIoManager::with_workers(
             Arc::clone(&next_id),
             Arc::new(ThreadingRuntime::new(Arc::clone(&next_id))),
             1,
         ));
+        mgr_s.set_workers_paused(true);
         let big_bytes = deterministic_asset_bytes(2 * 1024 * 1024);
         fs::write(sandbox.join("big_cancel.bin"), &big_bytes).unwrap();
         let fh = vfs.create_file("T:\\big_cancel.bin", false, &rec).unwrap();
@@ -1707,12 +1750,16 @@ mod tests {
             .unwrap();
         assert_eq!(canceled_other, 0);
         let canceled_here = mgr_s.cancel_io(fh, &rec).unwrap();
-        assert!(canceled_here >= 1);
+        assert_eq!(canceled_here, rids.len() as u32);
+        // Resume the worker so it drains the canceled entries cleanly.
+        mgr_s.set_workers_paused(false);
         for rid in rids {
             let ov = mgr_s
                 .get_overlapped_result_ex(rid, 5_000, false, &rec)
                 .unwrap();
             assert!(ov.completed);
+            assert_eq!(ov.error_code, ERROR_OPERATION_ABORTED);
+            assert_eq!(ov.bytes_transferred, 0);
             assert!(mgr_s.release_request(rid));
         }
         assert!(vfs.close_handle(fh, &rec));
