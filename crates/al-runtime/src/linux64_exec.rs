@@ -1520,6 +1520,20 @@ fn push_posix_segments<'a>(parts: &mut Vec<&'a str>, raw: &'a str) -> Result<(),
     Ok(())
 }
 
+fn strip_win32_device_prefix(trimmed: &str) -> &str {
+    trimmed
+        .strip_prefix(r"\\.\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\"))
+        .or_else(|| trimmed.strip_prefix(r"\??\"))
+        .or_else(|| trimmed.strip_prefix("//./"))
+        .or_else(|| trimmed.strip_prefix("//?/"))
+        .unwrap_or(trimmed)
+}
+
+fn is_nul_device_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("NUL") || name.eq_ignore_ascii_case("nul:")
+}
+
 fn normalize_guest_path(cwd: &str, raw: &str) -> Result<NormalizedGuestPath, ()> {
     let trimmed = raw.trim_end_matches('\0').trim();
     if trimmed.is_empty() {
@@ -1532,7 +1546,7 @@ fn normalize_guest_path(cwd: &str, raw: &str) -> Result<NormalizedGuestPath, ()>
             }
         });
     }
-    if trimmed.eq_ignore_ascii_case("NUL") || trimmed.eq_ignore_ascii_case("nul:") {
+    if is_nul_device_name(strip_win32_device_prefix(trimmed)) {
         return Ok(NormalizedGuestPath::DeviceNull);
     }
     let (had_nt_prefix, after_prefix) = if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
@@ -21117,10 +21131,7 @@ fn system_time_to_unix_secs(st: Result<SystemTime, std::io::Error>) -> i64 {
 }
 
 fn open_crt_fd_by_path(env: &LinuxExecEnv, raw_path: &str, mode_str: &str) -> Result<i32, i32> {
-    let norm = raw_path
-        .trim()
-        .trim_start_matches(r"\\.\")
-        .trim_start_matches(r"\\?\");
+    let norm = strip_win32_device_prefix(raw_path.trim());
     let trimmed_mode = mode_str.trim_start();
     if norm.eq_ignore_ascii_case("CONOUT$") {
         return Ok(1);
@@ -21165,7 +21176,7 @@ fn open_crt_fd_by_path(env: &LinuxExecEnv, raw_path: &str, mode_str: &str) -> Re
         }
         _ => return Err(22),
     }
-    let host_path = if norm.eq_ignore_ascii_case("NUL") {
+    let host_path = if is_nul_device_name(norm) {
         PathBuf::from("/dev/null")
     } else {
         resolve_linux_path(env, raw_path)
@@ -25532,10 +25543,7 @@ fn gfinal_hook_get_errno() -> i32 {
 
 fn gfinal_hook_open_fd_flags(raw_path: &str, oflag: i32, _pmode: i32) -> Result<i32, i32> {
     let env = LinuxExecEnv::get_env().ok_or(22)?;
-    let norm = raw_path
-        .trim()
-        .trim_start_matches(r"\\.\")
-        .trim_start_matches(r"\\?\");
+    let norm = strip_win32_device_prefix(raw_path.trim());
     if norm.eq_ignore_ascii_case("CONOUT$") {
         return Ok(1);
     }
@@ -25570,7 +25578,7 @@ fn gfinal_hook_open_fd_flags(raw_path: &str, oflag: i32, _pmode: i32) -> Result<
     if trunc && write {
         opts.truncate(true);
     }
-    let host_path = if norm.eq_ignore_ascii_case("NUL") {
+    let host_path = if is_nul_device_name(norm) {
         PathBuf::from("/dev/null")
     } else {
         resolve_linux_path(&env, raw_path)

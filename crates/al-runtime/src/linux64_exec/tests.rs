@@ -660,10 +660,36 @@ fn guest_path_normalization_sandbox_c_root_and_traversal_guards() {
         normalize_guest_path("/tmp/godot_proj", "project.godot"),
         Ok(NormalizedGuestPath::Posix(ref p)) if p == "/tmp/godot_proj/project.godot"
     ));
-    assert!(matches!(
-        normalize_guest_path(r"D:\", "nul:"),
-        Ok(NormalizedGuestPath::DeviceNull)
-    ));
+    for nul_path in [
+        "NUL",
+        "nul",
+        "nul:",
+        r"\\.\NUL",
+        r"\\.\nul",
+        r"\\.\nul:",
+        r"\\?\NUL",
+        r"\\?\nul:",
+        r"\??\NUL",
+        r"\??\nul:",
+        "//./NUL",
+        "//?/NUL",
+    ] {
+        assert!(
+            matches!(
+                normalize_guest_path(r"D:\", nul_path),
+                Ok(NormalizedGuestPath::DeviceNull)
+            ),
+            "expected DeviceNull for {nul_path:?}"
+        );
+    }
+    assert_eq!(strip_win32_device_prefix(r"\\.\CONOUT$"), "CONOUT$");
+    assert_eq!(strip_win32_device_prefix(r"\\?\CONIN$"), "CONIN$");
+    assert_eq!(strip_win32_device_prefix(r"\??\CON"), "CON");
+    assert_eq!(strip_win32_device_prefix("//./CONOUT$"), "CONOUT$");
+    assert_eq!(strip_win32_device_prefix("//?/CONIN$"), "CONIN$");
+    assert!(normalize_guest_path(r"D:\", r"\\.\\etc\passwd").is_err());
+    assert!(normalize_guest_path(r"D:\", r"\\.\UNC\server\share").is_err());
+    assert!(normalize_guest_path(r"D:\", r"\\.\server\share").is_err());
     assert!(normalize_guest_path(r"D:\proj", r"..\..\etc\passwd").is_err());
     assert!(normalize_guest_path(r"T:\", r"T:\..\outside").is_err());
     assert!(normalize_guest_path(r"D:\", r"\\server\share\file").is_err());
