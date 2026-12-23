@@ -36,6 +36,8 @@ pub const ICO_MAX_DIM: u32 = 1024;
 pub const TIFF_MAX_PAGES: usize = 64;
 /// Maximum number of directory entries accepted per TIFF IFD.
 const TIFF_MAX_IFD_ENTRIES: usize = 4096;
+/// Maximum number of integer values read for any single TIFF array tag.
+const TIFF_MAX_TAG_VALUES: usize = 65_536;
 
 const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
@@ -76,17 +78,20 @@ struct IcoEntry {
 }
 
 fn read_le_u16(data: &[u8], off: usize) -> Result<u16, i32> {
-    let b = data.get(off..off + 2).ok_or(WINCODEC_ERR_BADHEADER)?;
+    let end = off.checked_add(2).ok_or(WINCODEC_ERR_BADHEADER)?;
+    let b = data.get(off..end).ok_or(WINCODEC_ERR_BADHEADER)?;
     Ok(u16::from_le_bytes([b[0], b[1]]))
 }
 
 fn read_le_u32(data: &[u8], off: usize) -> Result<u32, i32> {
-    let b = data.get(off..off + 4).ok_or(WINCODEC_ERR_BADHEADER)?;
+    let end = off.checked_add(4).ok_or(WINCODEC_ERR_BADHEADER)?;
+    let b = data.get(off..end).ok_or(WINCODEC_ERR_BADHEADER)?;
     Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 fn read_le_i32(data: &[u8], off: usize) -> Result<i32, i32> {
-    let b = data.get(off..off + 4).ok_or(WINCODEC_ERR_BADHEADER)?;
+    let end = off.checked_add(4).ok_or(WINCODEC_ERR_BADHEADER)?;
+    let b = data.get(off..end).ok_or(WINCODEC_ERR_BADHEADER)?;
     Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
@@ -276,6 +281,9 @@ fn decode_ico_dib(entry: &[u8]) -> Result<DecodedImage, i32> {
 
 /// Decodes all entries of an ICO (type 1) or CUR (type 2) container into `32bppBGRA` frames.
 pub(crate) fn decode_ico(data: &[u8]) -> Result<Vec<DecodedImage>, i32> {
+    if data.len() > crate::wic_com::WIC_MAX_INPUT_BYTES {
+        return Err(E_OUTOFMEMORY);
+    }
     if data.len() < 6 {
         return Err(WINCODEC_ERR_BADHEADER);
     }
@@ -382,7 +390,8 @@ struct TiffReader<'a> {
 
 impl<'a> TiffReader<'a> {
     fn read_u16(&self, off: usize) -> Result<u16, i32> {
-        let b = self.data.get(off..off + 2).ok_or(WINCODEC_ERR_BADHEADER)?;
+        let end = off.checked_add(2).ok_or(WINCODEC_ERR_BADHEADER)?;
+        let b = self.data.get(off..end).ok_or(WINCODEC_ERR_BADHEADER)?;
         Ok(if self.le {
             u16::from_le_bytes([b[0], b[1]])
         } else {
@@ -391,7 +400,8 @@ impl<'a> TiffReader<'a> {
     }
 
     fn read_u32(&self, off: usize) -> Result<u32, i32> {
-        let b = self.data.get(off..off + 4).ok_or(WINCODEC_ERR_BADHEADER)?;
+        let end = off.checked_add(4).ok_or(WINCODEC_ERR_BADHEADER)?;
+        let b = self.data.get(off..end).ok_or(WINCODEC_ERR_BADHEADER)?;
         Ok(if self.le {
             u32::from_le_bytes([b[0], b[1], b[2], b[3]])
         } else {
@@ -399,7 +409,7 @@ impl<'a> TiffReader<'a> {
         })
     }
 
-    fn read_entry_ints(&self, entry: &IfdEntry) -> Result<Vec<u64>, i32> {
+    fn read_entry_ints(&self, entry: &IfdEntry, max_count: usize) -> Result<Vec<u64>, i32> {
         let elem_size = match entry.field_type {
             1 | 2 | 6 | 7 => 1usize,
             3 | 8 => 2usize,
@@ -407,6 +417,9 @@ impl<'a> TiffReader<'a> {
             _ => return Err(WINCODEC_ERR_BADHEADER),
         };
         let count = entry.count as usize;
+        if count > max_count {
+            return Err(E_OUTOFMEMORY);
+        }
         let total = count.checked_mul(elem_size).ok_or(WINCODEC_ERR_BADHEADER)?;
         let raw_bytes: &[u8] = if total <= 4 {
             &entry.raw_val[..total]
@@ -467,7 +480,7 @@ impl<'a> TiffReader<'a> {
                 }
             }
             3 | 4 => {
-                let vals = self.read_entry_ints(entry)?;
+                let vals = self.read_entry_ints(entry, 16)?;
                 Ok(vals.first().map(|&v| v as f64))
             }
             _ => Ok(None),
@@ -560,7 +573,7 @@ fn parse_ifd(reader: &TiffReader<'_>, ifd_off: usize) -> Result<(TiffTags, usize
         };
 
         let to_u32_first = |r: &TiffReader<'_>, e: &IfdEntry| -> Result<u32, i32> {
-            let vals = r.read_entry_ints(e)?;
+            let vals = r.read_entry_ints(e, 16)?;
             let first = vals.first().copied().ok_or(WINCODEC_ERR_BADHEADER)?;
             u32::try_from(first).map_err(|_| WINCODEC_ERR_BADHEADER)
         };
@@ -569,7 +582,7 @@ fn parse_ifd(reader: &TiffReader<'_>, ifd_off: usize) -> Result<(TiffTags, usize
             u16::try_from(v).map_err(|_| WINCODEC_ERR_BADHEADER)
         };
         let to_usize_vec = |r: &TiffReader<'_>, e: &IfdEntry| -> Result<Vec<usize>, i32> {
-            let vals = r.read_entry_ints(e)?;
+            let vals = r.read_entry_ints(e, TIFF_MAX_TAG_VALUES)?;
             vals.into_iter()
                 .map(|v| usize::try_from(v).map_err(|_| WINCODEC_ERR_BADHEADER))
                 .collect()
@@ -579,7 +592,7 @@ fn parse_ifd(reader: &TiffReader<'_>, ifd_off: usize) -> Result<(TiffTags, usize
             256 => tags.width = Some(to_u32_first(reader, &entry)?),
             257 => tags.height = Some(to_u32_first(reader, &entry)?),
             258 => {
-                let vals = reader.read_entry_ints(&entry)?;
+                let vals = reader.read_entry_ints(&entry, 16)?;
                 tags.bits_per_sample = vals
                     .into_iter()
                     .map(|v| u16::try_from(v).map_err(|_| WINCODEC_ERR_BADHEADER))
@@ -597,7 +610,7 @@ fn parse_ifd(reader: &TiffReader<'_>, ifd_off: usize) -> Result<(TiffTags, usize
             296 => tags.resolution_unit = to_u16_first(reader, &entry)?,
             317 => tags.predictor = to_u16_first(reader, &entry)?,
             320 => {
-                let vals = reader.read_entry_ints(&entry)?;
+                let vals = reader.read_entry_ints(&entry, 768)?;
                 tags.color_map = Some(
                     vals.into_iter()
                         .map(|v| u16::try_from(v).map_err(|_| WINCODEC_ERR_BADHEADER))
@@ -609,7 +622,7 @@ fn parse_ifd(reader: &TiffReader<'_>, ifd_off: usize) -> Result<(TiffTags, usize
             324 => tags.tile_offsets = Some(to_usize_vec(reader, &entry)?),
             325 => tags.tile_byte_counts = Some(to_usize_vec(reader, &entry)?),
             338 => {
-                let vals = reader.read_entry_ints(&entry)?;
+                let vals = reader.read_entry_ints(&entry, 16)?;
                 tags.extra_samples = vals
                     .into_iter()
                     .map(|v| u16::try_from(v).map_err(|_| WINCODEC_ERR_BADHEADER))
@@ -627,7 +640,10 @@ fn parse_ifd(reader: &TiffReader<'_>, ifd_off: usize) -> Result<(TiffTags, usize
 }
 
 fn decompress_packbits(src: &[u8], expected_len: usize) -> Result<Vec<u8>, i32> {
-    let mut out = Vec::with_capacity(expected_len.min(WIC_MAX_DECODED_BYTES));
+    let initial_cap = expected_len
+        .min(src.len().saturating_mul(8).max(4096))
+        .min(1024 * 1024);
+    let mut out = Vec::with_capacity(initial_cap);
     let mut pos = 0usize;
     while out.len() < expected_len {
         if pos >= src.len() {
@@ -702,7 +718,10 @@ fn decompress_tiff_lzw(src: &[u8], expected_len: usize) -> Result<Vec<u8>, i32> 
         first_char[i] = i as u8;
     }
 
-    let mut out = Vec::with_capacity(expected_len.min(WIC_MAX_DECODED_BYTES));
+    let initial_cap = expected_len
+        .min(src.len().saturating_mul(8).max(4096))
+        .min(1024 * 1024);
+    let mut out = Vec::with_capacity(initial_cap);
     let mut stack = [0u8; 4096];
 
     while out.len() < expected_len {
@@ -902,7 +921,7 @@ fn compute_dpi(tags: &TiffTags) -> (f64, f64) {
     };
     let sanitize = |v: Option<f64>| -> f64 {
         match v {
-            Some(x) if x.is_finite() && x > 0.0 => x * scale,
+            Some(x) if x.is_finite() && x > 0.0 && (x * scale).is_finite() => x * scale,
             _ => 96.0,
         }
     };
@@ -1198,6 +1217,9 @@ fn decode_tiff_page(
 
 /// Decodes all pages of a TIFF container along with per-page `(dpi_x, dpi_y)`.
 pub(crate) fn decode_tiff_with_dpi(data: &[u8]) -> Result<Vec<(DecodedImage, f64, f64)>, i32> {
+    if data.len() > crate::wic_com::WIC_MAX_INPUT_BYTES {
+        return Err(E_OUTOFMEMORY);
+    }
     if data.len() < 8 {
         return Err(WINCODEC_ERR_BADHEADER);
     }

@@ -23,6 +23,7 @@ use al_core::{ErrorKind, FlightRecorder, HleCallDisposition};
 use al_shader::crc32_ieee;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
+use std::io::Read;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -566,6 +567,10 @@ impl ExtImage {
 
     fn scale(&self, dst_width: u32, dst_height: u32, mode: u32) -> Result<Self, i32> {
         let bpp = self.format.bytes_per_pixel();
+        let expected_src = validate_image_dims(self.width, self.height, bpp)?;
+        if self.pixels.len() < expected_src {
+            return Err(WINCODEC_ERR_BADIMAGE);
+        }
         let total = validate_image_dims(dst_width, dst_height, bpp)?;
         if dst_width == self.width && dst_height == self.height {
             return Ok(self.clone());
@@ -744,6 +749,10 @@ impl ExtImage {
         let dw = dst_w as usize;
         let dh = dst_h as usize;
         let bpp = self.format.bytes_per_pixel();
+        let expected_src = validate_image_dims(self.width, self.height, bpp)?;
+        if self.pixels.len() < expected_src {
+            return Err(WINCODEC_ERR_BADIMAGE);
+        }
         let total = validate_image_dims(dst_w, dst_h, bpp)?;
         let mut out = vec![0u8; total];
         for sy in 0..sh {
@@ -1159,6 +1168,15 @@ fn copy_packed_rows(
     if rh == 0 || rw == 0 {
         return Ok(());
     }
+    let src_needed = ry
+        .checked_add(rh - 1)
+        .and_then(|last_row| last_row.checked_mul(src_stride))
+        .and_then(|off| rx.checked_mul(bpp).and_then(|x_off| off.checked_add(x_off)))
+        .and_then(|off| off.checked_add(copy_row_bytes))
+        .ok_or(WINCODEC_ERR_BADIMAGE)?;
+    if src_pixels.len() < src_needed {
+        return Err(WINCODEC_ERR_BADIMAGE);
+    }
     let needed = (rh - 1)
         .checked_mul(dst_stride_usize)
         .and_then(|v| v.checked_add(copy_row_bytes))
@@ -1215,6 +1233,11 @@ impl DecodedImage {
 
     /// Converts this image into `dst_format`.
     pub fn convert(&self, dst_format: WicPixelFormat) -> Result<Self, i32> {
+        let src_bpp = self.format.bytes_per_pixel();
+        let expected_src = validate_image_dims(self.width, self.height, src_bpp)?;
+        if self.pixels.len() < expected_src {
+            return Err(WINCODEC_ERR_BADIMAGE);
+        }
         if self.format == dst_format {
             return Ok(self.clone());
         }
@@ -1227,10 +1250,9 @@ impl DecodedImage {
         if out_bytes > WIC_MAX_DECODED_BYTES {
             return Err(E_OUTOFMEMORY);
         }
-        let src_bpp = self.format.bytes_per_pixel();
         let mut out = Vec::with_capacity(out_bytes);
 
-        for px in self.pixels.chunks_exact(src_bpp) {
+        for px in self.pixels[..expected_src].chunks_exact(src_bpp) {
             let (r, g, b, a) = match self.format {
                 WicPixelFormat::Gray8 => (px[0], px[0], px[0], 255),
                 WicPixelFormat::Rgb24 => (px[0], px[1], px[2], 255),
@@ -1280,6 +1302,10 @@ impl DecodedImage {
     /// sampling for mode `0`, and bilinear sampling otherwise.
     pub fn scale(&self, dst_width: u32, dst_height: u32, mode: u32) -> Result<Self, i32> {
         let bpp = self.format.bytes_per_pixel();
+        let expected_src = validate_image_dims(self.width, self.height, bpp)?;
+        if self.pixels.len() < expected_src {
+            return Err(WINCODEC_ERR_BADIMAGE);
+        }
         let total = validate_image_dims(dst_width, dst_height, bpp)?;
         if dst_width == self.width && dst_height == self.height {
             return Ok(self.clone());
@@ -1443,6 +1469,10 @@ impl DecodedImage {
         let dw = dst_w as usize;
         let dh = dst_h as usize;
         let bpp = self.format.bytes_per_pixel();
+        let expected_src = validate_image_dims(self.width, self.height, bpp)?;
+        if self.pixels.len() < expected_src {
+            return Err(WINCODEC_ERR_BADIMAGE);
+        }
         let total = validate_image_dims(dst_w, dst_h, bpp)?;
         let mut out = vec![0u8; total];
 
@@ -1786,7 +1816,9 @@ impl HuffmanTable {
         let mut total = 0u16;
         for len in 1..=MAX_HUFFMAN_BITS {
             offsets[len] = total;
-            total += counts[len];
+            total = total
+                .checked_add(counts[len])
+                .ok_or(WINCODEC_ERR_BADIMAGE)?;
         }
 
         let mut symbols = vec![0u16; usize::from(total)];
@@ -2889,6 +2921,32 @@ unsafe fn init_out_ptr<T>(out: *mut *mut T) -> Result<(), i32> {
     Ok(())
 }
 
+fn read_file_bounded(path: &std::path::Path, max_bytes: usize) -> Result<Vec<u8>, i32> {
+    let file = std::fs::File::open(path).map_err(|_| HRESULT_FILE_NOT_FOUND)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| HRESULT_FILE_NOT_FOUND)?;
+    if buf.len() > max_bytes {
+        return Err(E_OUTOFMEMORY);
+    }
+    Ok(buf)
+}
+
+fn saturating_inc_ref(ref_count: &AtomicU32) -> u32 {
+    let mut cur = ref_count.load(Ordering::Relaxed);
+    loop {
+        if cur == u32::MAX {
+            return u32::MAX;
+        }
+        let next = cur + 1;
+        match ref_count.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 // ---- `IUnknown` Common Methods ----
 
 unsafe extern "win64" fn wic_query_interface(
@@ -2938,7 +2996,7 @@ unsafe extern "win64" fn wic_query_interface(
         }
     };
     if supported {
-        obj.ref_count.fetch_add(1, Ordering::Relaxed);
+        let _ = saturating_inc_ref(&obj.ref_count);
         unsafe { ptr::write_unaligned(ppv, this.cast()) };
         S_OK
     } else {
@@ -2950,7 +3008,7 @@ unsafe extern "win64" fn wic_add_ref(this: *mut WicComObject) -> u32 {
     let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
         return 0;
     };
-    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+    saturating_inc_ref(&obj.ref_count)
 }
 
 unsafe extern "win64" fn wic_release(this: *mut WicComObject) -> u32 {
@@ -3151,14 +3209,9 @@ unsafe extern "win64" fn wic_factory_create_decoder_from_filename(
             };
         }
     };
-    let Ok(meta) = std::fs::metadata(&host_path) else {
-        return HRESULT_FILE_NOT_FOUND;
-    };
-    if meta.len() > WIC_MAX_INPUT_BYTES as u64 {
-        return E_OUTOFMEMORY;
-    }
-    let Ok(bytes) = std::fs::read(&host_path) else {
-        return HRESULT_FILE_NOT_FOUND;
+    let bytes = match read_file_bounded(&host_path, WIC_MAX_INPUT_BYTES) {
+        Ok(b) => b,
+        Err(hr) => return hr,
     };
     let (container, decoded_frames) = match decode_image_frames_with_dpi_ext(&bytes) {
         Ok(res) => res,
@@ -3211,12 +3264,10 @@ unsafe extern "win64" fn wic_factory_create_decoder_from_file_handle(
     if size > WIC_MAX_INPUT_BYTES as u64 {
         return E_OUTOFMEMORY;
     }
-    let Ok(bytes) = std::fs::read(&host_path) else {
-        return HRESULT_FILE_NOT_FOUND;
+    let bytes = match read_file_bounded(&host_path, WIC_MAX_INPUT_BYTES) {
+        Ok(b) => b,
+        Err(hr) => return hr,
     };
-    if bytes.len() > WIC_MAX_INPUT_BYTES {
-        return E_OUTOFMEMORY;
-    }
     let (container, decoded_frames) = match decode_image_frames_with_dpi_ext(&bytes) {
         Ok(res) => res,
         Err(hr) => return hr,
@@ -5145,9 +5196,9 @@ unsafe extern "win64" fn wic_stream_init_from_filename(
             }
         }
         let data = if wants_read {
-            match std::fs::read(&host_path) {
-                Ok(d) if d.len() <= WIC_MAX_INPUT_BYTES => d,
-                Ok(_) => return E_OUTOFMEMORY,
+            match read_file_bounded(&host_path, WIC_MAX_INPUT_BYTES) {
+                Ok(d) => d,
+                Err(E_OUTOFMEMORY) => return E_OUTOFMEMORY,
                 Err(_) => Vec::new(),
             }
         } else {
@@ -5164,10 +5215,9 @@ unsafe extern "win64" fn wic_stream_init_from_filename(
         inner.dirty = false;
         return S_OK;
     }
-    let data = match std::fs::read(&host_path) {
-        Ok(d) if d.len() <= WIC_MAX_INPUT_BYTES => d,
-        Ok(_) => return E_OUTOFMEMORY,
-        Err(_) => return HRESULT_FILE_NOT_FOUND,
+    let data = match read_file_bounded(&host_path, WIC_MAX_INPUT_BYTES) {
+        Ok(d) => d,
+        Err(hr) => return hr,
     };
     let mut inner = st
         .inner
@@ -5229,7 +5279,7 @@ unsafe extern "win64" fn wic_stream_init_from_istream_region(
         Ok(d) => d,
         Err(hr) => return hr,
     };
-    let start = (ul_offset as usize).min(all.len());
+    let start = ul_offset.min(all.len() as u64) as usize;
     let end = start
         .saturating_add(ul_max_size.min(all.len() as u64) as usize)
         .min(all.len());

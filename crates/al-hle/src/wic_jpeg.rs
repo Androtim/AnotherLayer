@@ -605,10 +605,16 @@ fn decode_progressive_scan(
                 }
                 let bx = scan_idx % scan_bx;
                 let by = scan_idx / scan_bx;
-                let blk_idx = by * bx_stride + bx;
-                let coeff = &mut grids[ci].coeffs[blk_idx];
+                let blk_idx = by
+                    .checked_mul(bx_stride)
+                    .and_then(|v| v.checked_add(bx))
+                    .ok_or(WINCODEC_ERR_BADIMAGE)?;
+                let coeff = grids[ci]
+                    .coeffs
+                    .get_mut(blk_idx)
+                    .ok_or(WINCODEC_ERR_BADIMAGE)?;
                 if ah == 0 {
-                    let ssss = dc_tbl.unwrap().decode(&mut reader)?;
+                    let ssss = dc_tbl.ok_or(WINCODEC_ERR_BADHEADER)?.decode(&mut reader)?;
                     if ssss > 11 {
                         return Err(WINCODEC_ERR_BADIMAGE);
                     }
@@ -649,18 +655,25 @@ fn decode_progressive_scan(
                         let by = my * vs + v;
                         for h in 0..hs {
                             let bx = mx * hs + h;
-                            let blk_idx = by * bx_stride + bx;
+                            let blk_idx = by
+                                .checked_mul(bx_stride)
+                                .and_then(|v| v.checked_add(bx))
+                                .ok_or(WINCODEC_ERR_BADIMAGE)?;
+                            let coeff = grids[ci]
+                                .coeffs
+                                .get_mut(blk_idx)
+                                .ok_or(WINCODEC_ERR_BADIMAGE)?;
                             if ah == 0 {
-                                let ssss = dc_tbl.unwrap().decode(&mut reader)?;
+                                let ssss =
+                                    dc_tbl.ok_or(WINCODEC_ERR_BADHEADER)?.decode(&mut reader)?;
                                 if ssss > 11 {
                                     return Err(WINCODEC_ERR_BADIMAGE);
                                 }
                                 let diff = reader.receive_extend(ssss)?;
                                 dc_pred[ci] = dc_pred[ci].wrapping_add(diff);
-                                grids[ci].coeffs[blk_idx][0] =
-                                    dc_pred[ci].wrapping_shl(u32::from(al));
+                                coeff[0] = dc_pred[ci].wrapping_shl(u32::from(al));
                             } else if reader.read_bit()? != 0 {
-                                grids[ci].coeffs[blk_idx][0] |= 1i32 << u32::from(al);
+                                coeff[0] |= 1i32 << u32::from(al);
                             }
                         }
                     }
@@ -702,8 +715,14 @@ fn decode_progressive_scan(
             }
             let bx = scan_idx % scan_bx;
             let by = scan_idx / scan_bx;
-            let blk_idx = by * bx_stride + bx;
-            let block = &mut grids[ci].coeffs[blk_idx];
+            let blk_idx = by
+                .checked_mul(bx_stride)
+                .and_then(|v| v.checked_add(bx))
+                .ok_or(WINCODEC_ERR_BADIMAGE)?;
+            let block = grids[ci]
+                .coeffs
+                .get_mut(blk_idx)
+                .ok_or(WINCODEC_ERR_BADIMAGE)?;
             if ah == 0 {
                 if eob_run > 0 {
                     eob_run -= 1;
@@ -747,7 +766,8 @@ fn decode_progressive_scan(
                     while k <= end {
                         let zz = ZIGZAG[k];
                         if block[zz] != 0 && reader.read_bit()? != 0 && (block[zz] & bit_val) == 0 {
-                            block[zz] += if block[zz] > 0 { bit_val } else { -bit_val };
+                            let delta = if block[zz] > 0 { bit_val } else { -bit_val };
+                            block[zz] = block[zz].wrapping_add(delta);
                         }
                         k += 1;
                     }
@@ -772,7 +792,8 @@ fn decode_progressive_scan(
                                     && reader.read_bit()? != 0
                                     && (block[zz] & bit_val) == 0
                                 {
-                                    block[zz] += if block[zz] > 0 { bit_val } else { -bit_val };
+                                    let delta = if block[zz] > 0 { bit_val } else { -bit_val };
+                                    block[zz] = block[zz].wrapping_add(delta);
                                 }
                                 k += 1;
                             }
@@ -793,7 +814,8 @@ fn decode_progressive_scan(
                         let zz = ZIGZAG[k];
                         if block[zz] != 0 {
                             if reader.read_bit()? != 0 && (block[zz] & bit_val) == 0 {
-                                block[zz] += if block[zz] > 0 { bit_val } else { -bit_val };
+                                let delta = if block[zz] > 0 { bit_val } else { -bit_val };
+                                block[zz] = block[zz].wrapping_add(delta);
                             }
                         } else {
                             if r == 0 {
@@ -908,6 +930,10 @@ fn finalize_progressive_image(
 
 /// Decodes baseline (`SOF0`) and progressive (`SOF2`) JPEG bytes into a [`DecodedImage`] (`Gray8` or `Rgb24`).
 pub(crate) fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, i32> {
+    const JPEG_MAX_PROGRESSIVE_SCANS: usize = 256;
+    if data.len() > crate::wic_com::WIC_MAX_INPUT_BYTES {
+        return Err(crate::d3d12_com::E_OUTOFMEMORY);
+    }
     if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
         return Err(WINCODEC_ERR_BADHEADER);
     }
@@ -921,6 +947,7 @@ pub(crate) fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, i32> {
     let mut is_progressive = false;
     let mut prog_grids: Vec<ProgGrid> = Vec::new();
     let mut saw_prog_scan = false;
+    let mut prog_scan_count = 0usize;
     let mut decoded_pixels: Option<(u32, u32, WicPixelFormat, Vec<u8>)> = None;
 
     while pos < data.len() {
@@ -1025,6 +1052,7 @@ pub(crate) fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, i32> {
                     let mcus_x = (width as usize).div_ceil(max_h * 8);
                     let mcus_y = (height as usize).div_ceil(max_v * 8);
                     prog_grids.clear();
+                    let mut total_coeff_bytes = 0usize;
                     for comp in &comps {
                         let bx = mcus_x
                             .checked_mul(usize::from(comp.h_samp))
@@ -1033,6 +1061,15 @@ pub(crate) fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, i32> {
                             .checked_mul(usize::from(comp.v_samp))
                             .ok_or(WINCODEC_ERR_BADIMAGE)?;
                         let n = bx.checked_mul(by).ok_or(WINCODEC_ERR_BADIMAGE)?;
+                        let comp_bytes = n
+                            .checked_mul(std::mem::size_of::<[i32; 64]>())
+                            .ok_or(crate::d3d12_com::E_OUTOFMEMORY)?;
+                        total_coeff_bytes = total_coeff_bytes
+                            .checked_add(comp_bytes)
+                            .ok_or(crate::d3d12_com::E_OUTOFMEMORY)?;
+                        if total_coeff_bytes > crate::wic_com::WIC_MAX_DECODED_BYTES {
+                            return Err(crate::d3d12_com::E_OUTOFMEMORY);
+                        }
                         prog_grids.push(ProgGrid {
                             blocks_x: bx,
                             coeffs: vec![[0i32; 64]; n],
@@ -1101,6 +1138,10 @@ pub(crate) fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, i32> {
                 }
 
                 if is_progressive {
+                    prog_scan_count += 1;
+                    if prog_scan_count > JPEG_MAX_PROGRESSIVE_SCANS {
+                        return Err(WINCODEC_ERR_BADIMAGE);
+                    }
                     let consumed = decode_progressive_scan(
                         &data[pos..],
                         width,

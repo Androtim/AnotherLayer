@@ -38,7 +38,7 @@ fn read_sub_blocks(data: &[u8], pos: &mut usize, collect: bool) -> Result<Vec<u8
         if block_len == 0 {
             break;
         }
-        if *pos + block_len > data.len() {
+        if data.len().saturating_sub(*pos) < block_len {
             return Err(WINCODEC_ERR_BADIMAGE);
         }
         if collect {
@@ -56,7 +56,10 @@ fn read_sub_blocks(data: &[u8], pos: &mut usize, collect: bool) -> Result<Vec<u8
 fn read_lzw_bits_lsb(data: &[u8], bit_pos: &mut usize, width: u8) -> Result<u16, i32> {
     let total_bits = data.len().saturating_mul(8);
     let need = usize::from(width);
-    if *bit_pos + need > total_bits {
+    if bit_pos
+        .checked_add(need)
+        .map_or(true, |end| end > total_bits)
+    {
         return Err(WINCODEC_ERR_BADIMAGE);
     }
     let mut val = 0u32;
@@ -93,7 +96,10 @@ fn decompress_lzw(
         first_char[i] = i as u8;
     }
 
-    let mut out = Vec::with_capacity(expected_pixels.min(WIC_MAX_DECODED_BYTES));
+    let initial_cap = expected_pixels
+        .min(lzw_data.len().saturating_mul(8).max(4096))
+        .min(1024 * 1024);
+    let mut out = Vec::with_capacity(initial_cap);
     let mut stack = [0u8; 4096];
     let mut bit_pos = 0usize;
 
@@ -172,9 +178,13 @@ fn decompress_lzw(
     Ok(out)
 }
 
-fn deinterlace_rows(indices: &[u8], width: usize, height: usize) -> Vec<u8> {
+fn deinterlace_rows(indices: &[u8], width: usize, height: usize) -> Result<Vec<u8>, i32> {
     const PASSES: [(usize, usize); 4] = [(0, 8), (4, 8), (2, 4), (1, 2)];
-    let mut out = vec![0u8; width * height];
+    let total = width.checked_mul(height).ok_or(E_OUTOFMEMORY)?;
+    if indices.len() < total {
+        return Err(WINCODEC_ERR_BADIMAGE);
+    }
+    let mut out = vec![0u8; total];
     let mut src_row = 0usize;
     for &(start, step) in &PASSES {
         let mut dst_y = start;
@@ -186,12 +196,12 @@ fn deinterlace_rows(indices: &[u8], width: usize, height: usize) -> Vec<u8> {
             dst_y += step;
         }
     }
-    out
+    Ok(out)
 }
 
 fn parse_color_table(data: &[u8], pos: &mut usize, count: usize) -> Result<Vec<[u8; 3]>, i32> {
-    let byte_len = count * 3;
-    if *pos + byte_len > data.len() {
+    let byte_len = count.checked_mul(3).ok_or(WINCODEC_ERR_BADHEADER)?;
+    if data.len().saturating_sub(*pos) < byte_len {
         return Err(WINCODEC_ERR_BADHEADER);
     }
     let table = data[*pos..*pos + byte_len]
@@ -204,6 +214,9 @@ fn parse_color_table(data: &[u8], pos: &mut usize, count: usize) -> Result<Vec<[
 
 /// Decodes all frames of a GIF87a or GIF89a image into `32bppRGBA` [`DecodedImage`] frames.
 pub(crate) fn decode_gif(data: &[u8]) -> Result<Vec<DecodedImage>, i32> {
+    if data.len() > WIC_MAX_INPUT_BYTES {
+        return Err(E_OUTOFMEMORY);
+    }
     if data.len() < 13 || (&data[0..6] != b"GIF87a" && &data[0..6] != b"GIF89a") {
         return Err(WINCODEC_ERR_BADHEADER);
     }
@@ -247,7 +260,7 @@ pub(crate) fn decode_gif(data: &[u8]) -> Result<Vec<DecodedImage>, i32> {
                     }
                     let block_size = usize::from(data[pos]);
                     pos += 1;
-                    if pos + block_size > data.len() {
+                    if data.len().saturating_sub(pos) < block_size {
                         return Err(WINCODEC_ERR_BADIMAGE);
                     }
                     if block_size == 4 {
@@ -282,7 +295,7 @@ pub(crate) fn decode_gif(data: &[u8]) -> Result<Vec<DecodedImage>, i32> {
                     return Err(E_OUTOFMEMORY);
                 }
 
-                if pos + 9 > data.len() {
+                if data.len().saturating_sub(pos) < 9 {
                     return Err(WINCODEC_ERR_BADIMAGE);
                 }
                 let left = usize::from(u16::from_le_bytes([data[pos], data[pos + 1]]));
@@ -323,7 +336,7 @@ pub(crate) fn decode_gif(data: &[u8]) -> Result<Vec<DecodedImage>, i32> {
                 let lzw_data = read_sub_blocks(data, &mut pos, true)?;
                 let raw_indices = decompress_lzw(&lzw_data, min_code_size, expected_pixels)?;
                 let indices = if (packed & 0x40) != 0 {
-                    deinterlace_rows(&raw_indices, img_w, img_h)
+                    deinterlace_rows(&raw_indices, img_w, img_h)?
                 } else {
                     raw_indices
                 };

@@ -34,6 +34,7 @@ pub const D2D1_MAX_SURFACE_BYTES: usize = 64 * 1024 * 1024;
 pub const D2D1_DEFAULT_DPI: f32 = 96.0;
 pub const D2D1_DRAW_TEXT_OPTIONS_CLIP: u32 = 0x0000_0002;
 const D2D1_MAX_GLYPHS_PER_RUN: usize = 4096;
+const D2D1_MAX_TEXT_LEN: usize = 65_536;
 const D2D1_MAX_GEOMETRY_DEPTH: usize = 32;
 const D2D1_MAX_GEOMETRY_FIGURES: usize = 4096;
 const D2D1_MAX_PATH_POINTS: usize = 65_536;
@@ -1168,15 +1169,31 @@ fn flatten_cubic(
     p3: D2d1Point2F,
     out: &mut Vec<D2d1Point2F>,
 ) {
+    if !p0.x.is_finite()
+        || !p0.y.is_finite()
+        || !p1.x.is_finite()
+        || !p1.y.is_finite()
+        || !p2.x.is_finite()
+        || !p2.y.is_finite()
+        || !p3.x.is_finite()
+        || !p3.y.is_finite()
+    {
+        return;
+    }
     const STEPS: usize = 16;
     for i in 1..=STEPS {
+        if out.len() >= D2D1_MAX_PATH_POINTS {
+            break;
+        }
         let t = i as f32 / STEPS as f32;
         let mt = 1.0 - t;
         let mt2 = mt * mt;
         let t2 = t * t;
         let x = mt2 * mt * p0.x + 3.0 * mt2 * t * p1.x + 3.0 * mt * t2 * p2.x + t2 * t * p3.x;
         let y = mt2 * mt * p0.y + 3.0 * mt2 * t * p1.y + 3.0 * mt * t2 * p2.y + t2 * t * p3.y;
-        out.push(D2d1Point2F { x, y });
+        if x.is_finite() && y.is_finite() {
+            out.push(D2d1Point2F { x, y });
+        }
     }
 }
 
@@ -1186,13 +1203,27 @@ fn flatten_quadratic(
     p2: D2d1Point2F,
     out: &mut Vec<D2d1Point2F>,
 ) {
+    if !p0.x.is_finite()
+        || !p0.y.is_finite()
+        || !p1.x.is_finite()
+        || !p1.y.is_finite()
+        || !p2.x.is_finite()
+        || !p2.y.is_finite()
+    {
+        return;
+    }
     const STEPS: usize = 12;
     for i in 1..=STEPS {
+        if out.len() >= D2D1_MAX_PATH_POINTS {
+            break;
+        }
         let t = i as f32 / STEPS as f32;
         let mt = 1.0 - t;
         let x = mt * mt * p0.x + 2.0 * mt * t * p1.x + t * t * p2.x;
         let y = mt * mt * p0.y + 2.0 * mt * t * p1.y + t * t * p2.y;
-        out.push(D2d1Point2F { x, y });
+        if x.is_finite() && y.is_finite() {
+            out.push(D2d1Point2F { x, y });
+        }
     }
 }
 
@@ -1250,6 +1281,15 @@ fn flatten_arc(p0: D2d1Point2F, arc: &D2d1ArcSegment, out: &mut Vec<D2d1Point2F>
         dtheta -= two_pi;
     } else if f_sweep && dtheta < 0.0 {
         dtheta += two_pi;
+    }
+    if !cx.is_finite()
+        || !cy.is_finite()
+        || !rx.is_finite()
+        || !ry.is_finite()
+        || !theta1.is_finite()
+        || !dtheta.is_finite()
+    {
+        return;
     }
     const STEPS: usize = 24;
     for i in 1..=STEPS {
@@ -3153,6 +3193,20 @@ macro_rules! d2d1_com_fn {
 
 // ---- IUnknown & ID2D1Resource ----
 
+fn saturating_inc_ref(ref_count: &AtomicU32) -> u32 {
+    let mut cur = ref_count.load(Ordering::Relaxed);
+    loop {
+        if cur == u32::MAX {
+            return u32::MAX;
+        }
+        let next = cur + 1;
+        match ref_count.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 unsafe fn unk_qi_impl(this: *mut c_void, iid: *const Guid, ppv: *mut *mut c_void) -> i32 {
     if !is_valid_mut_ptr(ppv) {
         return E_POINTER;
@@ -3165,7 +3219,7 @@ unsafe fn unk_qi_impl(this: *mut c_void, iid: *const Guid, ppv: *mut *mut c_void
         return E_POINTER;
     };
     if supports_iid(&obj.payload, &req) {
-        obj.ref_count.fetch_add(1, Ordering::Relaxed);
+        let _ = saturating_inc_ref(&obj.ref_count);
         unsafe { ptr::write_unaligned(ppv, this) };
         S_OK
     } else {
@@ -3177,7 +3231,7 @@ unsafe fn unk_add_ref_impl(this: *mut c_void) -> u32 {
     let Some(obj) = (unsafe { valid_d2d1_obj(this) }) else {
         return 0;
     };
-    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+    saturating_inc_ref(&obj.ref_count)
 }
 
 unsafe fn unk_release_impl(this: *mut c_void) -> u32 {
@@ -3187,7 +3241,9 @@ unsafe fn unk_release_impl(this: *mut c_void) -> u32 {
     let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
     if prev == 1 {
         std::sync::atomic::fence(Ordering::Acquire);
-        let _ = unsafe { Box::from_raw(this.cast::<D2d1ComObject>()) };
+        let mut boxed = unsafe { Box::from_raw(this.cast::<D2d1ComObject>()) };
+        boxed.magic = 0;
+        drop(boxed);
         0
     } else {
         prev.saturating_sub(1)
@@ -4225,12 +4281,12 @@ fn resolve_dash_pattern(style: &StrokeStyleState, sw: f32) -> Option<(Vec<f32>, 
     if !period.is_finite() || period <= 1e-6 {
         return None;
     }
-    let raw_off = if style.props.dash_offset.is_finite() {
-        style.props.dash_offset * sw
+    let raw_off = style.props.dash_offset * sw;
+    let phase = if raw_off.is_finite() {
+        raw_off.rem_euclid(period)
     } else {
         0.0
     };
-    let phase = raw_off.rem_euclid(period);
     Some((scaled, period, phase))
 }
 
@@ -4242,7 +4298,7 @@ fn build_dash_geometry(
     segments: &mut Vec<DashSegment>,
     joints: &mut Vec<StrokeJoint>,
 ) {
-    if points.len() < 2 {
+    if points.len() < 2 || !stroke_width.is_finite() {
         return;
     }
     let sw = stroke_width.abs().max(0.5);
@@ -6946,7 +7002,8 @@ unsafe fn rt_draw_text_impl(
         return;
     };
     let lr = unsafe { ptr::read_unaligned(layout_rect) };
-    let text_utf16 = unsafe { std::slice::from_raw_parts(string, string_len as usize) };
+    let capped_len = (string_len as usize).min(D2D1_MAX_TEXT_LEN);
+    let text_utf16 = unsafe { std::slice::from_raw_parts(string, capped_len) };
     let max_w = (lr.right - lr.left).max(0.0);
     let max_h = (lr.bottom - lr.top).max(0.0);
     let Some(layout) = (unsafe {
@@ -7914,6 +7971,9 @@ unsafe fn fac_create_geo_group_impl(
     unsafe { ptr::write_unaligned(pp_geo, ptr::null_mut()) };
     if count > 0 && !is_valid_ptr(geos) {
         return E_POINTER;
+    }
+    if (count as usize) > D2D1_MAX_GEOMETRY_FIGURES {
+        return E_INVALIDARG;
     }
     let Some(factory) = get_factory(this) else {
         return E_INVALIDARG;

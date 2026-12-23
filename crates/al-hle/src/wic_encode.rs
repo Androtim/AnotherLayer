@@ -29,12 +29,15 @@ pub(crate) fn encode_bmp(image: &DecodedImage) -> Result<Vec<u8>, i32> {
     };
     let src = converted.as_ref().unwrap_or(image);
     let bpp = target_fmt.bytes_per_pixel();
-    let _ = validate_image_dims(src.width, src.height, bpp)?;
+    let expected_src = validate_image_dims(src.width, src.height, bpp)?;
+    if src.pixels.len() < expected_src {
+        return Err(crate::wic_com::WINCODEC_ERR_BADIMAGE);
+    }
 
     let w = src.width as usize;
     let h = src.height as usize;
     let row_bytes = w.checked_mul(bpp).ok_or(E_OUTOFMEMORY)?;
-    let file_stride = (row_bytes + 3) & !3;
+    let file_stride = row_bytes.checked_add(3).ok_or(E_OUTOFMEMORY)? & !3;
     let pixel_bytes = file_stride.checked_mul(h).ok_or(E_OUTOFMEMORY)?;
     let file_size = 54usize.checked_add(pixel_bytes).ok_or(E_OUTOFMEMORY)?;
     let file_size_u32 = u32::try_from(file_size).map_err(|_| E_OUTOFMEMORY)?;
@@ -115,12 +118,18 @@ pub(crate) fn encode_png(image: &DecodedImage) -> Result<Vec<u8>, i32> {
     };
     let src = converted.as_ref().unwrap_or(image);
     let bpp = target_fmt.bytes_per_pixel();
-    let _ = validate_image_dims(src.width, src.height, bpp)?;
+    let expected_src = validate_image_dims(src.width, src.height, bpp)?;
+    if src.pixels.len() < expected_src {
+        return Err(crate::wic_com::WINCODEC_ERR_BADIMAGE);
+    }
 
     let w = src.width as usize;
     let h = src.height as usize;
     let row_bytes = w.checked_mul(bpp).ok_or(E_OUTOFMEMORY)?;
-    let raw_len = (row_bytes + 1).checked_mul(h).ok_or(E_OUTOFMEMORY)?;
+    let raw_len = row_bytes
+        .checked_add(1)
+        .and_then(|s| s.checked_mul(h))
+        .ok_or(E_OUTOFMEMORY)?;
     let mut raw_scanlines = Vec::with_capacity(raw_len);
     for y in 0..h {
         raw_scanlines.push(0u8); // Filter type 0 (None)
