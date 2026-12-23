@@ -143,6 +143,7 @@ pub(super) struct GfxPipelineKey {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct GfxPipelineMeta {
     pub depth_bias: f32,
+    pub depth_bias_clamp: f32,
     pub slope_scaled_depth_bias: f32,
     pub depth_bounds_test_enable: bool,
     pub has_storage_image_kinds: bool,
@@ -228,6 +229,7 @@ pub(super) struct ExecGfxPsoCompiler {
     pub max_tessellation_patch_size: u32,
     pub conservative_raster_supported: bool,
     pub depth_clamp_supported: bool,
+    pub depth_bias_clamp_supported: bool,
     pub depth_clip_enable_supported: bool,
     pub fill_mode_non_solid_supported: bool,
     pub sample_rate_shading_supported: bool,
@@ -260,6 +262,7 @@ impl PsoCompiler for ExecGfxPsoCompiler {
             self.max_tessellation_patch_size,
             self.conservative_raster_supported,
             self.depth_clamp_supported,
+            self.depth_bias_clamp_supported,
             self.depth_clip_enable_supported,
             self.fill_mode_non_solid_supported,
             self.sample_rate_shading_supported,
@@ -1153,6 +1156,7 @@ pub(super) fn gfx_pipeline_prewarm_key(
     data.push(u8::from(key.primitive_restart_enable));
     data.extend_from_slice(&ext.view_mask.to_le_bytes());
     data.extend_from_slice(&ext.sample_mask.unwrap_or(u32::MAX).to_le_bytes());
+    data.extend_from_slice(&ext.depth_bias_clamp.to_bits().to_le_bytes());
     if let Some(gs) = &spec.gs_spirv {
         data.extend_from_slice(b"GS");
         data.extend_from_slice(&(gs.len() as u32).to_le_bytes());
@@ -1200,6 +1204,7 @@ fn compile_graphics_pipeline_raw(
     max_tessellation_patch_size: u32,
     conservative_raster_supported: bool,
     depth_clamp_supported: bool,
+    depth_bias_clamp_supported: bool,
     depth_clip_enable_supported: bool,
     fill_mode_non_solid_supported: bool,
     sample_rate_shading_supported: bool,
@@ -1397,7 +1402,11 @@ fn compile_graphics_pipeline_raw(
         // (core Vulkan 1.0 VK_DYNAMIC_STATE_DEPTH_BIAS). A (0.0, 0.0, 0.0) tuple produces zero offset.
         depth_bias_enable: 1,
         depth_bias_constant_factor: spec.depth_bias as f32,
-        depth_bias_clamp: 0.0,
+        depth_bias_clamp: if depth_bias_clamp_supported && ext.depth_bias_clamp.is_finite() {
+            ext.depth_bias_clamp
+        } else {
+            0.0
+        },
         depth_bias_slope_factor: spec.slope_scaled_depth_bias,
         line_width: 1.0,
     };
@@ -2416,6 +2425,7 @@ impl D3d12VkExecutor {
         let uses_push_descriptor = pso_data.layout.uses_push_descriptor;
         let pso_meta = GfxPipelineMeta {
             depth_bias: pso_data.spec.depth_bias as f32,
+            depth_bias_clamp: pso_data.ext.depth_bias_clamp,
             slope_scaled_depth_bias: pso_data.spec.slope_scaled_depth_bias,
             depth_bounds_test_enable: pso_data.spec.depth_bounds_test_enable,
             has_storage_image_kinds: !pso_data.layout.storage_image_kinds.is_empty(),
@@ -2482,6 +2492,7 @@ impl D3d12VkExecutor {
                     self.vk_dev.max_tessellation_patch_size(),
                     self.vk_dev.supports_conservative_rasterization(),
                     self.vk_dev.supports_depth_clamp(),
+                    self.vk_dev.supports_depth_bias_clamp(),
                     self.vk_dev.supports_depth_clip_enable(),
                     self.vk_dev.supports_fill_mode_non_solid(),
                     self.vk_dev.supports_sample_rate_shading(),
@@ -2521,6 +2532,7 @@ impl D3d12VkExecutor {
                 self.vk_dev.max_tessellation_patch_size(),
                 self.vk_dev.supports_conservative_rasterization(),
                 self.vk_dev.supports_depth_clamp(),
+                self.vk_dev.supports_depth_bias_clamp(),
                 self.vk_dev.supports_depth_clip_enable(),
                 self.vk_dev.supports_fill_mode_non_solid(),
                 self.vk_dev.supports_sample_rate_shading(),

@@ -374,6 +374,7 @@ impl D3d12VkExecutor {
             max_tessellation_patch_size: vk_dev.max_tessellation_patch_size(),
             conservative_raster_supported: vk_dev.supports_conservative_rasterization(),
             depth_clamp_supported: vk_dev.supports_depth_clamp(),
+            depth_bias_clamp_supported: vk_dev.supports_depth_bias_clamp(),
             depth_clip_enable_supported: vk_dev.supports_depth_clip_enable(),
             fill_mode_non_solid_supported: vk_dev.supports_fill_mode_non_solid(),
             sample_rate_shading_supported: vk_dev.supports_sample_rate_shading(),
@@ -7405,6 +7406,7 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
                 true,
                 pipelines::GfxPipelineMeta {
                     depth_bias: 0.0,
+                    depth_bias_clamp: 0.0,
                     slope_scaled_depth_bias: 0.0,
                     depth_bounds_test_enable: false,
                     has_storage_image_kinds: false,

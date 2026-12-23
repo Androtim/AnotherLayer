@@ -6905,6 +6905,7 @@ impl D3d12VkExecutor {
                                     bindings,
                                 );
                             let pso_db = pso_meta.depth_bias;
+                            let pso_db_clamp = pso_meta.depth_bias_clamp;
                             let pso_slope_db = pso_meta.slope_scaled_depth_bias;
                             let pso_uses_depth_bounds = pso_meta.depth_bounds_test_enable;
                             let need_extra_layout = !desc_hit
@@ -6932,7 +6933,8 @@ impl D3d12VkExecutor {
                             } else {
                                 (None, None)
                             };
-                            let raw_bias = cur_depth_bias.unwrap_or((pso_db, 0.0, pso_slope_db));
+                            let raw_bias =
+                                cur_depth_bias.unwrap_or((pso_db, pso_db_clamp, pso_slope_db));
                             let (db_const, db_clamp, db_slope) = sanitize_depth_bias(
                                 raw_bias.0,
                                 raw_bias.1,
@@ -8252,6 +8254,7 @@ impl D3d12VkExecutor {
                                     bindings,
                                 );
                             let pso_db = pso_meta.depth_bias;
+                            let pso_db_clamp = pso_meta.depth_bias_clamp;
                             let pso_slope_db = pso_meta.slope_scaled_depth_bias;
                             let pso_uses_depth_bounds = pso_meta.depth_bounds_test_enable;
                             let need_extra_layout = !sec_desc_hit
@@ -8279,7 +8282,8 @@ impl D3d12VkExecutor {
                             } else {
                                 (None, None)
                             };
-                            let raw_bias = cur_depth_bias.unwrap_or((pso_db, 0.0, pso_slope_db));
+                            let raw_bias =
+                                cur_depth_bias.unwrap_or((pso_db, pso_db_clamp, pso_slope_db));
                             let (db_const, db_clamp, db_slope) = sanitize_depth_bias(
                                 raw_bias.0,
                                 raw_bias.1,
