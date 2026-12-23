@@ -304,12 +304,17 @@ pub struct Graphics3dRunResult {
 /// smooth inner gradients so perspective foreshortening and bilinear filtering stay clean.
 #[must_use]
 pub fn build_m4_3d_texture_rgba8(width: u32, height: u32) -> Vec<u8> {
-    let mut tex = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    let cap = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .unwrap_or(0);
+    let mut tex = Vec::with_capacity(cap);
     for y in 0..height {
         for x in 0..width {
-            let border = x < 2 || y < 2 || x >= width - 2 || y >= height - 2;
-            let mid_cross =
-                (x >= width / 2 - 1 && x <= width / 2) || (y >= height / 2 - 1 && y <= height / 2);
+            let border =
+                x < 2 || y < 2 || x >= width.saturating_sub(2) || y >= height.saturating_sub(2);
+            let mid_cross = (x >= (width / 2).saturating_sub(1) && x <= width / 2)
+                || (y >= (height / 2).saturating_sub(1) && y <= height / 2);
             let checker = ((x / 8) ^ (y / 8)) & 1 == 0;
             let fx = (x as f32 + 0.5) / (width as f32);
             let fy = (y as f32 + 0.5) / (height as f32);
@@ -499,10 +504,13 @@ fn float_to_unorm8(v: f32) -> u8 {
 
 #[inline]
 fn sample_texture_bilinear_repeat(tex: &[u8], tex_w: u32, tex_h: u32, u: f32, v: f32) -> [f32; 4] {
-    let w = tex_w as i32;
-    let h = tex_h as i32;
-    let uf = u * (tex_w as f32) - 0.5;
-    let vf = v * (tex_h as f32) - 0.5;
+    if tex_w == 0 || tex_h == 0 || tex.len() < 4 || !u.is_finite() || !v.is_finite() {
+        return [0.0; 4];
+    }
+    let w = i32::try_from(tex_w).unwrap_or(i32::MAX);
+    let h = i32::try_from(tex_h).unwrap_or(i32::MAX);
+    let uf = u.rem_euclid(1.0) * (tex_w as f32) - 0.5;
+    let vf = v.rem_euclid(1.0) * (tex_h as f32) - 0.5;
     let i0 = uf.floor() as i32;
     let j0 = vf.floor() as i32;
     let alpha = uf - (i0 as f32);
@@ -511,7 +519,19 @@ fn sample_texture_bilinear_repeat(tex: &[u8], tex_w: u32, tex_h: u32, u: f32, v:
     let fetch = |ix: i32, iy: i32| -> [f32; 4] {
         let rx = ix.rem_euclid(w) as usize;
         let ry = iy.rem_euclid(h) as usize;
-        let base = (ry * (tex_w as usize) + rx) * 4;
+        let Some(base) = ry
+            .checked_mul(tex_w as usize)
+            .and_then(|o| o.checked_add(rx))
+            .and_then(|o| o.checked_mul(4))
+        else {
+            return [0.0; 4];
+        };
+        let Some(end) = base.checked_add(4) else {
+            return [0.0; 4];
+        };
+        if end > tex.len() {
+            return [0.0; 4];
+        }
         [
             f32::from(tex[base]) / 255.0,
             f32::from(tex[base + 1]) / 255.0,
@@ -521,9 +541,9 @@ fn sample_texture_bilinear_repeat(tex: &[u8], tex_w: u32, tex_h: u32, u: f32, v:
     };
 
     let c00 = fetch(i0, j0);
-    let c10 = fetch(i0 + 1, j0);
-    let c01 = fetch(i0, j0 + 1);
-    let c11 = fetch(i0 + 1, j0 + 1);
+    let c10 = fetch(i0.wrapping_add(1), j0);
+    let c01 = fetch(i0, j0.wrapping_add(1));
+    let c11 = fetch(i0.wrapping_add(1), j0.wrapping_add(1));
 
     let mut out = [0.0f32; 4];
     for ch in 0..4 {
@@ -550,31 +570,75 @@ pub fn reference_3d_scene_with_clear_and_mesh_rgba8(
     vertices: &[Vertex3d],
     indices: &[u16],
 ) -> (Vec<u8>, Vec<f32>, usize) {
-    let pixel_count = (width as usize) * (height as usize);
+    let Some(pixel_count) = (width as usize).checked_mul(height as usize) else {
+        return (Vec::new(), Vec::new(), 0);
+    };
+    let Some(fb_byte_len) = pixel_count.checked_mul(4) else {
+        return (Vec::new(), Vec::new(), 0);
+    };
     let clear = [
         float_to_unorm8(clear_color[0]),
         float_to_unorm8(clear_color[1]),
         float_to_unorm8(clear_color[2]),
         float_to_unorm8(clear_color[3]),
     ];
-    let mut fb = Vec::with_capacity(pixel_count * 4);
+    let mut fb = Vec::with_capacity(fb_byte_len);
     for _ in 0..pixel_count {
         fb.extend_from_slice(&clear);
     }
     let mut zbuf = vec![1.0f32; pixel_count];
     let mut covered = vec![false; pixel_count];
 
+    if pixel_count == 0 {
+        return (fb, zbuf, 0);
+    }
+
     let wf = width as f32;
     let hf = height as f32;
 
-    for tri in indices.chunks_exact(3) {
-        let v0 = vertices[usize::from(tri[0])];
-        let v1 = vertices[usize::from(tri[1])];
-        let v2 = vertices[usize::from(tri[2])];
+    // 8-bit subpixel snapping + top-left fill rule matching Vulkan §27.5.
+    // Use i128 with checked arithmetic so extreme screen-space coordinates cannot overflow.
+    const SUB: i128 = 256;
+    const MAX_COORD_PX: f64 = 1.0e12;
+    let to_subpixel = |s: f32| -> Option<i128> {
+        let sf = f64::from(s);
+        if !sf.is_finite() || sf.abs() > MAX_COORD_PX {
+            return None;
+        }
+        let q = (sf * (SUB as f64)).round();
+        if !q.is_finite() {
+            return None;
+        }
+        Some(q as i128)
+    };
+    let edge_fn = |ax: i128, ay: i128, bx: i128, by: i128, px: i128, py: i128| -> Option<i128> {
+        let dx = bx.checked_sub(ax)?;
+        let dy = by.checked_sub(ay)?;
+        let rx = px.checked_sub(ax)?;
+        let ry = py.checked_sub(ay)?;
+        dx.checked_mul(ry)?.checked_sub(dy.checked_mul(rx)?)
+    };
 
+    for tri in indices.chunks_exact(3) {
+        let idx0 = usize::from(tri[0]);
+        let idx1 = usize::from(tri[1]);
+        let idx2 = usize::from(tri[2]);
+        if idx0 >= vertices.len() || idx1 >= vertices.len() || idx2 >= vertices.len() {
+            continue;
+        }
+        let v0 = vertices[idx0];
+        let v1 = vertices[idx1];
+        let v2 = vertices[idx2];
+
+        if v0.clip_pos[3] == 0.0 || v1.clip_pos[3] == 0.0 || v2.clip_pos[3] == 0.0 {
+            continue;
+        }
         let inv_w0 = 1.0 / v0.clip_pos[3];
         let inv_w1 = 1.0 / v1.clip_pos[3];
         let inv_w2 = 1.0 / v2.clip_pos[3];
+        if !inv_w0.is_finite() || !inv_w1.is_finite() || !inv_w2.is_finite() {
+            continue;
+        }
 
         let sx0 = (v0.clip_pos[0] * inv_w0 * 0.5 + 0.5) * wf;
         let sy0 = (v0.clip_pos[1] * inv_w0 * 0.5 + 0.5) * hf;
@@ -588,61 +652,114 @@ pub fn reference_3d_scene_with_clear_and_mesh_rgba8(
         let sy2 = (v2.clip_pos[1] * inv_w2 * 0.5 + 0.5) * hf;
         let z2 = v2.clip_pos[2] * inv_w2;
 
-        // 8-bit subpixel snapping + top-left fill rule matching Vulkan §27.5.
-        const SUB: i64 = 256;
-        let qx0 = (f64::from(sx0) * (SUB as f64)).round() as i64;
-        let qy0 = (f64::from(sy0) * (SUB as f64)).round() as i64;
-        let qx1 = (f64::from(sx1) * (SUB as f64)).round() as i64;
-        let qy1 = (f64::from(sy1) * (SUB as f64)).round() as i64;
-        let qx2 = (f64::from(sx2) * (SUB as f64)).round() as i64;
-        let qy2 = (f64::from(sy2) * (SUB as f64)).round() as i64;
+        if !z0.is_finite() || !z1.is_finite() || !z2.is_finite() {
+            continue;
+        }
+
+        let (Some(qx0), Some(qy0), Some(qx1), Some(qy1), Some(qx2), Some(qy2)) = (
+            to_subpixel(sx0),
+            to_subpixel(sy0),
+            to_subpixel(sx1),
+            to_subpixel(sy1),
+            to_subpixel(sx2),
+            to_subpixel(sy2),
+        ) else {
+            continue;
+        };
 
         // Y-down signed area: area < 0 is CounterClockwise (front-facing).
-        let area_i = (qx1 - qx0) * (qy2 - qy0) - (qy1 - qy0) * (qx2 - qx0);
+        let Some(area_i) = edge_fn(qx0, qy0, qx1, qy1, qx2, qy2) else {
+            continue;
+        };
         if area_i >= 0 {
             continue;
         }
         let area_f = area_i as f64;
         let is_tl =
-            |ax: i64, ay: i64, bx: i64, by: i64| -> bool { (ay == by && bx < ax) || (by > ay) };
-        let bias0: i64 = if is_tl(qx1, qy1, qx2, qy2) { 0 } else { -1 };
-        let bias1: i64 = if is_tl(qx2, qy2, qx0, qy0) { 0 } else { -1 };
-        let bias2: i64 = if is_tl(qx0, qy0, qx1, qy1) { 0 } else { -1 };
+            |ax: i128, ay: i128, bx: i128, by: i128| -> bool { (ay == by && bx < ax) || (by > ay) };
+        let bias0: i128 = if is_tl(qx1, qy1, qx2, qy2) { 0 } else { -1 };
+        let bias1: i128 = if is_tl(qx2, qy2, qx0, qy0) { 0 } else { -1 };
+        let bias2: i128 = if is_tl(qx0, qy0, qx1, qy1) { 0 } else { -1 };
 
-        let min_x = ((qx0.min(qx1).min(qx2) >> 8).max(0) as u32).min(width);
-        let min_y = ((qy0.min(qy1).min(qy2) >> 8).max(0) as u32).min(height);
-        let max_x = (((qx0.max(qx1).max(qx2) + SUB - 1) >> 8).max(0) as u32).min(width);
-        let max_y = (((qy0.max(qy1).max(qy2) + SUB - 1) >> 8).max(0) as u32).min(height);
+        let min_x = qx0
+            .min(qx1)
+            .min(qx2)
+            .div_euclid(SUB)
+            .clamp(0, i128::from(width)) as u32;
+        let min_y = qy0
+            .min(qy1)
+            .min(qy2)
+            .div_euclid(SUB)
+            .clamp(0, i128::from(height)) as u32;
+        let max_x = qx0
+            .max(qx1)
+            .max(qx2)
+            .saturating_add(SUB - 1)
+            .div_euclid(SUB)
+            .clamp(0, i128::from(width)) as u32;
+        let max_y = qy0
+            .max(qy1)
+            .max(qy2)
+            .saturating_add(SUB - 1)
+            .div_euclid(SUB)
+            .clamp(0, i128::from(height)) as u32;
 
         for py in min_y..max_y {
-            let cy = i64::from(py) * SUB + SUB / 2;
+            let Some(cy) = i128::from(py)
+                .checked_mul(SUB)
+                .and_then(|v| v.checked_add(SUB / 2))
+            else {
+                continue;
+            };
             for px in min_x..max_x {
-                let cx = i64::from(px) * SUB + SUB / 2;
+                let Some(cx) = i128::from(px)
+                    .checked_mul(SUB)
+                    .and_then(|v| v.checked_add(SUB / 2))
+                else {
+                    continue;
+                };
                 // Because area_i < 0, inside-triangle edge values are <= 0; negate to >= 0 for bias.
-                let e0 = -((qx2 - qx1) * (cy - qy1) - (qy2 - qy1) * (cx - qx1));
-                let e1 = -((qx0 - qx2) * (cy - qy2) - (qy0 - qy2) * (cx - qx2));
-                let e2 = -((qx1 - qx0) * (cy - qy0) - (qy1 - qy0) * (cx - qx0));
-                if e0 + bias0 >= 0 && e1 + bias1 >= 0 && e2 + bias2 >= 0 {
+                let (Some(e0), Some(e1), Some(e2)) = (
+                    edge_fn(qx1, qy1, qx2, qy2, cx, cy).and_then(i128::checked_neg),
+                    edge_fn(qx2, qy2, qx0, qy0, cx, cy).and_then(i128::checked_neg),
+                    edge_fn(qx0, qy0, qx1, qy1, cx, cy).and_then(i128::checked_neg),
+                ) else {
+                    continue;
+                };
+                if e0.saturating_add(bias0) >= 0
+                    && e1.saturating_add(bias1) >= 0
+                    && e2.saturating_add(bias2) >= 0
+                {
                     let b0 = (-(e0 as f64) / area_f) as f32;
                     let b1 = (-(e1 as f64) / area_f) as f32;
                     let b2 = (-(e2 as f64) / area_f) as f32;
 
                     let depth = b0 * z0 + b1 * z1 + b2 * z2;
-                    let pidx = (py as usize) * (width as usize) + (px as usize);
-                    if depth >= 0.0 && depth < zbuf[pidx] {
-                        zbuf[pidx] = depth;
-                        covered[pidx] = true;
-
+                    let Some(pidx) = (py as usize)
+                        .checked_mul(width as usize)
+                        .and_then(|o| o.checked_add(px as usize))
+                    else {
+                        continue;
+                    };
+                    if depth.is_finite() && depth >= 0.0 && depth < zbuf[pidx] {
                         let w0 = b0 * inv_w0;
                         let w1 = b1 * inv_w1;
                         let w2 = b2 * inv_w2;
                         let inv_w = w0 + w1 + w2;
+                        if inv_w == 0.0 || !inv_w.is_finite() {
+                            continue;
+                        }
+
+                        zbuf[pidx] = depth;
+                        covered[pidx] = true;
 
                         let u = (v0.uv[0] * w0 + v1.uv[0] * w1 + v2.uv[0] * w2) / inv_w;
                         let v = (v0.uv[1] * w0 + v1.uv[1] * w1 + v2.uv[1] * w2) / inv_w;
                         let texel = sample_texture_bilinear_repeat(tex_rgba8, tex_w, tex_h, u, v);
 
-                        let dst = pidx * 4;
+                        let Some(dst) = pidx.checked_mul(4) else {
+                            continue;
+                        };
                         for ch in 0..4 {
                             let lit =
                                 (v0.color[ch] * w0 + v1.color[ch] * w1 + v2.color[ch] * w2) / inv_w;
@@ -706,9 +823,18 @@ pub(crate) fn check_depth_occlusion_inversions(
     let mut inversions = 0usize;
     let w = width as usize;
     let h = height as usize;
+    if w < 5 || h < 5 {
+        return 0;
+    }
     for y in 2..(h - 2) {
         for x in 2..(w - 2) {
-            let idx = (y * w + x) * 4;
+            let Some(idx) = y
+                .checked_mul(w)
+                .and_then(|o| o.checked_add(x))
+                .and_then(|o| o.checked_mul(4))
+            else {
+                continue;
+            };
             let dr = gpu_fb[idx].abs_diff(ref_fb[idx]);
             let dg = gpu_fb[idx + 1].abs_diff(ref_fb[idx + 1]);
             let db = gpu_fb[idx + 2].abs_diff(ref_fb[idx + 2]);
@@ -794,8 +920,26 @@ pub fn execute_rdna2_3d_graphics_with_assets(
     let wall_start = Instant::now();
     let width = M4_3D_WIDTH;
     let height = M4_3D_HEIGHT;
-    let fb_bytes = u64::from(width) * u64::from(height) * 4;
-    let chunk_bytes = u64::from(width) * u64::from(M4_3D_READBACK_CHUNK_ROWS) * 4;
+    let fb_bytes = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| {
+            AlError::new(
+                ErrorKind::InvalidInput,
+                "rhi::vulkan_3d",
+                "framebuffer byte size overflow",
+            )
+        })?;
+    let chunk_bytes = u64::from(width)
+        .checked_mul(u64::from(M4_3D_READBACK_CHUNK_ROWS))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| {
+            AlError::new(
+                ErrorKind::InvalidInput,
+                "rhi::vulkan_3d",
+                "readback chunk byte size overflow",
+            )
+        })?;
 
     let display_probe = probe_display_capabilities(Some(vk_dev));
     let mut swapchain = SwapchainBridge::new(
@@ -993,18 +1137,32 @@ pub fn execute_rdna2_3d_graphics_with_assets(
             ));
         }
 
+        let vs_code_size = vert_spirv_words.len().checked_mul(4).ok_or_else(|| {
+            AlError::new(
+                ErrorKind::InvalidInput,
+                "rhi::vulkan_3d",
+                "vertex SPIR-V byte size overflow",
+            )
+        })?;
+        let fs_code_size = frag_spirv_words.len().checked_mul(4).ok_or_else(|| {
+            AlError::new(
+                ErrorKind::InvalidInput,
+                "rhi::vulkan_3d",
+                "fragment SPIR-V byte size overflow",
+            )
+        })?;
         let vs_info = VkShaderModuleCreateInfo {
             s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL,
             p_next: ptr::null(),
             flags: 0,
-            code_size: vert_spirv_words.len() * 4,
+            code_size: vs_code_size,
             p_code: vert_spirv_words.as_ptr(),
         };
         let fs_info = VkShaderModuleCreateInfo {
             s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL,
             p_next: ptr::null(),
             flags: 0,
-            code_size: frag_spirv_words.len() * 4,
+            code_size: fs_code_size,
             p_code: frag_spirv_words.as_ptr(),
         };
         if unsafe { (dfns.create_shader_module)(dev, &vs_info, ptr::null(), &mut vert_mod) }
@@ -1581,7 +1739,16 @@ pub fn execute_rdna2_3d_graphics_with_assets(
         let mut y_off = 0u32;
         while y_off < height {
             let rows = (height - y_off).min(M4_3D_READBACK_CHUNK_ROWS);
-            let this_bytes = u64::from(width) * u64::from(rows) * 4;
+            let this_bytes = u64::from(width)
+                .checked_mul(u64::from(rows))
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| {
+                    AlError::new(
+                        ErrorKind::InvalidInput,
+                        "rhi::vulkan_3d",
+                        "readback slice byte size overflow",
+                    )
+                })?;
             allocator.begin_frame();
             allocator.submit_readback(&gpu_placed, &rb_handle, this_bytes, recorder)?;
 
@@ -1831,6 +1998,97 @@ mod tests {
         assert!(
             fb[center + 1] > fb[center] && fb[center + 1] > fb[center + 2],
             "expected emerald foreground diamond at center"
+        );
+    }
+
+    #[test]
+    fn reference_3d_scene_handles_extreme_and_invalid_coordinates_without_overflow() {
+        let tex = vec![255u8; 4 * 4 * 4];
+        let clear = [0.1, 0.2, 0.3, 1.0];
+
+        // Huge CCW triangle (Y-down: bottom-left -> bottom-right -> top) spanning > 1e8 pixels
+        // in screen space (previously overflowed i64 at edge evaluation `(qx2 - qx1) * (cy - qy1)`),
+        // yet cleanly covering the entire 16x16 view.
+        let huge_ccw = [
+            Vertex3d {
+                clip_pos: [-1.0e8, 1.0e8, 0.5, 1.0],
+                uv: [0.5, 0.5],
+                color: [1.0, 0.0, 0.0, 1.0],
+            },
+            Vertex3d {
+                clip_pos: [1.0e8, 1.0e8, 0.5, 1.0],
+                uv: [0.5, 0.5],
+                color: [1.0, 0.0, 0.0, 1.0],
+            },
+            Vertex3d {
+                clip_pos: [0.0, -1.0e8, 0.5, 1.0],
+                uv: [0.5, 0.5],
+                color: [1.0, 0.0, 0.0, 1.0],
+            },
+        ];
+        let (fb, _z, covered) = reference_3d_scene_with_clear_and_mesh_rgba8(
+            16,
+            16,
+            clear,
+            4,
+            4,
+            &tex,
+            &huge_ccw,
+            &[0, 1, 2],
+        );
+        assert_eq!(
+            covered,
+            16 * 16,
+            "huge CCW triangle must cover viewport cleanly"
+        );
+        assert_eq!(&fb[0..4], &[255, 0, 0, 255]);
+
+        // Degenerate, huge (> MAX_COORD_PX), zero-w, tiny-w, NaN, Inf, and out-of-bounds indices
+        // must all skip cleanly without panicking and leave the clear color intact.
+        let bad_verts = [
+            Vertex3d {
+                clip_pos: [1.0e25, -1.0e25, 0.5, 1.0],
+                uv: [f32::NAN, f32::INFINITY],
+                color: [1.0, 1.0, 1.0, 1.0],
+            },
+            Vertex3d {
+                clip_pos: [1.0, 1.0, 0.5, 0.0],
+                uv: [0.0, 0.0],
+                color: [1.0, 1.0, 1.0, 1.0],
+            },
+            Vertex3d {
+                clip_pos: [f32::NAN, 0.0, 0.5, 1.0],
+                uv: [0.0, 0.0],
+                color: [1.0, 1.0, 1.0, 1.0],
+            },
+            Vertex3d {
+                clip_pos: [1.0, -1.0, 0.5, 1.0e-35],
+                uv: [0.0, 0.0],
+                color: [1.0, 1.0, 1.0, 1.0],
+            },
+        ];
+        let (fb_bad, _z_bad, covered_bad) = reference_3d_scene_with_clear_and_mesh_rgba8(
+            8,
+            8,
+            clear,
+            0,
+            0,
+            &[],
+            &bad_verts,
+            &[0, 1, 2, 0, 2, 3, 0, 1, 99],
+        );
+        assert_eq!(covered_bad, 0);
+        let exp_clear = [
+            float_to_unorm8(clear[0]),
+            float_to_unorm8(clear[1]),
+            float_to_unorm8(clear[2]),
+            float_to_unorm8(clear[3]),
+        ];
+        assert_eq!(&fb_bad[0..4], &exp_clear);
+        assert_eq!(check_depth_occlusion_inversions(&fb_bad, &fb_bad, 2, 2), 0);
+        assert_eq!(
+            sample_texture_bilinear_repeat(&[], 0, 0, 0.5, 0.5),
+            [0.0; 4]
         );
     }
 }
