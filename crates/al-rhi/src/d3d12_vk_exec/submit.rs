@@ -2895,6 +2895,20 @@ impl D3d12VkExecutor {
                             *aligned_dst_offset,
                             &mut vk_barriers,
                         );
+                        if *query_type == D3D12_QUERY_TYPE_BINARY_OCCLUSION {
+                            self.record_normalize_binary_occlusion(
+                                vk_cmd,
+                                batch_pool,
+                                *query_heap_id,
+                                (*start_index, *num_queries),
+                                *dst_res_id,
+                                *aligned_dst_offset,
+                                &mut vk_barriers,
+                            )?;
+                            last_cmp_pipe = VK_NULL_HANDLE;
+                            last_cmp_dset = (VK_NULL_HANDLE, VK_NULL_HANDLE);
+                            last_cmp_dset_key = None;
+                        }
                         wrote_gpu_work = true;
                     } else if *query_type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS {
                         if in_render_pass {

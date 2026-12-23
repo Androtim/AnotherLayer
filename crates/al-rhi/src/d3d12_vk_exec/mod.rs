@@ -251,6 +251,7 @@ pub struct D3d12VkExecutor {
     shader_module_cache_misses: u64,
     dispatch_count_preclamp: Option<indirect::DispatchCountPreclampPipe>,
     predicated_copy_buffer: Option<indirect::PredicatedCopyBufferPipe>,
+    binary_occlusion_normalize: Option<timestamps::BinaryOcclusionNormalizePipe>,
     inline_ubo_bufs: Vec<GpuBufferRes>,
     inline_ubo_active_chunks: Vec<InlineUboChunk>,
     inline_ubo_free_chunks: Vec<InlineUboChunk>,
@@ -444,6 +445,7 @@ impl D3d12VkExecutor {
             shader_module_cache_misses: 0,
             dispatch_count_preclamp: None,
             predicated_copy_buffer: None,
+            binary_occlusion_normalize: None,
             inline_ubo_bufs: Vec::new(),
             inline_ubo_active_chunks: Vec::new(),
             inline_ubo_free_chunks: Vec::new(),
@@ -1824,6 +1826,11 @@ impl Drop for D3d12VkExecutor {
                 (dfns.destroy_pipeline)(dev, cp.pipeline, ptr::null());
                 (dfns.destroy_pipeline_layout)(dev, cp.pipe_layout, ptr::null());
                 (self.fns.destroy_descriptor_set_layout)(dev, cp.set_layout, ptr::null());
+            }
+            if let Some(np) = self.binary_occlusion_normalize.take() {
+                (dfns.destroy_pipeline)(dev, np.pipeline, ptr::null());
+                (dfns.destroy_pipeline_layout)(dev, np.pipe_layout, ptr::null());
+                (self.fns.destroy_descriptor_set_layout)(dev, np.set_layout, ptr::null());
             }
             for rp in self.rt_pipelines.values() {
                 (dfns.destroy_pipeline)(dev, rp.pipeline, ptr::null());

@@ -1,9 +1,14 @@
 //! Real Vulkan `VkQueryPool` (`VK_QUERY_TYPE_TIMESTAMP`) implementation backing
 //! D3D12 `CreateQueryHeap`, `EndQuery`, `ResolveQueryData`, and `GetTimestampFrequency`.
 
+use super::descriptors::BatchDescPoolState;
 use super::ffi::{
-    VkMemoryBarrierRaw, VkQueryPool, VkQueryPoolCreateInfo, D3D12_PIPELINE_STATS_VK_MASK,
+    VkComputePipelineCreateInfo, VkDescriptorBufferInfo, VkDescriptorSetLayout,
+    VkDescriptorSetLayoutBinding, VkDescriptorSetLayoutCreateInfo, VkMemoryBarrierRaw, VkQueryPool,
+    VkQueryPoolCreateInfo, VkWriteDescriptorSet, D3D12_PIPELINE_STATS_VK_MASK,
     VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT, VK_ACCESS_SHADER_READ_BIT,
+    VK_ACCESS_SHADER_WRITE_BIT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_PIPELINE_BIND_POINT_COMPUTE,
     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT,
     VK_QUERY_CONTROL_PRECISE_BIT, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT,
     VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT,
@@ -17,8 +22,10 @@ use super::ffi::{
     VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT,
     VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT, VK_QUERY_RESULT_64_BIT,
     VK_QUERY_RESULT_WAIT_BIT, VK_QUERY_TYPE_OCCLUSION, VK_QUERY_TYPE_PIPELINE_STATISTICS,
-    VK_QUERY_TYPE_TIMESTAMP, VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-    VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+    VK_QUERY_TYPE_TIMESTAMP, VK_SHADER_STAGE_COMPUTE_BIT,
+    VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+    VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
 };
 use super::types::{D3d12ExecCommand, D3d12ExecQueueKind, D3d12ExecResolvedQuery};
 use super::D3d12VkExecutor;
@@ -26,12 +33,14 @@ use crate::enhanced_barriers::{
     VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
 };
 use crate::vulkan::{
-    VkCommandBuffer, VK_ACCESS_HOST_READ_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+    VkCommandBuffer, VkPipeline, VkPipelineLayout, VkPipelineLayoutCreateInfo,
+    VkPipelineShaderStageCreateInfo, VK_ACCESS_HOST_READ_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
     VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_NULL_HANDLE,
     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-    VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_SUCCESS,
+    VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO_VAL,
+    VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL, VK_SUCCESS,
 };
 use al_core::{AlError, ErrorKind};
 use std::ffi::c_void;
@@ -60,6 +69,161 @@ pub const D3D12_PIPELINE_STATISTICS_FIELD_COUNT: usize = 11;
 /// Byte stride of one resolved `D3D12_QUERY_DATA_PIPELINE_STATISTICS` record (`11 * 8 = 88` bytes).
 pub const D3D12_PIPELINE_STATISTICS_STRIDE_BYTES: u64 =
     (D3D12_PIPELINE_STATISTICS_FIELD_COUNT * std::mem::size_of::<u64>()) as u64;
+
+pub(super) struct BinaryOcclusionNormalizePipe {
+    pub set_layout: VkDescriptorSetLayout,
+    pub pipe_layout: VkPipelineLayout,
+    pub pipeline: VkPipeline,
+}
+
+/// Emits a small SPIR-V 1.3 compute shader that converts resolved 64-bit Vulkan
+/// `VK_QUERY_TYPE_OCCLUSION` sample counts in place into exact D3D12
+/// `D3D12_QUERY_TYPE_BINARY_OCCLUSION` values (`0` if zero samples passed, `1` otherwise).
+pub(super) fn build_binary_occlusion_normalize_spirv() -> Vec<u32> {
+    let mut w = Vec::with_capacity(144);
+    fn push_op(w: &mut Vec<u32>, op: u16, ops: &[u32]) {
+        w.push((((ops.len() + 1) as u32) << 16) | u32::from(op));
+        w.extend_from_slice(ops);
+    }
+
+    // Header (bound patched below).
+    w.extend_from_slice(&[0x0723_0203, 0x0001_0300, 0, 0, 0]);
+
+    const ID_MAIN: u32 = 1;
+    const ID_VOID: u32 = 2;
+    const ID_FN_TY: u32 = 3;
+    const ID_BOOL: u32 = 4;
+    const ID_U32: u32 = 5;
+    const ID_V3U: u32 = 6;
+    const ID_PTR_IN_V3U: u32 = 7;
+    const ID_PTR_IN_U32: u32 = 8;
+    const ID_U32_ARR: u32 = 9;
+    const ID_SSBO_STRUCT: u32 = 10;
+    const ID_PTR_SSBO_STRUCT: u32 = 11;
+    const ID_PTR_SSBO_U32: u32 = 12;
+    const ID_UBO_STRUCT: u32 = 13;
+    const ID_PTR_UBO_STRUCT: u32 = 14;
+    const ID_PTR_UBO_U32: u32 = 15;
+    const ID_C0: u32 = 16;
+    const ID_C1: u32 = 17;
+    const ID_C2: u32 = 18;
+    const ID_GID: u32 = 19;
+    const ID_BUF: u32 = 20;
+    const ID_PARAMS: u32 = 21;
+    let mut next_id: u32 = 22;
+    let mut alloc_id = || -> u32 {
+        let id = next_id;
+        next_id += 1;
+        id
+    };
+
+    // Capability Shader, MemoryModel Logical GLSL450.
+    push_op(&mut w, 17, &[1]);
+    push_op(&mut w, 14, &[0, 1]);
+    // OpEntryPoint GLCompute %main "main" %gid
+    push_op(
+        &mut w,
+        15,
+        &[5, ID_MAIN, u32::from_le_bytes(*b"main"), 0, ID_GID],
+    );
+    // OpExecutionMode %main LocalSize 64 1 1
+    push_op(&mut w, 16, &[ID_MAIN, 17, 64, 1, 1]);
+
+    // Decorations.
+    push_op(&mut w, 71, &[ID_GID, 11, 28]); // BuiltIn GlobalInvocationId
+    push_op(&mut w, 71, &[ID_U32_ARR, 6, 4]); // ArrayStride 4
+    push_op(&mut w, 72, &[ID_SSBO_STRUCT, 0, 35, 0]); // Offset 0
+    push_op(&mut w, 71, &[ID_SSBO_STRUCT, 2]); // Block
+    push_op(&mut w, 71, &[ID_BUF, 34, 0]); // DescriptorSet 0
+    push_op(&mut w, 71, &[ID_BUF, 33, 0]); // Binding 0
+    push_op(&mut w, 72, &[ID_UBO_STRUCT, 0, 35, 0]);
+    push_op(&mut w, 72, &[ID_UBO_STRUCT, 1, 35, 4]);
+    push_op(&mut w, 72, &[ID_UBO_STRUCT, 2, 35, 8]);
+    push_op(&mut w, 72, &[ID_UBO_STRUCT, 3, 35, 12]);
+    push_op(&mut w, 71, &[ID_UBO_STRUCT, 2]); // Block
+    push_op(&mut w, 71, &[ID_PARAMS, 34, 0]); // DescriptorSet 0
+    push_op(&mut w, 71, &[ID_PARAMS, 33, 1]); // Binding 1
+
+    // Types.
+    push_op(&mut w, 19, &[ID_VOID]);
+    push_op(&mut w, 33, &[ID_FN_TY, ID_VOID]);
+    push_op(&mut w, 20, &[ID_BOOL]);
+    push_op(&mut w, 21, &[ID_U32, 32, 0]);
+    push_op(&mut w, 23, &[ID_V3U, ID_U32, 3]);
+    push_op(&mut w, 32, &[ID_PTR_IN_V3U, 1, ID_V3U]);
+    push_op(&mut w, 32, &[ID_PTR_IN_U32, 1, ID_U32]);
+    push_op(&mut w, 29, &[ID_U32_ARR, ID_U32]);
+    push_op(&mut w, 30, &[ID_SSBO_STRUCT, ID_U32_ARR]);
+    push_op(&mut w, 32, &[ID_PTR_SSBO_STRUCT, 12, ID_SSBO_STRUCT]);
+    push_op(&mut w, 32, &[ID_PTR_SSBO_U32, 12, ID_U32]);
+    push_op(&mut w, 30, &[ID_UBO_STRUCT, ID_U32, ID_U32, ID_U32, ID_U32]);
+    push_op(&mut w, 32, &[ID_PTR_UBO_STRUCT, 2, ID_UBO_STRUCT]);
+    push_op(&mut w, 32, &[ID_PTR_UBO_U32, 2, ID_U32]);
+
+    // Constants and module variables.
+    push_op(&mut w, 43, &[ID_U32, ID_C0, 0]);
+    push_op(&mut w, 43, &[ID_U32, ID_C1, 1]);
+    push_op(&mut w, 43, &[ID_U32, ID_C2, 2]);
+    push_op(&mut w, 59, &[ID_PTR_IN_V3U, ID_GID, 1]);
+    push_op(&mut w, 59, &[ID_PTR_SSBO_STRUCT, ID_BUF, 12]);
+    push_op(&mut w, 59, &[ID_PTR_UBO_STRUCT, ID_PARAMS, 2]);
+
+    // Function body.
+    let entry_lbl = alloc_id();
+    let then_lbl = alloc_id();
+    let merge_lbl = alloc_id();
+    let gid_ptr = alloc_id();
+    let idx = alloc_id();
+    let count_ptr = alloc_id();
+    let count = alloc_id();
+    let in_bounds = alloc_id();
+    let start_ptr = alloc_id();
+    let start_q = alloc_id();
+    let q_idx = alloc_id();
+    let w0 = alloc_id();
+    let w1 = alloc_id();
+    let p0 = alloc_id();
+    let p1 = alloc_id();
+    let lo = alloc_id();
+    let hi = alloc_id();
+    let any_bits = alloc_id();
+    let nonzero = alloc_id();
+    let norm = alloc_id();
+
+    push_op(&mut w, 54, &[ID_VOID, ID_MAIN, 0, ID_FN_TY]);
+    push_op(&mut w, 248, &[entry_lbl]);
+    push_op(&mut w, 65, &[ID_PTR_IN_U32, gid_ptr, ID_GID, ID_C0]);
+    push_op(&mut w, 61, &[ID_U32, idx, gid_ptr]);
+    push_op(&mut w, 65, &[ID_PTR_UBO_U32, count_ptr, ID_PARAMS, ID_C1]);
+    push_op(&mut w, 61, &[ID_U32, count, count_ptr]);
+    push_op(&mut w, 176, &[ID_BOOL, in_bounds, idx, count]); // OpULessThan
+    push_op(&mut w, 247, &[merge_lbl, 0]); // OpSelectionMerge
+    push_op(&mut w, 250, &[in_bounds, then_lbl, merge_lbl]);
+
+    push_op(&mut w, 248, &[then_lbl]);
+    push_op(&mut w, 65, &[ID_PTR_UBO_U32, start_ptr, ID_PARAMS, ID_C0]);
+    push_op(&mut w, 61, &[ID_U32, start_q, start_ptr]);
+    push_op(&mut w, 128, &[ID_U32, q_idx, start_q, idx]); // OpIAdd
+    push_op(&mut w, 132, &[ID_U32, w0, q_idx, ID_C2]); // OpIMul
+    push_op(&mut w, 128, &[ID_U32, w1, w0, ID_C1]); // OpIAdd
+    push_op(&mut w, 65, &[ID_PTR_SSBO_U32, p0, ID_BUF, ID_C0, w0]);
+    push_op(&mut w, 65, &[ID_PTR_SSBO_U32, p1, ID_BUF, ID_C0, w1]);
+    push_op(&mut w, 61, &[ID_U32, lo, p0]);
+    push_op(&mut w, 61, &[ID_U32, hi, p1]);
+    push_op(&mut w, 197, &[ID_U32, any_bits, lo, hi]); // OpBitwiseOr
+    push_op(&mut w, 171, &[ID_BOOL, nonzero, any_bits, ID_C0]); // OpINotEqual
+    push_op(&mut w, 169, &[ID_U32, norm, nonzero, ID_C1, ID_C0]); // OpSelect
+    push_op(&mut w, 62, &[p0, norm]);
+    push_op(&mut w, 62, &[p1, ID_C0]);
+    push_op(&mut w, 249, &[merge_lbl]);
+
+    push_op(&mut w, 248, &[merge_lbl]);
+    push_op(&mut w, 253, &[]);
+    push_op(&mut w, 56, &[]);
+
+    w[3] = next_id;
+    w
+}
 
 pub(super) struct GpuQueryHeapRes {
     pub pool: VkQueryPool,
@@ -887,6 +1051,302 @@ impl D3d12VkExecutor {
         *vk_barriers += 1;
     }
 
+    fn ensure_binary_occlusion_normalize_pipe(
+        &mut self,
+    ) -> Result<(VkDescriptorSetLayout, VkPipelineLayout, VkPipeline), AlError> {
+        if let Some(np) = &self.binary_occlusion_normalize {
+            return Ok((np.set_layout, np.pipe_layout, np.pipeline));
+        }
+        let dev = self.vk_dev.vk_device();
+        let bindings = [
+            VkDescriptorSetLayoutBinding {
+                binding: 0,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: ptr::null(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: ptr::null(),
+            },
+        ];
+        let dsl_ci = VkDescriptorSetLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            binding_count: bindings.len() as u32,
+            p_bindings: bindings.as_ptr(),
+        };
+        let mut set_layout: VkDescriptorSetLayout = VK_NULL_HANDLE;
+        let res = unsafe {
+            (self.fns.create_descriptor_set_layout)(dev, &dsl_ci, ptr::null(), &mut set_layout)
+        };
+        if res != VK_SUCCESS {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec::timestamps",
+                format!("vkCreateDescriptorSetLayout(binary_occlusion_normalize) failed: {res}"),
+            ));
+        }
+        let pl_ci = VkPipelineLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO_VAL,
+            p_next: ptr::null(),
+            flags: 0,
+            set_layout_count: 1,
+            p_set_layouts: &set_layout,
+            push_constant_range_count: 0,
+            p_push_constant_ranges: ptr::null(),
+        };
+        let mut pipe_layout: VkPipelineLayout = VK_NULL_HANDLE;
+        let res = unsafe {
+            (self.vk_dev.device_fns().create_pipeline_layout)(
+                dev,
+                &pl_ci,
+                ptr::null(),
+                &mut pipe_layout,
+            )
+        };
+        if res != VK_SUCCESS {
+            unsafe { (self.fns.destroy_descriptor_set_layout)(dev, set_layout, ptr::null()) };
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec::timestamps",
+                format!("vkCreatePipelineLayout(binary_occlusion_normalize) failed: {res}"),
+            ));
+        }
+        let spv = build_binary_occlusion_normalize_spirv();
+        let shader = match self.create_shader_module(&spv) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe {
+                    (self.vk_dev.device_fns().destroy_pipeline_layout)(
+                        dev,
+                        pipe_layout,
+                        ptr::null(),
+                    );
+                    (self.fns.destroy_descriptor_set_layout)(dev, set_layout, ptr::null());
+                }
+                return Err(e);
+            }
+        };
+        let ci = VkComputePipelineCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            stage: VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                module: shader,
+                p_name: c"main".as_ptr().cast(),
+                p_specialization_info: ptr::null(),
+            },
+            layout: pipe_layout,
+            base_pipeline_handle: VK_NULL_HANDLE,
+            base_pipeline_index: -1,
+        };
+        let mut pipeline: VkPipeline = VK_NULL_HANDLE;
+        let res = unsafe {
+            (self.fns.create_compute_pipelines)(
+                dev,
+                self.pipeline_cache,
+                1,
+                &ci,
+                ptr::null(),
+                &mut pipeline,
+            )
+        };
+        if res != VK_SUCCESS {
+            unsafe {
+                (self.vk_dev.device_fns().destroy_pipeline_layout)(dev, pipe_layout, ptr::null());
+                (self.fns.destroy_descriptor_set_layout)(dev, set_layout, ptr::null());
+            }
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec::timestamps",
+                format!("vkCreateComputePipelines(binary_occlusion_normalize) failed: {res}"),
+            ));
+        }
+        self.binary_occlusion_normalize = Some(BinaryOcclusionNormalizePipe {
+            set_layout,
+            pipe_layout,
+            pipeline,
+        });
+        Ok((set_layout, pipe_layout, pipeline))
+    }
+
+    /// Normalizes raw 64-bit Vulkan occlusion sample counts written by
+    /// `record_resolve_queries_to_buffer` into strict D3D12 binary occlusion values (`0` or `1`)
+    /// directly on the GPU without stalling the CPU.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_normalize_binary_occlusion(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        batch_pool: &mut BatchDescPoolState,
+        query_heap_id: u64,
+        (start_index, num_queries): (u32, u32),
+        dst_res_id: u64,
+        aligned_dst_offset: u64,
+        vk_barriers: &mut usize,
+    ) -> Result<(), AlError> {
+        if num_queries == 0 || aligned_dst_offset % 8 != 0 {
+            return Ok(());
+        }
+        let Ok(start_u64_index) = u32::try_from(aligned_dst_offset / 8) else {
+            return Ok(());
+        };
+        let (dst_vk, dst_size) = {
+            let Some(qh) = self.query_heaps.get(&query_heap_id) else {
+                return Ok(());
+            };
+            if qh.pool == VK_NULL_HANDLE {
+                return Ok(());
+            }
+            let end = (start_index as usize).saturating_add(num_queries as usize);
+            if end > qh.count as usize || !qh.written[start_index as usize..end].iter().all(|&w| w)
+            {
+                return Ok(());
+            }
+            let Some(dst_buf) = self.buffers.get(&dst_res_id) else {
+                return Ok(());
+            };
+            (dst_buf.buffer, dst_buf.size_bytes)
+        };
+        let byte_end = aligned_dst_offset.saturating_add(u64::from(num_queries) * 8);
+        if byte_end > dst_size {
+            return Ok(());
+        }
+
+        let (set_layout, pipe_layout, pipeline) = self.ensure_binary_occlusion_normalize_pipe()?;
+        let (param_vk, param_off, param_range) =
+            self.alloc_inline_ubo_slice(&[start_u64_index, num_queries, 0, 0])?;
+        let dset = self.alloc_single_descriptor_set(batch_pool, set_layout)?;
+
+        // Wait for vkCmdCopyQueryPoolResults writes before in-place read-modify-write.
+        let pre_mb = VkMemoryBarrierRaw {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access: VK_ACCESS_TRANSFER_WRITE_BIT,
+            dst_access: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        };
+        let buf_infos = [
+            VkDescriptorBufferInfo {
+                buffer: dst_vk,
+                offset: 0,
+                range: dst_size,
+            },
+            VkDescriptorBufferInfo {
+                buffer: param_vk,
+                offset: param_off,
+                range: param_range.min(16),
+            },
+        ];
+        let writes = [
+            VkWriteDescriptorSet {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                p_next: ptr::null(),
+                dst_set: dset,
+                dst_binding: 0,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                p_image_info: ptr::null(),
+                p_buffer_info: &buf_infos[0],
+                p_texel_buffer_view: ptr::null(),
+            },
+            VkWriteDescriptorSet {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                p_next: ptr::null(),
+                dst_set: dset,
+                dst_binding: 1,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                p_image_info: ptr::null(),
+                p_buffer_info: &buf_infos[1],
+                p_texel_buffer_view: ptr::null(),
+            },
+        ];
+
+        let mut dst_stage = VK_PIPELINE_STAGE_TRANSFER_BIT
+            | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT
+            | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT
+            | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+            | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+            | VK_PIPELINE_STAGE_HOST_BIT;
+        let mut dst_access = VK_ACCESS_TRANSFER_READ_BIT
+            | VK_ACCESS_INDIRECT_COMMAND_READ_BIT
+            | VK_ACCESS_SHADER_READ_BIT
+            | VK_ACCESS_HOST_READ_BIT;
+        if self.vk_dev.supports_conditional_rendering() {
+            dst_stage |= VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT;
+            dst_access |= VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT;
+        }
+        let post_mb = VkMemoryBarrierRaw {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access: VK_ACCESS_SHADER_WRITE_BIT,
+            dst_access,
+        };
+
+        unsafe {
+            (self.vk_dev.device_fns().cmd_pipeline_barrier)(
+                vk_cmd,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                1,
+                (&raw const pre_mb).cast(),
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+            (self.fns.update_descriptor_sets)(
+                self.vk_dev.vk_device(),
+                writes.len() as u32,
+                writes.as_ptr(),
+                0,
+                ptr::null(),
+            );
+            (self.vk_dev.device_fns().cmd_bind_pipeline)(
+                vk_cmd,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                pipeline,
+            );
+            (self.fns.cmd_bind_descriptor_sets)(
+                vk_cmd,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                pipe_layout,
+                0,
+                1,
+                &dset,
+                0,
+                ptr::null(),
+            );
+            (self.fns.cmd_dispatch)(vk_cmd, num_queries.div_ceil(64), 1, 1);
+            (self.vk_dev.device_fns().cmd_pipeline_barrier)(
+                vk_cmd,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                dst_stage,
+                0,
+                1,
+                (&raw const post_mb).cast(),
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+        }
+        *vk_barriers += 2;
+        Ok(())
+    }
+
     pub(super) fn resolve_pending_queries(
         &self,
         pending: &[PendingQueryResolve],
@@ -1021,6 +1481,12 @@ mod tests {
     };
     use crate::vulkan::VulkanDevice;
     use al_shader::{build_m8_dxil_compute_dxbc, compile_dxbc_to_spirv, WaveTarget};
+
+    #[test]
+    fn binary_occlusion_normalize_spirv_validates() {
+        let spv = build_binary_occlusion_normalize_spirv();
+        al_shader::validate_spirv(&spv).expect("binary occlusion normalize SPIR-V must be valid");
+    }
 
     #[test]
     fn pipeline_stats_mask_scatter_and_dual_src_blend_fallback_are_exact() {
