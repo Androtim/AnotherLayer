@@ -1,0 +1,22 @@
+# Entry #694: M14 `al-rhi` Dual-Adapter Verification for BC3/BC7 Upload and Sampling, Pixel-Shader `SV_Depth` with `D32_FLOAT` Readback, and Indirect Count-Buffer Clamp
+
+## Summary
+
+Added `crates/al-rhi/tests/entry694_bc3_bc7_svdepth_and_indirect_count_buffer.rs` (advancing GitHub issue #84) and verified it on both physical hardware (`NVIDIA GeForce RTX 4060 Ti`) and software Vulkan (`llvmpipe (LLVM 21.1.8, 256 bits)`). No non-WSI runtime bugs were uncovered in `crates/al-rhi/src/`, so no library source files were modified.
+
+All three integration tests passed on both adapters with zero error and zero leaks on teardown:
+
+1. **Block-Compressed `BC3_UNORM` + `BC7_UNORM` Upload and Pixel-Shader Sampling:** Encoded deterministic `16x16` (`4x4` blocks) `BC3_UNORM` (DXT5, 16 bytes/block) and `BC7_UNORM` (Mode 6 7777 endpoints with matching p-bits, 16 bytes/block) textures with four distinct colored quadrants and non-255 alpha values. Uploaded both via `CopyBufferToTexture` using 256-byte aligned row pitch (`row_bytes=64`, `row_pitch=256`), sampled both onto a `64x64` `R8G8B8A8_UNORM` render target (left half BC3, right half BC7), and verified all eight `512`-pixel sub-regions with `bc3_max_diff=0` and `bc7_max_diff=0` on both adapters.
+2. **Pixel-Shader `SV_Depth` (`oDepth`) Output and `D32_FLOAT` Readback:** Cleared a `32x32` `R8G8B8A8_UNORM` color target to `[10, 20, 30, 255]` and a `32x32` `D32_FLOAT` depth target to `1.0`. Drew three overlapping quads all submitted at NDC `z = 0.5` with `LESS` depth testing and depth writes enabled: a red quad outputting `SV_Depth = 0.70`, a green quad outputting `SV_Depth = 0.30`, and a blue corner quad outputting `SV_Depth = 0.85` over the `0.70` red region (rejected by `LESS`). Read back both targets and verified all `1024` pixels (`green_px=256`, `red_px=320`, `blue_rejected_corner_px=16`, `bg_px=448`, `max_color_diff=0`, `max_depth_err=0.000000`) on both adapters.
+3. **GPU-Driven `DrawIndirect` with `pCountBuffer` Count Clamp:** Uploaded a 4-command `D3D12_DRAW_ARGUMENTS` buffer (`[6, 1, i*6, 0]` for `i in 0..4`) drawing four non-overlapping quadrants (`Q0..Q3`) onto a `64x64` `R8G8B8A8_UNORM` target cleared to `[15, 25, 35, 255]`, copied into a device-local argument buffer. Seeded the GPU count buffer with `4`, dispatched a compute shader to write `count = 2`, transitioned `UNORDERED_ACCESS -> INDIRECT_ARGUMENT`, executed `DrawIndirect(..., max_count = 4, Some(count_buffer), 0)`, and verified only `Q0` and `Q1` were drawn (`diff=0`). Updated the count buffer to `3` via compute, re-cleared, executed `DrawIndirect` again, read back the final count (`final_count=3`), and verified `Q0`, `Q1`, and `Q2` were drawn while `Q3` stayed untouched background (`diff=0`) on both adapters.
+
+## Verification
+
+- **Windows RTX 4060 Ti (`CARGO_TARGET_DIR=D:\AnotherLayer-cache\target-gpu-slot4`, `1.98.1-x86_64-pc-windows-gnu`):**
+  - `cargo clippy -p al-rhi --tests -j 2 -- -D warnings`: passed (8.76s).
+  - `cargo test -p al-rhi --test entry694_bc3_bc7_svdepth_and_indirect_count_buffer -- --nocapture`: 3 passed, 0 failed (6.41s); `bc3_max_diff=0 bc7_max_diff=0 regions=[512, 512, 512, 512, 512, 512, 512, 512]`, `green_px=256 red_px=320 blue_rejected_corner_px=16 bg_px=448 max_color_diff=0 max_depth_err=0.000000`, `final_count=3 pass1=(q=[576, 576, 576, 576],bg=1792,diff=0) pass2=(q=[576, 576, 576, 576],bg=1792,diff=0)`, and `active_slabs=0 resident_bytes=0 pending_res=0 pending_slabs=0 tracked=0 recycled=(0, 0)` on all three tests.
+- **WSL Lavapipe (`CARGO_TARGET_DIR=/mnt/d/AnotherLayer-cache/target-wsl-slot4`, `llvmpipe (LLVM 21.1.8, 256 bits)`):**
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo clippy -p al-rhi --tests -j 2 -- -D warnings`: passed (3m 21s).
+  - `cargo test -p al-rhi --test entry694_bc3_bc7_svdepth_and_indirect_count_buffer -- --nocapture`: 3 passed, 0 failed (0.37s); `bc3_max_diff=0 bc7_max_diff=0 regions=[512, 512, 512, 512, 512, 512, 512, 512]`, `green_px=256 red_px=320 blue_rejected_corner_px=16 bg_px=448 max_color_diff=0 max_depth_err=0.000000`, `final_count=3 pass1=(q=[576, 576, 576, 576],bg=1792,diff=0) pass2=(q=[576, 576, 576, 576],bg=1792,diff=0)`, and `active_slabs=0 resident_bytes=0 pending_res=0 pending_slabs=0 tracked=0 recycled=(0, 0)` on all three tests.
+  - `cargo run -p xtask -- policy` and `cargo run -p xtask -- devlog-check`: passed inside `/mnt/d/AnotherLayer-wt-694`.
