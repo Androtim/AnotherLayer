@@ -1243,27 +1243,102 @@ hcb2_abi_fn!(pub hle_sb_seekpos(
 hcb2_abi_fn!(pub hle_istream_vbase_dtor(_this: *mut c_void) {});
 hcb2_abi_fn!(pub hle_ostream_vbase_dtor(_this: *mut c_void) {});
 
-hcb2_abi_fn!(pub hle_istream_ext_i32(this: *mut c_void, _out: *mut i32) -> *mut c_void {
-    unsafe { set_stream_state_bits(this, IOS_EOFBIT | IOS_FAILBIT) };
+hcb2_abi_fn!(pub hle_istream_ext_i32(this: *mut c_void, out: *mut i32) -> *mut c_void {
+    unsafe {
+        if let (Some(val), _, true) =
+            super::msvcp140_ext::istream_extract_uint_state(this, u64::MAX, true)
+        {
+            if is_valid_mut_ptr(out) {
+                let clamped = if val < i64::from(i32::MIN) {
+                    set_stream_state_bits(this, IOS_FAILBIT);
+                    i32::MIN
+                } else if val > i64::from(i32::MAX) {
+                    set_stream_state_bits(this, IOS_FAILBIT);
+                    i32::MAX
+                } else {
+                    val as i32
+                };
+                ptr::write_unaligned(out, clamped);
+            }
+        }
+    }
     this
 });
 
-hcb2_abi_fn!(pub hle_istream_ext_u32(this: *mut c_void, _out: *mut u32) -> *mut c_void {
-    unsafe { set_stream_state_bits(this, IOS_EOFBIT | IOS_FAILBIT) };
+hcb2_abi_fn!(pub hle_istream_ext_u32(this: *mut c_void, out: *mut u32) -> *mut c_void {
+    unsafe {
+        if let (_, Some(val), true) =
+            super::msvcp140_ext::istream_extract_uint_state(this, u64::from(u32::MAX), false)
+        {
+            if is_valid_mut_ptr(out) {
+                ptr::write_unaligned(out, val as u32);
+            }
+        }
+    }
     this
 });
 
-hcb2_abi_fn!(pub hle_istream_ext_f32(this: *mut c_void, _out: *mut f32) -> *mut c_void {
-    unsafe { set_stream_state_bits(this, IOS_EOFBIT | IOS_FAILBIT) };
+hcb2_abi_fn!(pub hle_istream_ext_f32(this: *mut c_void, out: *mut f32) -> *mut c_void {
+    unsafe {
+        if let Some(val) = super::msvcp140_ext::istream_extract_f64(this) {
+            if is_valid_mut_ptr(out) {
+                ptr::write_unaligned(out, val as f32);
+            }
+        }
+    }
     this
 });
 
 hcb2_abi_fn!(pub hle_istream_get(this: *mut c_void) -> i32 {
+    if is_valid_mut_ptr(this) {
+        unsafe {
+            ptr::write_unaligned(
+                this.cast::<u8>().add(ISTREAM_GCOUNT_OFFSET).cast::<i64>(),
+                0,
+            );
+            let ios = super::msvcp140_ext::resolve_ios_from_stream(this);
+            if is_valid_mut_ptr(ios) {
+                let state_p = ios.add(0x10).cast::<i32>();
+                let state = ptr::read_unaligned(state_p);
+                let sb = ptr::read_unaligned(ios.add(BASIC_IOS_RDBUF_OFFSET).cast::<*mut c_void>());
+                if state == 0 && is_valid_mut_ptr(sb) {
+                    let ch = super::msvcp140_ext::streambuf_sbumpc(sb);
+                    if ch != -1 {
+                        ptr::write_unaligned(
+                            this.cast::<u8>().add(ISTREAM_GCOUNT_OFFSET).cast::<i64>(),
+                            1,
+                        );
+                        return ch;
+                    }
+                }
+            }
+        }
+    }
     unsafe { set_stream_state_bits(this, IOS_EOFBIT | IOS_FAILBIT) };
     -1
 });
 
 hcb2_abi_fn!(pub hle_istream_peek(this: *mut c_void) -> i32 {
+    if is_valid_mut_ptr(this) {
+        unsafe {
+            ptr::write_unaligned(
+                this.cast::<u8>().add(ISTREAM_GCOUNT_OFFSET).cast::<i64>(),
+                0,
+            );
+            let ios = super::msvcp140_ext::resolve_ios_from_stream(this);
+            if is_valid_mut_ptr(ios) {
+                let state_p = ios.add(0x10).cast::<i32>();
+                let state = ptr::read_unaligned(state_p);
+                let sb = ptr::read_unaligned(ios.add(BASIC_IOS_RDBUF_OFFSET).cast::<*mut c_void>());
+                if state == 0 && is_valid_mut_ptr(sb) {
+                    let ch = super::msvcp140_ext::streambuf_sgetc(sb);
+                    if ch != -1 {
+                        return ch;
+                    }
+                }
+            }
+        }
+    }
     unsafe { set_stream_state_bits(this, IOS_EOFBIT) };
     -1
 });
@@ -1276,15 +1351,43 @@ hcb2_abi_fn!(pub hle_istream_ignore(
     this
 });
 
-hcb2_abi_fn!(pub hle_ostream_ins_i16(this: *mut c_void, _v: i16) -> *mut c_void { this });
-hcb2_abi_fn!(pub hle_ostream_ins_u16(this: *mut c_void, _v: u16) -> *mut c_void { this });
-hcb2_abi_fn!(pub hle_ostream_ins_i32(this: *mut c_void, _v: i32) -> *mut c_void { this });
-hcb2_abi_fn!(pub hle_ostream_ins_i64(this: *mut c_void, _v: i64) -> *mut c_void { this });
-hcb2_abi_fn!(pub hle_ostream_ins_u64(this: *mut c_void, _v: u64) -> *mut c_void { this });
-hcb2_abi_fn!(pub hle_ostream_ins_bool(this: *mut c_void, _v: u8) -> *mut c_void { this });
-hcb2_abi_fn!(pub hle_ostream_ins_f32(this: *mut c_void, _v: f32) -> *mut c_void { this });
-hcb2_abi_fn!(pub hle_ostream_ins_f64(this: *mut c_void, _v: f64) -> *mut c_void { this });
-hcb2_abi_fn!(pub hle_ostream_ins_ptr(this: *mut c_void, _v: *const c_void) -> *mut c_void { this });
+hcb2_abi_fn!(pub hle_ostream_ins_i16(this: *mut c_void, v: i16) -> *mut c_void {
+    unsafe { super::msvcp140_ext::ostream_insert_i64(this, i64::from(v)) };
+    this
+});
+hcb2_abi_fn!(pub hle_ostream_ins_u16(this: *mut c_void, v: u16) -> *mut c_void {
+    unsafe { super::msvcp140_ext::ostream_insert_uint(this, u64::from(v), false) };
+    this
+});
+hcb2_abi_fn!(pub hle_ostream_ins_i32(this: *mut c_void, v: i32) -> *mut c_void {
+    unsafe { super::msvcp140_ext::ostream_insert_i64(this, i64::from(v)) };
+    this
+});
+hcb2_abi_fn!(pub hle_ostream_ins_i64(this: *mut c_void, v: i64) -> *mut c_void {
+    unsafe { super::msvcp140_ext::ostream_insert_i64(this, v) };
+    this
+});
+hcb2_abi_fn!(pub hle_ostream_ins_u64(this: *mut c_void, v: u64) -> *mut c_void {
+    unsafe { super::msvcp140_ext::ostream_insert_uint(this, v, false) };
+    this
+});
+hcb2_abi_fn!(pub hle_ostream_ins_bool(this: *mut c_void, v: u8) -> *mut c_void {
+    unsafe { super::msvcp140_ext::ostream_insert_uint(this, u64::from(v != 0), false) };
+    this
+});
+hcb2_abi_fn!(pub hle_ostream_ins_f32(this: *mut c_void, v: f32) -> *mut c_void {
+    unsafe { super::msvcp140_ext::ostream_insert_f64(this, f64::from(v)) };
+    this
+});
+hcb2_abi_fn!(pub hle_ostream_ins_f64(this: *mut c_void, v: f64) -> *mut c_void {
+    unsafe { super::msvcp140_ext::ostream_insert_f64(this, v) };
+    this
+});
+hcb2_abi_fn!(pub hle_ostream_ins_ptr(this: *mut c_void, v: *const c_void) -> *mut c_void {
+    let s = format!("{:016X}", v as usize);
+    unsafe { super::msvcp140_ext::ostream_insert_bytes(this, s.as_bytes()) };
+    this
+});
 hcb2_abi_fn!(pub hle_ostream_ins_sb(this: *mut c_void, _sb: *mut c_void) -> *mut c_void { this });
 
 hcb2_abi_fn!(pub hle_ostream_ins_manip(

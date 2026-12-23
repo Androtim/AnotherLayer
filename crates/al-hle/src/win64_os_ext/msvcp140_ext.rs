@@ -37,10 +37,36 @@ const MTX_RECURSIVE: i32 = 2;
 // MSVC `codecvt_base::result::noconv`.
 const CODECVT_NOCONV: i32 = 3;
 
-// MSVC `ios_base::eofbit | failbit | badbit` and `_Fmtmask`.
-const IOS_BADBIT: i32 = 4;
+// MSVC `ios_base::eofbit | failbit | badbit`, format flags, and `_Fmtmask`.
+const IOS_EOFBIT: i32 = 1;
 const IOS_FAILBIT: i32 = 2;
+const IOS_BADBIT: i32 = 4;
+const IOS_SKIPWS: i32 = 0x0001;
+const IOS_UPPERCASE: i32 = 0x0004;
+const IOS_SHOWBASE: i32 = 0x0008;
+const IOS_SHOWPOS: i32 = 0x0020;
+const IOS_LEFT: i32 = 0x0040;
+const IOS_DEC: i32 = 0x0200;
+const IOS_OCT: i32 = 0x0400;
+const IOS_HEX: i32 = 0x0800;
+const IOS_BASEFIELD: i32 = IOS_DEC | IOS_OCT | IOS_HEX;
+const IOS_SCIENTIFIC: i32 = 0x1000;
+const IOS_FIXED: i32 = 0x2000;
+const IOS_FLOATFIELD: i32 = IOS_SCIENTIFIC | IOS_FIXED;
 const IOS_FMTMASK: i32 = 0xFFFF;
+
+// Static C-locale wide day/month strings matching MSVC `_Locinfo::_W_Getdays` / `_W_Getmonths`.
+const LOCINFO_W_DAYS_ASCII: &[u8] =
+    b":Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday\0";
+const LOCINFO_W_MONTHS_ASCII: &[u8] =
+    b":Jan:January:Feb:February:Mar:March:Apr:April:May:May:Jun:June:Jul:July:Aug:August:Sep:September:Oct:October:Nov:November:Dec:December\0";
+static LOCINFO_W_DAYS_UTF16: OnceLock<Vec<u16>> = OnceLock::new();
+static LOCINFO_W_MONTHS_UTF16: OnceLock<Vec<u16>> = OnceLock::new();
+
+fn ascii_bytes_to_utf16(cell: &'static OnceLock<Vec<u16>>, bytes: &[u8]) -> *const u16 {
+    cell.get_or_init(|| bytes.iter().map(|&b| u16::from(b)).collect())
+        .as_ptr()
+}
 
 // 100-nanosecond tick frequency matching Windows QPC / xtime scaling.
 const TICKS_PER_SECOND: i64 = 10_000_000;
@@ -1560,12 +1586,13 @@ msvcp_abi_fn!(pub hle_ostream_osfx(_this: *mut c_void) {
     );
 });
 
-msvcp_abi_fn!(pub hle_ostream_ins_u32(this: *mut c_void, _val: u32) -> *mut c_void {
+msvcp_abi_fn!(pub hle_ostream_ins_u32(this: *mut c_void, val: u32) -> *mut c_void {
     let st = &default_os_ext().msvcp140_ext;
     st.record_call(
         "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z",
         HleCallDisposition::Handled,
     );
+    unsafe { ostream_insert_uint(this, u64::from(val), false) };
     this
 });
 
@@ -1638,12 +1665,19 @@ msvcp_abi_fn!(pub hle_istream_tellg(
     ret_fpos
 });
 
-msvcp_abi_fn!(pub hle_istream_ext_f64(this: *mut c_void, _out: *mut f64) -> *mut c_void {
+msvcp_abi_fn!(pub hle_istream_ext_f64(this: *mut c_void, out: *mut f64) -> *mut c_void {
     let st = &default_os_ext().msvcp140_ext;
     st.record_call(
         "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAN@Z",
         HleCallDisposition::Handled,
     );
+    unsafe {
+        if let Some(val) = istream_extract_f64(this) {
+            if is_valid_guest_mut_ptr(out) {
+                ptr::write_unaligned(out, val);
+            }
+        }
+    }
     this
 });
 
@@ -1939,6 +1973,688 @@ msvcp_abi_fn!(pub hle_ios_base_precision_get(this: *const u8) -> i64 {
     unsafe { ptr::read_unaligned(this.add(0x20).cast::<i64>()) }
 });
 
+msvcp_abi_fn!(pub hle_streambuf_gnavail(this: *const c_void) -> i64 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_guest_ptr(this) {
+        return 0;
+    }
+    unsafe {
+        // MSVC x64 `basic_streambuf<char>::_IGcount` sits at +0x50.
+        let ig_count = ptr::read_unaligned(this.cast::<u8>().add(0x50).cast::<*const i32>());
+        if !is_valid_guest_ptr(ig_count) {
+            return 0;
+        }
+        i64::from(ptr::read_unaligned(ig_count))
+    }
+});
+
+msvcp_abi_fn!(pub hle_streambuf_pnavail(this: *const c_void) -> i64 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?_Pnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_guest_ptr(this) {
+        return 0;
+    }
+    unsafe {
+        // MSVC x64 `basic_streambuf<char>::_IPcount` sits at +0x58.
+        let ip_count = ptr::read_unaligned(this.cast::<u8>().add(0x58).cast::<*const i32>());
+        if !is_valid_guest_ptr(ip_count) {
+            return 0;
+        }
+        i64::from(ptr::read_unaligned(ip_count))
+    }
+});
+
+msvcp_abi_fn!(pub hle_streambuf_gndec(this: *mut c_void) -> *mut u8 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?_Gndec@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_guest_mut_ptr(this) {
+        return ptr::null_mut();
+    }
+    let base = this.cast::<u8>();
+    unsafe {
+        let ig_next = ptr::read_unaligned(base.add(0x38).cast::<*mut *mut u8>());
+        let ig_count = ptr::read_unaligned(base.add(0x50).cast::<*mut i32>());
+        if !is_valid_guest_mut_ptr(ig_next) || !is_valid_guest_mut_ptr(ig_count) {
+            return ptr::null_mut();
+        }
+        let cur = ptr::read_unaligned(ig_next);
+        if cur.is_null() {
+            return ptr::null_mut();
+        }
+        let cnt = ptr::read_unaligned(ig_count);
+        ptr::write_unaligned(ig_count, cnt.wrapping_add(1));
+        let prev = cur.wrapping_sub(1);
+        ptr::write_unaligned(ig_next, prev);
+        prev
+    }
+});
+
+msvcp_abi_fn!(pub hle_streambuf_pbump(this: *mut c_void, count: i32) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?pbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_guest_mut_ptr(this) {
+        return;
+    }
+    let base = this.cast::<u8>();
+    unsafe {
+        let ip_next = ptr::read_unaligned(base.add(0x40).cast::<*mut *mut u8>());
+        let ip_count = ptr::read_unaligned(base.add(0x58).cast::<*mut i32>());
+        if is_valid_guest_mut_ptr(ip_next) {
+            let cur = ptr::read_unaligned(ip_next);
+            if !cur.is_null() {
+                ptr::write_unaligned(ip_next, cur.wrapping_offset(count as isize));
+            }
+        }
+        if is_valid_guest_mut_ptr(ip_count) {
+            let cur = ptr::read_unaligned(ip_count);
+            ptr::write_unaligned(ip_count, cur.wrapping_sub(count));
+        }
+    }
+});
+
+msvcp_abi_fn!(pub hle_ios_base_setf_1(this: *mut u8, newfmt: i32) -> i32 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call("?setf@ios_base@std@@QEAAHH@Z", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(this) {
+        return 0;
+    }
+    unsafe {
+        let p = this.add(0x18).cast::<i32>();
+        let old = ptr::read_unaligned(p);
+        ptr::write_unaligned(p, old | (newfmt & IOS_FMTMASK));
+        old
+    }
+});
+
+msvcp_abi_fn!(pub hle_locinfo_w_getdays(_this: *const c_void) -> *const u16 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?_W_Getdays@_Locinfo@std@@QEBAPEBGXZ",
+        HleCallDisposition::Handled,
+    );
+    ascii_bytes_to_utf16(&LOCINFO_W_DAYS_UTF16, LOCINFO_W_DAYS_ASCII)
+});
+
+msvcp_abi_fn!(pub hle_locinfo_w_getmonths(_this: *const c_void) -> *const u16 {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?_W_Getmonths@_Locinfo@std@@QEBAPEBGXZ",
+        HleCallDisposition::Handled,
+    );
+    ascii_bytes_to_utf16(&LOCINFO_W_MONTHS_UTF16, LOCINFO_W_MONTHS_ASCII)
+});
+
+pub(super) unsafe fn resolve_ios_from_stream(stream: *mut c_void) -> *mut u8 {
+    if !is_valid_guest_mut_ptr(stream) {
+        return ptr::null_mut();
+    }
+    let vbtable = ptr::read_unaligned(stream.cast::<*const i32>());
+    if !is_valid_guest_ptr(vbtable) {
+        return ptr::null_mut();
+    }
+    let ios_off = ptr::read_unaligned(vbtable.add(1));
+    if !(0..=4096).contains(&ios_off) {
+        return ptr::null_mut();
+    }
+    stream.cast::<u8>().add(ios_off as usize)
+}
+
+unsafe fn streambuf_call_vfn_i32(sb: *mut c_void, slot: usize, arg: Option<i32>) -> Option<i32> {
+    if !is_valid_guest_mut_ptr(sb) {
+        return None;
+    }
+    let vtbl = ptr::read_unaligned(sb.cast::<*const usize>());
+    if !is_valid_guest_ptr(vtbl) || vtbl == DUMMY_FACET_VTABLE.as_ptr().cast::<usize>() {
+        return None;
+    }
+    let addr = ptr::read_unaligned(vtbl.add(slot));
+    if addr < MIN_VALID_GUEST_PTR {
+        return None;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Some(a) = arg {
+            type Vfn1 = unsafe extern "win64" fn(*mut c_void, i32) -> i32;
+            let f: Vfn1 = std::mem::transmute(addr);
+            Some(f(sb, a))
+        } else {
+            type Vfn0 = unsafe extern "win64" fn(*mut c_void) -> i32;
+            let f: Vfn0 = std::mem::transmute(addr);
+            Some(f(sb))
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (addr, arg);
+        None
+    }
+}
+
+unsafe fn streambuf_sungetc(sb: *mut c_void) -> i32 {
+    if !is_valid_guest_mut_ptr(sb) {
+        return -1;
+    }
+    let base = sb.cast::<u8>();
+    let ig_first = ptr::read_unaligned(base.add(0x18).cast::<*mut *mut u8>());
+    let ig_next = ptr::read_unaligned(base.add(0x38).cast::<*mut *mut u8>());
+    let ig_count = ptr::read_unaligned(base.add(0x50).cast::<*mut i32>());
+    if is_valid_guest_mut_ptr(ig_first)
+        && is_valid_guest_mut_ptr(ig_next)
+        && is_valid_guest_mut_ptr(ig_count)
+    {
+        let first = ptr::read_unaligned(ig_first);
+        let cur = ptr::read_unaligned(ig_next);
+        if !first.is_null() && !cur.is_null() && (cur as usize) > (first as usize) {
+            let prev = cur.wrapping_sub(1);
+            let cnt = ptr::read_unaligned(ig_count);
+            ptr::write_unaligned(ig_next, prev);
+            ptr::write_unaligned(ig_count, cnt.wrapping_add(1));
+            return i32::from(ptr::read_unaligned(prev));
+        }
+    }
+    // MSVC x64 `basic_streambuf<char>::pbackfail` sits at vtable slot 4.
+    streambuf_call_vfn_i32(sb, 4, Some(-1)).unwrap_or(-1)
+}
+
+pub(super) unsafe fn streambuf_sgetc(sb: *mut c_void) -> i32 {
+    if !is_valid_guest_mut_ptr(sb) {
+        return -1;
+    }
+    let base = sb.cast::<u8>();
+    let ig_next = ptr::read_unaligned(base.add(0x38).cast::<*mut *mut u8>());
+    let ig_count = ptr::read_unaligned(base.add(0x50).cast::<*mut i32>());
+    if is_valid_guest_mut_ptr(ig_next) && is_valid_guest_mut_ptr(ig_count) {
+        let cur = ptr::read_unaligned(ig_next);
+        let cnt = ptr::read_unaligned(ig_count);
+        if cnt > 0 && is_valid_guest_ptr(cur) {
+            return i32::from(ptr::read_unaligned(cur));
+        }
+    }
+    // MSVC x64 `basic_streambuf<char>::underflow` sits at vtable slot 6.
+    streambuf_call_vfn_i32(sb, 6, None).unwrap_or(-1)
+}
+
+pub(super) unsafe fn streambuf_sbumpc(sb: *mut c_void) -> i32 {
+    if !is_valid_guest_mut_ptr(sb) {
+        return -1;
+    }
+    let base = sb.cast::<u8>();
+    let ig_next = ptr::read_unaligned(base.add(0x38).cast::<*mut *mut u8>());
+    let ig_count = ptr::read_unaligned(base.add(0x50).cast::<*mut i32>());
+    if is_valid_guest_mut_ptr(ig_next) && is_valid_guest_mut_ptr(ig_count) {
+        let cur = ptr::read_unaligned(ig_next);
+        let cnt = ptr::read_unaligned(ig_count);
+        if cnt > 0 && is_valid_guest_ptr(cur) {
+            let ch = i32::from(ptr::read_unaligned(cur));
+            ptr::write_unaligned(ig_next, cur.wrapping_add(1));
+            ptr::write_unaligned(ig_count, cnt - 1);
+            return ch;
+        }
+    }
+    // MSVC x64 `basic_streambuf<char>::uflow` sits at vtable slot 7.
+    streambuf_call_vfn_i32(sb, 7, None).unwrap_or(-1)
+}
+
+pub(super) unsafe fn ostream_insert_bytes(this: *mut c_void, bytes: &[u8]) {
+    if bytes.is_empty() || !is_valid_guest_mut_ptr(this) {
+        return;
+    }
+    let mut padded = Vec::new();
+    let ios = resolve_ios_from_stream(this);
+    let out_slice = if is_valid_guest_mut_ptr(ios) {
+        let width_p = ios.add(0x28).cast::<i64>();
+        let width = ptr::read_unaligned(width_p);
+        if width > 0 {
+            ptr::write_unaligned(width_p, 0);
+        }
+        if width > 0 && (width as usize) > bytes.len() {
+            let pad_len = (width as usize - bytes.len()).min(256);
+            let fill = ptr::read_unaligned(ios.add(0x58));
+            let fmtfl = ptr::read_unaligned(ios.add(0x18).cast::<i32>());
+            padded.reserve(bytes.len() + pad_len);
+            if (fmtfl & IOS_LEFT) != 0 {
+                padded.extend_from_slice(bytes);
+                padded.resize(bytes.len() + pad_len, fill);
+            } else {
+                padded.resize(pad_len, fill);
+                padded.extend_from_slice(bytes);
+            }
+            padded.as_slice()
+        } else {
+            bytes
+        }
+    } else {
+        bytes
+    };
+    if let Some(kind) = super::human_cpp_batch2::std_ostream_kind(this) {
+        super::human_cpp_batch2::write_std_stream_bytes(kind, out_slice);
+        return;
+    }
+    let ios = resolve_ios_from_stream(this);
+    if is_valid_guest_mut_ptr(ios) {
+        let sb = ptr::read_unaligned(ios.add(0x48).cast::<*mut c_void>());
+        if is_valid_guest_mut_ptr(sb) {
+            let _ = hle_streambuf_sputn(sb, out_slice.as_ptr(), out_slice.len() as i64);
+        }
+    }
+}
+
+pub(super) unsafe fn ostream_insert_uint(this: *mut c_void, val: u64, neg: bool) {
+    let fmtfl = {
+        let ios = resolve_ios_from_stream(this);
+        if is_valid_guest_ptr(ios) {
+            ptr::read_unaligned(ios.add(0x18).cast::<i32>())
+        } else {
+            IOS_DEC
+        }
+    };
+    let upper = (fmtfl & IOS_UPPERCASE) != 0;
+    let showbase = (fmtfl & IOS_SHOWBASE) != 0;
+    let showpos = (fmtfl & IOS_SHOWPOS) != 0;
+    let mut s = String::with_capacity(24);
+    match fmtfl & IOS_BASEFIELD {
+        IOS_OCT => {
+            if showbase && val != 0 {
+                s.push('0');
+            }
+            s.push_str(&format!("{val:o}"));
+        }
+        IOS_HEX => {
+            if showbase && val != 0 {
+                s.push_str(if upper { "0X" } else { "0x" });
+            }
+            if upper {
+                s.push_str(&format!("{val:X}"));
+            } else {
+                s.push_str(&format!("{val:x}"));
+            }
+        }
+        _ => {
+            if neg {
+                s.push('-');
+            } else if showpos {
+                s.push('+');
+            }
+            s.push_str(&format!("{val}"));
+        }
+    }
+    ostream_insert_bytes(this, s.as_bytes());
+}
+
+pub(super) unsafe fn ostream_insert_i64(this: *mut c_void, val: i64) {
+    let fmtfl = {
+        let ios = resolve_ios_from_stream(this);
+        if is_valid_guest_ptr(ios) {
+            ptr::read_unaligned(ios.add(0x18).cast::<i32>())
+        } else {
+            IOS_DEC
+        }
+    };
+    match fmtfl & IOS_BASEFIELD {
+        IOS_OCT | IOS_HEX => ostream_insert_uint(this, val as u64, false),
+        _ if val < 0 => ostream_insert_uint(this, val.unsigned_abs(), true),
+        _ => ostream_insert_uint(this, val as u64, false),
+    }
+}
+
+pub(super) unsafe fn ostream_insert_f64(this: *mut c_void, val: f64) {
+    let (fmtfl, prec) = {
+        let ios = resolve_ios_from_stream(this);
+        if is_valid_guest_ptr(ios) {
+            (
+                ptr::read_unaligned(ios.add(0x18).cast::<i32>()),
+                ptr::read_unaligned(ios.add(0x20).cast::<i64>()).clamp(0, 17) as usize,
+            )
+        } else {
+            (0, 6)
+        }
+    };
+    let s = match fmtfl & IOS_FLOATFIELD {
+        IOS_FIXED => format!("{val:.prec$}"),
+        IOS_SCIENTIFIC => {
+            if (fmtfl & IOS_UPPERCASE) != 0 {
+                format!("{val:.prec$E}")
+            } else {
+                format!("{val:.prec$e}")
+            }
+        }
+        _ => format!("{val}"),
+    };
+    ostream_insert_bytes(this, s.as_bytes());
+}
+
+pub(super) unsafe fn istream_extract_f64(this: *mut c_void) -> Option<f64> {
+    let ios = resolve_ios_from_stream(this);
+    if !is_valid_guest_mut_ptr(ios) {
+        return None;
+    }
+    let state_p = ios.add(0x10).cast::<i32>();
+    let mut state = ptr::read_unaligned(state_p);
+    let sb = ptr::read_unaligned(ios.add(0x48).cast::<*mut c_void>());
+    if state != 0 || !is_valid_guest_mut_ptr(sb) {
+        ptr::write_unaligned(state_p, state | IOS_FAILBIT);
+        return None;
+    }
+    let fmtfl = ptr::read_unaligned(ios.add(0x18).cast::<i32>());
+    if (fmtfl & IOS_SKIPWS) != 0 {
+        loop {
+            let c = streambuf_sgetc(sb);
+            if c == -1 {
+                state |= IOS_EOFBIT;
+                break;
+            }
+            if (c as u8).is_ascii_whitespace() {
+                let _ = streambuf_sbumpc(sb);
+            } else {
+                break;
+            }
+        }
+    }
+    let mut buf = Vec::with_capacity(32);
+    let mut ch = streambuf_sgetc(sb);
+    if ch == -1 {
+        state |= IOS_EOFBIT | IOS_FAILBIT;
+        ptr::write_unaligned(state_p, state);
+        return None;
+    }
+    if ch == i32::from(b'+') || ch == i32::from(b'-') {
+        buf.push(ch as u8);
+        let _ = streambuf_sbumpc(sb);
+        ch = streambuf_sgetc(sb);
+    }
+    let mut saw_digit = false;
+    while ch != -1 && (ch as u8).is_ascii_digit() {
+        saw_digit = true;
+        buf.push(ch as u8);
+        let _ = streambuf_sbumpc(sb);
+        ch = streambuf_sgetc(sb);
+    }
+    if ch == i32::from(b'.') {
+        buf.push(b'.');
+        let _ = streambuf_sbumpc(sb);
+        ch = streambuf_sgetc(sb);
+        while ch != -1 && (ch as u8).is_ascii_digit() {
+            saw_digit = true;
+            buf.push(ch as u8);
+            let _ = streambuf_sbumpc(sb);
+            ch = streambuf_sgetc(sb);
+        }
+    }
+    if saw_digit && (ch == i32::from(b'e') || ch == i32::from(b'E')) {
+        buf.push(ch as u8);
+        let _ = streambuf_sbumpc(sb);
+        ch = streambuf_sgetc(sb);
+        if ch == i32::from(b'+') || ch == i32::from(b'-') {
+            buf.push(ch as u8);
+            let _ = streambuf_sbumpc(sb);
+            ch = streambuf_sgetc(sb);
+        }
+        let mut saw_exp = false;
+        while ch != -1 && (ch as u8).is_ascii_digit() {
+            saw_exp = true;
+            buf.push(ch as u8);
+            let _ = streambuf_sbumpc(sb);
+            ch = streambuf_sgetc(sb);
+        }
+        if !saw_exp {
+            if ch == -1 {
+                state |= IOS_EOFBIT;
+            }
+            state |= IOS_FAILBIT;
+            ptr::write_unaligned(state_p, state);
+            return None;
+        }
+    }
+    if ch == -1 {
+        state |= IOS_EOFBIT;
+    }
+    if !saw_digit {
+        state |= IOS_FAILBIT;
+        ptr::write_unaligned(state_p, state);
+        return None;
+    }
+    let parsed = std::str::from_utf8(&buf)
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok());
+    match parsed {
+        Some(v) => {
+            ptr::write_unaligned(state_p, state);
+            Some(v)
+        }
+        None => {
+            state |= IOS_FAILBIT;
+            ptr::write_unaligned(state_p, state);
+            None
+        }
+    }
+}
+
+/// Parses a signed or unsigned integer from a `basic_istream<char>` following
+/// MSVC `num_get::do_get` base/sign/whitespace/overflow rules.
+/// Returns `Some((magnitude, is_negative))` if at least one digit was parsed.
+pub(super) unsafe fn istream_extract_uint_state(
+    this: *mut c_void,
+    max_val: u64,
+    allow_signed: bool,
+) -> (Option<i64>, Option<u64>, bool) {
+    let ios = resolve_ios_from_stream(this);
+    if !is_valid_guest_mut_ptr(ios) {
+        return (None, None, false);
+    }
+    let state_p = ios.add(0x10).cast::<i32>();
+    let mut state = ptr::read_unaligned(state_p);
+    let sb = ptr::read_unaligned(ios.add(0x48).cast::<*mut c_void>());
+    if state != 0 || !is_valid_guest_mut_ptr(sb) {
+        ptr::write_unaligned(state_p, state | IOS_FAILBIT);
+        return (None, None, false);
+    }
+    let fmtfl = ptr::read_unaligned(ios.add(0x18).cast::<i32>());
+    if (fmtfl & IOS_SKIPWS) != 0 {
+        loop {
+            let c = streambuf_sgetc(sb);
+            if c == -1 {
+                state |= IOS_EOFBIT;
+                break;
+            }
+            if (c as u8).is_ascii_whitespace() {
+                let _ = streambuf_sbumpc(sb);
+            } else {
+                break;
+            }
+        }
+    }
+    let mut ch = streambuf_sgetc(sb);
+    if ch == -1 {
+        state |= IOS_EOFBIT | IOS_FAILBIT;
+        ptr::write_unaligned(state_p, state);
+        return (None, None, false);
+    }
+    let mut neg = false;
+    if ch == i32::from(b'+') {
+        let _ = streambuf_sbumpc(sb);
+        ch = streambuf_sgetc(sb);
+    } else if ch == i32::from(b'-') {
+        neg = true;
+        let _ = streambuf_sbumpc(sb);
+        ch = streambuf_sgetc(sb);
+    }
+    let mut radix: u64 = match fmtfl & IOS_BASEFIELD {
+        IOS_OCT => 8,
+        IOS_HEX => 16,
+        IOS_DEC => 10,
+        _ => 0, // auto-detect
+    };
+    let mut saw_digit = false;
+    if ch == i32::from(b'0') {
+        saw_digit = true;
+        let _ = streambuf_sbumpc(sb);
+        ch = streambuf_sgetc(sb);
+        if (radix == 0 || radix == 16) && (ch == i32::from(b'x') || ch == i32::from(b'X')) {
+            radix = 16;
+            saw_digit = false;
+            let _ = streambuf_sbumpc(sb);
+            ch = streambuf_sgetc(sb);
+        } else if radix == 0 {
+            radix = 8;
+        }
+    } else if radix == 0 {
+        radix = 10;
+    }
+    let mut acc: u64 = 0;
+    let mut overflow = false;
+    while ch != -1 {
+        let b = ch as u8;
+        let digit = match b {
+            b'0'..=b'9' => Some(u64::from(b - b'0')),
+            b'a'..=b'f' if radix == 16 => Some(u64::from(b - b'a' + 10)),
+            b'A'..=b'F' if radix == 16 => Some(u64::from(b - b'A' + 10)),
+            _ => None,
+        };
+        let Some(d) = digit.filter(|&d| d < radix) else {
+            break;
+        };
+        saw_digit = true;
+        match acc.checked_mul(radix).and_then(|v| v.checked_add(d)) {
+            Some(v) => acc = v,
+            None => overflow = true,
+        }
+        let _ = streambuf_sbumpc(sb);
+        ch = streambuf_sgetc(sb);
+    }
+    if ch == -1 {
+        state |= IOS_EOFBIT;
+    }
+    if !saw_digit {
+        state |= IOS_FAILBIT;
+        ptr::write_unaligned(state_p, state);
+        return (None, None, false);
+    }
+    if allow_signed {
+        let pos_max = i64::MAX as u64;
+        let neg_mag_max = (i64::MAX as u64) + 1;
+        let signed = if neg {
+            if overflow || acc > neg_mag_max {
+                state |= IOS_FAILBIT;
+                i64::MIN
+            } else if acc == neg_mag_max {
+                i64::MIN
+            } else {
+                -(acc as i64)
+            }
+        } else if overflow || acc > pos_max {
+            state |= IOS_FAILBIT;
+            i64::MAX
+        } else {
+            acc as i64
+        };
+        ptr::write_unaligned(state_p, state);
+        (Some(signed), None, true)
+    } else {
+        let unsigned = if neg {
+            if overflow || acc > max_val {
+                state |= IOS_FAILBIT;
+                max_val
+            } else {
+                (0u64.wrapping_sub(acc)) & max_val
+            }
+        } else if overflow || acc > max_val {
+            state |= IOS_FAILBIT;
+            max_val
+        } else {
+            acc
+        };
+        ptr::write_unaligned(state_p, state);
+        (None, Some(unsigned), true)
+    }
+}
+
+msvcp_abi_fn!(pub hle_istream_unget(this: *mut c_void) -> *mut c_void {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?unget@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_guest_mut_ptr(this) {
+        return this;
+    }
+    unsafe {
+        // Reset `basic_istream::_Chcount` at +0x08.
+        ptr::write_unaligned(this.cast::<u8>().add(0x08).cast::<i64>(), 0);
+        let ios = resolve_ios_from_stream(this);
+        if is_valid_guest_mut_ptr(ios) {
+            let state_p = ios.add(0x10).cast::<i32>();
+            let mut state = ptr::read_unaligned(state_p) & !IOS_EOFBIT;
+            let sb = ptr::read_unaligned(ios.add(0x48).cast::<*mut c_void>());
+            if state == 0 && is_valid_guest_mut_ptr(sb) && streambuf_sungetc(sb) == -1 {
+                state |= IOS_BADBIT;
+            }
+            ptr::write_unaligned(state_p, state);
+        }
+    }
+    this
+});
+
+msvcp_abi_fn!(pub hle_istream_ext_i64(this: *mut c_void, out: *mut i64) -> *mut c_void {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_J@Z",
+        HleCallDisposition::Handled,
+    );
+    unsafe {
+        if let (Some(val), _, true) = istream_extract_uint_state(this, u64::MAX, true) {
+            if is_valid_guest_mut_ptr(out) {
+                ptr::write_unaligned(out, val);
+            }
+        }
+    }
+    this
+});
+
+msvcp_abi_fn!(pub hle_istream_ext_u64(this: *mut c_void, out: *mut u64) -> *mut c_void {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_K@Z",
+        HleCallDisposition::Handled,
+    );
+    unsafe {
+        if let (_, Some(val), true) = istream_extract_uint_state(this, u64::MAX, false) {
+            if is_valid_guest_mut_ptr(out) {
+                ptr::write_unaligned(out, val);
+            }
+        }
+    }
+    this
+});
+
+msvcp_abi_fn!(pub hle_istream_ext_u16(this: *mut c_void, out: *mut u16) -> *mut c_void {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAG@Z",
+        HleCallDisposition::Handled,
+    );
+    unsafe {
+        if let (_, Some(val), true) = istream_extract_uint_state(this, u64::from(u16::MAX), false) {
+            if is_valid_guest_mut_ptr(out) {
+                ptr::write_unaligned(out, val as u16);
+            }
+        }
+    }
+    this
+});
+
 /// Classifies whether `(canonical_dll, sym_name)` is implemented by `msvcp140_ext`.
 #[must_use]
 pub fn classify_export(canonical_dll: &str, sym_name: &str) -> Option<ImportResolution> {
@@ -2024,6 +2740,33 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         "?flags@ios_base@std@@QEAAHH@Z" => hle_ios_base_flags_set as *const () as usize,
         "?precision@ios_base@std@@QEAA_J_J@Z" => hle_ios_base_precision_set as *const () as usize,
         "?precision@ios_base@std@@QEBA_JXZ" => hle_ios_base_precision_get as *const () as usize,
+        "?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ" => {
+            hle_streambuf_gnavail as *const () as usize
+        }
+        "?_Pnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ" => {
+            hle_streambuf_pnavail as *const () as usize
+        }
+        "?_Gndec@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ" => {
+            hle_streambuf_gndec as *const () as usize
+        }
+        "?pbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z" => {
+            hle_streambuf_pbump as *const () as usize
+        }
+        "?setf@ios_base@std@@QEAAHH@Z" => hle_ios_base_setf_1 as *const () as usize,
+        "?_W_Getdays@_Locinfo@std@@QEBAPEBGXZ" => hle_locinfo_w_getdays as *const () as usize,
+        "?_W_Getmonths@_Locinfo@std@@QEBAPEBGXZ" => hle_locinfo_w_getmonths as *const () as usize,
+        "?unget@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ" => {
+            hle_istream_unget as *const () as usize
+        }
+        "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_J@Z" => {
+            hle_istream_ext_i64 as *const () as usize
+        }
+        "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_K@Z" => {
+            hle_istream_ext_u64 as *const () as usize
+        }
+        "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAG@Z" => {
+            hle_istream_ext_u16 as *const () as usize
+        }
         "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ" => {
             hle_locale_getgloballocale as *const () as usize
         }
@@ -2591,6 +3334,183 @@ mod tests {
             assert_eq!(&put_buf[..4], b"ABCD");
             assert_eq!(TEST_OVF_CALLS.load(Ordering::Relaxed), 1);
             assert_eq!(TEST_OVF_LAST.load(Ordering::Relaxed), i32::from(b'E'));
+        }
+    }
+
+    #[test]
+    fn entry701_msvcp140_spirv_tools_exports_behave_correctly() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let _g = ResetGuard;
+        unsafe {
+            // Verify lookup table contains all 11 Entry #701 symbols
+            for sym in [
+                "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_J@Z",
+                "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_K@Z",
+                "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAG@Z",
+                "?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ",
+                "?_Gndec@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ",
+                "?_Pnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ",
+                "?_W_Getdays@_Locinfo@std@@QEBAPEBGXZ",
+                "?_W_Getmonths@_Locinfo@std@@QEBAPEBGXZ",
+                "?pbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z",
+                "?setf@ios_base@std@@QEAAHH@Z",
+                "?unget@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ",
+            ] {
+                assert!(lookup_export(MSVCP140_DLL, sym).is_some(), "missing {sym}");
+            }
+
+            // _W_Getdays / _W_Getmonths C-locale UTF-16LE strings
+            let days = hle_locinfo_w_getdays(ptr::null());
+            assert_eq!(*days, u16::from(b':'));
+            assert_eq!(*days.add(LOCINFO_W_DAYS_ASCII.len() - 1), 0);
+            let months = hle_locinfo_w_getmonths(ptr::null());
+            assert_eq!(*months, u16::from(b':'));
+            assert_eq!(*months.add(1), u16::from(b'J'));
+            assert_eq!(*months.add(LOCINFO_W_MONTHS_ASCII.len() - 1), 0);
+
+            // _Gnavail, _Gndec, _Pnavail, pbump
+            let mut gbuf = *b"abcd";
+            let mut pbuf = [0u8; 8];
+            let mut sb = [0u8; 0x68];
+            hle_streambuf_ctor(sb.as_mut_ptr().cast());
+            ptr::write_unaligned(
+                sb.as_mut_ptr().add(0x08).cast::<*mut u8>(),
+                gbuf.as_mut_ptr(),
+            );
+            ptr::write_unaligned(
+                sb.as_mut_ptr().add(0x28).cast::<*mut u8>(),
+                gbuf.as_mut_ptr().add(2),
+            );
+            ptr::write_unaligned(sb.as_mut_ptr().add(0x48).cast::<i32>(), 2);
+            ptr::write_unaligned(
+                sb.as_mut_ptr().add(0x30).cast::<*mut u8>(),
+                pbuf.as_mut_ptr(),
+            );
+            ptr::write_unaligned(sb.as_mut_ptr().add(0x4C).cast::<i32>(), 8);
+
+            assert_eq!(hle_streambuf_gnavail(sb.as_ptr().cast()), 2);
+            assert_eq!(hle_streambuf_pnavail(sb.as_ptr().cast()), 8);
+            let prev = hle_streambuf_gndec(sb.as_mut_ptr().cast());
+            assert_eq!(prev, gbuf.as_mut_ptr().add(1));
+            assert_eq!(*prev, b'b');
+            assert_eq!(hle_streambuf_gnavail(sb.as_ptr().cast()), 3);
+
+            hle_streambuf_pbump(sb.as_mut_ptr().cast(), 3);
+            assert_eq!(hle_streambuf_pnavail(sb.as_ptr().cast()), 5);
+            assert_eq!(
+                ptr::read_unaligned(sb.as_ptr().add(0x30).cast::<*mut u8>()),
+                pbuf.as_mut_ptr().add(3)
+            );
+            assert_eq!(hle_streambuf_gnavail(ptr::null()), 0);
+            assert_eq!(hle_streambuf_pnavail(ptr::null()), 0);
+            assert!(hle_streambuf_gndec(ptr::null_mut()).is_null());
+
+            // ios_base::setf(1-arg)
+            let mut ios = [0u8; 0x60];
+            hle_ios_ctor(ios.as_mut_ptr().cast());
+            assert_eq!(hle_ios_base_setf_1(ios.as_mut_ptr(), 0x0010_0800), 0x201);
+            assert_eq!(
+                ptr::read_unaligned(ios.as_ptr().add(0x18).cast::<i32>()),
+                0x0A01
+            );
+            assert_eq!(hle_ios_base_setf_1(ptr::null_mut(), 1), 0);
+
+            // basic_istream operator>>(i64, u64, u16) + unget
+            let mut in_bytes = *b"  -42 0x1A 65535";
+            let mut rsb = [0u8; 0x68];
+            hle_streambuf_ctor(rsb.as_mut_ptr().cast());
+            ptr::write_unaligned(
+                rsb.as_mut_ptr().add(0x08).cast::<*mut u8>(),
+                in_bytes.as_mut_ptr(),
+            );
+            ptr::write_unaligned(
+                rsb.as_mut_ptr().add(0x28).cast::<*mut u8>(),
+                in_bytes.as_mut_ptr(),
+            );
+            ptr::write_unaligned(
+                rsb.as_mut_ptr().add(0x48).cast::<i32>(),
+                in_bytes.len() as i32,
+            );
+            let vbtable: [i32; 2] = [0, 0x10];
+            let mut stream = [0u8; 0x80];
+            ptr::write_unaligned(stream.as_mut_ptr().cast::<*const i32>(), vbtable.as_ptr());
+            hle_istream_ctor(stream.as_mut_ptr().cast(), rsb.as_mut_ptr().cast(), 0);
+            // Enable auto-base detection for 0x1A check on the second read
+            let mut v_i64 = 0i64;
+            hle_istream_ext_i64(stream.as_mut_ptr().cast(), &raw mut v_i64);
+            assert_eq!(v_i64, -42);
+            assert_eq!(
+                ptr::read_unaligned(stream.as_ptr().add(0x10 + 0x10).cast::<i32>()),
+                0
+            );
+            // unget pushes back the stopping space character
+            hle_istream_unget(stream.as_mut_ptr().cast());
+            assert_eq!(
+                *ptr::read_unaligned(rsb.as_ptr().add(0x28).cast::<*mut u8>()),
+                b'2'
+            );
+            // Advance past '2' and switch to hex for 0x1A
+            let _ = streambuf_sbumpc(rsb.as_mut_ptr().cast());
+            hle_ios_base_flags_set(stream.as_mut_ptr().add(0x10), IOS_SKIPWS | IOS_HEX);
+            let mut v_u64 = 0u64;
+            hle_istream_ext_u64(stream.as_mut_ptr().cast(), &raw mut v_u64);
+            assert_eq!(v_u64, 0x1A);
+            hle_ios_base_flags_set(stream.as_mut_ptr().add(0x10), IOS_SKIPWS | IOS_DEC);
+            let mut v_u16 = 0u16;
+            hle_istream_ext_u16(stream.as_mut_ptr().cast(), &raw mut v_u16);
+            assert_eq!(v_u16, 65535);
+            assert_eq!(
+                ptr::read_unaligned(stream.as_ptr().add(0x10 + 0x10).cast::<i32>()) & IOS_EOFBIT,
+                IOS_EOFBIT
+            );
+
+            // basic_istream operator>>(f64) and basic_ostream operator<<(u32, i64, f64)
+            let mut fbytes = *b"  -3.5e1 1.25";
+            let mut fsb = [0u8; 0x68];
+            hle_streambuf_ctor(fsb.as_mut_ptr().cast());
+            ptr::write_unaligned(
+                fsb.as_mut_ptr().add(0x08).cast::<*mut u8>(),
+                fbytes.as_mut_ptr(),
+            );
+            ptr::write_unaligned(
+                fsb.as_mut_ptr().add(0x28).cast::<*mut u8>(),
+                fbytes.as_mut_ptr(),
+            );
+            ptr::write_unaligned(
+                fsb.as_mut_ptr().add(0x48).cast::<i32>(),
+                fbytes.len() as i32,
+            );
+            let mut fstream = [0u8; 0x80];
+            ptr::write_unaligned(fstream.as_mut_ptr().cast::<*const i32>(), vbtable.as_ptr());
+            hle_istream_ctor(fstream.as_mut_ptr().cast(), fsb.as_mut_ptr().cast(), 0);
+            let mut v_f64 = 0.0f64;
+            hle_istream_ext_f64(fstream.as_mut_ptr().cast(), &raw mut v_f64);
+            assert!((v_f64 - (-35.0)).abs() < 1e-9);
+            hle_istream_ext_f64(fstream.as_mut_ptr().cast(), &raw mut v_f64);
+            assert!((v_f64 - 1.25).abs() < 1e-9);
+
+            let mut obuf = [0u8; 64];
+            let mut osb = [0u8; 0x68];
+            let mut fake_vtbl = [0usize; 16];
+            fake_vtbl[3] = hle_streambuf_dtor as *const () as usize;
+            hle_streambuf_ctor(osb.as_mut_ptr().cast());
+            ptr::write_unaligned(osb.as_mut_ptr().cast::<*const usize>(), fake_vtbl.as_ptr());
+            ptr::write_unaligned(
+                osb.as_mut_ptr().add(0x30).cast::<*mut u8>(),
+                obuf.as_mut_ptr(),
+            );
+            ptr::write_unaligned(osb.as_mut_ptr().add(0x4C).cast::<i32>(), obuf.len() as i32);
+            let mut ostream = [0u8; 0x80];
+            ptr::write_unaligned(ostream.as_mut_ptr().cast::<*const i32>(), vbtable.as_ptr());
+            hle_ostream_ctor(ostream.as_mut_ptr().cast(), osb.as_mut_ptr().cast(), 0);
+            hle_ostream_ins_u32(ostream.as_mut_ptr().cast(), 29);
+            ostream_insert_bytes(ostream.as_mut_ptr().cast(), b":");
+            ostream_insert_i64(ostream.as_mut_ptr().cast(), -7);
+            ostream_insert_bytes(ostream.as_mut_ptr().cast(), b":");
+            ostream_insert_f64(ostream.as_mut_ptr().cast(), 2.5);
+            let written =
+                obuf.len() - ptr::read_unaligned(osb.as_ptr().add(0x4C).cast::<i32>()) as usize;
+            assert_eq!(&obuf[..written], b"29:-7:2.5");
         }
     }
 }
