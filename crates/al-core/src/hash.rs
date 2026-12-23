@@ -86,7 +86,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     ];
 
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(data.len() + 72);
+    let mut padded = Vec::with_capacity(data.len().saturating_add(72));
     padded.extend_from_slice(data);
     padded.push(0x80);
     while (padded.len() % 64) != 56 {

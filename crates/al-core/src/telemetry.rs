@@ -1552,17 +1552,21 @@ impl FlightRecorder {
 
     /// Records an unmapped or out-of-range GPU VA page fault event.
     pub fn record_va_fault(&self, gpu_va: u64, reason: &str) {
+        let clean_reason = sanitize_message(reason);
         let mut state = self.lock_state();
         state.memory.va_fault_count = state.memory.va_fault_count.saturating_add(1);
         let mut fields = BTreeMap::new();
         fields.insert("gpu_va".to_owned(), TelemetryValue::U64(gpu_va));
-        fields.insert("reason".to_owned(), TelemetryValue::Str(reason.to_owned()));
+        fields.insert(
+            "reason".to_owned(),
+            TelemetryValue::Str(clean_reason.clone()),
+        );
         self.push_event_locked(
             &mut state,
             SubsystemDomain::Memory,
             "va.fault",
             None,
-            format!("GPU VA fault at 0x{gpu_va:012x}: {reason}"),
+            format!("GPU VA fault at 0x{gpu_va:012x}: {clean_reason}"),
             fields,
         );
     }
@@ -1661,19 +1665,24 @@ impl FlightRecorder {
         }
         let dll_clean = sanitize_identifier_cow(dll);
         let sym_clean = sanitize_identifier_cow(symbol);
-        let total_len = dll_clean.len() + 1 + sym_clean.len();
+        let total_len = dll_clean
+            .len()
+            .checked_add(1)
+            .and_then(|n| n.checked_add(sym_clean.len()));
         let mut stack_buf = [0u8; 256];
         let mut heap_key = String::new();
-        let key_str: &str = if total_len <= stack_buf.len() {
+        let key_str: &str = if let Some(len) = total_len.filter(|&n| n <= stack_buf.len()) {
             let d = dll_clean.as_bytes();
             let s = sym_clean.as_bytes();
             stack_buf[..d.len()].copy_from_slice(d);
             stack_buf[d.len()] = b'!';
-            stack_buf[d.len() + 1..total_len].copy_from_slice(s);
+            stack_buf[d.len() + 1..len].copy_from_slice(s);
             // SAFETY: `dll_clean`, `'!'`, and `sym_clean` are valid UTF-8 slices.
-            unsafe { std::str::from_utf8_unchecked(&stack_buf[..total_len]) }
+            unsafe { std::str::from_utf8_unchecked(&stack_buf[..len]) }
         } else {
-            heap_key.reserve(total_len);
+            if let Some(len) = total_len {
+                heap_key.reserve(len);
+            }
             heap_key.push_str(&dll_clean);
             heap_key.push('!');
             heap_key.push_str(&sym_clean);
@@ -1787,7 +1796,8 @@ impl FlightRecorder {
     #[must_use]
     pub fn to_jsonl(&self) -> String {
         let state = self.lock_state();
-        let mut out = String::with_capacity(state.events.len() * 192);
+        let cap = state.events.len().saturating_mul(192).min(16 * 1024 * 1024);
+        let mut out = String::with_capacity(cap);
         for ev in &state.events {
             out.push_str(&ev.to_json_line());
             out.push('\n');
@@ -1879,6 +1889,9 @@ fn safe_positive_mean(values: &[f64]) -> f64 {
 }
 
 fn exact_rank_ceil(n: usize, num: u128, den: u128) -> usize {
+    if n == 0 || den == 0 {
+        return 0;
+    }
     let rank = (n as u128).saturating_mul(num).div_ceil(den);
     usize::try_from(rank).unwrap_or(n).clamp(1, n)
 }
@@ -1950,16 +1963,25 @@ fn hle_shard_index(key: &str) -> usize {
     ((hash ^ (hash >> 16)) as usize) & (HLE_SYMBOL_SHARDS - 1)
 }
 
+fn contains_host_path_marker(s: &str) -> bool {
+    if s.contains(":\\") || s.contains(":/") || s.contains("\\\\") {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    lower.contains("file://")
+        || lower.contains("/users/")
+        || lower.contains("\\users\\")
+        || lower.contains("/home/")
+        || lower.contains("\\home\\")
+        || lower.contains("appdata")
+}
+
 fn sanitize_identifier_cow(input: &str) -> Cow<'_, str> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Cow::Borrowed("unnamed");
     }
-    if trimmed.contains(":\\")
-        || trimmed.starts_with('/')
-        || trimmed.starts_with("\\\\")
-        || trimmed.contains(":/")
-    {
+    if trimmed.starts_with('/') || contains_host_path_marker(trimmed) {
         return Cow::Owned(sanitize_label(trimmed));
     }
     Cow::Borrowed(trimmed)
@@ -1971,25 +1993,11 @@ fn sanitize_identifier(input: &str) -> String {
 
 fn sanitize_message(input: &str) -> String {
     // Redact Windows drive/UNC/NT paths or POSIX home prefixes if accidentally passed in messages.
-    if input.contains(":\\")
-        || input.contains(":/")
-        || input.contains("\\\\")
-        || input.contains("/Users/")
-        || input.contains("/home/")
-        || input.contains("\\Users\\")
-        || input.contains("\\home\\")
-    {
+    if contains_host_path_marker(input) {
         return input
             .split_whitespace()
             .map(|tok| {
-                if tok.contains(":\\")
-                    || tok.contains(":/")
-                    || tok.contains("\\\\")
-                    || tok.contains("/Users/")
-                    || tok.contains("/home/")
-                    || tok.contains("\\Users\\")
-                    || tok.contains("\\home\\")
-                {
+                if contains_host_path_marker(tok) {
                     sanitize_label(tok)
                 } else {
                     tok.to_owned()

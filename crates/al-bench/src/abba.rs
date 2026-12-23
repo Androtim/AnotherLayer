@@ -668,6 +668,21 @@ pub fn evaluate_abba_pairs(
 }
 
 fn compute_group_stats(values: &[f64], lower_is_better: bool) -> AbbaGroupStats {
+    if values.is_empty() {
+        return AbbaGroupStats {
+            sample_count: 0,
+            median: 0.0,
+            q1: 0.0,
+            q3: 0.0,
+            iqr: 0.0,
+            mad: 0.0,
+            mean: 0.0,
+            std_dev: 0.0,
+            min: 0.0,
+            max: 0.0,
+            one_percent_low: 0.0,
+        };
+    }
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
     let n = sorted.len();

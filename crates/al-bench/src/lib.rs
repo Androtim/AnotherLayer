@@ -93,13 +93,18 @@ pub fn compute_frame_stats(frame_times_ms: &[f64]) -> Result<FrameStats, AlError
     let one_percent_low_fps = 1000.0 / worst_1pct_mean_ms;
     let point_one_percent_low_fps = 1000.0 / worst_0_1pct_mean_ms;
 
-    if !mean_fps.is_finite()
+    if !mean_frame_ms.is_finite()
+        || mean_frame_ms <= 0.0
+        || !mean_fps.is_finite()
+        || mean_fps <= 0.0
         || !one_percent_low_fps.is_finite()
+        || one_percent_low_fps <= 0.0
         || !point_one_percent_low_fps.is_finite()
+        || point_one_percent_low_fps <= 0.0
     {
         return Err(AlError::invalid_input(
             "al-bench",
-            "frame_times_ms contains duration too small for finite FPS calculation",
+            "frame_times_ms contains duration outside finite positive FPS range",
         ));
     }
 
@@ -153,13 +158,20 @@ pub(crate) fn format_json_f64_compact(value: f64) -> String {
 }
 
 pub(crate) fn exact_rank_ceil(n: usize, num: u128, den: u128) -> usize {
+    if n == 0 || den == 0 {
+        return 0;
+    }
     let rank = (n as u128).saturating_mul(num).div_ceil(den);
     usize::try_from(rank).unwrap_or(n).clamp(1, n)
 }
 
 fn percentile_nearest_rank_ratio(sorted: &[f64], num: u128, den: u128) -> f64 {
     let n = sorted.len();
-    sorted[exact_rank_ceil(n, num, den) - 1]
+    let rank = exact_rank_ceil(n, num, den);
+    if rank == 0 {
+        return 0.0;
+    }
+    sorted[rank - 1]
 }
 
 /// Versioned benchmark report serialized as JSON (`schema_version: 1`).
@@ -490,8 +502,16 @@ pub fn assert_valid_orvia_knowledge_json(input: &str) -> Result<(), AlError> {
         let m_obj = m.as_object()?;
         let _ = get_string(m_obj, "name")?;
         let _ = get_string(m_obj, "unit")?;
-        if !m_obj.contains_key("value") {
-            return Err(AlError::parse("al-bench", "metric missing `value`"));
+        match m_obj.get("value") {
+            Some(JsonVal::Null) => {}
+            Some(JsonVal::Number { val, .. }) if val.is_finite() => {}
+            Some(_) => {
+                return Err(AlError::parse(
+                    "al-bench",
+                    "metric `value` must be null or a finite number",
+                ));
+            }
+            None => return Err(AlError::parse("al-bench", "metric missing `value`")),
         }
     }
     Ok(())
@@ -685,7 +705,7 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<JsonVal, AlError> {
-        self.nodes += 1;
+        self.nodes = self.nodes.saturating_add(1);
         if self.nodes > MAX_JSON_NODES {
             return Err(AlError::parse(
                 "al-bench",
@@ -790,12 +810,13 @@ impl<'a> JsonParser<'a> {
                 Ok(v) => v,
                 Err(e) => break Err(e),
             };
-            if map.insert(key.clone(), val).is_some() {
+            if map.contains_key(&key) {
                 break Err(AlError::parse(
                     "al-bench",
                     format!("duplicate JSON key `{key}`"),
                 ));
             }
+            map.insert(key, val);
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {

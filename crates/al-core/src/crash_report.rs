@@ -285,7 +285,8 @@ impl<'a> CrashDiagnosticBundleBuilder<'a> {
             vram_budget_bytes: snap.memory.vram_budget_bytes,
             vram_usage_bytes: snap.memory.vram_usage_bytes,
             vram_headroom_bytes: snap.memory.vram_headroom_bytes,
-            pressure_0_1: if snap.memory.pressure_0_1.is_finite() {
+            pressure_0_1: if snap.memory.pressure_0_1.is_finite() && snap.memory.pressure_0_1 != 0.0
+            {
                 snap.memory.pressure_0_1.clamp(0.0, 1.0)
             } else {
                 0.0
@@ -584,7 +585,10 @@ impl CrashDiagnosticBundle {
 /// Scrubs directory prefixes from a single file/module path or label.
 #[must_use]
 pub fn sanitize_path_or_label(input: &str) -> String {
-    let trimmed = input.trim().trim_matches(|c| matches!(c, '"' | '\''));
+    let trimmed = input
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\''))
+        .trim();
     if trimmed.is_empty() {
         return "unnamed".to_owned();
     }
@@ -683,6 +687,19 @@ fn sanitize_embedded_token(tok: &str) -> String {
     if looks_like_host_path(core) {
         let base = sanitize_label(core);
         return format!("{prefix}<redacted>/{base}{suffix}");
+    }
+
+    // Handle prefix-attached host paths such as `error:C:\Users\alice\a.dll`
+    // without mis-splitting a Windows drive prefix (`C:\...`) or URI (`file://...`).
+    if let Some((key, val)) = core.split_once(':') {
+        let key_is_drive = key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic();
+        let is_uri_scheme = val.starts_with("//");
+        if !key_is_drive && !is_uri_scheme && !val.is_empty() {
+            let val_trimmed = val.trim_matches(|c| matches!(c, '"' | '\''));
+            if looks_like_host_path(val_trimmed) {
+                return format!("{prefix}{key}:{}{suffix}", sanitize_path_or_label(val));
+            }
+        }
     }
 
     tok.to_owned()

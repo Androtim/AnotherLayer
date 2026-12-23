@@ -638,8 +638,10 @@ impl PluginManifest {
 
     /// Reads and validates a `plugin.json` manifest file from disk.
     pub fn from_file(path: &Path) -> Result<Self, AlError> {
+        use std::io::Read as _;
+
         let meta = fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
+        if is_manifest_symlink_or_reparse(&meta) {
             return Err(AlError::new(
                 ErrorKind::PolicyViolation,
                 "core::plugin_abi",
@@ -663,8 +665,44 @@ impl PluginManifest {
                 ),
             ));
         }
-        let text = fs::read_to_string(path)?;
+        let file = fs::File::open(path)?;
+        let mut bytes = Vec::with_capacity(
+            usize::try_from(meta.len().min(MAX_PLUGIN_MANIFEST_BYTES)).unwrap_or(0),
+        );
+        file.take(MAX_PLUGIN_MANIFEST_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if (bytes.len() as u64) > MAX_PLUGIN_MANIFEST_BYTES {
+            return Err(AlError::new(
+                ErrorKind::PolicyViolation,
+                "core::plugin_abi",
+                format!(
+                    "manifest '{}' exceeds {} byte limit",
+                    path.display(),
+                    MAX_PLUGIN_MANIFEST_BYTES
+                ),
+            ));
+        }
+        let text = String::from_utf8(bytes).map_err(|err| {
+            AlError::parse(
+                "core::plugin_abi",
+                format!("manifest '{}' is not valid UTF-8: {err}", path.display()),
+            )
+        })?;
         Self::parse_str(&text)
+    }
+}
+
+fn is_manifest_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
     }
 }
 
@@ -1042,9 +1080,10 @@ impl<'a> JsonParser<'a> {
             }
             self.pos += 1;
             let val = self.parse_value(depth)?;
-            if map.insert(key.clone(), val).is_some() {
+            if map.contains_key(&key) {
                 return Err(format!("duplicate JSON key `{key}`"));
             }
+            map.insert(key, val);
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
@@ -1076,7 +1115,19 @@ impl<'a> JsonParser<'a> {
             }
             if b == b'\\' {
                 has_escape = true;
-                self.pos += 2;
+                let Some(next_pos) = self.pos.checked_add(1) else {
+                    return Err("incomplete escape sequence in JSON string".to_owned());
+                };
+                let Some(&next_b) = self.bytes.get(next_pos) else {
+                    return Err("incomplete escape sequence in JSON string".to_owned());
+                };
+                if next_b < 0x20 {
+                    return Err("unescaped control character in JSON string".to_owned());
+                }
+                let Some(after) = next_pos.checked_add(1) else {
+                    return Err("incomplete escape sequence in JSON string".to_owned());
+                };
+                self.pos = after;
             } else {
                 self.pos += 1;
             }

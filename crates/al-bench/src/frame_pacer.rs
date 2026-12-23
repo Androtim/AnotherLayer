@@ -292,7 +292,10 @@ impl FramePacer {
         }
 
         let period_ns = self.target.frame_period_ns();
-        let target_deadline = self.frame_anchor + Duration::from_nanos(period_ns);
+        let target_deadline = self
+            .frame_anchor
+            .checked_add(Duration::from_nanos(period_ns))
+            .unwrap_or(self.frame_anchor);
         let before_wait = Instant::now();
 
         let mut slept_ns = 0u64;
@@ -376,12 +379,12 @@ impl FramePacer {
                 overshoot_us: 0,
                 spin_margin_us: self.spin_margin_ns / 1_000,
             };
-            self.frame_index += 1;
+            self.frame_index = self.frame_index.saturating_add(1);
             return sample;
         }
 
         if !self.hardware_paced && overshoot_ns > OVERSHOOT_THRESHOLD_NS {
-            self.overshoot_frames += 1;
+            self.overshoot_frames = self.overshoot_frames.saturating_add(1);
         }
 
         if self.hardware_paced {
@@ -389,7 +392,9 @@ impl FramePacer {
         } else {
             // Prevent drift accumulation while avoiding burst catch-up after genuine stalls.
             let period_ns = self.target.frame_period_ns();
-            let stall_cap = target_deadline + Duration::from_nanos(period_ns);
+            let stall_cap = target_deadline
+                .checked_add(Duration::from_nanos(period_ns))
+                .unwrap_or(target_deadline);
             self.frame_anchor = if present > stall_cap {
                 present
             } else {
@@ -407,7 +412,7 @@ impl FramePacer {
             overshoot_us: overshoot_ns / 1_000,
             spin_margin_us: self.spin_margin_ns / 1_000,
         };
-        self.frame_index += 1;
+        self.frame_index = self.frame_index.saturating_add(1);
         sample
     }
 
@@ -480,7 +485,7 @@ impl FramePacer {
     #[allow(dead_code)]
     fn push_synthetic_sample_for_test(&mut self, frametime_ms: f64) {
         self.frame_times_ms.push(frametime_ms);
-        self.frame_index += 1;
+        self.frame_index = self.frame_index.saturating_add(1);
     }
 
     #[allow(dead_code)]
