@@ -32,812 +32,9 @@ use std::time::Instant;
 #[path = "dxil_cfg.rs"]
 mod dxil_cfg;
 
-// ---- Safety & Structural Bounds ----
-
-const MAX_BITCODE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_BLOCK_DEPTH: usize = 16;
-const MAX_RECORDS: usize = 262_144;
-const MAX_TOTAL_BITCODE_OPS: usize = 4_194_304;
-const MAX_TOTAL_BLOB_BYTES: usize = MAX_BITCODE_BYTES;
-const MAX_ABBREVS_PER_BLOCK: usize = 4096;
-const MAX_TYPES: usize = 16_384;
-const MAX_METADATA: usize = 65_536;
-const MAX_VALUES: usize = 131_072;
-const MAX_FUNCTIONS: usize = 1024;
-const MAX_TOTAL_FN_VALUES: usize = 524_288;
-const MAX_BASIC_BLOCKS: usize = 16_384;
-
-// ---- LLVM 3.7 Bitcode Block & Record Constants ----
-
-const END_BLOCK: u32 = 0;
-const ENTER_SUBBLOCK: u32 = 1;
-const DEFINE_ABBREV: u32 = 2;
-const UNABBREV_RECORD: u32 = 3;
-
-const BLOCKINFO_BLOCK_ID: u32 = 0;
-const MODULE_BLOCK_ID: u32 = 8;
-const PARAMATTR_BLOCK_ID: u32 = 9;
-const PARAMATTR_GROUP_BLOCK_ID: u32 = 10;
-const CONSTANTS_BLOCK_ID: u32 = 11;
-const FUNCTION_BLOCK_ID: u32 = 12;
-const VALUE_SYMTAB_BLOCK_ID: u32 = 14;
-const METADATA_BLOCK_ID: u32 = 15;
-const METADATA_ATTACHMENT_ID: u32 = 16;
-const TYPE_BLOCK_ID_NEW: u32 = 17;
-const USELIST_BLOCK_ID: u32 = 18;
-
-const BLOCKINFO_CODE_SETBID: u32 = 1;
-
-const MODULE_CODE_VERSION: u32 = 1;
-const MODULE_CODE_GLOBALVAR: u32 = 7;
-const MODULE_CODE_FUNCTION: u32 = 8;
-const MODULE_CODE_ALIAS: u32 = 9;
-const MODULE_CODE_ALIAS_NEW: u32 = 14;
-
-const TYPE_CODE_NUMENTRY: u32 = 1;
-const TYPE_CODE_VOID: u32 = 2;
-const TYPE_CODE_FLOAT: u32 = 3;
-const TYPE_CODE_DOUBLE: u32 = 4;
-const TYPE_CODE_LABEL: u32 = 5;
-const TYPE_CODE_OPAQUE: u32 = 6;
-const TYPE_CODE_INTEGER: u32 = 7;
-const TYPE_CODE_POINTER: u32 = 8;
-const TYPE_CODE_FUNCTION_OLD: u32 = 9;
-const TYPE_CODE_HALF: u32 = 10;
-const TYPE_CODE_ARRAY: u32 = 11;
-const TYPE_CODE_VECTOR: u32 = 12;
-const TYPE_CODE_METADATA: u32 = 16;
-const TYPE_CODE_STRUCT_ANON: u32 = 18;
-const TYPE_CODE_STRUCT_NAME: u32 = 19;
-const TYPE_CODE_STRUCT_NAMED: u32 = 20;
-const TYPE_CODE_FUNCTION: u32 = 21;
-
-const CST_CODE_SETTYPE: u32 = 1;
-const CST_CODE_NULL: u32 = 2;
-const CST_CODE_UNDEF: u32 = 3;
-const CST_CODE_INTEGER: u32 = 4;
-const CST_CODE_WIDE_INTEGER: u32 = 5;
-const CST_CODE_FLOAT: u32 = 6;
-const CST_CODE_AGGREGATE: u32 = 7;
-const CST_CODE_STRING: u32 = 8;
-const CST_CODE_CSTRING: u32 = 9;
-const CST_CODE_CE_CAST: u32 = 11;
-const CST_CODE_CE_GEP: u32 = 12;
-const CST_CODE_CE_INBOUNDS_GEP: u32 = 20;
-const CST_CODE_DATA: u32 = 22;
-const CST_CODE_CE_GEP_32: u32 = 32;
-
-const VST_CODE_ENTRY: u32 = 1;
-
-const METADATA_STRING: u32 = 1;
-const METADATA_VALUE: u32 = 2;
-const METADATA_NODE: u32 = 3;
-const METADATA_NAME: u32 = 4;
-const METADATA_DISTINCT_NODE: u32 = 5;
-const METADATA_KIND: u32 = 6;
-const METADATA_LOCATION: u32 = 7;
-const METADATA_OLD_NODE: u32 = 8;
-const METADATA_OLD_FN_NODE: u32 = 9;
-const METADATA_NAMED_NODE: u32 = 10;
-
-const FUNC_CODE_DECLAREBLOCKS: u32 = 1;
-const FUNC_CODE_INST_BINOP: u32 = 2;
-const FUNC_CODE_INST_CAST: u32 = 3;
-const FUNC_CODE_INST_GEP_OLD: u32 = 4;
-const FUNC_CODE_INST_EXTRACTELT: u32 = 6;
-const FUNC_CODE_INST_INSERTELT: u32 = 7;
-const FUNC_CODE_INST_SHUFFLEVEC: u32 = 8;
-const FUNC_CODE_INST_RET: u32 = 10;
-const FUNC_CODE_INST_BR: u32 = 11;
-const FUNC_CODE_INST_SWITCH: u32 = 12;
-const FUNC_CODE_INST_UNREACHABLE: u32 = 15;
-const FUNC_CODE_INST_PHI: u32 = 16;
-const FUNC_CODE_INST_ALLOCA: u32 = 19;
-const FUNC_CODE_INST_LOAD: u32 = 20;
-const FUNC_CODE_INST_STORE_OLD: u32 = 24;
-const FUNC_CODE_INST_EXTRACTVAL: u32 = 26;
-const FUNC_CODE_INST_INSERTVAL: u32 = 27;
-const FUNC_CODE_INST_CMP2: u32 = 28;
-const FUNC_CODE_INST_VSELECT: u32 = 29;
-const FUNC_CODE_INST_INBOUNDS_GEP_OLD: u32 = 30;
-const FUNC_CODE_INST_CALL: u32 = 34;
-const FUNC_CODE_INST_FENCE: u32 = 36;
-const FUNC_CODE_INST_CMPXCHG_OLD: u32 = 37;
-const FUNC_CODE_INST_ATOMICRMW: u32 = 38;
-const FUNC_CODE_INST_GEP: u32 = 43;
-const FUNC_CODE_INST_STORE: u32 = 44;
-const FUNC_CODE_INST_CMPXCHG: u32 = 46;
-
-// ---- DXIL `dx.op.*` Opcode Numbers (`DxilConstants.h`) ----
-// Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DXIL/DxilConstants.h
-
-const DXOP_LOAD_INPUT: u32 = 4;
-const DXOP_STORE_OUTPUT: u32 = 5;
-const DXOP_FABS: u32 = 6;
-const DXOP_SATURATE: u32 = 7;
-const DXOP_ISNAN: u32 = 8;
-const DXOP_ISINF: u32 = 9;
-const DXOP_ISFINITE: u32 = 10;
-const DXOP_ISNORMAL: u32 = 11;
-const DXOP_COS: u32 = 12;
-const DXOP_SIN: u32 = 13;
-const DXOP_TAN: u32 = 14;
-const DXOP_ACOS: u32 = 15;
-const DXOP_ASIN: u32 = 16;
-const DXOP_ATAN: u32 = 17;
-const DXOP_HCOS: u32 = 18;
-const DXOP_HSIN: u32 = 19;
-const DXOP_HTAN: u32 = 20;
-const DXOP_EXP: u32 = 21;
-const DXOP_FRC: u32 = 22;
-const DXOP_LOG: u32 = 23;
-const DXOP_SQRT: u32 = 24;
-const DXOP_RSQRT: u32 = 25;
-const DXOP_ROUND_NE: u32 = 26;
-const DXOP_ROUND_NI: u32 = 27;
-const DXOP_ROUND_PI: u32 = 28;
-const DXOP_ROUND_Z: u32 = 29;
-const DXOP_BFREV: u32 = 30;
-const DXOP_COUNTBITS: u32 = 31;
-const DXOP_FIRSTBIT_LO: u32 = 32;
-const DXOP_FIRSTBIT_HI: u32 = 33;
-const DXOP_FIRSTBIT_SHI: u32 = 34;
-const DXOP_FMAX: u32 = 35;
-const DXOP_FMIN: u32 = 36;
-const DXOP_IMAX: u32 = 37;
-const DXOP_IMIN: u32 = 38;
-const DXOP_UMAX: u32 = 39;
-const DXOP_UMIN: u32 = 40;
-// Spec: DxilConstants.h / hctdb.py: 41 = IMul, 42 = UMul, 43 = UDiv (struct returns),
-// 44 = UAddc, 45 = USubb (carry/borrow struct returns), 50 = Msad.
-const DXOP_IMUL: u32 = 41;
-const DXOP_UMUL: u32 = 42;
-const DXOP_UDIV: u32 = 43;
-const DXOP_UADDC: u32 = 44;
-const DXOP_USUBB: u32 = 45;
-const DXOP_FMAD: u32 = 46;
-const DXOP_FMA: u32 = 47;
-const DXOP_IMAD: u32 = 48;
-const DXOP_UMAD: u32 = 49;
-const DXOP_MSAD: u32 = 50;
-const DXOP_IBFE: u32 = 51;
-const DXOP_UBFE: u32 = 52;
-const DXOP_BFI: u32 = 53;
-const DXOP_DOT2: u32 = 54;
-const DXOP_DOT3: u32 = 55;
-const DXOP_DOT4: u32 = 56;
-const DXOP_CREATE_HANDLE: u32 = 57;
-const DXOP_CBUFFER_LOAD: u32 = 58;
-const DXOP_CBUFFER_LOAD_LEGACY: u32 = 59;
-const DXOP_SAMPLE: u32 = 60;
-const DXOP_SAMPLE_BIAS: u32 = 61;
-const DXOP_SAMPLE_LEVEL: u32 = 62;
-const DXOP_SAMPLE_GRAD: u32 = 63;
-const DXOP_SAMPLE_CMP: u32 = 64;
-const DXOP_SAMPLE_CMP_LZ: u32 = 65;
-const DXOP_TEXTURE_LOAD: u32 = 66;
-const DXOP_TEXTURE_STORE: u32 = 67;
-const DXOP_BUFFER_LOAD: u32 = 68;
-const DXOP_BUFFER_STORE: u32 = 69;
-const DXOP_BUFFER_UPDATE_COUNTER: u32 = 70;
-// Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DXIL/DxilConstants.h
-const DXOP_CHECK_ACCESS_FULLY_MAPPED: u32 = 71;
-const DXOP_GET_DIMENSIONS: u32 = 72;
-const DXOP_TEXTURE_GATHER: u32 = 73;
-const DXOP_TEXTURE_GATHER_CMP: u32 = 74;
-const DXOP_TEXTURE2DMS_GET_SAMPLE_POSITION: u32 = 75;
-const DXOP_RENDER_TARGET_GET_SAMPLE_POSITION: u32 = 76;
-const DXOP_RENDER_TARGET_GET_SAMPLE_COUNT: u32 = 77;
-const DXOP_ATOMIC_BINOP: u32 = 78;
-const DXOP_ATOMIC_CMP_XCHG: u32 = 79;
-const DXOP_BARRIER: u32 = 80;
-const DXOP_CALCULATE_LOD: u32 = 81;
-const DXOP_DISCARD: u32 = 82;
-const DXOP_DERIV_COARSE_X: u32 = 83;
-const DXOP_DERIV_COARSE_Y: u32 = 84;
-const DXOP_DERIV_FINE_X: u32 = 85;
-const DXOP_DERIV_FINE_Y: u32 = 86;
-const DXOP_EVAL_SNAPPED: u32 = 87;
-const DXOP_EVAL_SAMPLE_INDEX: u32 = 88;
-const DXOP_EVAL_CENTROID: u32 = 89;
-const DXOP_SAMPLE_INDEX: u32 = 90;
-const DXOP_COVERAGE: u32 = 91;
-const DXOP_INNER_COVERAGE: u32 = 92;
-const DXOP_THREAD_ID: u32 = 93;
-const DXOP_GROUP_ID: u32 = 94;
-const DXOP_THREAD_ID_IN_GROUP: u32 = 95;
-const DXOP_FLATTENED_THREAD_ID_IN_GROUP: u32 = 96;
-const DXOP_EMIT_STREAM: u32 = 97;
-const DXOP_CUT_STREAM: u32 = 98;
-const DXOP_EMIT_THEN_CUT_STREAM: u32 = 99;
-const DXOP_GS_INSTANCE_ID: u32 = 100;
-const DXOP_MAKE_DOUBLE: u32 = 101;
-const DXOP_SPLIT_DOUBLE: u32 = 102;
-const DXOP_LOAD_OUTPUT_CONTROL_POINT: u32 = 103;
-const DXOP_LOAD_PATCH_CONSTANT: u32 = 104;
-const DXOP_DOMAIN_LOCATION: u32 = 105;
-const DXOP_STORE_PATCH_CONSTANT: u32 = 106;
-const DXOP_OUTPUT_CONTROL_POINT_ID: u32 = 107;
-const DXOP_PRIMITIVE_ID: u32 = 108;
-const DXOP_WAVE_IS_FIRST_LANE: u32 = 110;
-const DXOP_WAVE_GET_LANE_INDEX: u32 = 111;
-const DXOP_WAVE_GET_LANE_COUNT: u32 = 112;
-const DXOP_WAVE_ANY_TRUE: u32 = 113;
-const DXOP_WAVE_ALL_TRUE: u32 = 114;
-const DXOP_WAVE_ACTIVE_ALL_EQUAL: u32 = 115;
-const DXOP_WAVE_ACTIVE_BALLOT: u32 = 116;
-const DXOP_WAVE_READ_LANE_AT: u32 = 117;
-const DXOP_WAVE_READ_LANE_FIRST: u32 = 118;
-const DXOP_WAVE_ACTIVE_OP: u32 = 119;
-const DXOP_WAVE_ACTIVE_BIT: u32 = 120;
-const DXOP_WAVE_PREFIX_OP: u32 = 121;
-const DXOP_QUAD_READ_LANE_AT: u32 = 122;
-const DXOP_QUAD_OP: u32 = 123;
-const DXOP_BITCAST_I16_TO_F16: u32 = 124;
-const DXOP_BITCAST_F16_TO_I16: u32 = 125;
-const DXOP_BITCAST_I32_TO_F32: u32 = 126;
-const DXOP_BITCAST_F32_TO_I32: u32 = 127;
-const DXOP_BITCAST_I64_TO_F64: u32 = 128;
-const DXOP_BITCAST_F64_TO_I64: u32 = 129;
-const DXOP_LEGACY_F32_TO_F16: u32 = 130;
-const DXOP_LEGACY_F16_TO_F32: u32 = 131;
-const DXOP_LEGACY_DOUBLE_TO_FLOAT: u32 = 132;
-const DXOP_LEGACY_DOUBLE_TO_SINT32: u32 = 133;
-const DXOP_LEGACY_DOUBLE_TO_UINT32: u32 = 134;
-const DXOP_WAVE_ALL_BIT_COUNT: u32 = 135;
-const DXOP_WAVE_PREFIX_BIT_COUNT: u32 = 136;
-const DXOP_VIEW_ID: u32 = 138;
-const DXOP_RAW_BUFFER_LOAD: u32 = 139;
-const DXOP_RAW_BUFFER_STORE: u32 = 140;
-const DXOP_INSTANCE_ID: u32 = 141;
-const DXOP_INSTANCE_INDEX: u32 = 142;
-const DXOP_HIT_KIND: u32 = 143;
-const DXOP_RAY_FLAGS: u32 = 144;
-const DXOP_DISPATCH_RAYS_INDEX: u32 = 145;
-const DXOP_DISPATCH_RAYS_DIMENSIONS: u32 = 146;
-const DXOP_WORLD_RAY_ORIGIN: u32 = 147;
-const DXOP_WORLD_RAY_DIRECTION: u32 = 148;
-const DXOP_OBJECT_RAY_ORIGIN: u32 = 149;
-const DXOP_OBJECT_RAY_DIRECTION: u32 = 150;
-const DXOP_OBJECT_TO_WORLD: u32 = 151;
-const DXOP_WORLD_TO_OBJECT: u32 = 152;
-const DXOP_RAY_TMIN: u32 = 153;
-const DXOP_RAY_TCURRENT: u32 = 154;
-const DXOP_IGNORE_HIT: u32 = 155;
-const DXOP_ACCEPT_HIT_AND_END_SEARCH: u32 = 156;
-const DXOP_TRACE_RAY: u32 = 157;
-const DXOP_REPORT_HIT: u32 = 158;
-const DXOP_CALL_SHADER: u32 = 159;
-const DXOP_CREATE_HANDLE_FOR_LIB: u32 = 160;
-const DXOP_PRIMITIVE_INDEX: u32 = 161;
-const DXOP_DOT2_ADD_HALF: u32 = 162;
-const DXOP_DOT4_ADD_I8_PACKED: u32 = 163;
-const DXOP_DOT4_ADD_U8_PACKED: u32 = 164;
-const DXOP_WAVE_MATCH: u32 = 165;
-const DXOP_WAVE_MULTI_PREFIX_OP: u32 = 166;
-const DXOP_WAVE_MULTI_PREFIX_BIT_COUNT: u32 = 167;
-const DXOP_SET_MESH_OUTPUT_COUNTS: u32 = 168;
-const DXOP_EMIT_INDICES: u32 = 169;
-const DXOP_GET_MESH_PAYLOAD: u32 = 170;
-const DXOP_STORE_VERTEX_OUTPUT: u32 = 171;
-const DXOP_STORE_PRIMITIVE_OUTPUT: u32 = 172;
-const DXOP_DISPATCH_MESH: u32 = 173;
-const DXOP_UNPACK_4X8: u32 = 219;
-const DXOP_PACK_4X8: u32 = 220;
-const DXOP_IS_HELPER_LANE: u32 = 221;
-const DXOP_QUAD_VOTE: u32 = 222;
-// Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DXIL/DxilConstants.h (DXR 1.1 RayQuery)
-const DXOP_ALLOCATE_RAY_QUERY: u32 = 178;
-const DXOP_RAY_QUERY_TRACE_RAY_INLINE: u32 = 179;
-const DXOP_RAY_QUERY_PROCEED: u32 = 180;
-const DXOP_RAY_QUERY_ABORT: u32 = 181;
-const DXOP_RAY_QUERY_COMMIT_NON_OPAQUE_TRIANGLE_HIT: u32 = 182;
-const DXOP_RAY_QUERY_COMMIT_PROCEDURAL_PRIMITIVE_HIT: u32 = 183;
-const DXOP_RAY_QUERY_COMMITTED_STATUS: u32 = 184;
-const DXOP_RAY_QUERY_CANDIDATE_TYPE: u32 = 185;
-const DXOP_RAY_QUERY_CANDIDATE_OBJECT_TO_WORLD_3X4: u32 = 186;
-const DXOP_RAY_QUERY_CANDIDATE_WORLD_TO_OBJECT_3X4: u32 = 187;
-const DXOP_RAY_QUERY_COMMITTED_OBJECT_TO_WORLD_3X4: u32 = 188;
-const DXOP_RAY_QUERY_COMMITTED_WORLD_TO_OBJECT_3X4: u32 = 189;
-const DXOP_RAY_QUERY_CANDIDATE_PROCEDURAL_PRIMITIVE_NON_OPAQUE: u32 = 190;
-const DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_FRONT_FACE: u32 = 191;
-const DXOP_RAY_QUERY_COMMITTED_TRIANGLE_FRONT_FACE: u32 = 192;
-const DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_BARYCENTRICS: u32 = 193;
-const DXOP_RAY_QUERY_COMMITTED_TRIANGLE_BARYCENTRICS: u32 = 194;
-const DXOP_RAY_QUERY_RAY_FLAGS: u32 = 195;
-const DXOP_RAY_QUERY_WORLD_RAY_ORIGIN: u32 = 196;
-const DXOP_RAY_QUERY_WORLD_RAY_DIRECTION: u32 = 197;
-const DXOP_RAY_QUERY_RAY_TMIN: u32 = 198;
-const DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_RAY_T: u32 = 199;
-const DXOP_RAY_QUERY_COMMITTED_RAY_T: u32 = 200;
-const DXOP_RAY_QUERY_CANDIDATE_INSTANCE_INDEX: u32 = 201;
-const DXOP_RAY_QUERY_CANDIDATE_INSTANCE_ID: u32 = 202;
-const DXOP_RAY_QUERY_CANDIDATE_GEOMETRY_INDEX: u32 = 203;
-const DXOP_RAY_QUERY_CANDIDATE_PRIMITIVE_INDEX: u32 = 204;
-const DXOP_RAY_QUERY_CANDIDATE_OBJECT_RAY_ORIGIN: u32 = 205;
-const DXOP_RAY_QUERY_CANDIDATE_OBJECT_RAY_DIRECTION: u32 = 206;
-const DXOP_RAY_QUERY_COMMITTED_INSTANCE_INDEX: u32 = 207;
-const DXOP_RAY_QUERY_COMMITTED_INSTANCE_ID: u32 = 208;
-const DXOP_RAY_QUERY_COMMITTED_GEOMETRY_INDEX: u32 = 209;
-const DXOP_RAY_QUERY_COMMITTED_PRIMITIVE_INDEX: u32 = 210;
-const DXOP_RAY_QUERY_COMMITTED_OBJECT_RAY_ORIGIN: u32 = 211;
-const DXOP_RAY_QUERY_COMMITTED_OBJECT_RAY_DIRECTION: u32 = 212;
-const DXOP_GEOMETRY_INDEX: u32 = 213;
-const DXOP_RAY_QUERY_CANDIDATE_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX: u32 = 214;
-const DXOP_RAY_QUERY_COMMITTED_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX: u32 = 215;
-const DXOP_ANNOTATE_HANDLE: u32 = 216;
-const DXOP_CREATE_HANDLE_FROM_BINDING: u32 = 217;
-const DXOP_CREATE_HANDLE_FROM_HEAP: u32 = 218;
-
-// ---- SPIR-V 1.5 Core & GLSL.std.450 Constants ----
-
-const OP_UNDEF: u16 = 1;
-const OP_EXTENSION: u16 = 10;
-const OP_EXT_INST_IMPORT: u16 = 11;
-const OP_EXT_INST: u16 = 12;
-const OP_CONSTANT_TRUE: u16 = 41;
-const OP_CONSTANT_FALSE: u16 = 42;
-const OP_MEMORY_MODEL: u16 = 14;
-const OP_ENTRY_POINT: u16 = 15;
-const OP_EXECUTION_MODE: u16 = 16;
-const OP_CAPABILITY: u16 = 17;
-const OP_TYPE_VOID: u16 = 19;
-const OP_TYPE_BOOL: u16 = 20;
-const OP_TYPE_INT: u16 = 21;
-const OP_TYPE_FLOAT: u16 = 22;
-const OP_TYPE_VECTOR: u16 = 23;
-const OP_TYPE_MATRIX: u16 = 24;
-const OP_TYPE_IMAGE: u16 = 25;
-const OP_TYPE_SAMPLER: u16 = 26;
-const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
-const OP_TYPE_ARRAY: u16 = 28;
-const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
-const OP_TYPE_STRUCT: u16 = 30;
-const OP_TYPE_POINTER: u16 = 32;
-const OP_TYPE_FUNCTION: u16 = 33;
-const OP_CONSTANT: u16 = 43;
-const OP_CONSTANT_COMPOSITE: u16 = 44;
-const OP_CONSTANT_NULL: u16 = 46;
-const OP_SPEC_CONSTANT: u16 = 50;
-const OP_FUNCTION: u16 = 54;
-const OP_FUNCTION_END: u16 = 56;
-const OP_VARIABLE: u16 = 59;
-const OP_IMAGE_TEXEL_POINTER: u16 = 60;
-const OP_LOAD: u16 = 61;
-const OP_STORE: u16 = 62;
-const OP_ACCESS_CHAIN: u16 = 65;
-const OP_ARRAY_LENGTH: u16 = 68;
-const OP_DECORATE: u16 = 71;
-const OP_MEMBER_DECORATE: u16 = 72;
-const OP_COMPOSITE_CONSTRUCT: u16 = 80;
-const OP_COMPOSITE_EXTRACT: u16 = 81;
-const OP_SAMPLED_IMAGE: u16 = 86;
-const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
-const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
-const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 89;
-const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 90;
-const OP_IMAGE_FETCH: u16 = 95;
-const OP_IMAGE_GATHER: u16 = 96;
-const OP_IMAGE_DREF_GATHER: u16 = 97;
-const OP_IMAGE_READ: u16 = 98;
-const OP_IMAGE_WRITE: u16 = 99;
-const OP_IMAGE_QUERY_SIZE_LOD: u16 = 103;
-const OP_IMAGE_QUERY_SIZE: u16 = 104;
-const OP_IMAGE_QUERY_LOD: u16 = 105;
-const OP_IMAGE_QUERY_LEVELS: u16 = 106;
-const OP_IMAGE_QUERY_SAMPLES: u16 = 107;
-const OP_DPDX: u16 = 207;
-const OP_DPDY: u16 = 208;
-const OP_CONVERT_F_TO_U: u16 = 109;
-const OP_CONVERT_F_TO_S: u16 = 110;
-const OP_CONVERT_S_TO_F: u16 = 111;
-const OP_CONVERT_U_TO_F: u16 = 112;
-const OP_U_CONVERT: u16 = 113;
-const OP_S_CONVERT: u16 = 114;
-const OP_F_CONVERT: u16 = 115;
-const OP_BITCAST: u16 = 124;
-const OP_I_ADD: u16 = 128;
-const OP_F_ADD: u16 = 129;
-const OP_I_SUB: u16 = 130;
-const OP_F_SUB: u16 = 131;
-const OP_I_MUL: u16 = 132;
-const OP_F_MUL: u16 = 133;
-const OP_U_DIV: u16 = 134;
-const OP_S_DIV: u16 = 135;
-const OP_F_DIV: u16 = 136;
-const OP_U_MOD: u16 = 137;
-const OP_S_REM: u16 = 138;
-const OP_F_REM: u16 = 140;
-const OP_DOT: u16 = 148;
-const OP_I_ADD_CARRY: u16 = 149;
-const OP_I_SUB_BORROW: u16 = 150;
-const OP_U_MUL_EXTENDED: u16 = 151;
-const OP_S_MUL_EXTENDED: u16 = 152;
-const OP_IS_NAN: u16 = 156;
-const OP_IS_INF: u16 = 157;
-const OP_LOGICAL_EQUAL: u16 = 164;
-const OP_LOGICAL_NOT_EQUAL: u16 = 165;
-const OP_LOGICAL_OR: u16 = 166;
-const OP_LOGICAL_AND: u16 = 167;
-const OP_LOGICAL_NOT: u16 = 168;
-const OP_SELECT: u16 = 169;
-const OP_I_EQUAL: u16 = 170;
-const OP_I_NOT_EQUAL: u16 = 171;
-const OP_U_GREATER_THAN: u16 = 172;
-const OP_S_GREATER_THAN: u16 = 173;
-const OP_U_GREATER_THAN_EQUAL: u16 = 174;
-const OP_S_GREATER_THAN_EQUAL: u16 = 175;
-const OP_U_LESS_THAN: u16 = 176;
-const OP_S_LESS_THAN: u16 = 177;
-const OP_U_LESS_THAN_EQUAL: u16 = 178;
-const OP_S_LESS_THAN_EQUAL: u16 = 179;
-const OP_F_ORD_EQUAL: u16 = 180;
-const OP_F_UNORD_EQUAL: u16 = 181;
-const OP_F_ORD_NOT_EQUAL: u16 = 182;
-const OP_F_UNORD_NOT_EQUAL: u16 = 183;
-const OP_F_ORD_LESS_THAN: u16 = 184;
-const OP_F_UNORD_LESS_THAN: u16 = 185;
-const OP_F_ORD_GREATER_THAN: u16 = 186;
-const OP_F_UNORD_GREATER_THAN: u16 = 187;
-const OP_F_ORD_LESS_THAN_EQUAL: u16 = 188;
-const OP_F_UNORD_LESS_THAN_EQUAL: u16 = 189;
-const OP_F_ORD_GREATER_THAN_EQUAL: u16 = 190;
-const OP_F_UNORD_GREATER_THAN_EQUAL: u16 = 191;
-const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
-const OP_SHIFT_RIGHT_ARITHMETIC: u16 = 195;
-const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
-const OP_BITWISE_OR: u16 = 197;
-const OP_BITWISE_XOR: u16 = 198;
-const OP_BITWISE_AND: u16 = 199;
-const OP_BIT_FIELD_INSERT: u16 = 201;
-const OP_BIT_FIELD_S_EXTRACT: u16 = 202;
-const OP_BIT_FIELD_U_EXTRACT: u16 = 203;
-const OP_BIT_REVERSE: u16 = 204;
-const OP_BIT_COUNT: u16 = 205;
-const OP_EMIT_VERTEX: u16 = 218;
-const OP_END_PRIMITIVE: u16 = 219;
-const OP_EMIT_STREAM_VERTEX: u16 = 220;
-const OP_END_STREAM_PRIMITIVE: u16 = 221;
-const OP_CONTROL_BARRIER: u16 = 224;
-const OP_MEMORY_BARRIER: u16 = 225;
-const OP_ATOMIC_EXCHANGE: u16 = 229;
-const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
-const OP_ATOMIC_I_ADD: u16 = 234;
-const OP_ATOMIC_I_SUB: u16 = 235;
-const OP_ATOMIC_S_MIN: u16 = 236;
-const OP_ATOMIC_U_MIN: u16 = 237;
-const OP_ATOMIC_S_MAX: u16 = 238;
-const OP_ATOMIC_U_MAX: u16 = 239;
-const OP_ATOMIC_AND: u16 = 240;
-const OP_ATOMIC_OR: u16 = 241;
-const OP_ATOMIC_XOR: u16 = 242;
-const OP_LOOP_MERGE: u16 = 246;
-const OP_SELECTION_MERGE: u16 = 247;
-const OP_LABEL: u16 = 248;
-const OP_BRANCH: u16 = 249;
-const OP_BRANCH_CONDITIONAL: u16 = 250;
-const OP_SWITCH: u16 = 251;
-const OP_KILL: u16 = 252;
-const OP_RETURN: u16 = 253;
-const OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD: u16 = 305;
-const OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD: u16 = 306;
-const OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 307;
-const OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 308;
-const OP_IMAGE_SPARSE_FETCH: u16 = 313;
-const OP_IMAGE_SPARSE_GATHER: u16 = 314;
-const OP_IMAGE_SPARSE_DREF_GATHER: u16 = 315;
-const OP_IMAGE_SPARSE_TEXELS_RESIDENT: u16 = 316;
-const OP_IMAGE_SPARSE_READ: u16 = 320;
-const OP_GROUP_NON_UNIFORM_ELECT: u16 = 333;
-const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
-const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
-const OP_GROUP_NON_UNIFORM_ALL_EQUAL: u16 = 336;
-const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
-const OP_GROUP_NON_UNIFORM_BALLOT: u16 = 339;
-const OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT: u16 = 342;
-const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
-const OP_GROUP_NON_UNIFORM_I_ADD: u16 = 349;
-const OP_GROUP_NON_UNIFORM_F_ADD: u16 = 350;
-const OP_GROUP_NON_UNIFORM_I_MUL: u16 = 351;
-const OP_GROUP_NON_UNIFORM_F_MUL: u16 = 352;
-const OP_GROUP_NON_UNIFORM_S_MIN: u16 = 353;
-const OP_GROUP_NON_UNIFORM_U_MIN: u16 = 354;
-const OP_GROUP_NON_UNIFORM_F_MIN: u16 = 355;
-const OP_GROUP_NON_UNIFORM_S_MAX: u16 = 356;
-const OP_GROUP_NON_UNIFORM_U_MAX: u16 = 357;
-const OP_GROUP_NON_UNIFORM_F_MAX: u16 = 358;
-const OP_GROUP_NON_UNIFORM_BITWISE_AND: u16 = 359;
-const OP_GROUP_NON_UNIFORM_BITWISE_OR: u16 = 360;
-const OP_GROUP_NON_UNIFORM_BITWISE_XOR: u16 = 361;
-const OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u16 = 365;
-const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u16 = 366;
-const OP_TRACE_RAY_KHR: u16 = 4445;
-const OP_EXECUTE_CALLABLE_KHR: u16 = 4446;
-const OP_IGNORE_INTERSECTION_KHR: u16 = 4448;
-const OP_TERMINATE_RAY_KHR: u16 = 4449;
-const OP_TYPE_RAY_QUERY_KHR: u16 = 4472;
-const OP_RAY_QUERY_INITIALIZE_KHR: u16 = 4473;
-const OP_RAY_QUERY_TERMINATE_KHR: u16 = 4474;
-const OP_RAY_QUERY_GENERATE_INTERSECTION_KHR: u16 = 4475;
-const OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR: u16 = 4476;
-const OP_RAY_QUERY_PROCEED_KHR: u16 = 4477;
-const OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR: u16 = 4479;
-const OP_EMIT_MESH_TASKS_EXT: u16 = 5294;
-const OP_SET_MESH_OUTPUTS_EXT: u16 = 5295;
-const OP_REPORT_INTERSECTION_KHR: u16 = 5334;
-const OP_TYPE_ACCELERATION_STRUCTURE_KHR: u16 = 5341;
-const OP_DEMOTE_TO_HELPER_INVOCATION: u16 = 5380;
-const OP_IS_HELPER_INVOCATION_EXT: u16 = 5381;
-const OP_RAY_QUERY_GET_RAY_TMIN_KHR: u16 = 6016;
-const OP_RAY_QUERY_GET_RAY_FLAGS_KHR: u16 = 6017;
-const OP_RAY_QUERY_GET_INTERSECTION_T_KHR: u16 = 6018;
-const OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR: u16 = 6019;
-const OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR: u16 = 6020;
-const OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_RECORD_OFFSET_KHR: u16 = 6021;
-const OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR: u16 = 6022;
-const OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR: u16 = 6023;
-const OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR: u16 = 6024;
-const OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR: u16 = 6025;
-const OP_RAY_QUERY_GET_INTERSECTION_CANDIDATE_AABB_OPAQUE_KHR: u16 = 6026;
-const OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_DIRECTION_KHR: u16 = 6027;
-const OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_ORIGIN_KHR: u16 = 6028;
-const OP_RAY_QUERY_GET_WORLD_RAY_DIRECTION_KHR: u16 = 6029;
-const OP_RAY_QUERY_GET_WORLD_RAY_ORIGIN_KHR: u16 = 6030;
-const OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR: u16 = 6031;
-const OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR: u16 = 6032;
-
-const GLSL_ROUND_EVEN: u32 = 2;
-const GLSL_TRUNC: u32 = 3;
-const GLSL_F_ABS: u32 = 4;
-const GLSL_FLOOR: u32 = 8;
-const GLSL_CEIL: u32 = 9;
-const GLSL_FRACT: u32 = 10;
-const GLSL_SIN: u32 = 13;
-const GLSL_COS: u32 = 14;
-const GLSL_TAN: u32 = 15;
-const GLSL_ASIN: u32 = 16;
-const GLSL_ACOS: u32 = 17;
-const GLSL_ATAN: u32 = 18;
-const GLSL_SINH: u32 = 19;
-const GLSL_COSH: u32 = 20;
-const GLSL_TANH: u32 = 21;
-const GLSL_EXP2: u32 = 29;
-const GLSL_LOG2: u32 = 30;
-const GLSL_SQRT: u32 = 31;
-const GLSL_INVERSE_SQRT: u32 = 32;
-#[allow(dead_code)]
-const GLSL_F_MIN: u32 = 37;
-const GLSL_U_MIN: u32 = 38;
-const GLSL_S_MIN: u32 = 39;
-#[allow(dead_code)]
-const GLSL_F_MAX: u32 = 40;
-const GLSL_U_MAX: u32 = 41;
-const GLSL_S_MAX: u32 = 42;
-#[allow(dead_code)]
-const GLSL_F_CLAMP: u32 = 43;
-const GLSL_S_CLAMP: u32 = 45;
-const GLSL_FMA: u32 = 50;
-const GLSL_PACK_HALF_2X16: u32 = 58;
-const GLSL_PACK_DOUBLE_2X32: u32 = 59;
-const GLSL_UNPACK_HALF_2X16: u32 = 62;
-const GLSL_UNPACK_DOUBLE_2X32: u32 = 65;
-const GLSL_FIND_I_LSB: u32 = 73;
-const GLSL_FIND_S_MSB: u32 = 74;
-const GLSL_FIND_U_MSB: u32 = 75;
-const GLSL_INTERPOLATE_AT_CENTROID: u32 = 76;
-const GLSL_INTERPOLATE_AT_SAMPLE: u32 = 77;
-const GLSL_INTERPOLATE_AT_OFFSET: u32 = 78;
-const GLSL_N_MIN: u32 = 79;
-const GLSL_N_MAX: u32 = 80;
-const GLSL_N_CLAMP: u32 = 81;
-
-const CAP_SHADER: u32 = 1;
-const CAP_GEOMETRY: u32 = 2;
-const CAP_TESSELLATION: u32 = 3;
-const CAP_FLOAT16: u32 = 9;
-const CAP_FLOAT64: u32 = 10;
-const CAP_INT64: u32 = 11;
-const CAP_INT64_ATOMICS: u32 = 12;
-const CAP_INT64_IMAGE_EXT: u32 = 5016;
-const IMAGE_FORMAT_R32I: u32 = 24;
-const IMAGE_FORMAT_R32UI: u32 = 33;
-const IMAGE_FORMAT_R64UI: u32 = 40;
-const IMAGE_FORMAT_R64I: u32 = 41;
-const CAP_INT16: u32 = 22;
-const CAP_IMAGE_GATHER_EXTENDED: u32 = 25;
-const CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 28;
-const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
-const CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 30;
-const CAP_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 31;
-const CAP_SAMPLED_1D: u32 = 43;
-const CAP_IMAGE_1D: u32 = 44;
-const CAP_IMAGE_CUBE_ARRAY: u32 = 34;
-const CAP_SAMPLED_CUBE_ARRAY: u32 = 45;
-const CAP_SAMPLED_BUFFER: u32 = 46;
-const CAP_IMAGE_BUFFER: u32 = 47;
-const CAP_IMAGE_MS_ARRAY: u32 = 48;
-const CAP_SPARSE_RESIDENCY: u32 = 41;
-const CAP_MIN_LOD: u32 = 42;
-const CAP_IMAGE_QUERY: u32 = 50;
-const CAP_GEOMETRY_STREAMS: u32 = 54;
-const CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
-const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
-const CAP_MULTI_VIEWPORT: u32 = 57;
-const CAP_GROUP_NON_UNIFORM: u32 = 61;
-const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
-const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
-const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
-const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
-const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
-const CAP_SHADER_LAYER: u32 = 69;
-const CAP_SHADER_VIEWPORT_INDEX: u32 = 70;
-#[allow(dead_code)]
-const CAP_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4433;
-#[allow(dead_code)]
-const CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4434;
-const CAP_MULTI_VIEW: u32 = 4439;
-const CAP_RAY_QUERY_KHR: u32 = 4472;
-const CAP_RAY_TRACING_KHR: u32 = 4479;
-const CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT: u32 = 5254;
-const CAP_MESH_SHADING_EXT: u32 = 5283;
-const CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR: u32 = 5288;
-const CAP_SHADER_NON_UNIFORM: u32 = 5301;
-const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
-const CAP_UNIFORM_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5306;
-const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5307;
-const CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5308;
-const CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5309;
-const CAP_SAMPLE_RATE_SHADING: u32 = 35;
-const CAP_INTERPOLATION_FUNCTION: u32 = 52;
-const CAP_STENCIL_EXPORT_EXT: u32 = 5013;
-const CAP_FRAGMENT_FULLY_COVERED_EXT: u32 = 5265;
-const CAP_FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
-const CAP_DEMOTE_TO_HELPER_INVOCATION: u32 = 5379;
-const EXEC_MODEL_VERTEX: u32 = 0;
-const EXEC_MODEL_TESSELLATION_CONTROL: u32 = 1;
-const EXEC_MODEL_TESSELLATION_EVALUATION: u32 = 2;
-const EXEC_MODEL_GEOMETRY: u32 = 3;
-const EXEC_MODEL_FRAGMENT: u32 = 4;
-const EXEC_MODEL_GL_COMPUTE: u32 = 5;
-const EXEC_MODEL_RAY_GENERATION_KHR: u32 = 5313;
-const EXEC_MODEL_INTERSECTION_KHR: u32 = 5314;
-const EXEC_MODEL_ANY_HIT_KHR: u32 = 5315;
-const EXEC_MODEL_CLOSEST_HIT_KHR: u32 = 5316;
-const EXEC_MODEL_MISS_KHR: u32 = 5317;
-const EXEC_MODEL_CALLABLE_KHR: u32 = 5318;
-const EXEC_MODEL_TASK_EXT: u32 = 5364;
-const EXEC_MODEL_MESH_EXT: u32 = 5365;
-const EXEC_MODE_INVOCATIONS: u32 = 0;
-const EXEC_MODE_SPACING_EQUAL: u32 = 1;
-const EXEC_MODE_SPACING_FRACTIONAL_EVEN: u32 = 2;
-const EXEC_MODE_SPACING_FRACTIONAL_ODD: u32 = 3;
-const EXEC_MODE_VERTEX_ORDER_CW: u32 = 4;
-const EXEC_MODE_VERTEX_ORDER_CCW: u32 = 5;
-const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
-const EXEC_MODE_POINT_MODE: u32 = 10;
-const EXEC_MODE_DEPTH_REPLACING: u32 = 12;
-const EXEC_MODE_DEPTH_GREATER: u32 = 14;
-const EXEC_MODE_DEPTH_LESS: u32 = 15;
-const EXEC_MODE_LOCAL_SIZE: u32 = 17;
-const EXEC_MODE_INPUT_POINTS: u32 = 19;
-const EXEC_MODE_INPUT_LINES: u32 = 20;
-const EXEC_MODE_INPUT_LINES_ADJACENCY: u32 = 21;
-const EXEC_MODE_TRIANGLES: u32 = 22;
-const EXEC_MODE_INPUT_TRIANGLES_ADJACENCY: u32 = 23;
-const EXEC_MODE_QUADS: u32 = 24;
-const EXEC_MODE_ISOLINES: u32 = 25;
-const EXEC_MODE_OUTPUT_VERTICES: u32 = 26;
-const EXEC_MODE_OUTPUT_POINTS: u32 = 27;
-const EXEC_MODE_OUTPUT_LINE_STRIP: u32 = 28;
-const EXEC_MODE_OUTPUT_TRIANGLE_STRIP: u32 = 29;
-const EXEC_MODE_OUTPUT_LINES_EXT: u32 = 5269;
-const EXEC_MODE_OUTPUT_PRIMITIVES_EXT: u32 = 5270;
-const EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR: u32 = 5289;
-const EXEC_MODE_STENCIL_REF_REPLACING_EXT: u32 = 5027;
-const EXEC_MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298;
-
-const SC_UNIFORM_CONSTANT: u32 = 0;
-const SC_INPUT: u32 = 1;
-const SC_UNIFORM: u32 = 2;
-const SC_OUTPUT: u32 = 3;
-const SC_WORKGROUP: u32 = 4;
-const SC_PRIVATE: u32 = 6;
-const SC_FUNCTION: u32 = 7;
-const SC_IMAGE: u32 = 11;
-const SC_STORAGE_BUFFER: u32 = 12;
-const SC_CALLABLE_DATA_KHR: u32 = 5328;
-const SC_INCOMING_CALLABLE_DATA_KHR: u32 = 5329;
-const SC_RAY_PAYLOAD_KHR: u32 = 5338;
-const SC_HIT_ATTRIBUTE_KHR: u32 = 5339;
-const SC_INCOMING_RAY_PAYLOAD_KHR: u32 = 5342;
-const SC_SHADER_RECORD_BUFFER_KHR: u32 = 5343;
-const SC_TASK_PAYLOAD_WORKGROUP_EXT: u32 = 5402;
-
-const DEC_SPEC_ID: u32 = 1;
-const DEC_BLOCK: u32 = 2;
-const DEC_ARRAY_STRIDE: u32 = 6;
-const DEC_BUILTIN: u32 = 11;
-const DEC_NO_PERSPECTIVE: u32 = 13;
-const DEC_FLAT: u32 = 14;
-const DEC_PATCH: u32 = 15;
-const DEC_CENTROID: u32 = 16;
-const DEC_SAMPLE: u32 = 17;
-const DEC_LOCATION: u32 = 30;
-const DEC_STREAM: u32 = 29;
-const DEC_INDEX: u32 = 32;
-const DEC_BINDING: u32 = 33;
-const DEC_DESCRIPTOR_SET: u32 = 34;
-const DEC_OFFSET: u32 = 35;
-const DEC_INVARIANT: u32 = 18;
-const DEC_VOLATILE: u32 = 21;
-const DEC_PER_PRIMITIVE_EXT: u32 = 5271;
-const DEC_NON_UNIFORM: u32 = 5300;
-
-const BUILTIN_POSITION: u32 = 0;
-const BUILTIN_INSTANCE_ID: u32 = 6;
-const BUILTIN_PRIMITIVE_ID: u32 = 7;
-const BUILTIN_INVOCATION_ID: u32 = 8;
-const BUILTIN_LAYER: u32 = 9;
-const BUILTIN_VIEWPORT_INDEX: u32 = 10;
-const BUILTIN_TESS_LEVEL_OUTER: u32 = 11;
-const BUILTIN_TESS_LEVEL_INNER: u32 = 12;
-const BUILTIN_TESS_COORD: u32 = 13;
-const BUILTIN_FRAG_COORD: u32 = 15;
-const BUILTIN_FRONT_FACING: u32 = 17;
-const BUILTIN_SAMPLE_ID: u32 = 18;
-const BUILTIN_SAMPLE_MASK: u32 = 20;
-const BUILTIN_FRAG_DEPTH: u32 = 22;
-const BUILTIN_VIEW_INDEX: u32 = 4440;
-const BUILTIN_FRAG_STENCIL_REF_EXT: u32 = 5014;
-const BUILTIN_FULLY_COVERED_EXT: u32 = 5264;
-const BUILTIN_BARY_COORD_KHR: u32 = 5286;
-const BUILTIN_WORKGROUP_ID: u32 = 26;
-const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
-const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
-const BUILTIN_LOCAL_INVOCATION_INDEX: u32 = 29;
-const BUILTIN_SUBGROUP_SIZE: u32 = 36;
-const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
-const BUILTIN_VERTEX_INDEX: u32 = 42;
-const BUILTIN_INSTANCE_INDEX: u32 = 43;
-const BUILTIN_PRIMITIVE_POINT_INDICES_EXT: u32 = 5294;
-const BUILTIN_PRIMITIVE_LINE_INDICES_EXT: u32 = 5295;
-const BUILTIN_PRIMITIVE_TRIANGLE_INDICES_EXT: u32 = 5296;
-const BUILTIN_CULL_PRIMITIVE_EXT: u32 = 5299;
-const BUILTIN_LAUNCH_ID_KHR: u32 = 5319;
-const BUILTIN_LAUNCH_SIZE_KHR: u32 = 5320;
-const BUILTIN_WORLD_RAY_ORIGIN_KHR: u32 = 5321;
-const BUILTIN_WORLD_RAY_DIRECTION_KHR: u32 = 5322;
-const BUILTIN_OBJECT_RAY_ORIGIN_KHR: u32 = 5323;
-const BUILTIN_OBJECT_RAY_DIRECTION_KHR: u32 = 5324;
-const BUILTIN_RAY_TMIN_KHR: u32 = 5325;
-const BUILTIN_RAY_TMAX_KHR: u32 = 5326;
-const BUILTIN_INSTANCE_CUSTOM_INDEX_KHR: u32 = 5327;
-const BUILTIN_OBJECT_TO_WORLD_KHR: u32 = 5330;
-const BUILTIN_WORLD_TO_OBJECT_KHR: u32 = 5331;
-const BUILTIN_HIT_KIND_KHR: u32 = 5333;
-const BUILTIN_INCOMING_RAY_FLAGS_KHR: u32 = 5351;
-const BUILTIN_RAY_GEOMETRY_INDEX_KHR: u32 = 5352;
-
-const SCOPE_DEVICE: u32 = 1;
-const SCOPE_WORKGROUP: u32 = 2;
-const SCOPE_SUBGROUP: u32 = 3;
-const SCOPE_INVOCATION: u32 = 4;
-const GROUP_OP_REDUCE: u32 = 0;
-const GROUP_OP_EXCLUSIVE_SCAN: u32 = 2;
-const SEMANTICS_ACQUIRE_RELEASE: u32 = 0x0008;
-const SEMANTICS_UNIFORM_MEMORY: u32 = 0x0040;
-const SEMANTICS_WORKGROUP_MEMORY: u32 = 0x0100;
-const SEMANTICS_IMAGE_MEMORY: u32 = 0x0800;
-const SEMANTICS_ACQUIRE_RELEASE_WORKGROUP: u32 = 0x0108;
-const IMAGE_OPERAND_BIAS: u32 = 0x01;
-const IMAGE_OPERAND_LOD: u32 = 0x02;
-const IMAGE_OPERAND_GRAD: u32 = 0x04;
-const IMAGE_OPERAND_CONST_OFFSET: u32 = 0x08;
-const IMAGE_OPERAND_OFFSET: u32 = 0x10;
-const IMAGE_OPERAND_SAMPLE: u32 = 0x40;
-const IMAGE_OPERAND_MIN_LOD: u32 = 0x80;
-const RAY_QUERY_INTERSECTION_CANDIDATE: u32 = 0;
-const RAY_QUERY_INTERSECTION_COMMITTED: u32 = 1;
+#[path = "dxil_consts.rs"]
+mod dxil_consts;
+use dxil_consts::*;
 
 #[path = "dxil_bitstream.rs"]
 mod dxil_bitstream;
@@ -1675,6 +872,7 @@ fn extract_dxil_metadata(
     header_hint: Option<(ShaderStage, u8, u8)>,
     container_inputs: &[DxbcSignatureElement],
     container_outputs: &[DxbcSignatureElement],
+    types: &[LlvmType],
     values: &[LlvmValue],
     metadata: &[MetadataItem],
     named_metadata: &BTreeMap<String, Vec<usize>>,
@@ -1756,7 +954,7 @@ fn extract_dxil_metadata(
             }
             if resources.is_empty() {
                 if let Some(res_node) = md_as_node(metadata, ep.get(3).copied().flatten()) {
-                    parse_dxil_resources_node(metadata, values, res_node, &mut resources);
+                    parse_dxil_resources_node(types, metadata, values, res_node, &mut resources);
                 }
             }
             let mut ep_shader_kind: Option<ShaderStage> = None;
@@ -1986,7 +1184,7 @@ fn extract_dxil_metadata(
     if resources.is_empty() {
         if let Some(res_nodes) = named_metadata.get("dx.resources") {
             if let Some(res_node) = md_as_node(metadata, res_nodes.first().copied()) {
-                parse_dxil_resources_node(metadata, values, res_node, &mut resources);
+                parse_dxil_resources_node(types, metadata, values, res_node, &mut resources);
             }
         }
     }
@@ -2142,7 +1340,38 @@ fn parse_dxil_sig_elem(
     })
 }
 
+fn typed_buffer_stride_bytes(types: &[LlvmType], mut ty_id: usize) -> Option<u32> {
+    for _ in 0..8 {
+        match types.get(ty_id)? {
+            LlvmType::Pointer { pointee, .. } => ty_id = *pointee,
+            LlvmType::Array { elem, .. } => ty_id = *elem,
+            _ => break,
+        }
+    }
+    let inner = match types.get(ty_id)? {
+        LlvmType::Struct { fields, .. } if fields.len() == 1 => fields[0],
+        _ => ty_id,
+    };
+    let scalar_bytes = |tid: usize| -> u32 {
+        match types.get(tid) {
+            Some(LlvmType::Half) => 2,
+            Some(LlvmType::Float) => 4,
+            Some(LlvmType::Double) => 8,
+            Some(LlvmType::Integer(bits)) => (*bits).div_ceil(8).max(1),
+            _ => 4,
+        }
+    };
+    match types.get(inner)? {
+        LlvmType::Vector { len, elem } => Some((*len * scalar_bytes(*elem)).max(4)),
+        LlvmType::Half | LlvmType::Float | LlvmType::Double | LlvmType::Integer(_) => {
+            Some(scalar_bytes(inner).max(4))
+        }
+        _ => None,
+    }
+}
+
 fn parse_dxil_resources_node(
+    types: &[LlvmType],
     metadata: &[MetadataItem],
     values: &[LlvmValue],
     res_node: &[Option<usize>],
@@ -2221,6 +1450,23 @@ fn parse_dxil_resources_node(
                         }
                         ti += 2;
                     }
+                }
+            }
+            if matches!(class, DxilResClass::Srv | DxilResClass::Uav)
+                && shape == 10
+                && stride_bytes == 4
+            {
+                let res_ty_id = fields
+                    .get(1)
+                    .copied()
+                    .flatten()
+                    .and_then(|mid| match metadata.get(mid) {
+                        Some(MetadataItem::Value { ty, .. }) => Some(*ty),
+                        _ => None,
+                    })
+                    .or_else(|| global_val_id.and_then(|vid| values.get(vid).map(|v| v.ty)));
+                if let Some(sb) = res_ty_id.and_then(|tid| typed_buffer_stride_bytes(types, tid)) {
+                    stride_bytes = sb;
                 }
             }
             out.push(DxilResDesc {
@@ -2996,7 +2242,7 @@ fn parse_function_block(
                     FUNC_CODE_INST_CALL => {
                         let cc_info = rec.ops.get(1).copied().unwrap_or(0);
                         let mut c = 2usize;
-                        // Spec: LLVM 3.7 BitcodeReader.cpp â€” CALL_FMF (bit 17) precedes explicit fn type & callee.
+                        // Spec: LLVM 3.7 BitcodeReader.cpp Ã¢â‚¬â€ CALL_FMF (bit 17) precedes explicit fn type & callee.
                         if (cc_info & (1 << 17)) != 0 {
                             c += 1;
                         }
@@ -3237,7 +2483,7 @@ fn parse_dxil_module_for_entry(
                     }
                     let raw_ty = rec.ops.first().copied().unwrap_or(0) as usize;
                     let flags = rec.ops.get(1).copied().unwrap_or(0);
-                    // Spec: LLVM 3.7 BitcodeReader.cpp â€” `(flags & 2) != 0` means `raw_ty` is the explicit
+                    // Spec: LLVM 3.7 BitcodeReader.cpp Ã¢â‚¬â€ `(flags & 2) != 0` means `raw_ty` is the explicit
                     // value/pointee type and must be wrapped in a Pointer; `(flags & 2) == 0` is already Pointer.
                     let explicit_ty = (flags & 2) != 0;
                     let ptr_ty = if explicit_ty {
@@ -3340,6 +2586,7 @@ fn parse_dxil_module_for_entry(
         header_hint,
         container_inputs,
         container_outputs,
+        &types,
         &values,
         &metadata,
         &named_metadata,
@@ -3607,9 +2854,48 @@ fn decode_register_handle_and_resource<'a>(
                     base_reg: r.reg,
                     index_val_id,
                     non_uniform,
+                    is_uav: false,
                 },
                 resource,
             ));
+        }
+        if r.range_size > 1 && (constant(index_val_id).is_none() || non_uniform) {
+            if class == DxilResClass::Uav && matches!(r.shape, 1..=9) {
+                return Ok((
+                    DxilLoweredVal::TextureArrayHandle {
+                        space,
+                        base_reg: r.reg,
+                        index_val_id,
+                        non_uniform,
+                        is_uav: true,
+                    },
+                    resource,
+                ));
+            }
+            if class == DxilResClass::Cbv {
+                return Ok((
+                    DxilLoweredVal::CbvArrayHandle {
+                        space,
+                        base_reg: r.reg,
+                        index_val_id,
+                        non_uniform,
+                    },
+                    resource,
+                ));
+            }
+            if matches!(class, DxilResClass::Srv | DxilResClass::Uav) && matches!(r.shape, 10..=12)
+            {
+                return Ok((
+                    DxilLoweredVal::BufferArrayHandle {
+                        class,
+                        space,
+                        base_reg: r.reg,
+                        index_val_id,
+                        non_uniform,
+                    },
+                    resource,
+                ));
+            }
         }
         // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_descriptor_range
         // An unbounded buffer SRV includes the last register even when starting at t0.
@@ -3625,6 +2911,8 @@ fn decode_register_handle_and_resource<'a>(
 #[derive(Default)]
 struct ResolvedDxilResourceSlots {
     cb_slots: BTreeMap<(u32, u32), u32>,
+    cb_array_slots: BTreeMap<(u32, u32), u32>,
+    cb_array_non_uniform: BTreeSet<(u32, u32)>,
     local_cbv_slots: BTreeMap<u32, (u32, u32)>,
     tex_slots: BTreeMap<(u32, u32), (u32, u32)>, // (space, reg) -> (shape, elem_type)
     tex_array_slots: BTreeMap<(u32, u32), (u32, u32)>, // (space, reg) -> (shape, elem_type)
@@ -3633,8 +2921,14 @@ struct ResolvedDxilResourceSlots {
     samp_slots: BTreeSet<(u32, u32)>,
     // A buffer inferred from a call without dx.resources has no declared shape.
     srv_buf_slots: BTreeMap<(u32, u32), (u32, Option<u32>)>, // (space, reg) -> (stride_bytes, shape)
+    srv_buf_array_slots: BTreeMap<(u32, u32), (u32, Option<u32>)>,
+    srv_buf_array_non_uniform: BTreeSet<(u32, u32)>,
     uav_buf_slots: BTreeMap<(u32, u32), (u32, Option<u32>)>, // (space, reg) -> (stride_bytes, shape)
-    uav_img_slots: BTreeMap<(u32, u32), (u32, u32)>,         // (space, reg) -> (shape, elem_type)
+    uav_buf_array_slots: BTreeMap<(u32, u32), (u32, Option<u32>)>,
+    uav_buf_array_non_uniform: BTreeSet<(u32, u32)>,
+    uav_img_slots: BTreeMap<(u32, u32), (u32, u32)>, // (space, reg) -> (shape, elem_type)
+    uav_img_array_slots: BTreeMap<(u32, u32), (u32, u32)>,
+    uav_img_array_non_uniform: BTreeSet<(u32, u32)>,
     uav_counter_slots: BTreeSet<(u32, u32)>,
 }
 
@@ -3770,10 +3064,71 @@ fn resolve_dxil_resource_slots_scoped(
                 DxilLoweredVal::TextureArrayHandle {
                     space,
                     base_reg,
-                    non_uniform: true,
+                    non_uniform,
+                    is_uav,
                     ..
                 } => {
-                    slots.tex_array_non_uniform.insert((space, base_reg));
+                    let key = (space, base_reg);
+                    if is_uav {
+                        let meta = resource
+                            .map(|r| (r.shape, r.elem_type))
+                            .or_else(|| slots.uav_img_slots.get(&key).copied())
+                            .unwrap_or((2, 9));
+                        slots.uav_img_slots.remove(&key);
+                        slots.uav_img_array_slots.insert(key, meta);
+                        if non_uniform {
+                            slots.uav_img_array_non_uniform.insert(key);
+                        }
+                    } else if non_uniform {
+                        slots.tex_array_non_uniform.insert(key);
+                    }
+                }
+                DxilLoweredVal::CbvArrayHandle {
+                    space,
+                    base_reg,
+                    non_uniform,
+                    ..
+                } => {
+                    let key = (space, base_reg);
+                    let vec4s = slots.cb_slots.remove(&key).unwrap_or_else(|| {
+                        resource
+                            .map(|r| r.stride_bytes.div_ceil(16).max(4))
+                            .unwrap_or(4)
+                    });
+                    slots.cb_array_slots.insert(key, vec4s);
+                    if non_uniform {
+                        slots.cb_array_non_uniform.insert(key);
+                    }
+                }
+                DxilLoweredVal::BufferArrayHandle {
+                    class,
+                    space,
+                    base_reg,
+                    non_uniform,
+                    ..
+                } => {
+                    let key = (space, base_reg);
+                    if class == DxilResClass::Uav {
+                        let layout = resource
+                            .map(|r| (r.stride_bytes, Some(r.shape)))
+                            .or_else(|| slots.uav_buf_slots.get(&key).copied())
+                            .unwrap_or((4, Some(11)));
+                        slots.uav_buf_slots.remove(&key);
+                        slots.uav_buf_array_slots.insert(key, layout);
+                        if non_uniform {
+                            slots.uav_buf_array_non_uniform.insert(key);
+                        }
+                    } else {
+                        let layout = resource
+                            .map(|r| (r.stride_bytes, Some(r.shape)))
+                            .or_else(|| slots.srv_buf_slots.get(&key).copied())
+                            .unwrap_or((4, Some(11)));
+                        slots.srv_buf_slots.remove(&key);
+                        slots.srv_buf_array_slots.insert(key, layout);
+                        if non_uniform {
+                            slots.srv_buf_array_non_uniform.insert(key);
+                        }
+                    }
                 }
                 DxilLoweredVal::Handle { class, space, reg } => {
                     let key = (space, reg);
@@ -3887,13 +3242,17 @@ fn resolve_dxil_resource_slots_scoped(
 #[derive(Default)]
 struct DxilBindingPlan {
     cb: BTreeMap<(u32, u32), u32>,
+    cb_array: BTreeMap<(u32, u32), u32>,
     accel: BTreeMap<(u32, u32), u32>,
     tex: BTreeMap<(u32, u32), u32>,
     tex_array: BTreeMap<(u32, u32), u32>,
     srv_buf: BTreeMap<(u32, u32), u32>,
+    srv_buf_array: BTreeMap<(u32, u32), u32>,
     samp: BTreeMap<(u32, u32), u32>,
     uav_buf: BTreeMap<(u32, u32), u32>,
+    uav_buf_array: BTreeMap<(u32, u32), u32>,
     uav_img: BTreeMap<(u32, u32), u32>,
+    uav_img_array: BTreeMap<(u32, u32), u32>,
     uav_counter: BTreeMap<(u32, u32), u32>,
     bindings: Vec<DxbcSpirvBinding>,
 }
@@ -3916,6 +3275,17 @@ fn build_dxil_binding_plan(
     for (&(space, reg), &vec4s) in &slots.cb_slots {
         let spv_b = assign(space, reg, 16, spirv_binding_for_cbv);
         plan.cb.insert((space, reg), spv_b);
+        plan.bindings.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::ConstantBuffer,
+            register: reg,
+            space,
+            spirv_binding: spv_b,
+            vec4_count_or_stride: vec4s,
+        });
+    }
+    for (&(space, reg), &vec4s) in &slots.cb_array_slots {
+        let spv_b = assign(space, reg, 16, spirv_binding_for_cbv);
+        plan.cb_array.insert((space, reg), spv_b);
         plan.bindings.push(DxbcSpirvBinding {
             kind: DxbcBindingKind::ConstantBuffer,
             register: reg,
@@ -3968,6 +3338,17 @@ fn build_dxil_binding_plan(
             vec4_count_or_stride: stride.max(4),
         });
     }
+    for (&(space, reg), &(stride, _)) in &slots.srv_buf_array_slots {
+        let spv_b = assign(space, reg, 32, spirv_binding_for_srv);
+        plan.srv_buf_array.insert((space, reg), spv_b);
+        plan.bindings.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::StructuredSrv,
+            register: reg,
+            space,
+            spirv_binding: spv_b,
+            vec4_count_or_stride: stride.max(4),
+        });
+    }
     for &(space, reg) in &slots.samp_slots {
         let spv_b = assign(space, reg, 16, spirv_binding_for_sampler);
         plan.samp.insert((space, reg), spv_b);
@@ -3990,9 +3371,31 @@ fn build_dxil_binding_plan(
             vec4_count_or_stride: stride.max(4),
         });
     }
+    for (&(space, reg), &(stride, _)) in &slots.uav_buf_array_slots {
+        let spv_b = assign(space, reg, 16, spirv_binding_for_uav);
+        plan.uav_buf_array.insert((space, reg), spv_b);
+        plan.bindings.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::StructuredUav,
+            register: reg,
+            space,
+            spirv_binding: spv_b,
+            vec4_count_or_stride: stride.max(4),
+        });
+    }
     for &(space, reg) in slots.uav_img_slots.keys() {
         let spv_b = assign(space, reg, 16, spirv_binding_for_uav);
         plan.uav_img.insert((space, reg), spv_b);
+        plan.bindings.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::StorageImage,
+            register: reg,
+            space,
+            spirv_binding: spv_b,
+            vec4_count_or_stride: 0,
+        });
+    }
+    for &(space, reg) in slots.uav_img_array_slots.keys() {
+        let spv_b = assign(space, reg, 16, spirv_binding_for_uav);
+        plan.uav_img_array.insert((space, reg), spv_b);
         plan.bindings.push(DxbcSpirvBinding {
             kind: DxbcBindingKind::StorageImage,
             register: reg,
@@ -4810,7 +4213,22 @@ enum DxilLoweredVal {
         base_reg: u32,
         index_val_id: usize,
         non_uniform: bool,
+        is_uav: bool,
     },
+    BufferArrayHandle {
+        class: DxilResClass,
+        space: u32,
+        base_reg: u32,
+        index_val_id: usize,
+        non_uniform: bool,
+    },
+    CbvArrayHandle {
+        space: u32,
+        base_reg: u32,
+        index_val_id: usize,
+        non_uniform: bool,
+    },
+    NonSparseResidencyStatus,
     BindlessHandle {
         is_sampler_heap: bool,
         index_val_id: usize,
@@ -5143,14 +4561,18 @@ struct DxilSpirvCtx<'a> {
     ptr_types: BTreeMap<(u32, u32), u32>,
 
     cb_vars: BTreeMap<(u32, u32), (u32, u32)>,
+    cb_array_vars: BTreeMap<(u32, u32), (u32, u32)>,
     shader_record_var: Option<(u32, u32, BTreeMap<u32, u32>)>,
     tex_vars: BTreeMap<(u32, u32), (u32, u32, u32, u32)>,
     tex_array_vars: BTreeMap<(u32, u32), (u32, u32, u32, u32)>,
     accel_vars: BTreeMap<(u32, u32), u32>,
     uav_img_vars: BTreeMap<(u32, u32), (u32, u32, u32, u32)>,
+    uav_img_array_vars: BTreeMap<(u32, u32), (u32, u32, u32, u32)>,
     sampler_vars: BTreeMap<(u32, u32), u32>,
     srv_buf_vars: BTreeMap<(u32, u32), (u32, u32, Option<u32>)>,
+    srv_buf_array_vars: BTreeMap<(u32, u32), (u32, u32, Option<u32>)>,
     uav_buf_vars: BTreeMap<(u32, u32), (u32, u32, Option<u32>)>,
+    uav_buf_array_vars: BTreeMap<(u32, u32), (u32, u32, Option<u32>)>,
     uav_buf_bindings: BTreeMap<(u32, u32), u32>,
     uav_buf_u64_vars: BTreeMap<(u32, u32), (u32, u32, Option<u32>)>,
     uav_counter_vars: BTreeMap<(u32, u32), u32>,
@@ -5396,14 +4818,18 @@ impl<'a> DxilSpirvCtx<'a> {
             llvm_spv_types: BTreeMap::new(),
             ptr_types: BTreeMap::new(),
             cb_vars: BTreeMap::new(),
+            cb_array_vars: BTreeMap::new(),
             shader_record_var: None,
             tex_vars: BTreeMap::new(),
             tex_array_vars: BTreeMap::new(),
             accel_vars: BTreeMap::new(),
             uav_img_vars: BTreeMap::new(),
+            uav_img_array_vars: BTreeMap::new(),
             sampler_vars: BTreeMap::new(),
             srv_buf_vars: BTreeMap::new(),
+            srv_buf_array_vars: BTreeMap::new(),
             uav_buf_vars: BTreeMap::new(),
+            uav_buf_array_vars: BTreeMap::new(),
             uav_buf_bindings: BTreeMap::new(),
             uav_buf_u64_vars: BTreeMap::new(),
             uav_counter_vars: BTreeMap::new(),
@@ -6626,14 +6052,22 @@ impl<'a> DxilSpirvCtx<'a> {
         let plan = build_dxil_binding_plan(&slots, &bindless);
         let local_cbv_slots = std::mem::take(&mut slots.local_cbv_slots);
         let cb_slots = std::mem::take(&mut slots.cb_slots);
+        let cb_array_slots = std::mem::take(&mut slots.cb_array_slots);
+        let cb_array_non_uniform = std::mem::take(&mut slots.cb_array_non_uniform);
         let tex_slots = std::mem::take(&mut slots.tex_slots);
         let tex_array_slots = std::mem::take(&mut slots.tex_array_slots);
         let tex_array_non_uniform = std::mem::take(&mut slots.tex_array_non_uniform);
         let accel_slots = std::mem::take(&mut slots.accel_slots);
         let samp_slots = std::mem::take(&mut slots.samp_slots);
         let srv_buf_slots = std::mem::take(&mut slots.srv_buf_slots);
+        let srv_buf_array_slots = std::mem::take(&mut slots.srv_buf_array_slots);
+        let srv_buf_array_non_uniform = std::mem::take(&mut slots.srv_buf_array_non_uniform);
         let uav_buf_slots = std::mem::take(&mut slots.uav_buf_slots);
+        let uav_buf_array_slots = std::mem::take(&mut slots.uav_buf_array_slots);
+        let uav_buf_array_non_uniform = std::mem::take(&mut slots.uav_buf_array_non_uniform);
         let uav_img_slots = std::mem::take(&mut slots.uav_img_slots);
+        let uav_img_array_slots = std::mem::take(&mut slots.uav_img_array_slots);
+        let uav_img_array_non_uniform = std::mem::take(&mut slots.uav_img_array_non_uniform);
         let uav_counter_slots = std::mem::take(&mut slots.uav_counter_slots);
         let mut scan_handles: BTreeMap<usize, (DxilResClass, u32, u32)> = BTreeMap::new();
         let mut atomic_uav_imgs: BTreeMap<(u32, u32), bool> = BTreeMap::new();
@@ -7203,6 +6637,46 @@ impl<'a> DxilSpirvCtx<'a> {
             iface_vars.push(var_id);
         }
 
+        // CBV descriptor arrays (ConstantBuffer<T> gCbs[])
+        for key in cb_array_slots.keys().copied() {
+            let len_id = self.const_u32(4096);
+            let t_arr = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.types_globals,
+                OP_TYPE_ARRAY,
+                &[t_arr, self.t_v4u32, len_id],
+            );
+            self.spv.dec(t_arr, DEC_ARRAY_STRIDE, &[16]);
+            let t_struct = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.types_globals,
+                OP_TYPE_STRUCT,
+                &[t_struct, t_arr],
+            );
+            self.spv.dec(t_struct, DEC_BLOCK, &[]);
+            self.spv.member_dec(t_struct, 0, DEC_OFFSET, &[0]);
+
+            let t_rt_cb = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.types_globals,
+                OP_TYPE_RUNTIME_ARRAY,
+                &[t_rt_cb, t_struct],
+            );
+            let ptr_rt_cb = self.ptr_type(SC_UNIFORM, t_rt_cb);
+            let ptr_elem = self.ptr_type(SC_UNIFORM, self.t_v4u32);
+            let var_id = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.types_globals,
+                OP_VARIABLE,
+                &[ptr_rt_cb, var_id, SC_UNIFORM],
+            );
+            self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
+            let spv_b = plan.cb_array.get(&key).copied().unwrap_or(0);
+            self.spv.dec(var_id, DEC_BINDING, &[spv_b]);
+            self.cb_array_vars.insert(key, (var_id, ptr_elem));
+            iface_vars.push(var_id);
+        }
+
         // Texture SRVs (t#)
         for (key, (shape, elem_type)) in tex_slots {
             let t_img = self.get_image_type(elem_type, shape, false, 0);
@@ -7300,7 +6774,19 @@ impl<'a> DxilSpirvCtx<'a> {
         let uses_bindless_accel = bindless.uses_accel;
         let uses_tex_arrays = !tex_array_slots.is_empty();
         let non_uniform_tex_arrays = !tex_array_non_uniform.is_empty();
-        if bindless.uses_any() || uses_tex_arrays {
+        let uses_cb_arrays = !cb_array_slots.is_empty();
+        let non_uniform_cb_arrays = !cb_array_non_uniform.is_empty();
+        let uses_buf_arrays = !srv_buf_array_slots.is_empty() || !uav_buf_array_slots.is_empty();
+        let non_uniform_buf_arrays =
+            !srv_buf_array_non_uniform.is_empty() || !uav_buf_array_non_uniform.is_empty();
+        let uses_uav_img_arrays = !uav_img_array_slots.is_empty();
+        let non_uniform_uav_img_arrays = !uav_img_array_non_uniform.is_empty();
+        if bindless.uses_any()
+            || uses_tex_arrays
+            || uses_cb_arrays
+            || uses_buf_arrays
+            || uses_uav_img_arrays
+        {
             self.spv.ext("SPV_EXT_descriptor_indexing");
             if bindless.non_uniform_tex_or_smp
                 || bindless.non_uniform_storage_img
@@ -7308,6 +6794,9 @@ impl<'a> DxilSpirvCtx<'a> {
                 || bindless.non_uniform_cbuf
                 || bindless.non_uniform_accel
                 || non_uniform_tex_arrays
+                || non_uniform_cb_arrays
+                || non_uniform_buf_arrays
+                || non_uniform_uav_img_arrays
             {
                 self.spv.cap(CAP_SHADER_NON_UNIFORM);
             }
@@ -7318,21 +6807,21 @@ impl<'a> DxilSpirvCtx<'a> {
                     self.spv.cap(CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING);
                 }
             }
-            if uses_bindless_storage_img {
+            if uses_bindless_storage_img || uses_uav_img_arrays {
                 self.spv.cap(CAP_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING);
-                if bindless.non_uniform_storage_img {
+                if bindless.non_uniform_storage_img || non_uniform_uav_img_arrays {
                     self.spv.cap(CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING);
                 }
             }
-            if uses_bindless_buf {
+            if uses_bindless_buf || uses_buf_arrays {
                 self.spv.cap(CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING);
-                if bindless.non_uniform_buf {
+                if bindless.non_uniform_buf || non_uniform_buf_arrays {
                     self.spv.cap(CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING);
                 }
             }
-            if uses_bindless_cbuf {
+            if uses_bindless_cbuf || uses_cb_arrays {
                 self.spv.cap(CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING);
-                if bindless.non_uniform_cbuf {
+                if bindless.non_uniform_cbuf || non_uniform_cb_arrays {
                     self.spv.cap(CAP_UNIFORM_BUFFER_ARRAY_NON_UNIFORM_INDEXING);
                 }
             }
@@ -7436,6 +6925,28 @@ impl<'a> DxilSpirvCtx<'a> {
             self.bindless_sampler_var = Some(var_id);
             iface_vars.push(var_id);
         }
+        for (key, (shape, elem_type)) in uav_img_array_slots {
+            let t_simg = self.get_image_type(elem_type, shape, true, 0);
+            let t_rt_simg = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.types_globals,
+                OP_TYPE_RUNTIME_ARRAY,
+                &[t_rt_simg, t_simg],
+            );
+            let ptr_rt_simg = self.ptr_type(SC_UNIFORM_CONSTANT, t_rt_simg);
+            let var_id = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.types_globals,
+                OP_VARIABLE,
+                &[ptr_rt_simg, var_id, SC_UNIFORM_CONSTANT],
+            );
+            self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
+            let spv_b = plan.uav_img_array.get(&key).copied().unwrap_or(64);
+            self.spv.dec(var_id, DEC_BINDING, &[spv_b]);
+            self.uav_img_array_vars
+                .insert(key, (var_id, shape, elem_type, t_simg));
+            iface_vars.push(var_id);
+        }
         if uses_bindless_storage_img {
             let shapes_mask = if bindless.storage_img_shapes != 0 {
                 bindless.storage_img_shapes
@@ -7501,6 +7012,7 @@ impl<'a> DxilSpirvCtx<'a> {
         if !srv_buf_slots.is_empty()
             || !uav_buf_slots.is_empty()
             || !uav_counter_slots.is_empty()
+            || uses_buf_arrays
             || uses_bindless_buf
         {
             let t_rt_arr = self.spv.alloc();
@@ -7563,7 +7075,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 self.uav_counter_vars.insert(key, var_id);
                 iface_vars.push(var_id);
             }
-            if uses_bindless_buf {
+            if uses_buf_arrays || uses_bindless_buf {
                 let t_rt_ssbo = self.spv.alloc();
                 SpvEmitter::inst(
                     &mut self.spv.types_globals,
@@ -7571,17 +7083,47 @@ impl<'a> DxilSpirvCtx<'a> {
                     &[t_rt_ssbo, t_ssbo],
                 );
                 let ptr_rt_ssbo = self.ptr_type(SC_STORAGE_BUFFER, t_rt_ssbo);
-                let var_id = self.spv.alloc();
-                SpvEmitter::inst(
-                    &mut self.spv.types_globals,
-                    OP_VARIABLE,
-                    &[ptr_rt_ssbo, var_id, SC_STORAGE_BUFFER],
-                );
-                self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
-                self.spv
-                    .dec(var_id, DEC_BINDING, &[SPIRV_BINDING_BINDLESS_BUF_ARRAY]);
-                self.bindless_buf_var = Some(var_id);
-                iface_vars.push(var_id);
+                for (key, (stride, shape)) in srv_buf_array_slots {
+                    let var_id = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_rt_ssbo, var_id, SC_STORAGE_BUFFER],
+                    );
+                    self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
+                    let spv_b = plan.srv_buf_array.get(&key).copied().unwrap_or(16);
+                    self.spv.dec(var_id, DEC_BINDING, &[spv_b]);
+                    self.srv_buf_array_vars
+                        .insert(key, (var_id, (stride / 4).max(1), shape));
+                    iface_vars.push(var_id);
+                }
+                for (key, (stride, shape)) in uav_buf_array_slots {
+                    let var_id = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_rt_ssbo, var_id, SC_STORAGE_BUFFER],
+                    );
+                    self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
+                    let spv_b = plan.uav_buf_array.get(&key).copied().unwrap_or(64);
+                    self.spv.dec(var_id, DEC_BINDING, &[spv_b]);
+                    self.uav_buf_array_vars
+                        .insert(key, (var_id, (stride / 4).max(1), shape));
+                    iface_vars.push(var_id);
+                }
+                if uses_bindless_buf {
+                    let var_id = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_rt_ssbo, var_id, SC_STORAGE_BUFFER],
+                    );
+                    self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
+                    self.spv
+                        .dec(var_id, DEC_BINDING, &[SPIRV_BINDING_BINDLESS_BUF_ARRAY]);
+                    self.bindless_buf_var = Some(var_id);
+                    iface_vars.push(var_id);
+                }
             }
         }
 
@@ -10057,7 +9599,10 @@ impl<'a> DxilSpirvCtx<'a> {
             }
             DxilLoweredVal::Handle { .. }
             | DxilLoweredVal::TextureArrayHandle { .. }
+            | DxilLoweredVal::BufferArrayHandle { .. }
+            | DxilLoweredVal::CbvArrayHandle { .. }
             | DxilLoweredVal::BindlessHandle { .. }
+            | DxilLoweredVal::NonSparseResidencyStatus
             | DxilLoweredVal::RayQuery => DxilSpillSlot::None,
         }
     }
@@ -11159,23 +10704,14 @@ impl<'a> DxilSpirvCtx<'a> {
                 base_reg,
                 index_val_id,
                 non_uniform,
+                is_uav,
             }) => {
-                let &(arr_var, shape, elem_type, t_img) =
-                    self.tex_array_vars.get(&(space, base_reg))?;
-                let (raw_idx_u, _) =
-                    self.resolve_val_scalar(index_val_id, func_values, Some(self.t_u32));
-                let rel_idx = if base_reg > 0 {
-                    let base_c = self.const_u32(base_reg);
-                    let rel = self.spv.alloc();
-                    SpvEmitter::inst(
-                        &mut self.spv.body,
-                        OP_I_SUB,
-                        &[self.t_u32, rel, raw_idx_u, base_c],
-                    );
-                    rel
+                let &(arr_var, shape, elem_type, t_img) = if is_uav {
+                    self.uav_img_array_vars.get(&(space, base_reg))?
                 } else {
-                    raw_idx_u
+                    self.tex_array_vars.get(&(space, base_reg))?
                 };
+                let rel_idx = self.resolve_array_rel_idx(index_val_id, base_reg, func_values);
                 let ptr_ty = self.ptr_type(SC_UNIFORM_CONSTANT, t_img);
                 let ptr = self.spv.alloc();
                 SpvEmitter::inst(
@@ -11189,7 +10725,7 @@ impl<'a> DxilSpirvCtx<'a> {
                     self.spv.dec(ptr, DEC_NON_UNIFORM, &[]);
                     self.spv.dec(img, DEC_NON_UNIFORM, &[]);
                 }
-                Some((img, non_uniform, shape, elem_type, false))
+                Some((img, non_uniform, shape, elem_type, is_uav))
             }
             Some(DxilLoweredVal::BindlessHandle {
                 is_sampler_heap: false,
@@ -11496,6 +11032,27 @@ impl<'a> DxilSpirvCtx<'a> {
             let sum = self.spv.alloc();
             SpvEmitter::inst(&mut self.spv.body, OP_I_ADD, &[self.t_u32, sum, mul, off]);
             sum
+        }
+    }
+
+    fn resolve_array_rel_idx(
+        &mut self,
+        index_val_id: usize,
+        base_reg: u32,
+        func_values: &[LlvmValue],
+    ) -> u32 {
+        let (raw_idx_u, _) = self.resolve_val_scalar(index_val_id, func_values, Some(self.t_u32));
+        if base_reg > 0 {
+            let base_c = self.const_u32(base_reg);
+            let rel = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_I_SUB,
+                &[self.t_u32, rel, raw_idx_u, base_c],
+            );
+            rel
+        } else {
+            raw_idx_u
         }
     }
 
@@ -11870,9 +11427,18 @@ impl<'a> DxilSpirvCtx<'a> {
                                         *is_sampler_heap = true;
                                     }
                                 }
-                                // ResourceProperties word1 holds StructStrideInBytes for StructuredBuffer (kind 12).
+                                // ResourceProperties word1 holds StructStrideInBytes for StructuredBuffer (kind 12),
+                                // and ((comp_count << 8) | comp_type) for TypedBuffer (kind 10).
                                 if rk == 12 && w1 > 0 {
                                     *struct_stride_bytes = w1;
+                                } else if rk == 10 && w1 != 0 {
+                                    let comp_cnt = ((w1 >> 8) & 0xF).max(1);
+                                    let comp_bytes = match w1 & 0xFF {
+                                        2 | 3 | 8 => 2u32,
+                                        6 | 7 | 10 => 8u32,
+                                        _ => 4u32,
+                                    };
+                                    *struct_stride_bytes = (comp_cnt * comp_bytes).max(4);
                                 }
                             }
                         }
@@ -12483,6 +12049,57 @@ impl<'a> DxilSpirvCtx<'a> {
                         .copied()
                         .and_then(|a| self.lookup_val(a, func_values))
                     {
+                        Some(DxilLoweredVal::CbvArrayHandle {
+                            space,
+                            base_reg,
+                            index_val_id,
+                            non_uniform,
+                        }) => {
+                            if let Some(&(cb_arr_var, ptr_v4)) =
+                                self.cb_array_vars.get(&(space, base_reg))
+                            {
+                                let rel_idx =
+                                    self.resolve_array_rel_idx(index_val_id, base_reg, func_values);
+                                let c0 = self.const_u32(0);
+                                let ptr = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_ACCESS_CHAIN,
+                                    &[ptr_v4, ptr, cb_arr_var, rel_idx, c0, vec_idx],
+                                );
+                                if non_uniform {
+                                    self.spv.dec(ptr, DEC_NON_UNIFORM, &[]);
+                                }
+                                let v4u = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_LOAD,
+                                    &[self.t_v4u32, v4u, ptr],
+                                );
+                                for c in 0..4u32 {
+                                    let sc_u = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_COMPOSITE_EXTRACT,
+                                        &[self.t_u32, sc_u, v4u, c],
+                                    );
+                                    let sc = self.bitcast_to(elem_spv_ty, sc_u, self.t_u32);
+                                    comps.push(DxilLoweredVal::Scalar {
+                                        spv_id: sc,
+                                        spv_ty: elem_spv_ty,
+                                    });
+                                }
+                            } else {
+                                for _ in 0..4 {
+                                    let cu = self.const_u32(0);
+                                    let sc = self.bitcast_to(elem_spv_ty, cu, self.t_u32);
+                                    comps.push(DxilLoweredVal::Scalar {
+                                        spv_id: sc,
+                                        spv_ty: elem_spv_ty,
+                                    });
+                                }
+                            }
+                        }
                         Some(DxilLoweredVal::BindlessHandle {
                             is_sampler_heap: false,
                             index_val_id,
@@ -15653,14 +15270,37 @@ impl<'a> DxilSpirvCtx<'a> {
                                 opcode,
                             );
                             let sw = (struct_stride_bytes / 4).max(1);
-                            (
-                                bv,
-                                sw,
-                                is_raw,
-                                raw_kind == 10,
-                                Some((index_val_id, non_uniform)),
-                            )
+                            let (h_u, _) = self.resolve_val_scalar(
+                                index_val_id,
+                                func_values,
+                                Some(self.t_u32),
+                            );
+                            (bv, sw, is_raw, raw_kind == 10, Some((h_u, non_uniform)))
                         }),
+                        Some(DxilLoweredVal::BufferArrayHandle {
+                            class,
+                            space,
+                            base_reg,
+                            index_val_id,
+                            non_uniform,
+                        }) => {
+                            let info = if class == DxilResClass::Uav {
+                                self.uav_buf_array_vars.get(&(space, base_reg)).copied()
+                            } else {
+                                self.srv_buf_array_vars.get(&(space, base_reg)).copied()
+                            };
+                            info.map(|(v, sw, shape)| {
+                                let rel_idx =
+                                    self.resolve_array_rel_idx(index_val_id, base_reg, func_values);
+                                (
+                                    v,
+                                    sw,
+                                    Self::buffer_uses_byte_address(shape, opcode),
+                                    shape == Some(10),
+                                    Some((rel_idx, non_uniform)),
+                                )
+                            })
+                        }
                         Some(DxilLoweredVal::Handle { class, space, reg }) => {
                             let info = if class == DxilResClass::Uav {
                                 self.uav_buf_vars.get(&(space, reg)).copied()
@@ -15718,8 +15358,7 @@ impl<'a> DxilSpirvCtx<'a> {
                                 spv_ty: elem_spv_ty,
                             });
                         }
-                    } else if let Some((buf_var, stride_words, is_raw, is_typed, bindless_idx)) =
-                        target
+                    } else if let Some((buf_var, stride_words, is_raw, is_typed, heap_idx)) = target
                     {
                         let eff_stride_words = if is_typed && elem_bits == 64 {
                             stride_words.max(2)
@@ -15728,12 +15367,6 @@ impl<'a> DxilSpirvCtx<'a> {
                         };
                         let ptr_u32 = self.ptr_type(SC_STORAGE_BUFFER, self.t_u32);
                         let c0 = self.const_u32(0);
-                        let heap_idx = bindless_idx.map(|(id, nu)| {
-                            (
-                                self.resolve_val_scalar(id, func_values, Some(self.t_u32)).0,
-                                nu,
-                            )
-                        });
                         if elem_bits == 16 {
                             let u16_ty = self.ensure_u16_type();
                             let c2 = self.const_u32(2);
@@ -16006,6 +15639,9 @@ impl<'a> DxilSpirvCtx<'a> {
                             });
                         }
                     }
+                    // Index 4 of %dx.types.ResRet is the residency status word.
+                    // StorageBuffer loads are always resident in Vulkan (no OpImageSparse*).
+                    comps.push(DxilLoweredVal::NonSparseResidencyStatus);
                     self.body_ops += 1;
                     self.val_map.insert(rid, DxilLoweredVal::Struct(comps));
                 }
@@ -16026,14 +15662,31 @@ impl<'a> DxilSpirvCtx<'a> {
                             opcode,
                         );
                         let sw = (struct_stride_bytes / 4).max(1);
-                        (
-                            bv,
-                            sw,
-                            is_raw,
-                            raw_kind == 10,
-                            Some((index_val_id, non_uniform)),
-                        )
+                        let (h_u, _) =
+                            self.resolve_val_scalar(index_val_id, func_values, Some(self.t_u32));
+                        (bv, sw, is_raw, raw_kind == 10, Some((h_u, non_uniform)))
                     }),
+                    Some(DxilLoweredVal::BufferArrayHandle {
+                        space,
+                        base_reg,
+                        index_val_id,
+                        non_uniform,
+                        ..
+                    }) => self
+                        .uav_buf_array_vars
+                        .get(&(space, base_reg))
+                        .copied()
+                        .map(|(v, sw, shape)| {
+                            let rel_idx =
+                                self.resolve_array_rel_idx(index_val_id, base_reg, func_values);
+                            (
+                                v,
+                                sw,
+                                Self::buffer_uses_byte_address(shape, opcode),
+                                shape == Some(10),
+                                Some((rel_idx, non_uniform)),
+                            )
+                        }),
                     Some(DxilLoweredVal::Handle { space, reg, .. }) => self
                         .uav_buf_vars
                         .get(&(space, reg))
@@ -16049,7 +15702,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         }),
                     _ => None,
                 };
-                if let Some((buf_var, stride_words, is_raw, is_typed, bindless_idx)) = target {
+                if let Some((buf_var, stride_words, is_raw, is_typed, heap_idx)) = target {
                     let idx_arg = args.get(2).copied().unwrap_or(0);
                     let off_arg = args.get(3).copied().unwrap_or(0);
                     let (idx, _) = self.resolve_val_scalar(idx_arg, func_values, Some(self.t_u32));
@@ -16086,12 +15739,6 @@ impl<'a> DxilSpirvCtx<'a> {
                         };
                         let ptr_u32 = self.ptr_type(SC_STORAGE_BUFFER, self.t_u32);
                         let c0 = self.const_u32(0);
-                        let heap_idx = bindless_idx.map(|(id, nu)| {
-                            (
-                                self.resolve_val_scalar(id, func_values, Some(self.t_u32)).0,
-                                nu,
-                            )
-                        });
                         if elem_bits == 16 {
                             let u16_ty = self.ensure_u16_type();
                             let c2 = self.const_u32(2);
@@ -16911,17 +16558,30 @@ impl<'a> DxilSpirvCtx<'a> {
                     ));
                 }
                 if let Some(rid) = res_id {
-                    self.spv.cap(CAP_SPARSE_RESIDENCY);
-                    let (status, _) =
-                        self.resolve_val_scalar(args[1], func_values, Some(self.t_u32));
-                    let out_b = self.spv.alloc();
-                    SpvEmitter::inst(
-                        &mut self.spv.body,
-                        OP_IMAGE_SPARSE_TEXELS_RESIDENT,
-                        &[self.t_bool, out_b, status],
-                    );
                     let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
-                    let out = self.bitcast_to(spv_ty, out_b, self.t_bool);
+                    let out = if matches!(
+                        self.lookup_val(args[1], func_values),
+                        Some(DxilLoweredVal::NonSparseResidencyStatus)
+                    ) {
+                        let c_true = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.types_globals,
+                            OP_CONSTANT_TRUE,
+                            &[self.t_bool, c_true],
+                        );
+                        self.bitcast_to(spv_ty, c_true, self.t_bool)
+                    } else {
+                        self.spv.cap(CAP_SPARSE_RESIDENCY);
+                        let (status, _) =
+                            self.resolve_val_scalar(args[1], func_values, Some(self.t_u32));
+                        let out_b = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_IMAGE_SPARSE_TEXELS_RESIDENT,
+                            &[self.t_bool, out_b, status],
+                        );
+                        self.bitcast_to(spv_ty, out_b, self.t_bool)
+                    };
                     self.body_ops += 1;
                     self.val_map.insert(
                         rid,

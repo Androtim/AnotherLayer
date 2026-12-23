@@ -1815,6 +1815,7 @@ fn dxil_parses_uav_tags_at_field_10_and_lowers_uav_counter_and_tex_srv_array() {
     ];
     let mut res_out = Vec::new();
     parse_dxil_resources_node(
+        &[],
         &metadata,
         &values,
         &[Some(9), Some(10), None, None],
@@ -3119,7 +3120,8 @@ fn dxil_sm66_resbind_and_legacy_array_operands_agree() {
                 space: 0,
                 base_reg: 0,
                 index_val_id: 27,
-                non_uniform: true
+                non_uniform: true,
+                is_uav: false,
             })
         ));
     }

@@ -167,6 +167,8 @@ const OP_DPDY_COARSE: u16 = 214;
 const OP_FWIDTH_COARSE: u16 = 215;
 const OP_EMIT_VERTEX: u16 = 218;
 const OP_END_PRIMITIVE: u16 = 219;
+const OP_EMIT_STREAM_VERTEX: u16 = 220;
+const OP_END_STREAM_PRIMITIVE: u16 = 221;
 const OP_CONTROL_BARRIER: u16 = 224;
 const OP_MEMORY_BARRIER: u16 = 225;
 const OP_ATOMIC_LOAD: u16 = 227;
@@ -1140,6 +1142,12 @@ impl SpvInst {
                 f(&mut self.ops[0]);
                 for a in self.ops.iter_mut().skip(2) {
                     f(a);
+                }
+                true
+            }
+            OP_EMIT_STREAM_VERTEX | OP_END_STREAM_PRIMITIVE => {
+                if let Some(stream) = self.ops.get_mut(0) {
+                    f(stream);
                 }
                 true
             }
