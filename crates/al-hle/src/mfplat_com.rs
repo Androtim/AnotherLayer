@@ -24,6 +24,9 @@ use std::thread::ThreadId;
 #[path = "mfplat_opus.rs"]
 pub(crate) mod mfplat_opus;
 
+#[path = "mfplat_video_color.rs"]
+pub(crate) mod mfplat_video_color;
+
 const MF_COM_MAGIC: u64 = 0x414C_4D46_434F_4D01;
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
 const ZERO_GUID: Guid = Guid::new(0, 0, 0, [0; 8]);
@@ -420,6 +423,70 @@ pub const MF_VIDEO_FORMAT_NV12: Guid = Guid::new(
 /// `MFVideoFormat_P010` (`30313050-0000-0010-8000-00aa00389b71`).
 pub const MF_VIDEO_FORMAT_P010: Guid = Guid::new(
     0x3031_3050,
+    0x0000,
+    0x0010,
+    [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+);
+
+/// `MFVideoFormat_P016` (`36313050-0000-0010-8000-00aa00389b71`).
+pub const MF_VIDEO_FORMAT_P016: Guid = Guid::new(
+    0x3631_3050,
+    0x0000,
+    0x0010,
+    [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+);
+
+/// `MFVideoFormat_YUY2` (`32595559-0000-0010-8000-00aa00389b71`).
+pub const MF_VIDEO_FORMAT_YUY2: Guid = Guid::new(
+    0x3259_5559,
+    0x0000,
+    0x0010,
+    [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+);
+
+/// `MFVideoFormat_UYVY` (`59565955-0000-0010-8000-00aa00389b71`).
+pub const MF_VIDEO_FORMAT_UYVY: Guid = Guid::new(
+    0x5956_5955,
+    0x0000,
+    0x0010,
+    [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+);
+
+/// `MFVideoFormat_IYUV` (`56555949-0000-0010-8000-00aa00389b71`).
+pub const MF_VIDEO_FORMAT_IYUV: Guid = Guid::new(
+    0x5655_5949,
+    0x0000,
+    0x0010,
+    [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+);
+
+/// `MFVideoFormat_YV12` (`32315659-0000-0010-8000-00aa00389b71`).
+pub const MF_VIDEO_FORMAT_YV12: Guid = Guid::new(
+    0x3231_5659,
+    0x0000,
+    0x0010,
+    [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+);
+
+/// `MFVideoFormat_AYUV` (`56555941-0000-0010-8000-00aa00389b71`).
+pub const MF_VIDEO_FORMAT_AYUV: Guid = Guid::new(
+    0x5655_5941,
+    0x0000,
+    0x0010,
+    [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+);
+
+/// `MFVideoFormat_ABGR32` (`D3DFMT_A8B8G8R8` = `0x20`, LE `[R, G, B, A]`).
+pub const MF_VIDEO_FORMAT_ABGR32: Guid = Guid::new(
+    0x0000_0020,
+    0x0000,
+    0x0010,
+    [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+);
+
+/// `MFVideoFormat_A16B16G16R16F` (`D3DFMT_A16B16G16R16F` = `0x71`, LE `[f16 R, G, B, A]`).
+pub const MF_VIDEO_FORMAT_RGBA16F: Guid = Guid::new(
+    0x0000_0071,
     0x0000,
     0x0010,
     [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
@@ -3318,35 +3385,103 @@ impl MfDxgiBufferState {
         self.subresource_index
     }
 
+    /// Returns the configured signed row pitch (`lPitch < 0` indicates bottom-up).
+    #[must_use]
+    pub(crate) const fn pitch(&self) -> i32 {
+        self.pitch
+    }
+
+    /// Returns `true` when linear scanlines are stored bottom-up (`lPitch < 0`).
+    #[must_use]
+    pub(crate) const fn is_bottom_up(&self) -> bool {
+        self.bottom_up_when_linear || self.pitch < 0
+    }
+
     /// Computes `(scanline0_ptr, signed_pitch)` for `IMF2DBuffer`.
     fn scanline0_and_pitch(&self) -> (*mut u8, i32) {
         let base = self.backing.ptr.as_ptr();
         let abs_pitch = self.pitch.unsigned_abs() as usize;
-        if self.bottom_up_when_linear && self.height > 1 && abs_pitch > 0 {
+        if self.is_bottom_up() && self.height > 1 && abs_pitch > 0 {
             let last_row_off = abs_pitch
                 .saturating_mul((self.height - 1) as usize)
-                .min(self.backing.max_len.saturating_sub(1));
+                .min(self.backing.max_len.saturating_sub(abs_pitch));
             // SAFETY: `last_row_off` is strictly clamped within the backing allocation.
             let scan0 = unsafe { base.add(last_row_off) };
             (scan0, -(abs_pitch as i32))
+        } else if self.pitch < 0 {
+            (base, -(abs_pitch as i32))
         } else {
             (base, self.pitch)
         }
     }
 
-    /// Returns whether the 2D layout is tightly packed with no row padding.
+    /// Returns whether the 2D layout is tightly packed top-down with no row padding.
     fn is_contiguous(&self) -> bool {
         let expected = self.backing.current_length();
         let abs_pitch = self.pitch.unsigned_abs() as usize;
         if self.height == 0 || abs_pitch == 0 {
             return expected == 0;
         }
-        if self.bottom_up_when_linear {
+        if self.is_bottom_up() {
             return false;
         }
         let luma = abs_pitch.saturating_mul(self.height as usize);
         let yuv420 = luma.saturating_add(luma / 2);
         luma == expected || yuv420 == expected || (self.width == 0 && luma >= expected)
+    }
+
+    /// Reads the buffer into a top-down contiguous `Vec<u8>`, flipping rows when
+    /// the backing buffer uses bottom-up negative pitch (`lPitch < 0`).
+    pub(crate) fn read_contiguous_bytes(&self) -> Vec<u8> {
+        let bytes = self.backing.read_bytes();
+        let abs_pitch = self.pitch.unsigned_abs() as usize;
+        let h = self.height as usize;
+        if self.is_bottom_up() && h > 1 && abs_pitch > 0 {
+            if let Some(total) = abs_pitch.checked_mul(h) {
+                if bytes.len() >= total {
+                    let mut out = vec![0u8; bytes.len()];
+                    for row in 0..h {
+                        let src_row = (h - 1 - row) * abs_pitch;
+                        let dst_row = row * abs_pitch;
+                        out[dst_row..dst_row + abs_pitch]
+                            .copy_from_slice(&bytes[src_row..src_row + abs_pitch]);
+                    }
+                    if bytes.len() > total {
+                        out[total..].copy_from_slice(&bytes[total..]);
+                    }
+                    return out;
+                }
+            }
+        }
+        bytes
+    }
+
+    /// Writes a top-down contiguous slice into the backing buffer, flipping rows
+    /// when the backing buffer uses bottom-up negative pitch (`lPitch < 0`).
+    pub(crate) fn write_contiguous_bytes(&self, src: &[u8]) -> i32 {
+        if src.len() > self.backing.max_length() {
+            return E_INVALIDARG;
+        }
+        let abs_pitch = self.pitch.unsigned_abs() as usize;
+        let h = self.height as usize;
+        if self.is_bottom_up() && h > 1 && abs_pitch > 0 {
+            if let Some(total) = abs_pitch.checked_mul(h) {
+                if src.len() >= total {
+                    let mut flipped = vec![0u8; src.len()];
+                    for row in 0..h {
+                        let src_row = row * abs_pitch;
+                        let dst_row = (h - 1 - row) * abs_pitch;
+                        flipped[dst_row..dst_row + abs_pitch]
+                            .copy_from_slice(&src[src_row..src_row + abs_pitch]);
+                    }
+                    if src.len() > total {
+                        flipped[total..].copy_from_slice(&src[total..]);
+                    }
+                    return self.backing.write_bytes(&flipped);
+                }
+            }
+        }
+        self.backing.write_bytes(src)
     }
 
     /// Returns `(width, height)` metadata stored on this 2D surface buffer.
@@ -9401,7 +9536,7 @@ unsafe fn mf_buf2d_contiguous_copy_to_impl(
     let Ok(buf) = (unsafe { dxgi_buf_of(this) }) else {
         return E_INVALIDARG;
     };
-    let bytes = buf.backing.read_bytes();
+    let bytes = buf.read_contiguous_bytes();
     if bytes.len() > cb_dest as usize {
         return MF_E_BUFFERTOOSMALL;
     }
@@ -9429,7 +9564,7 @@ unsafe fn mf_buf2d_contiguous_copy_from_impl(
     }
     // SAFETY: `pb_src` is valid for `len` bytes per caller contract.
     let src = unsafe { std::slice::from_raw_parts(pb_src, len) };
-    buf.backing.write_bytes(src)
+    buf.write_contiguous_bytes(src)
 }
 
 mf_com_fn!(mf_dxgimgr_close_handle(this: *mut MfComObject, h: *mut c_void) -> i32 => mf_dxgimgr_close_handle_impl);
@@ -14931,5 +15066,102 @@ mod tests {
         }
         assert_eq!(platform.shutdown(), S_OK);
         assert_eq!(platform.active_object_count(), 0);
+    }
+
+    #[test]
+    fn imf2d_buffer_negative_bottom_up_stride_contract() {
+        let width = 3u32;
+        let height = 4u32;
+        let pitch = 16i32; // padded beyond width * 4 = 12 bytes
+        let total = (pitch as usize) * (height as usize);
+        let top_down: Vec<u8> = (0..total as u8).collect();
+
+        let backing = Arc::new(MfMediaBufferState::new(total, 16).unwrap());
+        let state = Arc::new(MfDxgiBufferState::new(
+            None, 0, true, width, height, pitch, backing,
+        ));
+        let plat = MfPlatformState::new();
+        let tracker = plat.tracker_arc();
+        let b2d = alloc_mf_com(MfComPayload::Buffer2D(state), Some(tracker));
+
+        unsafe {
+            let vt = (*b2d).lp_vtbl;
+            let lock2d: abi_fn!(fn(*mut MfComObject, *mut *mut u8, *mut i32) -> i32) =
+                std::mem::transmute(*vt.add(3));
+            let unlock2d: abi_fn!(fn(*mut MfComObject) -> i32) = std::mem::transmute(*vt.add(4));
+            let get_scan: abi_fn!(fn(*mut MfComObject, *mut *mut u8, *mut i32) -> i32) =
+                std::mem::transmute(*vt.add(5));
+            let is_contig: abi_fn!(fn(*mut MfComObject, *mut i32) -> i32) =
+                std::mem::transmute(*vt.add(6));
+            let copy_to: abi_fn!(fn(*mut MfComObject, *mut u8, u32) -> i32) =
+                std::mem::transmute(*vt.add(8));
+            let copy_from: abi_fn!(fn(*mut MfComObject, *const u8, u32) -> i32) =
+                std::mem::transmute(*vt.add(9));
+
+            // IsContiguous must be FALSE for bottom-up buffers.
+            let mut contig = 1i32;
+            assert_eq!(is_contig(b2d, &mut contig), S_OK);
+            assert_eq!(contig, 0);
+
+            // Unlock2D before Lock2D returns MF_E_INVALIDREQUEST.
+            assert_eq!(unlock2d(b2d), MF_E_INVALIDREQUEST);
+
+            // Write top-down rows via ContiguousCopyFrom -> stored bottom-up.
+            assert_eq!(
+                copy_from(b2d, top_down.as_ptr(), top_down.len() as u32),
+                S_OK
+            );
+
+            // Lock2D returns scanline0 pointing to the LAST memory row and negative pitch.
+            let mut scan0: *mut u8 = ptr::null_mut();
+            let mut l_pitch = 0i32;
+            assert_eq!(lock2d(b2d, &mut scan0, &mut l_pitch), S_OK);
+            assert_eq!(l_pitch, -pitch);
+
+            let mut scan0_q: *mut u8 = ptr::null_mut();
+            let mut l_pitch_q = 0i32;
+            assert_eq!(get_scan(b2d, &mut scan0_q, &mut l_pitch_q), S_OK);
+            assert_eq!(scan0_q, scan0);
+            assert_eq!(l_pitch_q, -pitch);
+
+            for row in 0..height as isize {
+                let row_ptr = scan0.offset(row * l_pitch as isize);
+                let got_row = std::slice::from_raw_parts(row_ptr, pitch as usize);
+                let exp_off = (row as usize) * (pitch as usize);
+                assert_eq!(got_row, &top_down[exp_off..exp_off + pitch as usize]);
+            }
+            assert_eq!(unlock2d(b2d), S_OK);
+
+            // ContiguousCopyTo returns exact top-down rows again.
+            let mut roundtrip = vec![0u8; top_down.len()];
+            assert_eq!(
+                copy_to(b2d, roundtrip.as_mut_ptr(), roundtrip.len() as u32),
+                S_OK
+            );
+            assert_eq!(roundtrip, top_down);
+
+            // Buffer too small returns MF_E_BUFFERTOOSMALL.
+            let mut small = [0u8; 4];
+            assert_eq!(
+                copy_to(b2d, small.as_mut_ptr(), small.len() as u32),
+                MF_E_BUFFERTOOSMALL
+            );
+
+            // Explicit negative pitch at construction behaves identically.
+            let backing2 = Arc::new(MfMediaBufferState::new(total, 16).unwrap());
+            let state2 = Arc::new(MfDxgiBufferState::new(
+                None, 0, false, width, height, -pitch, backing2,
+            ));
+            let b2d2 = alloc_mf_com(MfComPayload::Buffer2D(state2), Some(plat.tracker_arc()));
+            let mut scan2: *mut u8 = ptr::null_mut();
+            let mut pitch2 = 0i32;
+            assert_eq!(lock2d(b2d2, &mut scan2, &mut pitch2), S_OK);
+            assert_eq!(pitch2, -pitch);
+            assert_eq!(unlock2d(b2d2), S_OK);
+            mf_release_impl(b2d2);
+
+            mf_release_impl(b2d);
+        }
+        assert_eq!(plat.active_object_count(), 0);
     }
 }
