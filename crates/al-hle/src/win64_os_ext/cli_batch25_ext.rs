@@ -10,6 +10,8 @@
 //!   - `_rmtmp`, `__stdio_common_vswscanf`, `_snprintf`, `_vsnprintf`
 //! - `msvcrt.dll` (1 forwarding export for TinyCC-compiled Win64 executables):
 //!   - `_controlfp` (forwarding to `gui_apps_batch7`'s `ucrtbase.dll!_controlfp`)
+//! - `msvcrt.dll` (7 legacy CRT data symbol exports for TinyCC `-run` in-memory execution):
+//!   - `__argc`, `__argv`, `__wargv`, `_environ`, `_wenviron`, `_pgmptr`, `_wpgmptr`
 //! - `shlwapi.dll` (1 ordinal export for `gio-2.0-0.dll`):
 //!   - `#487` (`SHLoadIndirectString`, forwarding to `godot_batch5`)
 //! - `msvcp140.dll` (4 exports for `libgd.dll`):
@@ -26,6 +28,7 @@ use al_loader::canonical_module_name;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicI32, AtomicPtr};
 use std::sync::{Mutex, OnceLock};
 
 const GDI32_DLL: &str = "gdi32.dll";
@@ -1047,6 +1050,41 @@ b25_abi_fn!(pub hle_ostream_seekp_fpos(
     this
 });
 
+/// Returns a pointer to a stable writable `msvcrt.dll` legacy CRT data symbol.
+///
+/// `_environ` and `_wenviron` delegate directly to `ucrt_cli_ext::hle_crt_p_environ`
+/// and `hle_crt_p_wenviron` so `GetProcAddress(msvcrt, "_environ")` points at the
+/// exact live environment slot installed by `al-runtime`. `_pgmptr` reuses
+/// `gui_apps_batch8::hle_p_pgmptr`. `__argc`, `__argv`, `__wargv`, and `_wpgmptr`
+/// provide safe, initialized, writable pointer slots with valid NUL-terminated defaults.
+#[repr(transparent)]
+struct SyncPtrArray<T, const N: usize>([*const T; N]);
+// SAFETY: Arrays only hold immutable pointers to `'static` NUL-terminated literals or null.
+unsafe impl<T, const N: usize> Sync for SyncPtrArray<T, N> {}
+
+static DEFAULT_PROG_A: &[u8] = b"app.exe\0";
+static DEFAULT_PROG_W: &[u16] = &[
+    b'a' as u16,
+    b'p' as u16,
+    b'p' as u16,
+    b'.' as u16,
+    b'e' as u16,
+    b'x' as u16,
+    b'e' as u16,
+    0,
+];
+static DEFAULT_ARGV_PTRS: SyncPtrArray<u8, 2> =
+    SyncPtrArray([DEFAULT_PROG_A.as_ptr(), ptr::null()]);
+static DEFAULT_WARGV_PTRS: SyncPtrArray<u16, 2> =
+    SyncPtrArray([DEFAULT_PROG_W.as_ptr(), ptr::null()]);
+
+static MSVCRT_ARGC_CELL: AtomicI32 = AtomicI32::new(1);
+static MSVCRT_ARGV_CELL: AtomicPtr<*const u8> =
+    AtomicPtr::new(DEFAULT_ARGV_PTRS.0.as_ptr().cast_mut());
+static MSVCRT_WARGV_CELL: AtomicPtr<*const u16> =
+    AtomicPtr::new(DEFAULT_WARGV_PTRS.0.as_ptr().cast_mut());
+static MSVCRT_WPGMPTR_CELL: AtomicPtr<u16> = AtomicPtr::new(DEFAULT_PROG_W.as_ptr().cast_mut());
+
 /// Classifies symbols implemented by `cli_batch25_ext`.
 #[must_use]
 pub fn classify_export(module_stem: &str, name: &str) -> Option<ImportResolution> {
@@ -1061,7 +1099,11 @@ pub fn classify_export(module_stem: &str, name: &str) -> Option<ImportResolution
             UCRTBASE_DLL | MSVCRT_DLL,
             "_rmtmp" | "__stdio_common_vswscanf" | "_snprintf" | "_vsnprintf",
         )
-        | (MSVCRT_DLL, "_controlfp")
+        | (
+            MSVCRT_DLL,
+            "_controlfp" | "__argc" | "__argv" | "__wargv" | "_environ" | "_wenviron" | "_pgmptr"
+            | "_wpgmptr",
+        )
         | (SHLWAPI_DLL, "#487")
         | (
             MSVCP140_DLL,
@@ -1095,6 +1137,13 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         (MSVCRT_DLL, "_controlfp") => {
             return super::gui_apps_batch7::lookup_export(UCRTBASE_DLL, "_controlfp");
         }
+        (MSVCRT_DLL, "__argc") => MSVCRT_ARGC_CELL.as_ptr() as usize,
+        (MSVCRT_DLL, "__argv") => MSVCRT_ARGV_CELL.as_ptr() as usize,
+        (MSVCRT_DLL, "__wargv") => MSVCRT_WARGV_CELL.as_ptr() as usize,
+        (MSVCRT_DLL, "_environ") => unsafe { super::ucrt_cli_ext::hle_crt_p_environ() as usize },
+        (MSVCRT_DLL, "_wenviron") => unsafe { super::ucrt_cli_ext::hle_crt_p_wenviron() as usize },
+        (MSVCRT_DLL, "_pgmptr") => unsafe { super::gui_apps_batch8::hle_p_pgmptr() as usize },
+        (MSVCRT_DLL, "_wpgmptr") => MSVCRT_WPGMPTR_CELL.as_ptr() as usize,
         (SHLWAPI_DLL, "#487") => {
             return super::godot_batch5::lookup_export(SHLWAPI_DLL, "SHLoadIndirectString");
         }
@@ -1131,6 +1180,13 @@ mod tests {
             ("msvcrt.dll", "_snprintf"),
             ("msvcrt.dll", "_vsnprintf"),
             ("msvcrt.dll", "_controlfp"),
+            ("msvcrt.dll", "__argc"),
+            ("msvcrt.dll", "__argv"),
+            ("msvcrt.dll", "__wargv"),
+            ("msvcrt.dll", "_environ"),
+            ("msvcrt.dll", "_wenviron"),
+            ("msvcrt.dll", "_pgmptr"),
+            ("msvcrt.dll", "_wpgmptr"),
             ("ucrtbase.dll", "_snprintf"),
             ("ucrtbase.dll", "_vsnprintf"),
             ("shlwapi.dll", "#487"),
@@ -1471,6 +1527,70 @@ mod tests {
             );
             assert_eq!(nv, 6);
             assert_eq!(&buf[..7], b"fib=55\0");
+        }
+    }
+
+    #[test]
+    fn msvcrt_legacy_data_symbols_resolve_to_valid_pointers() {
+        let p_argc = lookup_win64_os_export("msvcrt.dll", "__argc").unwrap() as usize as *const i32;
+        let p_argv = lookup_win64_os_export("msvcrt.dll", "__argv").unwrap() as usize
+            as *const *const *const u8;
+        let p_wargv = lookup_win64_os_export("msvcrt.dll", "__wargv").unwrap() as usize
+            as *const *const *const u16;
+        let p_environ = lookup_win64_os_export("msvcrt.dll", "_environ").unwrap() as usize
+            as *const *const *const u8;
+        let p_wenviron = lookup_win64_os_export("msvcrt.dll", "_wenviron").unwrap() as usize
+            as *const *const *const u16;
+        let p_pgmptr =
+            lookup_win64_os_export("msvcrt.dll", "_pgmptr").unwrap() as usize as *const *const u8;
+        let p_wpgmptr =
+            lookup_win64_os_export("msvcrt.dll", "_wpgmptr").unwrap() as usize as *const *const u16;
+
+        assert!(!p_argc.is_null());
+        assert!(!p_argv.is_null());
+        assert!(!p_wargv.is_null());
+        assert!(!p_environ.is_null());
+        assert!(!p_wenviron.is_null());
+        assert!(!p_pgmptr.is_null());
+        assert!(!p_wpgmptr.is_null());
+
+        unsafe {
+            assert_eq!(*p_argc, 1);
+            let argv = *p_argv;
+            assert!(!argv.is_null());
+            assert!(!(*argv).is_null());
+            assert!((*argv.add(1)).is_null());
+            assert_eq!(
+                std::ffi::CStr::from_ptr((*argv).cast()).to_bytes(),
+                b"app.exe"
+            );
+
+            let wargv = *p_wargv;
+            assert!(!wargv.is_null());
+            assert!(!(*wargv).is_null());
+            assert!((*wargv.add(1)).is_null());
+            assert_eq!(*(*wargv), b'a' as u16);
+
+            // `_environ` and `_wenviron` share the exact slot returned by `ucrt_cli_ext`.
+            assert_eq!(
+                p_environ,
+                super::super::ucrt_cli_ext::hle_crt_p_environ().cast_const()
+            );
+            assert_eq!(
+                p_wenviron,
+                super::super::ucrt_cli_ext::hle_crt_p_wenviron().cast_const()
+            );
+            assert!(!(*p_environ).is_null());
+            assert!(!(*p_wenviron).is_null());
+
+            // `_pgmptr` reuses `gui_apps_batch8::hle_p_pgmptr`.
+            assert_eq!(
+                p_pgmptr,
+                super::super::gui_apps_batch8::hle_p_pgmptr().cast_const() as *const *const u8
+            );
+            assert!(!(*p_pgmptr).is_null());
+            assert!(!(*p_wpgmptr).is_null());
+            assert_eq!(*(*p_wpgmptr), b'a' as u16);
         }
     }
 }
