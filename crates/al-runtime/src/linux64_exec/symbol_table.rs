@@ -1931,6 +1931,35 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("msvcrt.dll" | "vcruntime140.dll" | "vcruntime140_1.dll", "_CxxThrowException") => {
             hle_vcrt_cxx_throw_exception as *const () as usize
         }
+        ("msvcrt.dll" | "vcruntime140.dll" | "vcruntime140_1.dll", "__RTDynamicCast") => {
+            hle_rt_dynamic_cast as *const () as usize
+        }
+        ("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z") => {
+            hle_std_fiopen_a as *const () as usize
+        }
+        ("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z") => {
+            hle_std_fiopen_w as *const () as usize
+        }
+        (
+            "msvcp140.dll",
+            "?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_J@Z",
+        ) => hle_msvcp_istream_read as *const () as usize,
+        (
+            "msvcp140.dll",
+            "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z",
+        ) => hle_msvcp_streambuf_xsgetn as *const () as usize,
+        (
+            "msvcp140.dll",
+            "?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ",
+        ) => hle_msvcp_istream_tellg as *const () as usize,
+        (
+            "msvcp140.dll",
+            "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z",
+        ) => hle_msvcp_istream_seekg_off as *const () as usize,
+        (
+            "msvcp140.dll",
+            "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z",
+        ) => hle_msvcp_istream_seekg_fpos as *const () as usize,
         (
             "msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll" | "vcruntime140_1.dll",
             "__C_specific_handler",
@@ -4120,6 +4149,12 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     (
         "msvcp140.dll",
         "?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A",
+    ),
+    ("msvcp140.dll", "?id@?$numpunct@D@std@@2V0locale@2@A"),
+    ("msvcp140.dll", "?id@?$numpunct@_W@std@@2V0locale@2@A"),
+    (
+        "msvcp140.dll",
+        "??_8?$basic_ostream@DU?$char_traits@D@std@@@std@@7B@",
     ),
     (
         "msvcp140.dll",

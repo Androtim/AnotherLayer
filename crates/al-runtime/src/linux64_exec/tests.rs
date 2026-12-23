@@ -12955,3 +12955,214 @@ fn entry688_split_win32_child_args_handles_over_1024_args_and_fails_closed() {
         Err(ERROR_ACCESS_DENIED)
     );
 }
+
+#[test]
+fn entry698_msvcp140_vbtable_and_locale_id_data_exports_bypass_thunks() {
+    const DATA_EXPORTS: &[&str] = &[
+        "??_8?$basic_ostream@DU?$char_traits@D@std@@@std@@7B@",
+        "?_Id_cnt@id@locale@std@@0HA",
+        "?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A",
+        "?id@?$ctype@D@std@@2V0locale@2@A",
+        "?id@?$collate@D@std@@2V0locale@2@A",
+        "?id@?$numpunct@D@std@@2V0locale@2@A",
+        "?id@?$numpunct@_W@std@@2V0locale@2@A",
+        "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A",
+        "?cerr@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A",
+        "?cin@std@@3V?$basic_istream@DU?$char_traits@D@std@@@1@A",
+        "?_BADOFF@std@@3_JB",
+    ];
+    for sym in DATA_EXPORTS {
+        assert!(
+            is_msvcp_data_export("msvcp140.dll", sym),
+            "msvcp140.dll!{sym} must be classified as a data export"
+        );
+        assert!(
+            !is_msvcp_data_export("kernel32.dll", sym),
+            "non-msvcp140 DLL must not match is_msvcp_data_export for {sym}"
+        );
+    }
+    assert!(is_msvcp_data_export(
+        "msvcp140.dll",
+        "??_7?$basic_ostream@DU?$char_traits@D@std@@@std@@6B@"
+    ));
+    assert!(is_msvcp_data_export(
+        "msvcp140.dll",
+        "?id@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A"
+    ));
+    assert!(is_msvcp_data_export(
+        "msvcp140.dll",
+        "?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"
+    ));
+    for func_sym in [
+        "??0_Lockit@std@@QEAA@H@Z",
+        "?_Getcvt@_Locinfo@std@@QEBA?AU_Cvtvec@@XZ",
+        "?clear@ios_base@std@@QEAAXH@Z",
+        "_Mbrtowc",
+        "_Mtx_init_in_situ",
+    ] {
+        assert!(
+            !is_msvcp_data_export("msvcp140.dll", func_sym),
+            "function export msvcp140.dll!{func_sym} must not be classified as data"
+        );
+    }
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("al_entry698_msvcp_data_{}", std::process::id()));
+    let _ = fs::create_dir_all(&temp_dir);
+    let env = build_unit_test_exec_env(&temp_dir);
+    let mut arena = ExecutableThunkArena::new(4096).expect("thunk arena");
+    let before_counters = env
+        .counters
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len();
+
+    for sym in DATA_EXPORTS {
+        let expected = hle_target_addr_for_symbol("msvcp140.dll", sym)
+            .unwrap_or_else(|| panic!("missing hle_target_addr_for_symbol for {sym}"));
+        let (resolved, is_data) =
+            resolve_import_address_for_linux(&env, "MSVCP140.dll", sym, &mut arena, false)
+                .unwrap_or_else(|e| {
+                    panic!("resolve_import_address_for_linux failed for {sym}: {e}")
+                });
+        assert!(is_data, "msvcp140.dll!{sym} must bind with is_data=true");
+        assert_eq!(
+            resolved, expected,
+            "msvcp140.dll!{sym} must bind raw data pointer without a thunk"
+        );
+    }
+
+    let after_counters = env
+        .counters
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len();
+    assert_eq!(
+        before_counters, after_counters,
+        "data exports must not allocate counter tail-jump thunks"
+    );
+
+    // Dereferencing the resolved basic_ostream vbtable yields MSVC x64 offsets [0, 0x10].
+    let (vb_addr, vb_is_data) = resolve_import_address_for_linux(
+        &env,
+        "msvcp140.dll",
+        "??_8?$basic_ostream@DU?$char_traits@D@std@@@std@@7B@",
+        &mut arena,
+        false,
+    )
+    .expect("resolve ostream vbtable");
+    assert!(vb_is_data);
+    let vb_ptr = vb_addr as usize as *const i32;
+    let offsets = unsafe {
+        [
+            ptr::read_unaligned(vb_ptr),
+            ptr::read_unaligned(vb_ptr.add(1)),
+        ]
+    };
+    assert_eq!(offsets, [0, 0x10]);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn entry698_msvc_openmode_mapping_and_rtti_dynamic_cast() {
+    assert_eq!(msvc_openmode_to_fopen_mode(0x01), Some("r"));
+    assert_eq!(msvc_openmode_to_fopen_mode(0x01 | 0x20), Some("rb"));
+    assert_eq!(msvc_openmode_to_fopen_mode(0x02), Some("w"));
+    assert_eq!(msvc_openmode_to_fopen_mode(0x02 | 0x10 | 0x20), Some("wb"));
+    assert_eq!(msvc_openmode_to_fopen_mode(0x02 | 0x80 | 0x20), Some("wbx"));
+    assert_eq!(msvc_openmode_to_fopen_mode(0x02 | 0x08 | 0x20), Some("ab"));
+    assert_eq!(msvc_openmode_to_fopen_mode(0x01 | 0x02 | 0x20), Some("r+b"));
+    assert_eq!(
+        msvc_openmode_to_fopen_mode(0x01 | 0x02 | 0x10 | 0x20),
+        Some("w+b")
+    );
+    assert_eq!(msvc_openmode_to_fopen_mode(0x01 | 0x08 | 0x20), Some("a+b"));
+    assert_eq!(msvc_openmode_to_fopen_mode(0), None);
+
+    // Synthetic MSVC x64 rev-1 RTTI layout inside a single contiguous buffer acting as a guest image.
+    // Layout offsets:
+    //   0x000: vtable[-1] = COL addr, vtable[0] = dummy fn
+    //   0x040: CompleteObjectLocator (24 bytes)
+    //   0x080: ClassHierarchyDescriptor (16 bytes)
+    //   0x0C0: BaseClassArray (2 u32 RVAs)
+    //   0x100: BCD[0] (Derived, mdisp=0, pdisp=-1)
+    //   0x120: BCD[1] (Base,    mdisp=16, pdisp=-1)
+    //   0x160: TypeDescriptor Derived
+    //   0x1B0: TypeDescriptor Base
+    //   0x200: TypeDescriptor Unrelated
+    let mut img = vec![0u8; 0x300];
+    let base = img.as_mut_ptr() as usize as u64;
+    let ranges = [(base, img.len() as u64)];
+
+    let write_u32 = |buf: &mut [u8], off: usize, val: u32| {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    };
+    let write_i32 = |buf: &mut [u8], off: usize, val: i32| {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    };
+    let write_u64 = |buf: &mut [u8], off: usize, val: u64| {
+        buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    };
+    let write_td = |buf: &mut [u8], off: usize, name: &[u8]| {
+        buf[off + 0x10..off + 0x10 + name.len()].copy_from_slice(name);
+    };
+
+    write_u64(&mut img, 0x000, base + 0x040); // vtable[-1] -> COL
+    write_u32(&mut img, 0x040, 1); // sig = COL_SIG_REV1
+    write_u32(&mut img, 0x044, 0x10); // offset = 0x10 (subobject pointer sits 0x10 into Derived)
+    write_u32(&mut img, 0x048, 0); // cdOffset = 0
+    write_u32(&mut img, 0x04C, 0x160); // pTypeDescriptor
+    write_u32(&mut img, 0x050, 0x080); // pClassDescriptor
+    write_u32(&mut img, 0x054, 0x040); // pSelf
+
+    write_u32(&mut img, 0x088, 2); // numBaseClasses
+    write_u32(&mut img, 0x08C, 0x0C0); // pBaseClassArray
+
+    write_u32(&mut img, 0x0C0, 0x100); // BCA[0] -> BCD Derived
+    write_u32(&mut img, 0x0C4, 0x120); // BCA[1] -> BCD Base
+
+    write_u32(&mut img, 0x100, 0x160); // BCD[0].pTypeDescriptor = Derived
+    write_i32(&mut img, 0x108, 0); // mdisp
+    write_i32(&mut img, 0x10C, -1); // pdisp
+    write_i32(&mut img, 0x110, 0); // vdisp
+    write_u32(&mut img, 0x114, 0); // attributes
+
+    write_u32(&mut img, 0x120, 0x1B0); // BCD[1].pTypeDescriptor = Base
+    write_i32(&mut img, 0x128, 0x10); // mdisp
+    write_i32(&mut img, 0x12C, -1); // pdisp
+    write_i32(&mut img, 0x130, 0); // vdisp
+    write_u32(&mut img, 0x134, 0); // attributes
+
+    write_td(&mut img, 0x160, b".?AVDerived@@\0");
+    write_td(&mut img, 0x1B0, b".?AVBase@@\0");
+    write_td(&mut img, 0x200, b".?AVUnrelated@@\0");
+
+    let mut obj = [0u64; 8];
+    obj[2] = base + 0x008; // vtable pointer at Base subobject (+0x10)
+    let complete = obj.as_ptr() as usize as u64;
+    let base_subobj = complete + 0x10;
+
+    unsafe {
+        // Downcast Base* -> Derived* adjusts back by COL.offset (0x10).
+        assert_eq!(
+            msvc_rtti_dynamic_cast_addr(base_subobj, 0, base + 0x1B0, base + 0x160, &ranges),
+            complete
+        );
+        // Upcast Base* -> Base* stays at Base subobject (+0x10).
+        assert_eq!(
+            msvc_rtti_dynamic_cast_addr(base_subobj, 0, base + 0x1B0, base + 0x1B0, &ranges),
+            base_subobj
+        );
+        // Cast to unrelated type fails cleanly with 0.
+        assert_eq!(
+            msvc_rtti_dynamic_cast_addr(base_subobj, 0, base + 0x1B0, base + 0x200, &ranges),
+            0
+        );
+        // Null input returns 0 cleanly.
+        assert_eq!(
+            msvc_rtti_dynamic_cast_addr(0, 0, base + 0x1B0, base + 0x160, &ranges),
+            0
+        );
+    }
+}
