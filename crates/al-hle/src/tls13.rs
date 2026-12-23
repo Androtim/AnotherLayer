@@ -1071,7 +1071,9 @@ impl RecordCipher {
             ));
         }
         let frag_len = u16::from_be_bytes([header[3], header[4]]) as usize;
-        if !(AEAD_TAG_LEN..=MAX_RECORD_CIPHERTEXT_LEN).contains(&frag_len) {
+        // RFC 8446 Section 5.2: TLSCiphertext must contain at least 1 inner content type byte
+        // plus the AEAD authentication tag.
+        if !(AEAD_TAG_LEN + 1..=MAX_RECORD_CIPHERTEXT_LEN).contains(&frag_len) {
             return Err(Tls13Error::RecordOverflow);
         }
         if record.len() != TLS_RECORD_HEADER_LEN + frag_len {
@@ -1175,7 +1177,14 @@ impl RecordFramer {
             return Err(Tls13Error::UnsupportedVersion);
         }
         let len = u16::from_be_bytes([self.buf[3], self.buf[4]]) as usize;
-        if len > MAX_RECORD_CIPHERTEXT_LEN {
+        // RFC 8446 Section 5.1: plaintext records MUST NOT exceed 2^14 bytes (16384).
+        // ApplicationData carries TLSCiphertext in TLS 1.3 and may reach 16384 + 256 bytes.
+        let max_len = if ct == ContentType::ApplicationData {
+            MAX_RECORD_CIPHERTEXT_LEN
+        } else {
+            MAX_RECORD_PLAINTEXT_LEN
+        };
+        if len > max_len {
             return Err(Tls13Error::RecordOverflow);
         }
         let total = TLS_RECORD_HEADER_LEN + len;
@@ -3011,8 +3020,11 @@ impl Tls13Client {
                     ));
                 }
                 None => {
-                    let body = raw_record[TLS_RECORD_HEADER_LEN..].to_vec();
-                    (outer_ct, body)
+                    let body = &raw_record[TLS_RECORD_HEADER_LEN..];
+                    if body.len() > MAX_RECORD_PLAINTEXT_LEN {
+                        return Err(Tls13Error::RecordOverflow);
+                    }
+                    (outer_ct, body.to_vec())
                 }
             };
 
@@ -3040,6 +3052,12 @@ impl Tls13Client {
                     out.app_data.extend_from_slice(&payload);
                 }
                 ContentType::Handshake => {
+                    // RFC 8446 Section 5.1: zero-length Handshake fragments are forbidden.
+                    if payload.is_empty() {
+                        return Err(Tls13Error::UnexpectedMessage(
+                            "zero-length handshake record",
+                        ));
+                    }
                     self.append_and_drain_handshake(&payload, &mut out)?;
                 }
             }
@@ -3219,6 +3237,12 @@ impl Tls13Client {
         }
 
         // Standard ServerHello
+        // RFC 8446 Section 5.1: handshake messages MUST NOT span key changes.
+        if !self.handshake_buf.is_empty() {
+            return Err(Tls13Error::UnexpectedMessage(
+                "handshake message spans key change",
+            ));
+        }
         let group = sh.key_share_group.ok_or(Tls13Error::UnsupportedGroup)?;
         let peer_share = sh
             .key_share_data
@@ -3279,6 +3303,12 @@ impl Tls13Client {
         }
 
         // Update transcript with server Finished to derive application traffic secrets.
+        // RFC 8446 Section 5.1: handshake messages MUST NOT span key changes.
+        if !self.handshake_buf.is_empty() {
+            return Err(Tls13Error::UnexpectedMessage(
+                "handshake message spans key change",
+            ));
+        }
         self.transcript.update(full_msg);
         let th_after_sf = self.transcript.current_hash(alg);
 
@@ -4229,6 +4259,47 @@ mod tests {
             tx.encrypt_record(ContentType::ApplicationData, b"x", 0),
             Err(Tls13Error::SequenceOverflow)
         );
+        rx.set_sequence_for_test(u64::MAX);
+        assert_eq!(rx.decrypt_record(&r1), Err(Tls13Error::SequenceOverflow));
+
+        // Truncated ciphertext fragment (only tag length, missing inner content type byte)
+        // must fail before touching sequence number.
+        let mut rx_trunc =
+            RecordCipher::from_traffic_secret(CipherSuite::TlsAes128GcmSha256, vec![0xA5u8; 32])
+                .unwrap();
+        let mut trunc = vec![ContentType::ApplicationData as u8, 0x03, 0x03];
+        trunc.extend_from_slice(&(AEAD_TAG_LEN as u16).to_be_bytes());
+        trunc.resize(TLS_RECORD_HEADER_LEN + AEAD_TAG_LEN, 0);
+        assert_eq!(
+            rx_trunc.decrypt_record(&trunc),
+            Err(Tls13Error::RecordOverflow)
+        );
+        assert_eq!(rx_trunc.sequence_number(), 0);
+
+        // Trailing garbage after a valid encrypted record must be rejected.
+        let mut trailing = r1;
+        trailing.push(0xFF);
+        assert!(matches!(
+            rx_trunc.decrypt_record(&trailing),
+            Err(Tls13Error::DecodeError(_))
+        ));
+        assert_eq!(rx_trunc.sequence_number(), 0);
+
+        // RFC 8446 Section 5.1: plaintext Handshake records > 16384 bytes must be rejected.
+        let mut framer = RecordFramer::new();
+        let mut over_pt_hdr = vec![ContentType::Handshake as u8, 0x03, 0x03];
+        over_pt_hdr.extend_from_slice(&((MAX_RECORD_PLAINTEXT_LEN + 1) as u16).to_be_bytes());
+        framer.push_bytes(&over_pt_hdr).unwrap();
+        assert_eq!(framer.next_record(), Err(Tls13Error::RecordOverflow));
+
+        // Zero-length plaintext Handshake record must be rejected by the client.
+        let mut client = Tls13Client::new(Tls13ClientConfig::new("edge.local"));
+        client.build_client_hello().unwrap();
+        let empty_hs = frame_plaintext_record(ContentType::Handshake, TLS_LEGACY_VERSION, &[]);
+        assert!(matches!(
+            client.process_incoming_bytes(&empty_hs),
+            Err(Tls13Error::UnexpectedMessage(_))
+        ));
     }
 
     #[test]
@@ -4574,6 +4645,59 @@ mod tests {
             let mut framer = RecordFramer::new();
             let _ = framer.push_bytes(&buf);
             let _ = framer.next_record();
+        }
+    }
+
+    #[test]
+    fn fuzz_1000_entry696_malformed_tls_records_and_handshakes() {
+        let mut cipher =
+            RecordCipher::from_traffic_secret(CipherSuite::TlsAes128GcmSha256, vec![0x3Cu8; 32])
+                .unwrap();
+        let mut rng_state = 0x243F_6A88_85A3_08D3u64;
+        let mut next_u64 = || -> u64 {
+            let mut x = rng_state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            rng_state = x;
+            x
+        };
+
+        for iter in 0..1_000usize {
+            let len = (next_u64() % 300) as usize;
+            let mut raw = vec![0u8; len];
+            for b in &mut raw {
+                *b = (next_u64() & 0xFF) as u8;
+            }
+            if iter % 3 == 0 && len >= TLS_RECORD_HEADER_LEN {
+                let cts = [
+                    ContentType::ChangeCipherSpec as u8,
+                    ContentType::Alert as u8,
+                    ContentType::Handshake as u8,
+                    ContentType::ApplicationData as u8,
+                    0xFF,
+                ];
+                raw[0] = cts[iter % cts.len()];
+                raw[1] = 0x03;
+                raw[2] = 0x03;
+                let claimed = match iter % 4 {
+                    0 => 0u16,
+                    1 => (MAX_RECORD_PLAINTEXT_LEN + 1) as u16,
+                    2 => (MAX_RECORD_CIPHERTEXT_LEN + 1) as u16,
+                    _ => (len - TLS_RECORD_HEADER_LEN) as u16,
+                };
+                raw[3..5].copy_from_slice(&claimed.to_be_bytes());
+            }
+
+            let mut framer = RecordFramer::new();
+            let _ = framer.push_bytes(&raw);
+            while let Ok(Some(_)) = framer.next_record() {}
+
+            let _ = cipher.decrypt_record(&raw);
+
+            let mut client = Tls13Client::new(Tls13ClientConfig::new("fuzz696.local"));
+            let _ = client.build_client_hello();
+            let _ = client.process_incoming_bytes(&raw);
         }
     }
 

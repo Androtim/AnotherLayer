@@ -22,6 +22,8 @@ pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 pub const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020;
 pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+/// Maximum allowed guest path length in bytes (matching Win32 extended path cap).
+pub const MAX_VFS_PATH_LEN: usize = 32_767;
 const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
 
 /// Opaque Win64-compatible virtual file handle.
@@ -318,6 +320,16 @@ impl VfsRouter {
                 "empty or NUL-containing guest path rejected",
             ));
         }
+        if guest_path.len() > MAX_VFS_PATH_LEN {
+            return Err(AlError::new(
+                ErrorKind::PolicyViolation,
+                "hle::vfs",
+                format!(
+                    "guest path length {} exceeds limit {MAX_VFS_PATH_LEN}",
+                    guest_path.len()
+                ),
+            ));
+        }
         if guest_path.starts_with("\\\\") || guest_path.starts_with("//") {
             return Err(AlError::new(
                 ErrorKind::PolicyViolation,
@@ -327,6 +339,13 @@ impl VfsRouter {
         }
 
         let mut normalized = guest_path.replace('\\', "/");
+        if normalized.starts_with("//") {
+            return Err(AlError::new(
+                ErrorKind::PolicyViolation,
+                "hle::vfs",
+                format!("mixed-slash UNC or device path `{guest_path}` rejected"),
+            ));
+        }
         let has_drive_prefix = normalized.len() >= 2
             && normalized.as_bytes()[0].is_ascii_alphabetic()
             && normalized.as_bytes()[1] == b':';
@@ -337,10 +356,34 @@ impl VfsRouter {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             if let Some(cwd) = cwd_opt {
+                if cwd.contains('\0') {
+                    return Err(AlError::new(
+                        ErrorKind::PolicyViolation,
+                        "hle::vfs",
+                        "NUL-containing guest_cwd rejected",
+                    ));
+                }
                 let cwd_norm = cwd.replace('\\', "/");
                 let cwd_trim = cwd_norm.trim_end_matches('/');
+                if cwd_trim.starts_with("//") {
+                    return Err(AlError::new(
+                        ErrorKind::PolicyViolation,
+                        "hle::vfs",
+                        "UNC or device guest_cwd rejected",
+                    ));
+                }
                 if !cwd_trim.is_empty() {
                     normalized = format!("{cwd_trim}/{normalized}");
+                    if normalized.len() > MAX_VFS_PATH_LEN {
+                        return Err(AlError::new(
+                            ErrorKind::PolicyViolation,
+                            "hle::vfs",
+                            format!(
+                                "resolved guest path length {} exceeds limit {MAX_VFS_PATH_LEN}",
+                                normalized.len()
+                            ),
+                        ));
+                    }
                 }
             }
         }
@@ -389,14 +432,15 @@ impl VfsRouter {
             if seg.is_empty() || seg == "." {
                 continue;
             }
-            let seg_trimmed = seg.trim_end_matches(' ');
-            if seg_trimmed == ".."
-                || (seg_trimmed.contains("..") && seg_trimmed.trim_matches('.').is_empty())
+            let seg_trimmed = seg.trim_end_matches([' ', '.']);
+            if seg_trimmed.is_empty()
+                || seg.trim_matches(['.', ' ']).is_empty()
+                || seg.trim_matches(' ') == ".."
             {
                 return Err(AlError::new(
                     ErrorKind::PolicyViolation,
                     "hle::vfs",
-                    format!("path traversal segment `..` rejected in `{guest_path}`"),
+                    format!("path traversal segment rejected in `{guest_path}`"),
                 ));
             }
             if seg.contains(':') {
@@ -404,6 +448,13 @@ impl VfsRouter {
                     ErrorKind::PolicyViolation,
                     "hle::vfs",
                     format!("colon/ADS segment rejected in `{guest_path}`"),
+                ));
+            }
+            if is_reserved_win32_device_name(seg) {
+                return Err(AlError::new(
+                    ErrorKind::PolicyViolation,
+                    "hle::vfs",
+                    format!("reserved Win32 device name rejected in `{guest_path}`"),
                 ));
             }
             candidate.push(seg);
@@ -942,9 +993,49 @@ fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> 
     Ok(total)
 }
 
+/// Returns `true` if a path segment refers to a reserved Win32 DOS device name
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`), accounting for
+/// ASCII case-insensitivity, extensions, and trailing dots/spaces.
+#[must_use]
+pub fn is_reserved_win32_device_name(seg: &str) -> bool {
+    let trimmed = seg.trim_end_matches([' ', '.']);
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(
+            upper.as_bytes(),
+            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+        )
+}
+
 /// Normalizes a VFS mount prefix (`T:\` or `/content`) and reports whether it is a drive mount.
 pub fn normalize_mount_prefix(raw: &str) -> Result<(String, bool), AlError> {
+    if raw.contains('\0') {
+        return Err(AlError::invalid_input(
+            "hle::vfs",
+            "mount guest_prefix must not contain NUL bytes",
+        ));
+    }
+    if raw.len() > MAX_VFS_PATH_LEN {
+        return Err(AlError::invalid_input(
+            "hle::vfs",
+            format!(
+                "mount guest_prefix length {} exceeds limit {MAX_VFS_PATH_LEN}",
+                raw.len()
+            ),
+        ));
+    }
     let trimmed = raw.trim().replace('\\', "/");
+    if trimmed.starts_with("//") {
+        return Err(AlError::invalid_input(
+            "hle::vfs",
+            format!("UNC/device mount prefix `{raw}` rejected"),
+        ));
+    }
     let stripped = trimmed.trim_end_matches('/');
     if stripped.is_empty() {
         return Err(AlError::invalid_input(
@@ -956,7 +1047,15 @@ pub fn normalize_mount_prefix(raw: &str) -> Result<(String, bool), AlError> {
     if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         return Ok((stripped.to_ascii_lowercase(), true));
     }
-    if stripped.starts_with('/') {
+    if let Some(rest) = stripped.strip_prefix('/') {
+        for seg in rest.split('/') {
+            if seg.is_empty() || seg.trim_matches(['.', ' ']).is_empty() {
+                return Err(AlError::invalid_input(
+                    "hle::vfs",
+                    format!("invalid segment in mount prefix `{raw}`"),
+                ));
+            }
+        }
         return Ok((stripped.to_owned(), false));
     }
     Err(AlError::invalid_input(
@@ -1510,5 +1609,157 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vfs_rejects_reserved_devices_mixed_unc_dot_space_and_oversized_paths() {
+        let sandbox = make_temp_sandbox("hardening");
+        fs::write(sandbox.join("ok.bin"), b"ok").unwrap();
+        let vfs = VfsRouter::default();
+        vfs.mount_root("T:\\", &sandbox).unwrap();
+
+        // Case-insensitive drive mount & mixed slashes resolve inside sandbox.
+        let (root, resolved) = vfs.resolve_guest_path("t:/ok.bin").unwrap();
+        assert_eq!(resolved, root.join("ok.bin"));
+        assert!(vfs.resolve_guest_path("T:\\ok.bin").is_ok());
+
+        // Extended-length/device/UNC prefixes, mixed slashes, trailing dot/space traversal,
+        // reserved Win32 device names, embedded NULs, and oversized paths must all be rejected.
+        let oversized = format!("T:\\{}", "a".repeat(MAX_VFS_PATH_LEN));
+        let mut rejected: Vec<String> = vec![
+            r"\\?\C:\Windows\win.ini".to_owned(),
+            r"\\.\PhysicalDrive0".to_owned(),
+            r"\/server\share\file.bin".to_owned(),
+            r"/\server\share\file.bin".to_owned(),
+            "//server/share/file.bin".to_owned(),
+            "T:\\\0secret.txt".to_owned(),
+            "T:\\sub\\.. \\secret.txt".to_owned(),
+            "T:\\sub\\...\\secret.txt".to_owned(),
+            "T:\\sub\\. .\\secret.txt".to_owned(),
+            "T:\\sub\\. \\secret.txt".to_owned(),
+            "T:\\NUL".to_owned(),
+            "T:\\nul.txt".to_owned(),
+            "T:\\CON. ".to_owned(),
+            "T:\\sub\\AUX.dat".to_owned(),
+            "T:\\PRN".to_owned(),
+            "T:\\COM1".to_owned(),
+            "T:\\com9.log".to_owned(),
+            "T:\\LPT1".to_owned(),
+            "T:\\lpt9.bin".to_owned(),
+            "T:relative.txt".to_owned(),
+            "Z:\\unmounted.bin".to_owned(),
+            oversized,
+        ];
+        rejected.push(format!("T:\\{}", "b".repeat(MAX_VFS_PATH_LEN + 10)));
+
+        for bad in &rejected {
+            let err = vfs
+                .resolve_guest_path(bad)
+                .expect_err(&format!("expected rejection for {bad:?}"));
+            assert_eq!(
+                err.kind(),
+                ErrorKind::PolicyViolation,
+                "expected PolicyViolation for {bad:?}"
+            );
+        }
+
+        // guest_cwd set to a UNC path must never allow relative path resolution.
+        vfs.set_guest_cwd(r"\\server\share");
+        assert_eq!(
+            vfs.resolve_guest_path("ok.bin").unwrap_err().kind(),
+            ErrorKind::PolicyViolation
+        );
+
+        // normalize_mount_prefix must reject NUL, UNC, and traversal prefixes.
+        for bad_mount in ["//server/share", r"\\?\C:", "/a/../b", "/a\0b", ""] {
+            assert!(
+                normalize_mount_prefix(bad_mount).is_err(),
+                "expected mount prefix error for {bad_mount:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn fuzz_1000_adversarial_vfs_paths() {
+        let sandbox = make_temp_sandbox("fuzz1000");
+        let canon_root = fs::canonicalize(&sandbox).unwrap();
+        let vfs = VfsRouter::default();
+        vfs.mount_root("T:\\", &sandbox).unwrap();
+        vfs.mount_root("/content", &sandbox).unwrap();
+
+        let tokens = [
+            "T:\\",
+            "t:/",
+            "/content/",
+            "C:\\",
+            r"\\?\",
+            r"\\.\",
+            r"\\srv\sh\",
+            r"\/srv\",
+            r"/\srv\",
+            "..",
+            "...",
+            ".. ",
+            ". ",
+            ". .",
+            ".",
+            "/",
+            "\\",
+            "\0",
+            ":",
+            "NUL",
+            "nul.txt",
+            "CON",
+            "AUX. ",
+            "PRN",
+            "COM1",
+            "LPT9.bin",
+            "assets",
+            "shader.spv",
+            "あ",
+            "a:b",
+        ];
+
+        let mut rng_state = 0x517C_C1B7_2722_0A95u64;
+        let mut next_u64 = || -> u64 {
+            let mut x = rng_state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            rng_state = x;
+            x
+        };
+
+        for _ in 0..1_000usize {
+            let count = ((next_u64() % 7) + 1) as usize;
+            let mut path = String::new();
+            for _ in 0..count {
+                let idx = (next_u64() as usize) % tokens.len();
+                path.push_str(tokens[idx]);
+                if next_u64() % 3 == 0 {
+                    path.push(if next_u64() % 2 == 0 { '/' } else { '\\' });
+                }
+            }
+            if let Ok((root, resolved)) = vfs.resolve_guest_path(&path) {
+                assert_eq!(root, canon_root);
+                assert!(
+                    resolved.starts_with(&canon_root),
+                    "sandbox escape for path `{path}` -> `{}`",
+                    resolved.display()
+                );
+                for comp in resolved.components() {
+                    if let Some(s) = comp.as_os_str().to_str() {
+                        assert!(
+                            !is_reserved_win32_device_name(s),
+                            "reserved device leaked for `{path}`: `{s}`"
+                        );
+                    }
+                }
+            }
+        }
+
+        let _ = fs::remove_dir_all(&sandbox);
     }
 }
