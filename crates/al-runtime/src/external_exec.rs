@@ -2223,27 +2223,57 @@ mod x64_shared {
         None
     }
 
+    // Spec (Win32 argv quoting): https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-commandlinetoargvw
+    // "Backslashes are interpreted literally, unless they immediately precede a double quotation mark.
+    //  If an even number of backslashes is followed by a double quotation mark, then one backslash is
+    //  placed in argv for every pair of backslashes and the double quotation mark is interpreted as a
+    //  string delimiter. If an odd number of backslashes is followed by a double quotation mark, then
+    //  one backslash is placed in argv for every pair of backslashes and the double quotation mark is
+    //  interpreted as an escape sequence by the remaining backslash, causing a literal double quotation
+    //  mark to be placed in argv." Also: arguments are delimited by whitespace (space/tab); an empty
+    //  argument is represented as "".
+    fn append_win32_quoted_arg(cmd: &mut String, arg: &str) {
+        let needs_quotes = arg.is_empty() || arg.chars().any(|c| c == ' ' || c == '\t' || c == '"');
+        if !needs_quotes {
+            cmd.push_str(arg);
+            return;
+        }
+
+        cmd.push('"');
+        let mut backslashes = 0usize;
+        for ch in arg.chars() {
+            match ch {
+                '\\' => backslashes += 1,
+                '"' => {
+                    // Escape all pending backslashes, then escape the quote.
+                    for _ in 0..(backslashes * 2 + 1) {
+                        cmd.push('\\');
+                    }
+                    cmd.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    for _ in 0..backslashes {
+                        cmd.push('\\');
+                    }
+                    backslashes = 0;
+                    cmd.push(ch);
+                }
+            }
+        }
+        // Escape trailing backslashes before the closing delimiter quote.
+        for _ in 0..(backslashes * 2) {
+            cmd.push('\\');
+        }
+        cmd.push('"');
+    }
+
     pub(super) fn format_guest_cmdline(guest_exe_path: &str, args: &[String]) -> String {
-        let mut cmd = if guest_exe_path.contains(' ') {
-            format!("\"{guest_exe_path}\"")
-        } else {
-            guest_exe_path.to_owned()
-        };
+        let mut cmd = String::new();
+        append_win32_quoted_arg(&mut cmd, guest_exe_path);
         for arg in args {
             cmd.push(' ');
-            if arg.is_empty() || arg.contains(' ') || arg.contains('\t') {
-                cmd.push('"');
-                for ch in arg.chars() {
-                    if ch == '"' {
-                        cmd.push_str("\\\"");
-                    } else {
-                        cmd.push(ch);
-                    }
-                }
-                cmd.push('"');
-            } else {
-                cmd.push_str(arg);
-            }
+            append_win32_quoted_arg(&mut cmd, arg);
         }
         cmd
     }
@@ -6793,6 +6823,28 @@ mod tests {
                 r"D:\Out Dir\report.json",
                 "--no-gpu",
             ]
+        );
+    }
+
+    #[test]
+    fn format_guest_cmdline_quotes_windows_argv_metacharacters() {
+        // Spec (Win32 argv quoting): https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-commandlinetoargvw
+        let cmd = super::x64_shared::format_guest_cmdline(
+            r"C:\Program Files\AnotherLayer\synthetic_ext.exe",
+            &[
+                "--suite".to_owned(),
+                "01".to_owned(),
+                "-c".to_owned(),
+                "SELECT 40 + 2 AS answer".to_owned(),
+                r"D:\Out Dir\report.json".to_owned(),
+                r"D:\Out Dir\".to_owned(),
+                "he said \"hi\"".to_owned(),
+                "".to_owned(),
+            ],
+        );
+        assert_eq!(
+            cmd,
+            r#""C:\Program Files\AnotherLayer\synthetic_ext.exe" --suite 01 -c "SELECT 40 + 2 AS answer" "D:\Out Dir\report.json" "D:\Out Dir\\" "he said \"hi\"" """#
         );
     }
 
