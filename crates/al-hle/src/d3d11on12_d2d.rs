@@ -14,13 +14,78 @@ use crate::d3d12_com::{
     E_POINTER, IID_IDXGI_OBJECT, IID_IUNKNOWN, S_OK,
 };
 use al_core::HleCallDisposition;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const D3D11_D2D_MAGIC: u64 = 0x414C_4432_4431_0001;
 const D3D_FEATURE_LEVEL_11_1: u32 = 0xb100;
+const D3D11_D2D_MAX_USER_ADDR: usize = 0x0000_8000_0000_0000;
+const MAX_PENDING_D2D_CLEARS: usize = 4_096;
+const MAX_PENDING_D2D_TRANSITIONS: usize = 4_096;
+const MAX_D2D_GLYPH_RECTS: usize = 16_384;
+
+fn live_d11_d2d_objects() -> &'static Mutex<HashSet<usize>> {
+    static REGISTRY: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Returns the number of live `D3d11D2dComObject` allocations currently tracked.
+pub fn live_d3d11on12_com_object_count() -> usize {
+    live_d11_d2d_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len()
+}
+
+fn is_valid_ptr<T>(p: *const T) -> bool {
+    let addr = p as usize;
+    addr >= 0x10000
+        && addr
+            .checked_add(std::mem::size_of::<T>())
+            .is_some_and(|end| end <= D3D11_D2D_MAX_USER_ADDR)
+}
+
+fn is_valid_mut_ptr<T>(p: *mut T) -> bool {
+    is_valid_ptr(p.cast_const())
+}
+
+fn is_valid_slice_range<T>(ptr: *const T, count: usize) -> bool {
+    if count == 0 {
+        return true;
+    }
+    let addr = ptr as usize;
+    if !(0x10000..D3D11_D2D_MAX_USER_ADDR).contains(&addr) {
+        return false;
+    }
+    let Some(bytes) = count.checked_mul(std::mem::size_of::<T>()) else {
+        return false;
+    };
+    addr.checked_add(bytes)
+        .is_some_and(|end| end <= D3D11_D2D_MAX_USER_ADDR)
+}
+
+fn add_ref_saturating(rc: &AtomicU32) -> u32 {
+    let mut cur = rc.load(Ordering::Acquire);
+    loop {
+        let next = cur.saturating_add(1);
+        match rc.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return next,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+fn sanitize_color4(raw: [f32; 4]) -> [f32; 4] {
+    [
+        if raw[0].is_finite() { raw[0] } else { 0.0 },
+        if raw[1].is_finite() { raw[1] } else { 0.0 },
+        if raw[2].is_finite() { raw[2] } else { 0.0 },
+        if raw[3].is_finite() { raw[3] } else { 0.0 },
+    ]
+}
 
 pub const IID_ID3D11_RESOURCE: Guid = Guid::new(
     0xdc8e_63f3,
@@ -300,16 +365,28 @@ fn vtable_for_payload(payload: &D3d11D2dPayload) -> *const *const c_void {
 
 fn alloc_d11_com(payload: D3d11D2dPayload) -> *mut D3d11D2dComObject {
     let lp_vtbl = vtable_for_payload(&payload);
-    Box::into_raw(Box::new(D3d11D2dComObject {
+    let ptr = Box::into_raw(Box::new(D3d11D2dComObject {
         lp_vtbl,
         magic: D3D11_D2D_MAGIC,
         ref_count: AtomicU32::new(1),
         payload,
-    }))
+    }));
+    live_d11_d2d_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(ptr as usize);
+    ptr
 }
 
 unsafe fn valid_d11_obj<'a>(ptr: *mut D3d11D2dComObject) -> Option<&'a D3d11D2dComObject> {
-    if ptr.is_null() {
+    if !is_valid_mut_ptr(ptr) || !ptr.is_aligned() {
+        return None;
+    }
+    let is_live = live_d11_d2d_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&(ptr as usize));
+    if !is_live {
         return None;
     }
     let r = &*ptr;
@@ -366,19 +443,23 @@ unsafe fn d11_qi_impl(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> i32 {
-    if ppv.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(ppv) {
+        return if ppv.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *ppv = ptr::null_mut();
     let Some(obj) = valid_d11_obj(this) else {
         return E_INVALIDARG;
     };
-    if riid.is_null() {
+    if !is_valid_ptr(riid) {
         return E_INVALIDARG;
     }
     let iid = ptr::read_unaligned(riid);
     if supports_d11_iid(&obj.payload, &iid) {
-        obj.ref_count.fetch_add(1, Ordering::Relaxed);
+        add_ref_saturating(&obj.ref_count);
         *ppv = this.cast();
         return S_OK;
     }
@@ -428,20 +509,37 @@ unsafe fn d11_add_ref_impl(this: *mut D3d11D2dComObject) -> u32 {
     let Some(obj) = valid_d11_obj(this) else {
         return 0;
     };
-    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+    add_ref_saturating(&obj.ref_count)
 }
 
 unsafe fn d11_release_impl(this: *mut D3d11D2dComObject) -> u32 {
     let Some(obj) = valid_d11_obj(this) else {
         return 0;
     };
-    let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
-    if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        drop(Box::from_raw(this));
-        return 0;
+    let mut cur = obj.ref_count.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return 0;
+        }
+        let next = cur - 1;
+        match obj
+            .ref_count
+            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                if next == 0 {
+                    live_d11_d2d_objects()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&(this as usize));
+                    ptr::write_unaligned(ptr::addr_of_mut!((*this).magic), 0);
+                    drop(Box::from_raw(this));
+                }
+                return next;
+            }
+            Err(observed) => cur = observed,
+        }
     }
-    prev.saturating_sub(1)
 }
 
 unsafe fn d11_stub_hr_impl(_this: *mut D3d11D2dComObject) -> i32 {
@@ -474,8 +572,12 @@ unsafe fn d3d11on12_create_wrapped_resource_impl(
     riid: *const Guid,
     pp_resource11: *mut *mut D3d11D2dComObject,
 ) -> i32 {
-    if pp_resource11.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_resource11) {
+        return if pp_resource11.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_resource11 = ptr::null_mut();
     let Some(obj) = valid_d11_obj(this) else {
@@ -490,8 +592,10 @@ unsafe fn d3d11on12_create_wrapped_resource_impl(
     };
     let iid = if riid.is_null() {
         IID_ID3D11_RESOURCE
-    } else {
+    } else if is_valid_ptr(riid) {
         ptr::read_unaligned(riid)
+    } else {
+        return E_INVALIDARG;
     };
     let wrapped = Arc::new(WrappedResourceState {
         res_id: res12.object_id(),
@@ -524,15 +628,19 @@ unsafe fn d3d11on12_release_wrapped_resources_impl(
     let D3d11D2dPayload::D3d11On12Device(shared) = &obj.payload else {
         return;
     };
-    if pp_resources.is_null() || num_resources == 0 {
+    let count = (num_resources as usize).min(64);
+    if count == 0 || !is_valid_slice_range(pp_resources, count) {
         return;
     }
-    let slice = std::slice::from_raw_parts(pp_resources, (num_resources as usize).min(64));
+    let slice = std::slice::from_raw_parts(pp_resources, count);
     let mut pending = shared
         .pending
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for &res_ptr in slice {
+        if pending.transitions.len() >= MAX_PENDING_D2D_TRANSITIONS {
+            break;
+        }
         if let Some(w_obj) = valid_d11_obj(res_ptr) {
             if let D3d11D2dPayload::D3d11WrappedResource(w) | D3d11D2dPayload::DxgiSurface(w) =
                 &w_obj.payload
@@ -585,14 +693,24 @@ d11_com_fn!(d11_ctx_flush(this: *mut D3d11D2dComObject) => d3d11_ctx_flush_impl)
 // ---- Direct2D & DirectWrite ----
 
 unsafe fn d2d_factory_create_device_impl(
-    _this: *mut D3d11D2dComObject,
+    this: *mut D3d11D2dComObject,
     p_dxgi_device: *mut D3d11D2dComObject,
     pp_d2d_device: *mut *mut D3d11D2dComObject,
 ) -> i32 {
-    if pp_d2d_device.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_d2d_device) {
+        return if pp_d2d_device.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_d2d_device = ptr::null_mut();
+    let Some(fac_obj) = valid_d11_obj(this) else {
+        return E_INVALIDARG;
+    };
+    if !matches!(fac_obj.payload, D3d11D2dPayload::D2dFactory3) {
+        return E_INVALIDARG;
+    }
     let Some(dxgi_obj) = valid_d11_obj(p_dxgi_device) else {
         return E_INVALIDARG;
     };
@@ -611,8 +729,12 @@ unsafe fn d2d_device_create_context_impl(
     _options: u32,
     pp_context: *mut *mut D3d11D2dComObject,
 ) -> i32 {
-    if pp_context.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_context) {
+        return if pp_context.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_context = ptr::null_mut();
     let Some(dev_obj) = valid_d11_obj(this) else {
@@ -631,18 +753,31 @@ unsafe fn d2d_device_create_context_impl(
 }
 
 unsafe fn d2d_dc_create_solid_color_brush_impl(
-    _this: *mut D3d11D2dComObject,
+    this: *mut D3d11D2dComObject,
     color: *const [f32; 4],
     _brush_props: *const c_void,
     pp_brush: *mut *mut D3d11D2dComObject,
 ) -> i32 {
-    if pp_brush.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_brush) {
+        return if pp_brush.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
+    }
+    *pp_brush = ptr::null_mut();
+    let Some(dc_obj) = valid_d11_obj(this) else {
+        return E_INVALIDARG;
+    };
+    if !matches!(dc_obj.payload, D3d11D2dPayload::D2dDeviceContext2(_)) {
+        return E_INVALIDARG;
     }
     let col = if color.is_null() {
         [1.0, 1.0, 1.0, 1.0]
+    } else if is_valid_ptr(color) {
+        sanitize_color4(ptr::read_unaligned(color))
     } else {
-        ptr::read_unaligned(color)
+        return E_INVALIDARG;
     };
     *pp_brush = alloc_d11_com(D3d11D2dPayload::D2dSolidColorBrush(Arc::new(Mutex::new(
         col,
@@ -651,15 +786,25 @@ unsafe fn d2d_dc_create_solid_color_brush_impl(
 }
 
 unsafe fn d2d_dc_create_bitmap_from_dxgi_surface_impl(
-    _this: *mut D3d11D2dComObject,
+    this: *mut D3d11D2dComObject,
     surface: *mut D3d11D2dComObject,
     _props: *const c_void,
     pp_bitmap: *mut *mut D3d11D2dComObject,
 ) -> i32 {
-    if pp_bitmap.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_bitmap) {
+        return if pp_bitmap.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_bitmap = ptr::null_mut();
+    let Some(dc_obj) = valid_d11_obj(this) else {
+        return E_INVALIDARG;
+    };
+    if !matches!(dc_obj.payload, D3d11D2dPayload::D2dDeviceContext2(_)) {
+        return E_INVALIDARG;
+    }
     let Some(surf_obj) = valid_d11_obj(surface) else {
         return E_INVALIDARG;
     };
@@ -718,15 +863,18 @@ unsafe fn d2d_dc_clear_impl(this: *mut D3d11D2dComObject, color: *const [f32; 4]
     };
     let col = if color.is_null() {
         [0.0, 0.0, 0.0, 0.0]
+    } else if is_valid_ptr(color) {
+        sanitize_color4(ptr::read_unaligned(color))
     } else {
-        ptr::read_unaligned(color)
+        return;
     };
-    shared
+    let mut pending = shared
         .pending
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clears
-        .push((res_id, col, Vec::new()));
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if pending.clears.len() < MAX_PENDING_D2D_CLEARS {
+        pending.clears.push((res_id, col, Vec::new()));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -740,7 +888,11 @@ unsafe fn d2d_dc_draw_text_impl(
     _options: u32,
     _measuring_mode: u32,
 ) {
-    if string_ptr.is_null() || string_len == 0 || layout_rect.is_null() {
+    let clamped_len = (string_len as usize).min(4096);
+    if clamped_len == 0
+        || !is_valid_slice_range(string_ptr, clamped_len)
+        || !is_valid_ptr(layout_rect)
+    {
         return;
     }
     let Some(dc_obj) = valid_d11_obj(this) else {
@@ -758,7 +910,7 @@ unsafe fn d2d_dc_draw_text_impl(
     let (Some(shared), Some(res_id)) = (shared, target_id) else {
         return;
     };
-    let u16_slice = std::slice::from_raw_parts(string_ptr, (string_len as usize).min(4096));
+    let u16_slice = std::slice::from_raw_parts(string_ptr, clamped_len);
     let text = String::from_utf16_lossy(u16_slice);
     let rect = ptr::read_unaligned(layout_rect);
     let brush_color = valid_d11_obj(default_fill_brush)
@@ -783,24 +935,34 @@ unsafe fn d2d_dc_draw_text_impl(
         .unwrap_or((1280, 720, 28));
     let glyph_rects = rasterize_text_rects(&text, rect, fmt_state, tex_w, tex_h);
     if !glyph_rects.is_empty() {
-        shared
+        let mut pending = shared
             .pending
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clears
-            .push((res_id, brush_color, glyph_rects));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pending.clears.len() < MAX_PENDING_D2D_CLEARS {
+            pending.clears.push((res_id, brush_color, glyph_rects));
+        }
     }
 }
 
 unsafe fn d2d_dc_end_draw_impl(
-    _this: *mut D3d11D2dComObject,
+    this: *mut D3d11D2dComObject,
     tag1: *mut u64,
     tag2: *mut u64,
 ) -> i32 {
+    if valid_d11_obj(this).is_none() {
+        return E_INVALIDARG;
+    }
     if !tag1.is_null() {
+        if !is_valid_mut_ptr(tag1) {
+            return E_POINTER;
+        }
         ptr::write_unaligned(tag1, 0);
     }
     if !tag2.is_null() {
+        if !is_valid_mut_ptr(tag2) {
+            return E_POINTER;
+        }
         ptr::write_unaligned(tag2, 0);
     }
     S_OK
@@ -808,7 +970,7 @@ unsafe fn d2d_dc_end_draw_impl(
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn dwrite_create_text_format_impl(
-    _this: *mut D3d11D2dComObject,
+    this: *mut D3d11D2dComObject,
     _font_family: *const u16,
     _font_collection: *mut c_void,
     _font_weight: u32,
@@ -818,13 +980,24 @@ unsafe fn dwrite_create_text_format_impl(
     _locale_name: *const u16,
     pp_text_format: *mut *mut D3d11D2dComObject,
 ) -> i32 {
-    if pp_text_format.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_text_format) {
+        return if pp_text_format.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
+    }
+    *pp_text_format = ptr::null_mut();
+    let Some(fac_obj) = valid_d11_obj(this) else {
+        return E_INVALIDARG;
+    };
+    if !matches!(fac_obj.payload, D3d11D2dPayload::DWriteFactory) {
+        return E_INVALIDARG;
     }
     *pp_text_format = alloc_d11_com(D3d11D2dPayload::DWriteTextFormat(Arc::new(Mutex::new(
         TextFormatState {
             font_size: if font_size.is_finite() && font_size > 1.0 {
-                font_size
+                font_size.min(512.0)
             } else {
                 16.0
             },
@@ -938,13 +1111,28 @@ unsafe fn d3d11on12_create_device_core(
     pp_immediate_context: *mut *mut D3d11D2dComObject,
     p_chosen_feature_level: *mut u32,
 ) -> i32 {
+    if !pp_device.is_null() {
+        if !is_valid_mut_ptr(pp_device) {
+            return E_POINTER;
+        }
+        *pp_device = ptr::null_mut();
+    }
+    if !pp_immediate_context.is_null() {
+        if !is_valid_mut_ptr(pp_immediate_context) {
+            return E_POINTER;
+        }
+        *pp_immediate_context = ptr::null_mut();
+    }
+    if !p_chosen_feature_level.is_null() && !is_valid_mut_ptr(p_chosen_feature_level) {
+        return E_POINTER;
+    }
     let Some(dev12) = valid_com_obj(p_device) else {
         return E_INVALIDARG;
     };
-    if num_queues == 0 || pp_command_queues.is_null() {
+    if num_queues == 0 || !is_valid_slice_range(pp_command_queues, 1) {
         return E_INVALIDARG;
     }
-    let first_q = *pp_command_queues;
+    let first_q = ptr::read_unaligned(pp_command_queues);
     let primary_queue_id = valid_com_obj(first_q).map_or(1, GuestComObject::object_id);
     let shared = Arc::new(D3d11On12Shared {
         bridge: Arc::clone(dev12.com_bridge()),
@@ -969,20 +1157,26 @@ unsafe fn d3d11on12_create_device_core(
     S_OK
 }
 
-/// HLE implementation of `d2d1.dll!D2D1CreateFactory`.
-///
-/// # Safety
-/// `pp_factory` must be non-null and writable; optional `riid`/`p_factory_options` pointers must be
-/// valid if non-null.
-#[cfg(target_arch = "x86_64")]
-pub unsafe extern "win64" fn hle_d2d1_create_factory(
-    _factory_type: u32,
-    _riid: *const Guid,
-    _p_factory_options: *const c_void,
+unsafe fn d2d1_create_factory_core(
+    riid: *const Guid,
     pp_factory: *mut *mut D3d11D2dComObject,
 ) -> i32 {
-    if pp_factory.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_factory) {
+        return if pp_factory.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
+    }
+    *pp_factory = ptr::null_mut();
+    if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
+        let iid = ptr::read_unaligned(riid);
+        if !supports_d11_iid(&D3d11D2dPayload::D2dFactory3, &iid) {
+            return E_NOINTERFACE;
+        }
     }
     *pp_factory = alloc_d11_com(D3d11D2dPayload::D2dFactory3);
     S_OK
@@ -993,17 +1187,53 @@ pub unsafe extern "win64" fn hle_d2d1_create_factory(
 /// # Safety
 /// `pp_factory` must be non-null and writable; optional `riid`/`p_factory_options` pointers must be
 /// valid if non-null.
-#[cfg(not(target_arch = "x86_64"))]
-pub unsafe extern "system" fn hle_d2d1_create_factory(
+#[cfg(target_arch = "x86_64")]
+pub unsafe extern "win64" fn hle_d2d1_create_factory(
     _factory_type: u32,
-    _riid: *const Guid,
+    riid: *const Guid,
     _p_factory_options: *const c_void,
     pp_factory: *mut *mut D3d11D2dComObject,
 ) -> i32 {
-    if pp_factory.is_null() {
-        return E_POINTER;
+    d2d1_create_factory_core(riid, pp_factory)
+}
+
+/// HLE implementation of `d2d1.dll!D2D1CreateFactory`.
+///
+/// # Safety
+/// `pp_factory` must be non-null and writable; optional `riid`/`p_factory_options` pointers must be
+/// valid if non-null.
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe extern "system" fn hle_d2d1_create_factory(
+    _factory_type: u32,
+    riid: *const Guid,
+    _p_factory_options: *const c_void,
+    pp_factory: *mut *mut D3d11D2dComObject,
+) -> i32 {
+    d2d1_create_factory_core(riid, pp_factory)
+}
+
+unsafe fn dwrite_create_factory_core(
+    riid: *const Guid,
+    pp_factory: *mut *mut D3d11D2dComObject,
+) -> i32 {
+    if !is_valid_mut_ptr(pp_factory) {
+        return if pp_factory.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
-    *pp_factory = alloc_d11_com(D3d11D2dPayload::D2dFactory3);
+    *pp_factory = ptr::null_mut();
+    if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
+        let iid = ptr::read_unaligned(riid);
+        if !supports_d11_iid(&D3d11D2dPayload::DWriteFactory, &iid) {
+            return E_NOINTERFACE;
+        }
+    }
+    *pp_factory = alloc_d11_com(D3d11D2dPayload::DWriteFactory);
     S_OK
 }
 
@@ -1015,14 +1245,10 @@ pub unsafe extern "system" fn hle_d2d1_create_factory(
 #[cfg(target_arch = "x86_64")]
 pub unsafe extern "win64" fn hle_dwrite_create_factory(
     _factory_type: u32,
-    _riid: *const Guid,
+    riid: *const Guid,
     pp_factory: *mut *mut D3d11D2dComObject,
 ) -> i32 {
-    if pp_factory.is_null() {
-        return E_POINTER;
-    }
-    *pp_factory = alloc_d11_com(D3d11D2dPayload::DWriteFactory);
-    S_OK
+    dwrite_create_factory_core(riid, pp_factory)
 }
 
 /// HLE implementation of `DWrite.dll!DWriteCreateFactory`.
@@ -1033,14 +1259,10 @@ pub unsafe extern "win64" fn hle_dwrite_create_factory(
 #[cfg(not(target_arch = "x86_64"))]
 pub unsafe extern "system" fn hle_dwrite_create_factory(
     _factory_type: u32,
-    _riid: *const Guid,
+    riid: *const Guid,
     pp_factory: *mut *mut D3d11D2dComObject,
 ) -> i32 {
-    if pp_factory.is_null() {
-        return E_POINTER;
-    }
-    *pp_factory = alloc_d11_com(D3d11D2dPayload::DWriteFactory);
-    S_OK
+    dwrite_create_factory_core(riid, pp_factory)
 }
 
 trait RecorderD11Ext {
@@ -1218,14 +1440,22 @@ fn rasterize_text_rects(
     tex_w: u32,
     tex_h: u32,
 ) -> Vec<[i32; 4]> {
-    let scale = (fmt.font_size / 8.0).round().clamp(1.0, 4.0) as i32;
+    if tex_w == 0 || tex_h == 0 || rect.iter().any(|v| !v.is_finite()) {
+        return Vec::new();
+    }
+    let scale = if fmt.font_size.is_finite() {
+        (fmt.font_size / 8.0).round().clamp(1.0, 4.0) as i64
+    } else {
+        2i64
+    };
     let adv_x = 6 * scale;
     let line_h = 9 * scale;
-    let box_x0 = rect[0].round() as i32;
-    let box_y0 = rect[1].round() as i32;
-    let box_x1 = (rect[2].round() as i32).max(box_x0 + adv_x);
-    let box_y1 = (rect[3].round() as i32).max(box_y0 + line_h);
-    let max_cols = ((box_x1 - box_x0) / adv_x).max(1) as usize;
+    let clamp_coord = |v: f32| -> i64 { (v.round().clamp(-1_000_000.0, 1_000_000.0)) as i64 };
+    let box_x0 = clamp_coord(rect[0]);
+    let box_y0 = clamp_coord(rect[1]);
+    let box_x1 = clamp_coord(rect[2]).max(box_x0 + adv_x);
+    let box_y1 = clamp_coord(rect[3]).max(box_y0 + line_h);
+    let max_cols = ((box_x1 - box_x0) / adv_x).clamp(1, 4096) as usize;
 
     let mut lines = Vec::<String>::new();
     for raw_line in text.split('\n') {
@@ -1243,30 +1473,30 @@ fn rasterize_text_rects(
         }
     }
 
-    let total_h = (lines.len() as i32) * line_h;
+    let total_h = (lines.len() as i64).saturating_mul(line_h);
     let mut cur_y = match fmt.para_align {
-        1 => box_y1 - total_h,
-        2 => box_y0 + ((box_y1 - box_y0 - total_h) / 2),
+        1 => box_y1.saturating_sub(total_h),
+        2 => box_y0.saturating_add((box_y1 - box_y0).saturating_sub(total_h) / 2),
         _ => box_y0,
     }
     .max(box_y0);
 
     let mut rects = Vec::new();
-    let iw = tex_w as i32;
-    let ih = tex_h as i32;
-    for line in &lines {
+    let iw = i64::from(tex_w.min(i32::MAX as u32));
+    let ih = i64::from(tex_h.min(i32::MAX as u32));
+    'outer: for line in &lines {
         if cur_y >= ih || cur_y + 7 * scale <= 0 {
-            cur_y += line_h;
+            cur_y = cur_y.saturating_add(line_h);
             continue;
         }
-        let line_w = (line.chars().count() as i32) * adv_x;
+        let line_w = (line.chars().count() as i64).saturating_mul(adv_x);
         let start_x = match fmt.text_align {
-            1 => box_x1 - line_w,
-            2 => box_x0 + ((box_x1 - box_x0 - line_w) / 2),
+            1 => box_x1.saturating_sub(line_w),
+            2 => box_x0.saturating_add((box_x1 - box_x0).saturating_sub(line_w) / 2),
             _ => box_x0,
         };
         for (ci, ch) in line.chars().enumerate() {
-            let gx = start_x + (ci as i32) * adv_x;
+            let gx = start_x.saturating_add((ci as i64).saturating_mul(adv_x));
             if gx >= iw || gx + 5 * scale <= 0 {
                 continue;
             }
@@ -1275,7 +1505,7 @@ fn rasterize_text_rects(
                 if mask == 0 {
                     continue;
                 }
-                let py = cur_y + (row as i32) * scale;
+                let py = cur_y.saturating_add((row as i64).saturating_mul(scale));
                 if py >= ih || py + scale <= 0 {
                     continue;
                 }
@@ -1289,17 +1519,24 @@ fn rasterize_text_rects(
                     while col < 5 && ((mask >> (4 - col)) & 1) != 0 {
                         col += 1;
                     }
-                    let x0 = (gx + (run_start as i32) * scale).clamp(0, iw);
-                    let x1 = (gx + (col as i32) * scale).clamp(x0, iw);
-                    let y0 = py.clamp(0, ih);
-                    let y1 = (py + scale).clamp(y0, ih);
+                    let x0 = gx
+                        .saturating_add((run_start as i64).saturating_mul(scale))
+                        .clamp(0, iw) as i32;
+                    let x1 = gx
+                        .saturating_add((col as i64).saturating_mul(scale))
+                        .clamp(i64::from(x0), iw) as i32;
+                    let y0 = py.clamp(0, ih) as i32;
+                    let y1 = py.saturating_add(scale).clamp(i64::from(y0), ih) as i32;
                     if x1 > x0 && y1 > y0 {
                         rects.push([x0, y0, x1, y1]);
+                        if rects.len() >= MAX_D2D_GLYPH_RECTS {
+                            break 'outer;
+                        }
                     }
                 }
             }
         }
-        cur_y += line_h;
+        cur_y = cur_y.saturating_add(line_h);
     }
     rects
 }
@@ -1392,14 +1629,18 @@ unsafe fn dxgi_on12_get_parent_impl(
     riid: *const Guid,
     pp_parent: *mut *mut c_void,
 ) -> i32 {
-    if pp_parent.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_parent) {
+        return if pp_parent.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_parent = ptr::null_mut();
     let Some(obj) = valid_d11_obj(this) else {
         return E_INVALIDARG;
     };
-    if riid.is_null() {
+    if !is_valid_ptr(riid) {
         return E_INVALIDARG;
     }
     let D3d11D2dPayload::DxgiDevice(ref shared) = obj.payload else {
@@ -1424,8 +1665,12 @@ unsafe fn dxgi_on12_get_adapter_impl(
     this: *mut D3d11D2dComObject,
     pp_adapter: *mut *mut c_void,
 ) -> i32 {
-    if pp_adapter.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_adapter) {
+        return if pp_adapter.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_adapter = ptr::null_mut();
     let Some(obj) = valid_d11_obj(this) else {

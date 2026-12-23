@@ -35,7 +35,7 @@ use al_rhi::{
     MemoryBudgetSnapshot, VulkanDevice, PS_SPIRV_BINDING_OFFSET,
 };
 use al_shader::{CompiledDxbcShader, DxbcBindingKind};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -2556,18 +2556,43 @@ pub struct D3d11ComObject {
     payload: D3d11Payload,
 }
 
+fn live_d3d11_objects() -> &'static Mutex<HashSet<usize>> {
+    static REGISTRY: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Returns the number of live `D3d11ComObject` allocations currently tracked.
+pub fn live_d3d11_com_object_count() -> usize {
+    live_d3d11_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len()
+}
+
 fn alloc_obj(payload: D3d11Payload) -> *mut D3d11ComObject {
     let lp_vtbl = vtable_for(&payload);
-    Box::into_raw(Box::new(D3d11ComObject {
+    let ptr = Box::into_raw(Box::new(D3d11ComObject {
         lp_vtbl,
         magic: D3D11_COM_MAGIC,
         ref_count: AtomicU32::new(1),
         payload,
-    }))
+    }));
+    live_d3d11_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(ptr as usize);
+    ptr
 }
 
 unsafe fn valid_obj<'a>(ptr: *mut D3d11ComObject) -> Option<&'a D3d11ComObject> {
     if !is_valid_mut_ptr(ptr) || !ptr.is_aligned() {
+        return None;
+    }
+    let is_live = live_d3d11_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&(ptr as usize));
+    if !is_live {
         return None;
     }
     let magic = ptr::read_unaligned(ptr::addr_of!((*ptr).magic));
@@ -2812,6 +2837,10 @@ unsafe fn release_impl(this: *mut D3d11ComObject) -> u32 {
         {
             Ok(_) => {
                 if next == 0 {
+                    live_d3d11_objects()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&(this as usize));
                     ptr::write_unaligned(ptr::addr_of_mut!((*this).magic), 0);
                     drop(Box::from_raw(this));
                 }
@@ -3520,10 +3549,16 @@ unsafe fn dev_create_buffer_impl(
     p_init: *const D3d11SubresourceData,
     pp_buf: *mut *mut c_void,
 ) -> i32 {
-    if is_valid_mut_ptr(pp_buf) {
+    if !pp_buf.is_null() {
+        if !is_valid_mut_ptr(pp_buf) {
+            return E_POINTER;
+        }
         *pp_buf = ptr::null_mut();
     }
     if !is_valid_ptr(p_desc) {
+        return E_INVALIDARG;
+    }
+    if !p_init.is_null() && !is_valid_ptr(p_init) {
         return E_INVALIDARG;
     }
     let Some(obj) = valid_obj(this) else {
@@ -3597,10 +3632,16 @@ unsafe fn dev_create_texture2d_impl(
     p_init: *const D3d11SubresourceData,
     pp_tex: *mut *mut c_void,
 ) -> i32 {
-    if is_valid_mut_ptr(pp_tex) {
+    if !pp_tex.is_null() {
+        if !is_valid_mut_ptr(pp_tex) {
+            return E_POINTER;
+        }
         *pp_tex = ptr::null_mut();
     }
     if !is_valid_ptr(p_desc) {
+        return E_INVALIDARG;
+    }
+    if !p_init.is_null() && !is_valid_ptr(p_init) {
         return E_INVALIDARG;
     }
     let Some(obj) = valid_obj(this) else {
@@ -3630,6 +3671,8 @@ unsafe fn dev_create_texture2d_impl(
     }
     if desc.sample_desc.count == 0 {
         desc.sample_desc.count = 1;
+    } else if !matches!(desc.sample_desc.count, 1 | 2 | 4 | 8 | 16) {
+        return E_INVALIDARG;
     }
 
     let Some(total) = total_texture_bytes_checked(
@@ -3781,13 +3824,19 @@ unsafe fn dev_create_texture3d_impl(
     p_init: *const D3d11SubresourceData,
     pp_tex: *mut *mut c_void,
 ) -> i32 {
-    if is_valid_mut_ptr(pp_tex) {
+    if !pp_tex.is_null() {
+        if !is_valid_mut_ptr(pp_tex) {
+            return E_POINTER;
+        }
         *pp_tex = ptr::null_mut();
     }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
     if !is_valid_ptr(p_desc) {
+        return E_INVALIDARG;
+    }
+    if !p_init.is_null() && !is_valid_ptr(p_init) {
         return E_INVALIDARG;
     }
     let mut desc = ptr::read_unaligned(p_desc);
@@ -4238,7 +4287,10 @@ unsafe fn dev_create_input_layout_impl(
     _bytecode_len: usize,
     pp_layout: *mut *mut c_void,
 ) -> i32 {
-    if is_valid_mut_ptr(pp_layout) {
+    if !pp_layout.is_null() {
+        if !is_valid_mut_ptr(pp_layout) {
+            return E_POINTER;
+        }
         *pp_layout = ptr::null_mut();
     }
     if num_elems > MAX_D3D11_INPUT_ELEMENTS {
@@ -6161,6 +6213,9 @@ unsafe fn ctx_clear_uav_bits_impl(
     let Some(uav_obj) = valid_obj(p_uav) else {
         return;
     };
+    if !same_device(obj, uav_obj) {
+        return;
+    }
     let s = obj.payload.state();
     let mut inner_guard = s
         .inner
@@ -6280,6 +6335,9 @@ unsafe fn ctx_clear_uav_bits_impl(
                     } else {
                         w_size.min(rem)
                     };
+                    if cs == 0 {
+                        return;
+                    }
                     Some([0, 0, cf, mw, mh, cs])
                 }
             } else {
@@ -6454,17 +6512,15 @@ unsafe fn ctx_om_set_render_targets_impl(
     };
     with_ctx_state_mut(obj, |ctx| {
         ctx.rtvs = [None; 8];
-        let n = if is_valid_ptr(pp_rtvs) {
-            (num_views as usize).min(8)
-        } else {
-            0
-        };
-        ctx.num_rtvs = n;
-        if n > 0 {
+        let n = (num_views as usize).min(8);
+        if n > 0 && is_valid_slice_range(pp_rtvs, n) {
+            ctx.num_rtvs = n;
             for (i, slot) in ctx.rtvs.iter_mut().enumerate().take(n) {
                 let p = *pp_rtvs.add(i);
                 *slot = valid_obj(p).map(|v| v.payload.object_id());
             }
+        } else {
+            ctx.num_rtvs = 0;
         }
         ctx.dsv = valid_obj(p_dsv).map(|v| v.payload.object_id());
         // Per D3D11 spec, OMSetRenderTargets unbinds any previously bound OM UAVs.
@@ -6492,17 +6548,15 @@ unsafe fn ctx_om_set_render_targets_and_uavs_impl(
     with_ctx_state_mut(obj, |ctx| {
         if num_rtvs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL {
             ctx.rtvs = [None; 8];
-            let n = if is_valid_ptr(pp_rtvs) {
-                (num_rtvs as usize).min(8)
-            } else {
-                0
-            };
-            ctx.num_rtvs = n;
-            if n > 0 {
+            let n = (num_rtvs as usize).min(8);
+            if n > 0 && is_valid_slice_range(pp_rtvs, n) {
+                ctx.num_rtvs = n;
                 for (i, slot) in ctx.rtvs.iter_mut().enumerate().take(n) {
                     let p = *pp_rtvs.add(i);
                     *slot = valid_obj(p).map(|v| v.payload.object_id());
                 }
+            } else {
+                ctx.num_rtvs = 0;
             }
             ctx.dsv = valid_obj(p_dsv).map(|v| v.payload.object_id());
         }
@@ -6523,7 +6577,7 @@ unsafe fn ctx_om_set_blend_impl(
     };
     with_ctx_state_mut(obj, |ctx| {
         ctx.blend_state_id = valid_obj(p_state).map(|v| v.payload.object_id());
-        if is_valid_ptr(blend_factor) {
+        if is_valid_slice_range(blend_factor, 4) {
             ctx.blend_factor = ptr::read_unaligned(blend_factor.cast::<[f32; 4]>());
         } else {
             ctx.blend_factor = [1.0; 4];
@@ -6576,23 +6630,28 @@ unsafe fn ctx_ia_set_vbs_impl(
         return;
     };
     with_ctx_state_mut(obj, |ctx| {
-        for i in 0..num_buffers as usize {
-            let slot = start_slot as usize + i;
-            if slot >= 32 {
-                break;
-            }
-            let vb_id = if is_valid_ptr(pp_vbs) {
+        let base = start_slot as usize;
+        if base >= 32 {
+            return;
+        }
+        let count = (num_buffers as usize).min(32 - base);
+        let vbs_ok = is_valid_slice_range(pp_vbs, count);
+        let strides_ok = is_valid_slice_range(p_strides, count);
+        let offsets_ok = is_valid_slice_range(p_offsets, count);
+        for i in 0..count {
+            let slot = base + i;
+            let vb_id = if vbs_ok && !pp_vbs.is_null() {
                 valid_obj(*pp_vbs.add(i)).and_then(|v| v.payload.resource_id())
             } else {
                 None
             };
             if let Some(res_id) = vb_id {
-                let stride = if is_valid_ptr(p_strides) {
+                let stride = if strides_ok && !p_strides.is_null() {
                     *p_strides.add(i)
                 } else {
                     0
                 };
-                let offset = if is_valid_ptr(p_offsets) {
+                let offset = if offsets_ok && !p_offsets.is_null() {
                     *p_offsets.add(i)
                 } else {
                     0
@@ -6726,24 +6785,29 @@ unsafe fn set_cbv_slots(
     p_first: *const u32,
     p_num: *const u32,
 ) {
-    for i in 0..num_bufs as usize {
-        let s = start_slot as usize + i;
-        if s >= 14 {
-            break;
-        }
-        let rid = if is_valid_ptr(pp_bufs) {
+    let base = start_slot as usize;
+    if base >= 14 {
+        return;
+    }
+    let count = (num_bufs as usize).min(14 - base);
+    let bufs_ok = is_valid_slice_range(pp_bufs, count);
+    let first_ok = is_valid_slice_range(p_first, count);
+    let num_ok = is_valid_slice_range(p_num, count);
+    for i in 0..count {
+        let s = base + i;
+        let rid = if bufs_ok && !pp_bufs.is_null() {
             valid_obj(*pp_bufs.add(i)).and_then(|v| v.payload.resource_id())
         } else {
             None
         };
         slots[s] = rid.map(|res_id| BoundBufferSlot {
             res_id,
-            first_constant: if is_valid_ptr(p_first) {
+            first_constant: if first_ok && !p_first.is_null() {
                 *p_first.add(i)
             } else {
                 0
             },
-            num_constants: if is_valid_ptr(p_num) {
+            num_constants: if num_ok && !p_num.is_null() {
                 *p_num.add(i)
             } else {
                 0
@@ -6763,9 +6827,10 @@ unsafe fn set_obj_slots<const N: usize>(
         return;
     }
     let count = (num as usize).min(N - base);
+    let objs_ok = is_valid_slice_range(pp_objs, count);
     for i in 0..count {
         let s = base + i;
-        slots[s] = if is_valid_ptr(pp_objs) {
+        slots[s] = if objs_ok && !pp_objs.is_null() {
             valid_obj(*pp_objs.add(i)).map(|v| v.payload.object_id())
         } else {
             None
@@ -7381,7 +7446,10 @@ unsafe fn ctx_update_subresource_impl(
             }
         }
         D3d11ResourceMeta::Texture3D { desc } => {
-            let mip = dst_subresource.min(desc.mip_levels.max(1).saturating_sub(1));
+            if dst_subresource >= desc.mip_levels.max(1) {
+                return;
+            }
+            let mip = dst_subresource;
             let mw = mip_dim(desc.width, mip);
             let mh = mip_dim(desc.height, mip);
             let md = mip_dim(desc.depth, mip);
@@ -7399,20 +7467,28 @@ unsafe fn ctx_update_subresource_impl(
             let dst_rows = dxgi_format_row_count(desc.format, mh) as usize;
             let dst_dp = dst_rp.saturating_mul(dst_rows);
             let (bx, by, bz, bw, bh, bd) = match box_opt {
-                Some(b) => (
-                    b.left.min(mw),
-                    b.top.min(mh),
-                    b.front.min(md),
-                    b.right
-                        .saturating_sub(b.left)
-                        .min(mw.saturating_sub(b.left)),
-                    b.bottom.saturating_sub(b.top).min(mh.saturating_sub(b.top)),
-                    b.back
-                        .saturating_sub(b.front)
-                        .min(md.saturating_sub(b.front)),
-                ),
+                Some(b) => {
+                    if b.right <= b.left || b.bottom <= b.top || b.back <= b.front {
+                        return;
+                    }
+                    (
+                        b.left.min(mw),
+                        b.top.min(mh),
+                        b.front.min(md),
+                        b.right
+                            .saturating_sub(b.left)
+                            .min(mw.saturating_sub(b.left)),
+                        b.bottom.saturating_sub(b.top).min(mh.saturating_sub(b.top)),
+                        b.back
+                            .saturating_sub(b.front)
+                            .min(md.saturating_sub(b.front)),
+                    )
+                }
                 None => (0, 0, 0, mw, mh, md),
             };
+            if bw == 0 || bh == 0 || bd == 0 {
+                return;
+            }
             let bpp = dxgi_format_byte_size(desc.format) as usize;
             let copy_w_bytes = dxgi_format_row_bytes(desc.format, bw) as usize;
             let src_rp = if src_row_pitch == 0 {
@@ -7465,6 +7541,13 @@ unsafe fn ctx_update_subresource_impl(
             res.cpu_dirty = true;
         }
         D3d11ResourceMeta::Texture2D { desc } => {
+            let total_subs = desc
+                .mip_levels
+                .max(1)
+                .saturating_mul(desc.array_size.max(1));
+            if dst_subresource >= total_subs {
+                return;
+            }
             let (_mip, _slice, mw, mh) = resolve_subresource_dims(
                 desc.width,
                 desc.height,
@@ -7480,16 +7563,24 @@ unsafe fn ctx_update_subresource_impl(
                 dst_subresource,
             );
             let (bx, by, bw, bh) = match box_opt {
-                Some(b) => (
-                    b.left.min(mw),
-                    b.top.min(mh),
-                    b.right
-                        .saturating_sub(b.left)
-                        .min(mw.saturating_sub(b.left)),
-                    b.bottom.saturating_sub(b.top).min(mh.saturating_sub(b.top)),
-                ),
+                Some(b) => {
+                    if b.right <= b.left || b.bottom <= b.top || b.back <= b.front {
+                        return;
+                    }
+                    (
+                        b.left.min(mw),
+                        b.top.min(mh),
+                        b.right
+                            .saturating_sub(b.left)
+                            .min(mw.saturating_sub(b.left)),
+                        b.bottom.saturating_sub(b.top).min(mh.saturating_sub(b.top)),
+                    )
+                }
                 None => (0, 0, mw, mh),
             };
+            if bw == 0 || bh == 0 {
+                return;
+            }
             let bpp = dxgi_format_byte_size(desc.format) as usize;
             let copy_w_bytes = dxgi_format_row_bytes(desc.format, bw) as usize;
             let src_rp = if src_row_pitch == 0 {
@@ -7566,6 +7657,16 @@ unsafe fn ctx_map_impl(
     let Some(rid) = res_obj.payload.resource_id() else {
         return E_INVALIDARG;
     };
+    if !matches!(
+        map_type,
+        D3D11_MAP_READ
+            | D3D11_MAP_WRITE
+            | D3D11_MAP_READ_WRITE
+            | D3D11_MAP_WRITE_DISCARD
+            | D3D11_MAP_WRITE_NO_OVERWRITE
+    ) {
+        return E_INVALIDARG;
+    }
     let s = obj.payload.state();
 
     if let D3d11Payload::DeferredDeviceContext { deferred, .. } = &obj.payload {
@@ -7588,7 +7689,10 @@ unsafe fn ctx_map_impl(
                     (desc.byte_width, desc.byte_width, desc.byte_width as usize)
                 }
                 D3d11ResourceMeta::Texture3D { desc } => {
-                    let mip = subresource.min(desc.mip_levels.max(1).saturating_sub(1));
+                    if subresource >= desc.mip_levels.max(1) {
+                        return E_INVALIDARG;
+                    }
+                    let mip = subresource;
                     let mw = mip_dim(desc.width, mip);
                     let mh = mip_dim(desc.height, mip);
                     let md = mip_dim(desc.depth, mip);
@@ -7597,6 +7701,13 @@ unsafe fn ctx_map_impl(
                     (rp, dp, (dp as usize).saturating_mul(md as usize))
                 }
                 D3d11ResourceMeta::Texture2D { desc } => {
+                    let total_subs = desc
+                        .mip_levels
+                        .max(1)
+                        .saturating_mul(desc.array_size.max(1));
+                    if subresource >= total_subs {
+                        return E_INVALIDARG;
+                    }
                     let (_off, rp, dp) = subresource_offset_and_pitch(
                         desc.width,
                         desc.height,
@@ -7722,6 +7833,9 @@ unsafe fn ctx_unmap_impl(this: *mut D3d11ComObject, p_res: *mut D3d11ComObject, 
     let Some(res_obj) = valid_obj(p_res) else {
         return;
     };
+    if !same_device(obj, res_obj) {
+        return;
+    }
     let Some(rid) = res_obj.payload.resource_id() else {
         return;
     };
