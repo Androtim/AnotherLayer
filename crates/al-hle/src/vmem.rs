@@ -62,6 +62,20 @@ const DEFAULT_HEAP_SLAB_BYTES: u64 = 256 * 1024;
 const HEAP_BLOCK_ALIGNMENT: u64 = 16;
 /// Maximum backing allocation permitted for a single `CreateFileMapping2` section (512 MiB).
 pub const MAX_FILE_MAPPING_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum size permitted for a single `VirtualAlloc` / `VirtualAlloc2` region (1 GiB).
+pub const MAX_VIRTUAL_ALLOC_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum size permitted for a single Win64 heap slab or allocation (256 MiB).
+pub const MAX_HEAP_SLAB_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum cumulative backing bytes across all active `CreateFileMapping2` sections (1 GiB).
+pub const MAX_TOTAL_FILE_MAPPING_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum active virtual memory regions tracked simultaneously.
+pub const MAX_ACTIVE_REGIONS: usize = 32_768;
+/// Maximum active private heaps tracked simultaneously.
+pub const MAX_ACTIVE_HEAPS: usize = 1_024;
+/// Maximum active `CreateFileMapping2` section handles tracked simultaneously.
+pub const MAX_ACTIVE_FILE_MAPPINGS: usize = 1_024;
+
+const PAGE_ALLOWED_MODIFIER_MASK: u32 = PAGE_GUARD | 0x0200 | 0x0400;
 
 /// Handle identifying a Win64 guest heap instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -106,6 +120,13 @@ impl PageProtection {
     /// and `PAGE_NOACCESS | PAGE_GUARD`.
     pub fn from_win32_with_guard(protect: u32) -> Result<(Self, bool), AlError> {
         let base = protect & 0xFF;
+        let modifiers = protect & !0xFF;
+        if (modifiers & !PAGE_ALLOWED_MODIFIER_MASK) != 0 {
+            return Err(AlError::invalid_input(
+                "hle::vmem",
+                format!("unsupported page protection modifier flags 0x{protect:x}"),
+            ));
+        }
         let has_guard = (protect & PAGE_GUARD) != 0;
         let prot = match base {
             PAGE_NOACCESS => {
@@ -166,6 +187,11 @@ impl PageProtection {
     #[must_use]
     pub const fn is_readable(self) -> bool {
         !matches!(self, Self::NoAccess)
+    }
+
+    #[must_use]
+    pub const fn is_executable(self) -> bool {
+        matches!(self, Self::Execute | Self::ExecuteRead)
     }
 }
 
@@ -301,7 +327,9 @@ struct VmemRegion {
     size: u64,
     va_span: u64,
     alloc_protect: PageProtection,
+    max_protect: Option<PageProtection>,
     is_placeholder: bool,
+    is_heap_slab: bool,
     mapping_backing: Option<(Arc<Mutex<Vec<u8>>>, u64)>,
     pages: Vec<PageEntry>,
     page_data: BTreeMap<u64, Vec<u8>>,
@@ -309,11 +337,11 @@ struct VmemRegion {
 
 impl VmemRegion {
     fn end(&self) -> u64 {
-        self.base + self.va_span
+        self.base.saturating_add(self.va_span)
     }
 
     fn committed_end(&self) -> u64 {
-        self.base + self.size
+        self.base.saturating_add(self.size)
     }
 }
 
@@ -354,17 +382,20 @@ impl HeapSlab {
             .find(|(_, len)| **len >= aligned_len)
             .map(|(off, len)| (*off, *len));
         let (off, avail) = found?;
+        let next_off = off.checked_add(aligned_len)?;
+        let start = usize::try_from(off).ok()?;
+        let end = usize::try_from(next_off).ok()?;
+        if end > self.data.len() {
+            return None;
+        }
         self.free_blocks.remove(&off);
         if avail > aligned_len {
-            self.free_blocks
-                .insert(off + aligned_len, avail - aligned_len);
+            self.free_blocks.insert(next_off, avail - aligned_len);
         }
         if zero {
-            let start = off as usize;
-            let end = start + aligned_len as usize;
             self.data[start..end].fill(0);
         }
-        self.live_count += 1;
+        self.live_count = self.live_count.saturating_add(1);
         Some(off)
     }
 
@@ -374,21 +405,32 @@ impl HeapSlab {
     }
 
     fn try_extend_in_place(&mut self, offset: u64, old_len: u64, new_len: u64, zero: bool) -> bool {
-        let tail = offset + old_len;
-        let extra = new_len - old_len;
+        let Some(tail) = offset.checked_add(old_len) else {
+            return false;
+        };
+        let Some(extra) = new_len.checked_sub(old_len) else {
+            return false;
+        };
         let Some(&avail_after) = self.free_blocks.get(&tail) else {
             return false;
         };
         if avail_after < extra {
             return false;
         }
+        let Some(next_tail) = tail.checked_add(extra) else {
+            return false;
+        };
+        let (Ok(start), Ok(end)) = (usize::try_from(tail), usize::try_from(next_tail)) else {
+            return false;
+        };
+        if end > self.data.len() {
+            return false;
+        }
         self.free_blocks.remove(&tail);
         if avail_after > extra {
-            self.free_blocks.insert(tail + extra, avail_after - extra);
+            self.free_blocks.insert(next_tail, avail_after - extra);
         }
         if zero {
-            let start = tail as usize;
-            let end = start + extra as usize;
             self.data[start..end].fill(0);
         }
         true
@@ -396,7 +438,9 @@ impl HeapSlab {
 
     fn shrink_in_place(&mut self, offset: u64, old_len: u64, new_len: u64) {
         if new_len < old_len {
-            insert_coalesced_range(&mut self.free_blocks, offset + new_len, old_len - new_len);
+            if let Some(tail) = offset.checked_add(new_len) {
+                insert_coalesced_range(&mut self.free_blocks, tail, old_len - new_len);
+            }
         }
     }
 }
@@ -466,6 +510,9 @@ impl GuestVmemManager {
             false,
         )
         .expect("initial process heap slab fits in guest VA space");
+        if let Some(reg) = inner.regions.get_mut(&slab_base) {
+            reg.is_heap_slab = true;
+        }
         inner.heaps.insert(
             DEFAULT_PROCESS_HEAP.0,
             HeapState {
@@ -551,6 +598,12 @@ impl GuestVmemManager {
         let is_replace =
             (alloc_type & MEM_REPLACE_PLACEHOLDER) != 0 && (alloc_type & MEM_RESERVE) != 0;
 
+        if is_placeholder && is_replace {
+            return Err(AlError::invalid_input(
+                "hle::vmem",
+                "VirtualAlloc2 cannot combine MEM_RESERVE_PLACEHOLDER and MEM_REPLACE_PLACEHOLDER",
+            ));
+        }
         if is_placeholder
             && ((alloc_type & MEM_COMMIT) != 0 || validated_prot != PageProtection::NoAccess)
         {
@@ -558,6 +611,22 @@ impl GuestVmemManager {
                 "hle::vmem",
                 "MEM_RESERVE_PLACEHOLDER requires MEM_RESERVE | MEM_RESERVE_PLACEHOLDER and PAGE_NOACCESS",
             ));
+        }
+        if is_placeholder {
+            if size == 0 || (size % GUEST_ALLOC_GRANULARITY) != 0 {
+                return Err(AlError::invalid_input(
+                    "hle::vmem",
+                    "MEM_RESERVE_PLACEHOLDER requires 64 KiB aligned non-zero size",
+                ));
+            }
+            if let Some(a) = req_addr {
+                if (a % GUEST_ALLOC_GRANULARITY) != 0 {
+                    return Err(AlError::invalid_input(
+                        "hle::vmem",
+                        "MEM_RESERVE_PLACEHOLDER requires 64 KiB aligned base address",
+                    ));
+                }
+            }
         }
 
         let mut guard = self
@@ -635,8 +704,36 @@ impl GuestVmemManager {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.file_mappings.len() >= MAX_ACTIVE_FILE_MAPPINGS {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::vmem",
+                format!(
+                    "CreateFileMapping2 active handle limit ({MAX_ACTIVE_FILE_MAPPINGS}) reached"
+                ),
+            ));
+        }
+        let current_total_mapping_bytes: u64 = guard
+            .file_mappings
+            .values()
+            .fold(0u64, |acc, s| acc.saturating_add(s.max_size));
+        if current_total_mapping_bytes.saturating_add(aligned_max) > MAX_TOTAL_FILE_MAPPING_BYTES {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::vmem",
+                format!(
+                    "CreateFileMapping2 cumulative backing exceeds {MAX_TOTAL_FILE_MAPPING_BYTES} byte limit"
+                ),
+            ));
+        }
         let id = guard.next_mapping_id;
-        guard.next_mapping_id += 1;
+        guard.next_mapping_id = id.checked_add(1).ok_or_else(|| {
+            AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::vmem",
+                "file mapping handle space exhausted",
+            )
+        })?;
         guard.file_mappings.insert(
             id,
             FileMappingSection {
@@ -691,9 +788,31 @@ impl GuestVmemManager {
                 )
             })?;
         if prot.is_writable() && !section.max_protect.is_writable() {
+            if section.max_protect.is_executable() {
+                self.rwx_rejections.fetch_add(1, Ordering::Relaxed);
+                return Err(AlError::new(
+                    ErrorKind::PolicyViolation,
+                    "hle::vmem",
+                    "W^X policy violation: MapViewOfFile3 cannot map executable section as writable",
+                ));
+            }
             return Err(AlError::invalid_input(
                 "hle::vmem",
                 "MapViewOfFile3 requested write access on read-only section",
+            ));
+        }
+        if prot.is_executable() && !section.max_protect.is_executable() {
+            if section.max_protect.is_writable() {
+                self.rwx_rejections.fetch_add(1, Ordering::Relaxed);
+                return Err(AlError::new(
+                    ErrorKind::PolicyViolation,
+                    "hle::vmem",
+                    "W^X policy violation: MapViewOfFile3 cannot map writable section as executable",
+                ));
+            }
+            return Err(AlError::invalid_input(
+                "hle::vmem",
+                "MapViewOfFile3 requested execute access on non-executable section",
             ));
         }
         if offset >= section.max_size {
@@ -726,7 +845,7 @@ impl GuestVmemManager {
                     "MapViewOfFile3(MEM_REPLACE_PLACEHOLDER) requires non-null base_address",
                 )
             })?;
-            replace_placeholder_locked(
+            let base = replace_placeholder_locked(
                 &mut guard,
                 target,
                 effective_size,
@@ -734,7 +853,11 @@ impl GuestVmemManager {
                 prot,
                 false,
                 Some((Arc::clone(&section.backing), offset)),
-            )?
+            )?;
+            if let Some(reg) = guard.regions.get_mut(&base) {
+                reg.max_protect = Some(section.max_protect);
+            }
+            base
         } else {
             let base = virtual_alloc2_locked(
                 &mut guard,
@@ -748,6 +871,7 @@ impl GuestVmemManager {
             )?;
             if let Some(reg) = guard.regions.get_mut(&base) {
                 reg.mapping_backing = Some((Arc::clone(&section.backing), offset));
+                reg.max_protect = Some(section.max_protect);
             }
             base
         };
@@ -774,16 +898,22 @@ impl GuestVmemManager {
                 AlError::invalid_input("hle::vmem", "missing mapped region for UnmapViewOfFile2")
             })?;
             reg.mapping_backing = None;
+            reg.max_protect = None;
             reg.is_placeholder = true;
             reg.alloc_protect = PageProtection::NoAccess;
-            for p in &mut reg.pages {
-                p.committed = false;
-                p.protect = PageProtection::NoAccess;
-                p.guard = false;
-            }
+            reg.size = reg.va_span;
+            let page_count = (reg.va_span / GUEST_PAGE_SIZE) as usize;
+            reg.pages = vec![
+                PageEntry {
+                    committed: false,
+                    protect: PageProtection::NoAccess,
+                    guard: false,
+                };
+                page_count
+            ];
             reg.page_data.clear();
         } else {
-            let _ = virtual_free_locked(&mut guard, base_address, 0, MEM_RELEASE)?;
+            let _ = virtual_free_locked(&mut guard, base_address, 0, MEM_RELEASE, true)?;
         }
         Ok(())
     }
@@ -819,6 +949,44 @@ impl GuestVmemManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_, region) = find_region_mut(&mut guard.regions, page_start, page_end)?;
+        if region.is_placeholder {
+            return Err(AlError::invalid_input(
+                "hle::vmem",
+                format!(
+                    "VirtualProtect cannot protect unreplaced placeholder at 0x{page_start:016x}"
+                ),
+            ));
+        }
+        if let Some(max_prot) = region.max_protect {
+            if new_prot.is_writable() && !max_prot.is_writable() {
+                if max_prot.is_executable() {
+                    self.rwx_rejections.fetch_add(1, Ordering::Relaxed);
+                    return Err(AlError::new(
+                        ErrorKind::PolicyViolation,
+                        "hle::vmem",
+                        "W^X policy violation: VirtualProtect cannot make executable section view writable",
+                    ));
+                }
+                return Err(AlError::invalid_input(
+                    "hle::vmem",
+                    "VirtualProtect cannot grant write access on read-only file mapping view",
+                ));
+            }
+            if new_prot.is_executable() && !max_prot.is_executable() {
+                if max_prot.is_writable() {
+                    self.rwx_rejections.fetch_add(1, Ordering::Relaxed);
+                    return Err(AlError::new(
+                        ErrorKind::PolicyViolation,
+                        "hle::vmem",
+                        "W^X policy violation: VirtualProtect cannot make writable section view executable",
+                    ));
+                }
+                return Err(AlError::invalid_input(
+                    "hle::vmem",
+                    "VirtualProtect cannot grant execute access on non-executable file mapping view",
+                ));
+            }
+        }
         let start_idx = ((page_start - region.base) / GUEST_PAGE_SIZE) as usize;
         let end_idx = ((page_end - region.base) / GUEST_PAGE_SIZE) as usize;
 
@@ -856,7 +1024,7 @@ impl GuestVmemManager {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let freed = virtual_free_locked(&mut guard, addr, size, free_type)?;
+        let freed = virtual_free_locked(&mut guard, addr, size, free_type, false)?;
         self.total_virtual_frees.fetch_add(1, Ordering::Relaxed);
         Ok(freed)
     }
@@ -939,12 +1107,19 @@ impl GuestVmemManager {
         if let Some(&heap_id) = guard.ptr_to_heap.range(..=addr).next_back().map(|(_, h)| h) {
             if let Some(heap) = guard.heaps.get_mut(&heap_id) {
                 if let Some((&alloc_base, meta)) = heap.allocs.range(..=addr).next_back() {
-                    if end_addr <= alloc_base + meta.aligned_len {
+                    if alloc_base
+                        .checked_add(meta.aligned_len)
+                        .is_some_and(|alloc_end| end_addr <= alloc_end)
+                    {
                         let inner_off = (addr - alloc_base) as usize;
                         let slab = &mut heap.slabs[meta.slab_idx];
                         let s = meta.offset as usize + inner_off;
-                        slab.data[s..s + data.len()].copy_from_slice(data);
-                        return Ok(());
+                        if s.checked_add(data.len())
+                            .is_some_and(|e| e <= slab.data.len())
+                        {
+                            slab.data[s..s + data.len()].copy_from_slice(data);
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -1035,9 +1210,8 @@ impl GuestVmemManager {
         addr: u64,
         len: usize,
     ) -> Result<Vec<u8>, GuestMemoryFault> {
-        let mut out = vec![0u8; len];
         if len == 0 {
-            return Ok(out);
+            return Ok(Vec::new());
         }
         let end_addr = addr
             .checked_add(len as u64)
@@ -1052,12 +1226,16 @@ impl GuestVmemManager {
         if let Some(&heap_id) = guard.ptr_to_heap.range(..=addr).next_back().map(|(_, h)| h) {
             if let Some(heap) = guard.heaps.get(&heap_id) {
                 if let Some((&alloc_base, meta)) = heap.allocs.range(..=addr).next_back() {
-                    if end_addr <= alloc_base + meta.aligned_len {
+                    if alloc_base
+                        .checked_add(meta.aligned_len)
+                        .is_some_and(|alloc_end| end_addr <= alloc_end)
+                    {
                         let inner_off = (addr - alloc_base) as usize;
                         let slab = &heap.slabs[meta.slab_idx];
                         let s = meta.offset as usize + inner_off;
-                        out.copy_from_slice(&slab.data[s..s + len]);
-                        return Ok(out);
+                        if s.checked_add(len).is_some_and(|e| e <= slab.data.len()) {
+                            return Ok(slab.data[s..s + len].to_vec());
+                        }
                     }
                 }
             }
@@ -1110,14 +1288,14 @@ impl GuestVmemManager {
                 .checked_add(len)
                 .is_some_and(|end| end <= slice.len())
             {
-                out.copy_from_slice(&slice[rel_off..rel_off + len]);
-                return Ok(out);
+                return Ok(slice[rel_off..rel_off + len].to_vec());
             }
             return Err(GuestMemoryFault::AccessViolation {
                 fault_va: addr,
                 is_write: false,
             });
         }
+        let mut out = vec![0u8; len];
         let mut cursor = 0usize;
         while cursor < len {
             let cur_va = addr + cursor as u64;
@@ -1158,6 +1336,15 @@ impl GuestVmemManager {
             initial_size.max(GUEST_ALLOC_GRANULARITY),
             GUEST_ALLOC_GRANULARITY,
         )?;
+        if slab_bytes > MAX_HEAP_SLAB_BYTES {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::vmem",
+                format!(
+                    "HeapCreate initial slab {slab_bytes} exceeds {MAX_HEAP_SLAB_BYTES} byte limit"
+                ),
+            ));
+        }
         if maximum_size != 0 && maximum_size < slab_bytes {
             return Err(AlError::invalid_input(
                 "hle::vmem",
@@ -1168,6 +1355,13 @@ impl GuestVmemManager {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.heaps.len() >= MAX_ACTIVE_HEAPS {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::vmem",
+                format!("HeapCreate active heap limit ({MAX_ACTIVE_HEAPS}) reached"),
+            ));
+        }
         let slab_base = virtual_alloc_locked(
             &mut guard,
             None,
@@ -1176,8 +1370,17 @@ impl GuestVmemManager {
             PageProtection::ReadWrite,
             false,
         )?;
+        if let Some(reg) = guard.regions.get_mut(&slab_base) {
+            reg.is_heap_slab = true;
+        }
         let id = guard.next_heap_id;
-        guard.next_heap_id += 0x1000;
+        guard.next_heap_id = id.checked_add(0x1000).ok_or_else(|| {
+            AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::vmem",
+                "heap handle space exhausted",
+            )
+        })?;
         let handle = HeapHandle(id);
         guard.heaps.insert(
             id,
@@ -1194,6 +1397,13 @@ impl GuestVmemManager {
     /// Win32 `HeapAlloc`: allocates a 16-byte aligned block from `heap` (grows via `VirtualAlloc`).
     pub fn heap_alloc(&self, heap: HeapHandle, flags: u32, bytes: u64) -> Result<u64, AlError> {
         let aligned_len = align_up_checked(bytes.max(1), HEAP_BLOCK_ALIGNMENT)?;
+        if aligned_len > MAX_HEAP_SLAB_BYTES {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::vmem",
+                format!("HeapAlloc size {aligned_len} exceeds {MAX_HEAP_SLAB_BYTES} byte limit"),
+            ));
+        }
         let zero = (flags & HEAP_ZERO_MEMORY) != 0;
 
         let mut guard = self
@@ -1220,6 +1430,13 @@ impl GuestVmemManager {
             ));
         }
         let aligned_new = align_up_checked(bytes.max(1), HEAP_BLOCK_ALIGNMENT)?;
+        if aligned_new > MAX_HEAP_SLAB_BYTES {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::vmem",
+                format!("HeapReAlloc size {aligned_new} exceeds {MAX_HEAP_SLAB_BYTES} byte limit"),
+            ));
+        }
         let zero = (flags & HEAP_ZERO_MEMORY) != 0;
 
         let mut guard = self
@@ -1310,7 +1527,7 @@ impl GuestVmemManager {
         }
         for slab in hstate.slabs {
             if slab.size > 0 {
-                let _ = virtual_free_locked(&mut guard, slab.base, 0, MEM_RELEASE);
+                let _ = virtual_free_locked(&mut guard, slab.base, 0, MEM_RELEASE, true);
             }
         }
         Ok(true)
@@ -1702,20 +1919,27 @@ fn allocate_va_span_aligned(
 
     let mut chosen: Option<(u64, u64, u64)> = None;
     for (&fs, &fl) in &state.free_va_ranges {
-        let fe = fs + fl;
-        let cand_start = align_up_checked(fs.max(min_addr), align)?;
-        if cand_start.saturating_add(va_span) <= fe.min(max_end) {
+        let Some(fe) = fs.checked_add(fl) else {
+            continue;
+        };
+        let Ok(cand_start) = align_up_checked(fs.max(min_addr), align) else {
+            continue;
+        };
+        let Some(cand_end) = cand_start.checked_add(va_span) else {
+            continue;
+        };
+        if cand_end <= fe.min(max_end) {
             chosen = Some((fs, fl, cand_start));
             break;
         }
     }
     if let Some((fs, fl, cand_start)) = chosen {
         state.free_va_ranges.remove(&fs);
-        let fe = fs + fl;
+        let fe = fs.saturating_add(fl);
         if cand_start > fs {
             insert_coalesced_range(&mut state.free_va_ranges, fs, cand_start - fs);
         }
-        let cand_end = cand_start + va_span;
+        let cand_end = cand_start.saturating_add(va_span);
         if fe > cand_end {
             insert_coalesced_range(&mut state.free_va_ranges, cand_end, fe - cand_end);
         }
@@ -1723,7 +1947,13 @@ fn allocate_va_span_aligned(
     }
 
     let cursor_start = state.next_va_cursor.max(min_addr);
-    let aligned_addr = align_up_checked(cursor_start, align)?;
+    let aligned_addr = align_up_checked(cursor_start, align).map_err(|_| {
+        AlError::new(
+            ErrorKind::BudgetExhausted,
+            "hle::vmem",
+            "guest VA alignment overflow for address requirements",
+        )
+    })?;
     let next = aligned_addr
         .checked_add(va_span)
         .ok_or_else(|| AlError::new(ErrorKind::BudgetExhausted, "hle::vmem", "VA overflow"))?;
@@ -1771,12 +2001,12 @@ fn reserve_specific_va_span(
     let overlapping_free: Vec<(u64, u64)> = state
         .free_va_ranges
         .iter()
-        .filter(|(&fs, &fl)| fs < end && fs + fl > base)
+        .filter(|(&fs, &fl)| fs < end && fs.saturating_add(fl) > base)
         .map(|(&fs, &fl)| (fs, fl))
         .collect();
     for (fs, fl) in overlapping_free {
         state.free_va_ranges.remove(&fs);
-        let fe = fs + fl;
+        let fe = fs.saturating_add(fl);
         if fs < base {
             state.free_va_ranges.insert(fs, base - fs);
         }
@@ -1874,6 +2104,14 @@ fn virtual_alloc2_locked(
         }
     }
 
+    if state.regions.len() >= MAX_ACTIVE_REGIONS {
+        return Err(AlError::new(
+            ErrorKind::BudgetExhausted,
+            "hle::vmem",
+            format!("VirtualAlloc active region limit ({MAX_ACTIVE_REGIONS}) reached"),
+        ));
+    }
+
     let (base, aligned_size, va_span) = match req_addr {
         Some(a) => {
             // Spec: Win32 `VirtualAlloc` rounds `lpAddress` down to 64 KiB allocation granularity
@@ -1884,12 +2122,30 @@ fn virtual_alloc2_locked(
             })?;
             let aligned_end = align_up_checked(req_end, GUEST_PAGE_SIZE)?;
             let aligned_size = aligned_end - req_base;
+            if aligned_size > MAX_VIRTUAL_ALLOC_BYTES {
+                return Err(AlError::new(
+                    ErrorKind::BudgetExhausted,
+                    "hle::vmem",
+                    format!(
+                        "VirtualAlloc aligned size {aligned_size} exceeds {MAX_VIRTUAL_ALLOC_BYTES} byte limit"
+                    ),
+                ));
+            }
             let va_span = align_up_checked(aligned_size, GUEST_ALLOC_GRANULARITY)?;
             let reserved = reserve_specific_va_span(state, req_base, va_span)?;
             (reserved, aligned_size, va_span)
         }
         None => {
             let aligned_size = align_up_checked(size, GUEST_PAGE_SIZE)?;
+            if aligned_size > MAX_VIRTUAL_ALLOC_BYTES {
+                return Err(AlError::new(
+                    ErrorKind::BudgetExhausted,
+                    "hle::vmem",
+                    format!(
+                        "VirtualAlloc aligned size {aligned_size} exceeds {MAX_VIRTUAL_ALLOC_BYTES} byte limit"
+                    ),
+                ));
+            }
             let va_span = align_up_checked(aligned_size, GUEST_ALLOC_GRANULARITY)?;
             let allocated = allocate_va_span_aligned(state, va_span, addr_reqs)?;
             (allocated, aligned_size, va_span)
@@ -1918,7 +2174,9 @@ fn virtual_alloc2_locked(
             size: aligned_size,
             va_span,
             alloc_protect: prot,
+            max_protect: None,
             is_placeholder,
+            is_heap_slab: false,
             mapping_backing: None,
             pages: vec![initial_entry; page_count],
             page_data: BTreeMap::new(),
@@ -1961,7 +2219,12 @@ fn replace_placeholder_locked(
             format!("range [0x{target:016x}, 0x{end:016x}) is not an uncommitted placeholder"),
         ));
     }
-    let old = state.regions.remove(&reg_base).unwrap();
+    let old = state.regions.remove(&reg_base).ok_or_else(|| {
+        AlError::invalid_input(
+            "hle::vmem",
+            format!("placeholder region at 0x{reg_base:016x} disappeared"),
+        )
+    })?;
     if target > reg_base {
         let prefix_span = target - reg_base;
         let prefix_pages = (prefix_span / GUEST_PAGE_SIZE) as usize;
@@ -1972,7 +2235,9 @@ fn replace_placeholder_locked(
                 size: prefix_span,
                 va_span: prefix_span,
                 alloc_protect: PageProtection::NoAccess,
+                max_protect: None,
                 is_placeholder: true,
+                is_heap_slab: false,
                 mapping_backing: None,
                 pages: vec![
                     PageEntry {
@@ -1996,7 +2261,9 @@ fn replace_placeholder_locked(
                 size: suffix_span,
                 va_span: suffix_span,
                 alloc_protect: PageProtection::NoAccess,
+                max_protect: None,
                 is_placeholder: true,
+                is_heap_slab: false,
                 mapping_backing: None,
                 pages: vec![
                     PageEntry {
@@ -2019,7 +2286,9 @@ fn replace_placeholder_locked(
             size: aligned_size,
             va_span: span,
             alloc_protect: prot,
+            max_protect: None,
             is_placeholder: false,
+            is_heap_slab: false,
             mapping_backing,
             pages: vec![
                 PageEntry {
@@ -2044,6 +2313,7 @@ fn virtual_free_locked(
     addr: u64,
     size: u64,
     free_type: u32,
+    allow_internal_release: bool,
 ) -> Result<u64, AlError> {
     if free_type == (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) {
         if size == 0
@@ -2124,7 +2394,9 @@ fn virtual_free_locked(
                 size,
                 va_span: size,
                 alloc_protect: PageProtection::NoAccess,
+                max_protect: None,
                 is_placeholder: true,
+                is_heap_slab: false,
                 mapping_backing: None,
                 pages: vec![
                     PageEntry {
@@ -2146,6 +2418,24 @@ fn virtual_free_locked(
                 "hle::vmem",
                 "VirtualFree(MEM_RELEASE) requires dwSize == 0",
             ));
+        }
+        if !allow_internal_release {
+            if state.mapped_views.contains_key(&addr) {
+                return Err(AlError::invalid_input(
+                    "hle::vmem",
+                    format!(
+                        "VirtualFree(MEM_RELEASE) cannot release mapped view 0x{addr:016x}; use UnmapViewOfFile"
+                    ),
+                ));
+            }
+            if state.regions.get(&addr).is_some_and(|r| r.is_heap_slab) {
+                return Err(AlError::invalid_input(
+                    "hle::vmem",
+                    format!(
+                        "VirtualFree(MEM_RELEASE) cannot release active heap slab 0x{addr:016x}"
+                    ),
+                ));
+            }
         }
         let region = state.regions.remove(&addr).ok_or_else(|| {
             AlError::invalid_input(
@@ -2239,6 +2529,13 @@ fn heap_alloc_locked(
         aligned_len.max(DEFAULT_HEAP_SLAB_BYTES),
         GUEST_ALLOC_GRANULARITY,
     )?;
+    if grow_bytes > MAX_HEAP_SLAB_BYTES {
+        return Err(AlError::new(
+            ErrorKind::BudgetExhausted,
+            "hle::vmem",
+            format!("heap slab growth {grow_bytes} exceeds {MAX_HEAP_SLAB_BYTES} byte limit"),
+        ));
+    }
     if max_size != 0 && current_total.saturating_add(grow_bytes) > max_size {
         return Err(AlError::new(
             ErrorKind::BudgetExhausted,
@@ -2255,6 +2552,9 @@ fn heap_alloc_locked(
         PageProtection::ReadWrite,
         false,
     )?;
+    if let Some(reg) = state.regions.get_mut(&new_base) {
+        reg.is_heap_slab = true;
+    }
     let mut new_slab = HeapSlab::new(new_base, grow_bytes);
     let offset = new_slab.alloc_block(aligned_len, zero).ok_or_else(|| {
         AlError::new(ErrorKind::BudgetExhausted, "hle::vmem", "slab alloc failed")
@@ -2298,7 +2598,7 @@ fn heap_free_locked(state: &mut VmemState, heap: HeapHandle, ptr: u64) -> Result
         slab.size = 0;
         slab.data.clear();
         slab.free_blocks.clear();
-        let _ = virtual_free_locked(state, base, 0, MEM_RELEASE);
+        let _ = virtual_free_locked(state, base, 0, MEM_RELEASE, true);
     }
     Ok(())
 }

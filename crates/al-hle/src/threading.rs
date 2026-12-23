@@ -37,8 +37,56 @@ pub const CREATE_WAITABLE_TIMER_MANUAL_RESET: u32 = 0x0000_0001;
 pub const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
 pub const MAX_TLS_SLOTS: u32 = 1088;
 pub const MAX_FLS_SLOTS: u32 = 4096;
+/// Win32 `MAXIMUM_WAIT_OBJECTS` limit for `WaitForMultipleObjects`.
+pub const MAXIMUM_WAIT_OBJECTS: usize = 64;
+/// Maximum simultaneous sync handles (events, semaphores, mutexes, timers, threads).
+pub const MAX_SYNC_OBJECTS: usize = 65_536;
+/// Maximum UTF-8 byte length stored for `SetThreadDescription`.
+pub const MAX_THREAD_DESCRIPTION_BYTES: usize = 4_096;
+/// Maximum UTF-8 byte length permitted for named mutex keys.
+pub const MAX_MUTEX_NAME_BYTES: usize = 1_024;
+/// Maximum queued entries retained in the waitable-timer scheduler heap before stale pruning.
+const MAX_SCHEDULED_TIMER_QUEUE: usize = 4_096;
+/// Safe upper horizon (10 years) used when clamping extreme `Instant` arithmetic.
+const MAX_TIMER_HORIZON: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 const ADDRESS_WAIT_SHARDS: usize = 64;
 const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+
+fn checked_instant_after(now: Instant, dur: Duration) -> Instant {
+    now.checked_add(dur)
+        .or_else(|| now.checked_add(MAX_TIMER_HORIZON))
+        .unwrap_or(now)
+}
+
+fn sanitize_thread_name(name: &str) -> String {
+    let before_nul = name.split('\0').next().unwrap_or("");
+    let mut out = String::new();
+    for ch in before_nul.chars() {
+        if out.len() + ch.len_utf8() > 64 {
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        "al-guest-thread".to_owned()
+    } else {
+        out
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(max_bytes);
+    for ch in s.chars() {
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
 
 /// Callback invoked when an FLS slot is freed or when a thread/fiber exits with a non-zero slot value.
 pub type FlsCallback = Arc<dyn Fn(u64) + Send + Sync>;
@@ -510,7 +558,7 @@ impl TimerScheduler {
                         }
                         if let Some(period) = g.period {
                             let now = Instant::now();
-                            let next_due = (entry.due + period).max(now);
+                            let next_due = checked_instant_after(entry.due, period).max(now);
                             rearm.push(ScheduledTimerEntry {
                                 due: next_due,
                                 seq: 0,
@@ -564,6 +612,17 @@ impl TimerScheduler {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let seq = q.next_seq;
         q.next_seq = q.next_seq.wrapping_add(1);
+        if q.heap.len() >= MAX_SCHEDULED_TIMER_QUEUE {
+            q.heap.retain(|Reverse(item)| {
+                item.timer.upgrade().is_some_and(|t| {
+                    t.inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .generation
+                        == item.generation
+                })
+            });
+        }
         q.heap.push(Reverse(ScheduledTimerEntry {
             due,
             seq,
@@ -818,6 +877,20 @@ impl ThreadingRuntime {
                 srw.readers_cv.notify_all();
             }
         }
+        let inits: Vec<Arc<InitOnceState>> = self
+            .init_onces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for init in inits {
+            let _g = init
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            init.cv.notify_all();
+        }
     }
 
     /// Reports whether process-wide exit has been signaled.
@@ -835,7 +908,7 @@ impl ThreadingRuntime {
             thread::yield_now();
             return;
         }
-        let deadline = Instant::now() + Duration::from_millis(u64::from(ms));
+        let deadline = checked_instant_after(Instant::now(), Duration::from_millis(u64::from(ms)));
         let mut flag = self
             .exit_cv
             .0
@@ -909,10 +982,11 @@ impl ThreadingRuntime {
                 format!("SetThreadDescription unknown thread handle 0x{thread_handle:x}"),
             )
         })?;
+        let clean_desc = truncate_utf8_bytes(&description.into(), MAX_THREAD_DESCRIPTION_BYTES);
         self.thread_descriptions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(tid, description.into());
+            .insert(tid, clean_desc);
         recorder.record_hle_call(
             "KERNEL32.dll",
             "SetThreadDescription",
@@ -1058,8 +1132,27 @@ impl ThreadingRuntime {
             .fibers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(prev) = fibers.get_mut(&prev_fiber) {
-            prev.owner_os_tid = None;
+        // Validate target BEFORE mutating prev_fiber so failed switches never corrupt ownership.
+        {
+            let target = fibers.get(&target_fiber_id).ok_or_else(|| {
+                AlError::invalid_input(
+                    "hle::threading",
+                    format!("SwitchToFiber unknown fiber 0x{target_fiber_id:x}"),
+                )
+            })?;
+            if let Some(other_tid) = target.owner_os_tid {
+                if other_tid != os_tid {
+                    return Err(AlError::invalid_input(
+                        "hle::threading",
+                        format!("fiber 0x{target_fiber_id:x} is active on another OS thread"),
+                    ));
+                }
+            }
+        }
+        if prev_fiber != target_fiber_id {
+            if let Some(prev) = fibers.get_mut(&prev_fiber) {
+                prev.owner_os_tid = None;
+            }
         }
         let target = fibers.get_mut(&target_fiber_id).ok_or_else(|| {
             AlError::invalid_input(
@@ -1067,16 +1160,8 @@ impl ThreadingRuntime {
                 format!("SwitchToFiber unknown fiber 0x{target_fiber_id:x}"),
             )
         })?;
-        if let Some(other_tid) = target.owner_os_tid {
-            if other_tid != os_tid {
-                return Err(AlError::invalid_input(
-                    "hle::threading",
-                    format!("fiber 0x{target_fiber_id:x} is active on another OS thread"),
-                ));
-            }
-        }
         target.owner_os_tid = Some(os_tid);
-        target.switch_count += 1;
+        target.switch_count = target.switch_count.saturating_add(1);
         let ret = (prev_fiber, target.start_address, target.parameter);
         active_map.insert(os_tid, target_fiber_id);
         recorder.record_hle_call("KERNEL32.dll", "SwitchToFiber", HleCallDisposition::Handled);
@@ -1413,10 +1498,10 @@ impl ThreadingRuntime {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.waiting_writers += 1;
+        guard.waiting_writers = guard.waiting_writers.saturating_add(1);
         while guard.exclusive || guard.shared_readers > 0 {
             if self.exiting.load(Ordering::Acquire) {
-                guard.waiting_writers -= 1;
+                guard.waiting_writers = guard.waiting_writers.saturating_sub(1);
                 return;
             }
             guard = srw
@@ -1424,7 +1509,7 @@ impl ThreadingRuntime {
                 .wait(guard)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        guard.waiting_writers -= 1;
+        guard.waiting_writers = guard.waiting_writers.saturating_sub(1);
         guard.exclusive = true;
         drop(guard);
         recorder.record_hle_call(
@@ -1462,18 +1547,26 @@ impl ThreadingRuntime {
 
     /// `ReleaseSRWLockExclusive` shim.
     pub fn release_srw_lock_exclusive(&self, lock_addr: u64, recorder: &FlightRecorder) {
-        let srw = self.get_or_create_srw(lock_addr);
-        let mut guard = srw
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.exclusive = false;
-        if guard.waiting_writers > 0 {
-            srw.writers_cv.notify_one();
-        } else {
-            srw.readers_cv.notify_all();
+        let srw_opt = {
+            let shard = addr_bucket_index(lock_addr, self.srw_locks.len());
+            self.srw_locks[shard]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&lock_addr)
+                .cloned()
+        };
+        if let Some(srw) = srw_opt {
+            let mut guard = srw
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.exclusive = false;
+            if guard.waiting_writers > 0 {
+                srw.writers_cv.notify_one();
+            } else {
+                srw.readers_cv.notify_all();
+            }
         }
-        drop(guard);
         recorder.record_hle_call(
             "KERNEL32.dll",
             "ReleaseSRWLockExclusive",
@@ -1497,7 +1590,7 @@ impl ThreadingRuntime {
                 .wait(guard)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        guard.shared_readers += 1;
+        guard.shared_readers = guard.shared_readers.saturating_add(1);
         drop(guard);
         recorder.record_hle_call(
             "KERNEL32.dll",
@@ -1514,7 +1607,7 @@ impl ThreadingRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let acquired = if !guard.exclusive && guard.waiting_writers == 0 {
-            guard.shared_readers += 1;
+            guard.shared_readers = guard.shared_readers.saturating_add(1);
             true
         } else {
             false
@@ -1530,16 +1623,24 @@ impl ThreadingRuntime {
 
     /// `ReleaseSRWLockShared` shim.
     pub fn release_srw_lock_shared(&self, lock_addr: u64, recorder: &FlightRecorder) {
-        let srw = self.get_or_create_srw(lock_addr);
-        let mut guard = srw
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.shared_readers = guard.shared_readers.saturating_sub(1);
-        if guard.shared_readers == 0 && guard.waiting_writers > 0 {
-            srw.writers_cv.notify_one();
+        let srw_opt = {
+            let shard = addr_bucket_index(lock_addr, self.srw_locks.len());
+            self.srw_locks[shard]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&lock_addr)
+                .cloned()
+        };
+        if let Some(srw) = srw_opt {
+            let mut guard = srw
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.shared_readers = guard.shared_readers.saturating_sub(1);
+            if guard.shared_readers == 0 && guard.waiting_writers > 0 {
+                srw.writers_cv.notify_one();
+            }
         }
-        drop(guard);
         recorder.record_hle_call(
             "KERNEL32.dll",
             "ReleaseSRWLockShared",
@@ -1684,6 +1785,46 @@ impl ThreadingRuntime {
                 "InitOnceBeginInitialize rejects simultaneous INIT_ONCE_CHECK_ONLY and INIT_ONCE_ASYNC",
             ));
         }
+        if (flags & INIT_ONCE_CHECK_ONLY) != 0 {
+            let state_opt = self
+                .init_onces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&init_once_addr)
+                .cloned();
+            let result = match state_opt {
+                Some(state) => {
+                    let g = state
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if g.completed {
+                        InitOnceBeginResult {
+                            succeeded: true,
+                            pending: false,
+                            context: g.context,
+                        }
+                    } else {
+                        InitOnceBeginResult {
+                            succeeded: false,
+                            pending: false,
+                            context: 0,
+                        }
+                    }
+                }
+                None => InitOnceBeginResult {
+                    succeeded: false,
+                    pending: false,
+                    context: 0,
+                },
+            };
+            recorder.record_hle_call(
+                "KERNEL32.dll",
+                "InitOnceBeginInitialize",
+                HleCallDisposition::Handled,
+            );
+            return Ok(result);
+        }
         let state = self.get_or_create_init_once(init_once_addr);
         let mut guard = state
             .inner
@@ -1697,18 +1838,18 @@ impl ThreadingRuntime {
                     context: guard.context,
                 };
             }
-            if (flags & INIT_ONCE_CHECK_ONLY) != 0 {
-                break InitOnceBeginResult {
-                    succeeded: false,
-                    pending: false,
-                    context: 0,
-                };
-            }
             if (flags & INIT_ONCE_ASYNC) != 0 || !guard.in_progress {
                 guard.in_progress = true;
                 break InitOnceBeginResult {
                     succeeded: true,
                     pending: true,
+                    context: 0,
+                };
+            }
+            if self.exiting.load(Ordering::Acquire) {
+                break InitOnceBeginResult {
+                    succeeded: false,
+                    pending: false,
                     context: 0,
                 };
             }
@@ -1734,7 +1875,20 @@ impl ThreadingRuntime {
         context: u64,
         recorder: &FlightRecorder,
     ) -> bool {
-        let state = self.get_or_create_init_once(init_once_addr);
+        let state_opt = self
+            .init_onces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&init_once_addr)
+            .cloned();
+        let Some(state) = state_opt else {
+            recorder.record_hle_call(
+                "KERNEL32.dll",
+                "InitOnceComplete",
+                HleCallDisposition::Handled,
+            );
+            return false;
+        };
         let mut guard = state
             .inner
             .lock()
@@ -1809,8 +1963,13 @@ impl ThreadingRuntime {
 
     /// `WakeConditionVariable` shim — wakes at most one active waiter without losing signals.
     pub fn wake_condition_variable(&self, cv_addr: u64, recorder: &FlightRecorder) {
-        let cv_state = self.get_or_create_cv(cv_addr);
-        {
+        let cv_opt = self
+            .cond_vars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&cv_addr)
+            .cloned();
+        if let Some(cv_state) = cv_opt {
             let mut q = cv_state
                 .waiters
                 .lock()
@@ -1830,8 +1989,13 @@ impl ThreadingRuntime {
 
     /// `WakeAllConditionVariable` shim — wakes all currently queued waiters.
     pub fn wake_all_condition_variable(&self, cv_addr: u64, recorder: &FlightRecorder) {
-        let cv_state = self.get_or_create_cv(cv_addr);
-        {
+        let cv_opt = self
+            .cond_vars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&cv_addr)
+            .cloned();
+        if let Some(cv_state) = cv_opt {
             let mut q = cv_state
                 .waiters
                 .lock()
@@ -2005,6 +2169,15 @@ impl ThreadingRuntime {
         initial_state: bool,
         recorder: &FlightRecorder,
     ) -> u64 {
+        let mut map = self
+            .sync_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= MAX_SYNC_OBJECTS {
+            drop(map);
+            recorder.record_hle_call("KERNEL32.dll", "CreateEventW", HleCallDisposition::Handled);
+            return 0;
+        }
         let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let ev = Arc::new(EventState {
             inner: Mutex::new(EventInner {
@@ -2013,10 +2186,8 @@ impl ThreadingRuntime {
             }),
             cv: Condvar::new(),
         });
-        self.sync_objects
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, SyncObject::Event(ev));
+        map.insert(id, SyncObject::Event(ev));
+        drop(map);
         recorder.record_hle_call("KERNEL32.dll", "CreateEventW", HleCallDisposition::Handled);
         id
     }
@@ -2074,6 +2245,19 @@ impl ThreadingRuntime {
 
     /// `CreateWaitableTimerExW` / `CreateWaitableTimerW` shim returning an opaque waitable timer handle.
     pub fn create_waitable_timer_ex(&self, flags: u32, recorder: &FlightRecorder) -> u64 {
+        let mut map = self
+            .sync_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= MAX_SYNC_OBJECTS {
+            drop(map);
+            recorder.record_hle_call(
+                "KERNEL32.dll",
+                "CreateWaitableTimerExW",
+                HleCallDisposition::Handled,
+            );
+            return 0;
+        }
         let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let manual_reset = (flags & CREATE_WAITABLE_TIMER_MANUAL_RESET) != 0;
         let high_resolution = (flags & CREATE_WAITABLE_TIMER_HIGH_RESOLUTION) != 0;
@@ -2087,10 +2271,8 @@ impl ThreadingRuntime {
             }),
             cv: Condvar::new(),
         });
-        self.sync_objects
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, SyncObject::Timer(timer));
+        map.insert(id, SyncObject::Timer(timer));
+        drop(map);
         recorder.record_hle_call(
             "KERNEL32.dll",
             "CreateWaitableTimerExW",
@@ -2134,7 +2316,7 @@ impl ThreadingRuntime {
             now
         } else if due_time_100ns < 0 {
             let rel_ns = due_time_100ns.unsigned_abs().saturating_mul(100);
-            now + Duration::from_nanos(rel_ns)
+            checked_instant_after(now, Duration::from_nanos(rel_ns))
         } else {
             let target_ft = due_time_100ns as u64;
             let now_unix_100ns = SystemTime::now()
@@ -2145,7 +2327,10 @@ impl ThreadingRuntime {
             if target_ft <= now_ft {
                 now
             } else {
-                now + Duration::from_nanos((target_ft - now_ft).saturating_mul(100))
+                checked_instant_after(
+                    now,
+                    Duration::from_nanos((target_ft - now_ft).saturating_mul(100)),
+                )
             }
         };
 
@@ -2241,6 +2426,17 @@ impl ThreadingRuntime {
                 ),
             ));
         }
+        let mut map = self
+            .sync_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= MAX_SYNC_OBJECTS {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::threading",
+                format!("CreateSemaphoreW active handle limit ({MAX_SYNC_OBJECTS}) reached"),
+            ));
+        }
         let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let sem = Arc::new(SemaphoreState {
             inner: Mutex::new(SemaphoreInner {
@@ -2249,10 +2445,8 @@ impl ThreadingRuntime {
             }),
             cv: Condvar::new(),
         });
-        self.sync_objects
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, SyncObject::Semaphore(sem));
+        map.insert(id, SyncObject::Semaphore(sem));
+        drop(map);
         recorder.record_hle_call(
             "KERNEL32.dll",
             "CreateSemaphoreW",
@@ -2309,8 +2503,10 @@ impl ThreadingRuntime {
             }
             let prev = g.count;
             g.count = next;
-            for _ in 0..release_count {
+            if release_count == 1 {
                 sem.cv.notify_one();
+            } else {
+                sem.cv.notify_all();
             }
             prev
         };
@@ -2333,8 +2529,20 @@ impl ThreadingRuntime {
         name: Option<&str>,
         recorder: &FlightRecorder,
     ) -> (u64, bool) {
+        if self
+            .sync_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+            >= MAX_SYNC_OBJECTS
+        {
+            recorder.record_hle_call("KERNEL32.dll", "CreateMutexW", HleCallDisposition::Handled);
+            return (0, false);
+        }
         let caller_tid = self.current_win_tid_silent();
-        let clean_name = name.filter(|s| !s.is_empty()).map(str::to_owned);
+        let clean_name = name
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_utf8_bytes(s, MAX_MUTEX_NAME_BYTES));
         let (mtx, already_exists) = if let Some(ref key) = clean_name {
             let mut named = self
                 .named_mutexes
@@ -2392,11 +2600,15 @@ impl ThreadingRuntime {
         };
         recorder.record_hle_call("KERNEL32.dll", "OpenMutexW", HleCallDisposition::Handled);
         let mtx = existing?;
-        let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        self.sync_objects
+        let mut map = self
+            .sync_objects
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, SyncObject::Mutex(mtx));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= MAX_SYNC_OBJECTS {
+            return None;
+        }
+        let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        map.insert(id, SyncObject::Mutex(mtx));
         Some(id)
     }
 
@@ -2454,6 +2666,19 @@ impl ThreadingRuntime {
         entry: Box<dyn FnOnce() -> u32 + Send>,
         recorder: &FlightRecorder,
     ) -> Result<(u64, u32), AlError> {
+        if self
+            .sync_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+            >= MAX_SYNC_OBJECTS
+        {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::threading",
+                format!("CreateThread active handle limit ({MAX_SYNC_OBJECTS}) reached"),
+            ));
+        }
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let win_tid = self.next_win_tid.fetch_add(1, Ordering::Relaxed);
         let state = Arc::new(ThreadState {
@@ -2468,8 +2693,9 @@ impl ThreadingRuntime {
 
         let runtime_ref = Arc::clone(self);
         let state_ref = Arc::clone(&state);
+        let safe_name = sanitize_thread_name(name);
         let join = thread::Builder::new()
-            .name(name.to_owned())
+            .name(safe_name)
             .spawn(move || {
                 {
                     let mut map = runtime_ref
@@ -2839,7 +3065,7 @@ impl ThreadingRuntime {
         timeout_ms: u32,
         recorder: &FlightRecorder,
     ) -> u32 {
-        if handles.is_empty() {
+        if handles.is_empty() || handles.len() > MAXIMUM_WAIT_OBJECTS {
             recorder.record_hle_call(
                 "KERNEL32.dll",
                 "WaitForMultipleObjects",
@@ -2871,7 +3097,10 @@ impl ThreadingRuntime {
         let deadline = if timeout_ms == INFINITE {
             None
         } else {
-            Some(Instant::now() + Duration::from_millis(u64::from(timeout_ms)))
+            Some(checked_instant_after(
+                Instant::now(),
+                Duration::from_millis(u64::from(timeout_ms)),
+            ))
         };
 
         let res = if wait_all {
@@ -3039,6 +3268,9 @@ impl ThreadingRuntime {
             .sync_objects
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= MAX_SYNC_OBJECTS {
+            return None;
+        }
         let cloned = map.get(&handle).cloned()?;
         let dup = self.next_handle.fetch_add(1, Ordering::Relaxed);
         map.insert(dup, cloned);
@@ -3098,7 +3330,10 @@ fn wait_single_obj(
     let deadline = if timeout_ms == INFINITE {
         None
     } else {
-        Some(Instant::now() + Duration::from_millis(u64::from(timeout_ms)))
+        Some(checked_instant_after(
+            Instant::now(),
+            Duration::from_millis(u64::from(timeout_ms)),
+        ))
     };
 
     match obj {
@@ -3334,7 +3569,10 @@ where
     let deadline = if timeout_ms == INFINITE {
         None
     } else {
-        Some(Instant::now() + Duration::from_millis(u64::from(timeout_ms)))
+        Some(checked_instant_after(
+            Instant::now(),
+            Duration::from_millis(u64::from(timeout_ms)),
+        ))
     };
 
     let mut st = node

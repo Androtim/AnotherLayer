@@ -40,6 +40,7 @@ use crate::veh::{
 };
 use crate::vfs::{
     SeekOrigin, VfsFileAttributeData, VfsFindData, VfsFindHandle, VfsHandle, VfsRouter,
+    MAX_VFS_PATH_LEN,
 };
 use crate::video_bridge::{
     BinkFrameBuffersInfo, BinkHandle, BinkOpenOptions, BinkPlatformInfo, VideoBridgeRuntime,
@@ -69,6 +70,126 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+/// Maximum alignment permitted for `XMemAlloc` (1 GiB).
+pub const MAX_XMEM_ALIGNMENT: u64 = 1u64 << 30;
+/// Canonical user-mode 48-bit VA ceiling for `XMemAlloc` reservations.
+pub const MAX_XMEM_VA: u64 = 0x0000_7FFF_FFFF_0000;
+/// Maximum simultaneous `XMemAlloc` table entries.
+pub const MAX_XMEM_ALLOCATIONS: usize = 65_536;
+/// Maximum pending work items per `XTaskQueue`.
+pub const MAX_PENDING_TASKS_PER_QUEUE: usize = 4_096;
+/// Maximum simultaneous tracked `XAsyncBlock` entries.
+pub const MAX_ASYNC_BLOCKS: usize = 16_384;
+/// Maximum payload or read length for `XAsync` / `ReadFile` dispatch (64 MiB).
+pub const MAX_XASYNC_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum single `BCryptGenRandom` request length via dispatch (16 MiB).
+pub const MAX_DISPATCH_RANDOM_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum simultaneous DXGI factories tracked by `HleRuntimeContext`.
+pub const MAX_DXGI_FACTORIES: usize = 1_024;
+/// Maximum simultaneous D3D12 devices tracked by `HleRuntimeContext`.
+pub const MAX_D3D12_DEVICES: usize = 1_024;
+/// Maximum simultaneous D3D12 command queues tracked by `HleRuntimeContext`.
+pub const MAX_D3D12_QUEUES: usize = 4_096;
+/// Maximum simultaneous DirectStorage queues tracked by `HleRuntimeContext`.
+pub const MAX_DSTORAGE_QUEUES: usize = 4_096;
+/// Safe upper horizon (10 years) for checked `Instant` deadline arithmetic.
+const MAX_WAIT_HORIZON: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
+
+fn checked_deadline_ms(timeout_ms: u32) -> Option<Instant> {
+    if timeout_ms == INFINITE {
+        None
+    } else {
+        let now = Instant::now();
+        let dur = Duration::from_millis(u64::from(timeout_ms));
+        Some(
+            now.checked_add(dur)
+                .or_else(|| now.checked_add(MAX_WAIT_HORIZON))
+                .unwrap_or(now),
+        )
+    }
+}
+
+/// Defense-in-depth guest path sanitizer enforced at the `HleDispatchTable` boundary before
+/// forwarding any path query or file open to `VfsRouter`.
+///
+/// Rejects empty/oversized paths, embedded NUL or ASCII control bytes, UNC/Win32 device
+/// prefixes (`\\`, `//`, `\/`, `/\`, `\??\`), drive-relative paths (`C:foo`), `..` traversal
+/// segments (including trailing dots/spaces), and alternate data streams (`:`).
+pub fn validate_sandbox_guest_path(path: &str) -> Result<(), AlError> {
+    if path.is_empty() || path.len() > MAX_VFS_PATH_LEN {
+        return Err(AlError::new(
+            ErrorKind::PolicyViolation,
+            "hle::runtime",
+            format!(
+                "guest path length {} outside allowed range 1..={MAX_VFS_PATH_LEN}",
+                path.len()
+            ),
+        ));
+    }
+    if path.bytes().any(|b| b < 0x20) {
+        return Err(AlError::new(
+            ErrorKind::PolicyViolation,
+            "hle::runtime",
+            "guest path containing NUL or control characters rejected",
+        ));
+    }
+    if path.starts_with("\\\\")
+        || path.starts_with("//")
+        || path.starts_with("\\/")
+        || path.starts_with("/\\")
+        || path.starts_with("\\??\\")
+        || path.starts_with("/??/")
+    {
+        return Err(AlError::new(
+            ErrorKind::PolicyViolation,
+            "hle::runtime",
+            "UNC or Win32 device namespace path rejected",
+        ));
+    }
+    let normalized = path.replace('\\', "/");
+    if normalized.starts_with("//") {
+        return Err(AlError::new(
+            ErrorKind::PolicyViolation,
+            "hle::runtime",
+            "mixed-slash UNC path rejected",
+        ));
+    }
+    let bytes = normalized.as_bytes();
+    let rest = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.len() > 2 && bytes[2] != b'/' {
+            return Err(AlError::new(
+                ErrorKind::PolicyViolation,
+                "hle::runtime",
+                "drive-relative guest path rejected",
+            ));
+        }
+        &normalized[2..]
+    } else {
+        normalized.as_str()
+    };
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        let trimmed = seg.trim_end_matches([' ', '.']);
+        if trimmed.is_empty() || seg.trim_matches(['.', ' ']).is_empty() || seg.trim() == ".." {
+            return Err(AlError::new(
+                ErrorKind::PolicyViolation,
+                "hle::runtime",
+                "path traversal segment rejected",
+            ));
+        }
+        if seg.contains(':') {
+            return Err(AlError::new(
+                ErrorKind::PolicyViolation,
+                "hle::runtime",
+                "colon or alternate data stream segment rejected",
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Target console/host profile reported by `XSystem` capability shims.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -436,9 +557,49 @@ impl HleRuntimeContext {
                 "allocation size must be > 0",
             ));
         }
-        let align = alignment.max(4096).next_power_of_two();
-        let addr = (self.next_va + (align - 1)) & !(align - 1);
-        self.next_va = addr.saturating_add(size.max(4096));
+        if alignment > MAX_XMEM_ALIGNMENT {
+            recorder.record_runtime_error(
+                false,
+                "hle::xmem_alloc",
+                "XMemAlloc alignment exceeds limit",
+            );
+            return Err(AlError::invalid_input(
+                "hle::xmem_alloc",
+                format!("alignment {alignment} exceeds {MAX_XMEM_ALIGNMENT} byte limit"),
+            ));
+        }
+        if self.allocations.len() >= MAX_XMEM_ALLOCATIONS {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::xmem_alloc",
+                format!("XMemAlloc table limit ({MAX_XMEM_ALLOCATIONS}) reached"),
+            ));
+        }
+        let align = alignment
+            .max(4096)
+            .checked_next_power_of_two()
+            .ok_or_else(|| {
+                AlError::invalid_input("hle::xmem_alloc", "alignment power-of-two overflow")
+            })?;
+        let addr = self.next_va.checked_add(align - 1).ok_or_else(|| {
+            AlError::new(ErrorKind::BudgetExhausted, "hle::xmem_alloc", "VA overflow")
+        })? & !(align - 1);
+        let span = size.max(4096);
+        let next_va = addr.checked_add(span).ok_or_else(|| {
+            AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::xmem_alloc",
+                "VA span overflow",
+            )
+        })?;
+        if next_va > MAX_XMEM_VA {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::xmem_alloc",
+                "XMemAlloc VA space exhausted",
+            ));
+        }
+        self.next_va = next_va;
         self.allocated_bytes = self.allocated_bytes.saturating_add(size);
         self.allocations.insert(
             addr,
@@ -511,7 +672,10 @@ impl HleRuntimeContext {
                 used_bytes: self.allocated_bytes,
                 budget_bytes: self.config.fallback_host_budget_bytes,
                 external_process_bytes: 0,
-                timestamp_ns: self.sys_services.query_performance_counter(recorder) * 100,
+                timestamp_ns: self
+                    .sys_services
+                    .query_performance_counter(recorder)
+                    .saturating_mul(100),
             },
         };
         let total_used = budget_snap.used_bytes.saturating_add(self.allocated_bytes);
@@ -672,10 +836,40 @@ impl HleRuntimeContext {
         recorder: &FlightRecorder,
     ) -> Result<XAsyncBlockId, AlError> {
         let label = label.into();
-        if !self.task_queues.contains_key(&queue) {
+        if completion_payload.len() > MAX_XASYNC_PAYLOAD_BYTES {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::xasync_begin",
+                format!(
+                    "XAsyncBegin payload {} exceeds {MAX_XASYNC_PAYLOAD_BYTES} byte limit",
+                    completion_payload.len()
+                ),
+            ));
+        }
+        let Some(q_ref) = self.task_queues.get(&queue) else {
             return Err(AlError::invalid_input(
                 "hle::xasync_begin",
                 format!("invalid XTaskQueueHandle {}", queue.0),
+            ));
+        };
+        if q_ref.pending.len() >= MAX_PENDING_TASKS_PER_QUEUE {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::xasync_begin",
+                format!("XTaskQueue pending limit ({MAX_PENDING_TASKS_PER_QUEUE}) reached"),
+            ));
+        }
+        if self
+            .async_blocks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+            >= MAX_ASYNC_BLOCKS
+        {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::xasync_begin",
+                format!("XAsyncBlock table limit ({MAX_ASYNC_BLOCKS}) reached"),
             ));
         }
         let id = XAsyncBlockId(self.alloc_id());
@@ -734,6 +928,26 @@ impl HleRuntimeContext {
             return Err(AlError::invalid_input(
                 "hle::xasync_begin_file_read",
                 format!("invalid XTaskQueueHandle {}", queue.0),
+            ));
+        }
+        if len > MAX_XASYNC_PAYLOAD_BYTES {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::xasync_begin_file_read",
+                format!("XAsyncBegin file read length {len} exceeds {MAX_XASYNC_PAYLOAD_BYTES} byte limit"),
+            ));
+        }
+        if self
+            .async_blocks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+            >= MAX_ASYNC_BLOCKS
+        {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::xasync_begin_file_read",
+                format!("XAsyncBlock table limit ({MAX_ASYNC_BLOCKS}) reached"),
             ));
         }
         let id = XAsyncBlockId(self.alloc_id());
@@ -808,6 +1022,19 @@ impl HleRuntimeContext {
             return Err(AlError::invalid_input(
                 "hle::xtask_queue_submit_callback",
                 format!("invalid XTaskQueueHandle {}", queue.0),
+            ));
+        }
+        if self
+            .async_blocks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+            >= MAX_ASYNC_BLOCKS
+        {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::xtask_queue_submit_callback",
+                format!("XAsyncBlock table limit ({MAX_ASYNC_BLOCKS}) reached"),
             ));
         }
         let id = XAsyncBlockId(self.alloc_id());
@@ -897,7 +1124,7 @@ impl HleRuntimeContext {
                     cv.notify_all();
                 }
             }
-            q.dispatched_count += 1;
+            q.dispatched_count = q.dispatched_count.saturating_add(1);
             processed += 1;
         }
         recorder.record_hle_call(
@@ -961,11 +1188,7 @@ impl HleRuntimeContext {
     ) -> Result<XAsyncStatus, AlError> {
         let block = self.lookup_async_block(id)?;
         let (lock, cv) = &*block;
-        let deadline = if timeout_ms == INFINITE {
-            None
-        } else {
-            Some(Instant::now() + Duration::from_millis(u64::from(timeout_ms)))
-        };
+        let deadline = checked_deadline_ms(timeout_ms);
         let mut g = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1051,6 +1274,13 @@ impl HleRuntimeContext {
                 "RHI device does not satisfy AnotherLayer baseline bindless capabilities",
             ));
         }
+        if self.dxgi_factories.len() >= MAX_DXGI_FACTORIES {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::dxgi_create_factory2",
+                format!("DXGI factory table limit ({MAX_DXGI_FACTORIES}) reached"),
+            ));
+        }
         let handle = DxgiFactoryHandle(self.alloc_id());
         self.dxgi_factories.insert(handle, caps.backend);
         recorder.record_hle_call(
@@ -1107,6 +1337,13 @@ impl HleRuntimeContext {
             f64::from(act.reported_budget_clamp_ratio),
         );
 
+        if self.d3d12_devices.len() >= MAX_D3D12_DEVICES {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::d3d12_create_device",
+                format!("D3D12 device table limit ({MAX_D3D12_DEVICES}) reached"),
+            ));
+        }
         let handle = D3D12DeviceHandle(self.alloc_id());
         self.d3d12_devices.insert(handle, caps.backend);
         recorder.record_hle_call(
@@ -1155,6 +1392,13 @@ impl HleRuntimeContext {
             return Err(AlError::invalid_input(
                 "hle::d3d12_create_command_queue",
                 format!("unknown D3D12DeviceHandle {}", device_handle.0),
+            ));
+        }
+        if self.d3d12_queues.len() >= MAX_D3D12_QUEUES {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::d3d12_create_command_queue",
+                format!("D3D12 command queue table limit ({MAX_D3D12_QUEUES}) reached"),
             ));
         }
         let label_str = label.into();
@@ -1313,6 +1557,13 @@ impl HleRuntimeContext {
             return Err(AlError::invalid_input(
                 "hle::dstorage_create_queue",
                 "DirectStorage queue capacity must be > 0",
+            ));
+        }
+        if self.dstorage_queues.len() >= MAX_DSTORAGE_QUEUES {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::dstorage_create_queue",
+                format!("DirectStorage queue table limit ({MAX_DSTORAGE_QUEUES}) reached"),
             ));
         }
         let completion_fence = match rhi_device {
@@ -2706,6 +2957,7 @@ impl HleDispatchTable {
                         "CreateFileW/A requires HleCallArgs::CreateFile",
                     ));
                 };
+                validate_sandbox_guest_path(&path)?;
                 let h = ctx
                     .vfs
                     .create_file(&path, symbol == "CreateFileW", recorder)?;
@@ -2721,6 +2973,13 @@ impl HleDispatchTable {
                         "ReadFile requires HleCallArgs::ReadFile",
                     ));
                 };
+                if max_bytes > MAX_XASYNC_PAYLOAD_BYTES {
+                    return Err(AlError::new(
+                        ErrorKind::BudgetExhausted,
+                        "hle::dispatch",
+                        format!("ReadFile max_bytes {max_bytes} exceeds {MAX_XASYNC_PAYLOAD_BYTES} byte limit"),
+                    ));
+                }
                 let bytes = ctx.vfs.read_file(handle, max_bytes, recorder)?;
                 Ok(HleCallOutcome {
                     disposition: HleCallDisposition::Handled,
@@ -2778,6 +3037,13 @@ impl HleDispatchTable {
                     HleCallArgs::RandomBytesLen(n) => n,
                     _ => 32,
                 };
+                if len > MAX_DISPATCH_RANDOM_BYTES {
+                    return Err(AlError::new(
+                        ErrorKind::BudgetExhausted,
+                        "hle::dispatch",
+                        format!("BCryptGenRandom len {len} exceeds {MAX_DISPATCH_RANDOM_BYTES} byte limit"),
+                    ));
+                }
                 let bytes = bcrypt_gen_random_vec(len, recorder)?;
                 Ok(HleCallOutcome {
                     disposition: HleCallDisposition::Handled,
@@ -3313,7 +3579,7 @@ impl HleDispatchTable {
                         let HleCallArgs::FlsSlot(slot) = args else {
                             return Err(AlError::invalid_input(
                                 "hle::dispatch_shared",
-                                "FlsFree requires HleCallArgs::TlsSlot",
+                                "FlsFree requires HleCallArgs::FlsSlot",
                             ));
                         };
                         Ok(HleCallOutcome {
@@ -3764,6 +4030,7 @@ impl HleDispatchTable {
                                 "CreateFileW/A requires HleCallArgs::CreateFile",
                             ));
                         };
+                        validate_sandbox_guest_path(&path)?;
                         let h = vfs.create_file(&path, symbol == "CreateFileW", recorder)?;
                         Ok(HleCallOutcome {
                             disposition: HleCallDisposition::Handled,
@@ -3777,6 +4044,13 @@ impl HleDispatchTable {
                                 "ReadFile requires HleCallArgs::ReadFile",
                             ));
                         };
+                        if max_bytes > MAX_XASYNC_PAYLOAD_BYTES {
+                            return Err(AlError::new(
+                                ErrorKind::BudgetExhausted,
+                                "hle::dispatch_shared",
+                                format!("ReadFile max_bytes {max_bytes} exceeds {MAX_XASYNC_PAYLOAD_BYTES} byte limit"),
+                            ));
+                        }
                         let bytes = vfs.read_file(handle, max_bytes, recorder)?;
                         Ok(HleCallOutcome {
                             disposition: HleCallDisposition::Handled,
@@ -3847,6 +4121,13 @@ impl HleDispatchTable {
                     HleCallArgs::RandomBytesLen(n) => n,
                     _ => 32,
                 };
+                if len > MAX_DISPATCH_RANDOM_BYTES {
+                    return Err(AlError::new(
+                        ErrorKind::BudgetExhausted,
+                        "hle::dispatch_shared",
+                        format!("BCryptGenRandom len {len} exceeds {MAX_DISPATCH_RANDOM_BYTES} byte limit"),
+                    ));
+                }
                 let bytes = bcrypt_gen_random_vec(len, recorder)?;
                 Ok(HleCallOutcome {
                     disposition: HleCallDisposition::Handled,
@@ -4023,11 +4304,7 @@ impl HleDispatchTable {
                     guard.lookup_async_block(async_id)?
                 };
                 let (lock, cv) = &*block;
-                let deadline = if timeout_ms == INFINITE {
-                    None
-                } else {
-                    Some(Instant::now() + Duration::from_millis(u64::from(timeout_ms)))
-                };
+                let deadline = checked_deadline_ms(timeout_ms);
                 let mut g = lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5346,6 +5623,7 @@ fn dispatch_vfs_query_symbol(
                     ));
                 }
             };
+            validate_sandbox_guest_path(&path)?;
             HleCallValue::FindFirstResult(vfs.find_first_file(
                 &path,
                 symbol.ends_with('W'),
@@ -5384,6 +5662,7 @@ fn dispatch_vfs_query_symbol(
                     ));
                 }
             };
+            validate_sandbox_guest_path(&path)?;
             HleCallValue::FileAttributes(vfs.get_file_attributes_ex(
                 &path,
                 symbol.ends_with('W'),
