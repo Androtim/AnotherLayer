@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
@@ -122,6 +122,36 @@ pub struct GdiFramebufferStore {
     hwnd_guest_frames: Mutex<BTreeMap<u64, CapturedFrame>>,
     hwnd_client_layouts: Mutex<BTreeMap<u64, HwndClientLayout>>,
     total_presents: AtomicU64,
+    session_presents: AtomicU64,
+    session_captured_any: AtomicBool,
+    session_captured_non_uniform: AtomicBool,
+    session_close_sent: AtomicBool,
+}
+
+/// Resets per-session GDI capture and auto-close tracking state.
+pub(super) fn reset_session_capture() {
+    let store = GdiFramebufferStore::global();
+    store.session_presents.store(0, Ordering::Relaxed);
+    store.session_captured_any.store(false, Ordering::Relaxed);
+    store
+        .session_captured_non_uniform
+        .store(false, Ordering::Relaxed);
+    store.session_close_sent.store(false, Ordering::Relaxed);
+}
+
+#[must_use]
+fn should_capture_gdi_session(
+    session_frame: u64,
+    target: u64,
+    non_zero: bool,
+    prev_any: bool,
+    prev_non_uniform: bool,
+) -> bool {
+    non_zero
+        && (session_frame == 1
+            || (target > 0 && session_frame == target)
+            || !prev_any
+            || !prev_non_uniform)
 }
 
 impl GdiFramebufferStore {
@@ -1213,6 +1243,9 @@ pub fn present_and_capture_hdc(hdc: usize) {
         }
     }
 
+    let (session_cap_path, session_auto_close) = super::wgl_linux_bridge::session_capture_config();
+    let session_frame = store.session_presents.fetch_add(1, Ordering::Relaxed) + 1;
+
     if let Some(capture_path) = capture_path_env() {
         let target = capture_target_frame_env();
         let should_capture = match target {
@@ -1229,6 +1262,51 @@ pub fn present_and_capture_hdc(hdc: usize) {
                     "[gdi] captured frame #{total_frame} {w}x{h} non_zero={non_zero} non_uniform={non_uniform} -> {}",
                     capture_path.display()
                 );
+            }
+        }
+    } else if let Some(capture_path) = session_cap_path {
+        let prev_any = store.session_captured_any.load(Ordering::Relaxed);
+        let prev_non_uniform = store.session_captured_non_uniform.load(Ordering::Relaxed);
+        if should_capture_gdi_session(
+            session_frame,
+            session_auto_close,
+            non_zero,
+            prev_any,
+            prev_non_uniform,
+        ) {
+            if let Err(err) = write_capture_atomic(&capture_path, w, h, &pixels) {
+                if gdi_trace_enabled() {
+                    eprintln!("[gdi] capture failed ({}): {err}", capture_path.display());
+                }
+            } else {
+                store.session_captured_any.store(true, Ordering::Relaxed);
+                store
+                    .session_captured_non_uniform
+                    .store(non_uniform, Ordering::Relaxed);
+                if gdi_trace_enabled() {
+                    eprintln!(
+                        "[gdi] captured session frame #{session_frame} {w}x{h} non_zero={non_zero} non_uniform={non_uniform} -> {}",
+                        capture_path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    if session_auto_close > 0 && session_frame >= session_auto_close {
+        if let Some(hwnd) = super::wgl_linux_bridge::hwnd_for_dc(hdc) {
+            if hwnd != 0
+                && store
+                    .session_close_sent
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+            {
+                if gdi_trace_enabled() {
+                    eprintln!(
+                        "[gdi] auto-closing hwnd=0x{hwnd:x} at session frame #{session_frame} (limit={session_auto_close})"
+                    );
+                }
+                super::wgl_linux_bridge::request_window_close(hwnd);
             }
         }
     }
@@ -1647,5 +1725,16 @@ mod tests {
         assert_eq!(store.get_pixel_colorref(dst, 1, 1), Some(0x0000_00FF));
         store.clear_dc(hdc);
         store.clear_dc(dst);
+    }
+
+    #[test]
+    fn gdi_session_capture_trigger_retries_uniform_and_targets_final_frame() {
+        assert!(!should_capture_gdi_session(1, 10, false, false, false));
+        assert!(should_capture_gdi_session(1, 10, true, false, false));
+        assert!(should_capture_gdi_session(2, 10, true, true, false));
+        assert!(!should_capture_gdi_session(3, 10, true, true, true));
+        assert!(should_capture_gdi_session(10, 10, true, true, true));
+        assert!(!should_capture_gdi_session(5, 0, true, true, true));
+        assert!(should_capture_gdi_session(5, 0, true, true, false));
     }
 }

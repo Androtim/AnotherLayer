@@ -1283,6 +1283,7 @@ pub fn configure_capture_and_auto_close(
         .store(if has_capture { target } else { 0 }, Ordering::Relaxed);
     st.auto_close_after_swaps
         .store(max_swaps.map_or(0, |n| n.max(1)), Ordering::Relaxed);
+    super::gdi_framebuffer::reset_session_capture();
 }
 
 /// Clears session WGL capture and auto-close configuration.
@@ -1303,6 +1304,37 @@ pub fn reset_capture_and_auto_close() {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     st.last_captured_non_uniform.store(false, Ordering::Relaxed);
     st.session_swaps.store(0, Ordering::Relaxed);
+    super::gdi_framebuffer::reset_session_capture();
+}
+
+/// Returns the current session capture path and finite frame auto-close limit.
+#[must_use]
+pub(super) fn session_capture_config() -> (Option<std::path::PathBuf>, u64) {
+    let st = state();
+    let path = st
+        .capture_path
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let auto_close = st.auto_close_after_swaps.load(Ordering::Relaxed);
+    (path, auto_close)
+}
+
+/// Posts `CloseRequested` for `hwnd` and forwards pending events to the active window runtime.
+pub(super) fn request_window_close(hwnd: u64) {
+    if hwnd == 0 {
+        return;
+    }
+    let st = state();
+    st.pending_window_events
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(WglWindowEvent::CloseRequested { hwnd });
+    let ui = &super::default_os_ext().engine_ui;
+    if let Some(wins) = ui.active_windows() {
+        let rec = ui.active_recorder();
+        let _ = forward_pending_wgl_events(&wins, &rec);
+    }
 }
 
 #[must_use]
