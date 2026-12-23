@@ -54,6 +54,7 @@ use std::fmt::Write as _;
 use std::mem::size_of;
 use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -252,10 +253,70 @@ pub struct FullComRunOutput {
     pub framebuffer_rgba8: Vec<u8>,
 }
 
+fn escape_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn finite_f64(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+fn finite_f32(v: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
 impl FullComRunOutput {
     /// Writes the rendered framebuffer to a PNG image via `al-rhi::encode_png_rgba8`.
     pub fn write_png(&self, path: &Path) -> Result<(), AlError> {
-        if let Some(parent) = path.parent() {
+        let expected_bytes = usize::try_from(self.report.width)
+            .ok()
+            .and_then(|w| {
+                usize::try_from(self.report.height)
+                    .ok()
+                    .and_then(|h| w.checked_mul(h))
+            })
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| {
+                AlError::invalid_input("runtime::full_com_boot", "PNG dimensions overflow")
+            })?;
+        if self.report.width == 0
+            || self.report.height == 0
+            || self.framebuffer_rgba8.len() != expected_bytes
+        {
+            return Err(AlError::invalid_input(
+                "runtime::full_com_boot",
+                format!(
+                    "framebuffer length {} does not match {}x{} RGBA8 ({} bytes)",
+                    self.framebuffer_rgba8.len(),
+                    self.report.width,
+                    self.report.height,
+                    expected_bytes
+                ),
+            ));
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let png = al_rhi::encode_png_rgba8(
@@ -277,11 +338,23 @@ impl FullComRunOutput {
             out.truncate(pos);
         }
         out.push_str(",\n  \"m8_full_com_dxbc\": {\n");
-        let _ = writeln!(out, "    \"guest_abi\": \"{}\",", r.guest_abi);
+        let _ = writeln!(out, "    \"guest_abi\": \"{}\",", escape_json(&r.guest_abi));
         let _ = writeln!(out, "    \"live_gpu_backed\": {},", r.live_gpu);
-        let _ = writeln!(out, "    \"gpu_device_name\": \"{}\",", r.gpu_device_name);
-        let _ = writeln!(out, "    \"vk_api_version\": \"{}\",", r.vk_api_version);
-        let _ = writeln!(out, "    \"shader_wave_mode\": \"{}\",", r.shader_wave_mode);
+        let _ = writeln!(
+            out,
+            "    \"gpu_device_name\": \"{}\",",
+            escape_json(&r.gpu_device_name)
+        );
+        let _ = writeln!(
+            out,
+            "    \"vk_api_version\": \"{}\",",
+            escape_json(&r.vk_api_version)
+        );
+        let _ = writeln!(
+            out,
+            "    \"shader_wave_mode\": \"{}\",",
+            escape_json(&r.shader_wave_mode)
+        );
         let _ = writeln!(out, "    \"exit_code\": {},", r.exit_code);
         let _ = writeln!(
             out,
@@ -338,14 +411,14 @@ impl FullComRunOutput {
         let _ = writeln!(out, "    \"present_count\": {},", r.present_count);
         let _ = writeln!(out, "    \"width\": {},", r.width);
         let _ = writeln!(out, "    \"height\": {},", r.height);
-        let _ = writeln!(out, "    \"gpu_ssim\": {:.6},", r.ssim);
+        let _ = writeln!(out, "    \"gpu_ssim\": {:.6},", finite_f64(r.ssim));
         let _ = writeln!(out, "    \"validation_errors\": {},", r.validation_errors);
         let _ = writeln!(out, "    \"depth_inversions\": {},", r.depth_inversions);
         let _ = writeln!(out, "    \"gpu_time_us\": {},", r.gpu_time_us);
         let _ = writeln!(
             out,
             "    \"framebuffer_fnv1a_hex\": \"{}\",",
-            r.framebuffer_fnv1a_hex
+            escape_json(&r.framebuffer_fnv1a_hex)
         );
         let _ = writeln!(
             out,
@@ -358,20 +431,32 @@ impl FullComRunOutput {
             r.audio_samples_played
         );
         let _ = writeln!(out, "    \"audio_underruns\": {},", r.audio_underruns);
-        let _ = writeln!(out, "    \"audio_rms_left\": {:.6},", r.audio_rms_left);
-        let _ = writeln!(out, "    \"audio_rms_right\": {:.6},", r.audio_rms_right);
-        let _ = writeln!(out, "    \"audio_peak_abs\": {:.6},", r.audio_peak_abs);
+        let _ = writeln!(
+            out,
+            "    \"audio_rms_left\": {:.6},",
+            finite_f32(r.audio_rms_left)
+        );
+        let _ = writeln!(
+            out,
+            "    \"audio_rms_right\": {:.6},",
+            finite_f32(r.audio_rms_right)
+        );
+        let _ = writeln!(
+            out,
+            "    \"audio_peak_abs\": {:.6},",
+            finite_f32(r.audio_peak_abs)
+        );
         let _ = writeln!(out, "    \"gameinput_kind\": {},", r.gameinput_kind);
         let _ = writeln!(out, "    \"gameinput_buttons\": {},", r.gameinput_buttons);
         let _ = writeln!(
             out,
             "    \"gameinput_right_trigger\": {:.4},",
-            r.gameinput_right_trigger
+            finite_f32(r.gameinput_right_trigger)
         );
         let _ = writeln!(
             out,
             "    \"gameinput_right_thumb_y\": {:.4},",
-            r.gameinput_right_thumb_y
+            finite_f32(r.gameinput_right_thumb_y)
         );
         let _ = writeln!(
             out,
@@ -382,14 +467,26 @@ impl FullComRunOutput {
         out.push_str("  },\n");
         out.push_str("  \"hardware_probe\": {\n");
         out.push_str("    \"cpu\": {\n");
-        let _ = writeln!(out, "      \"host_os\": \"{}\"", r.host_os);
+        let _ = writeln!(out, "      \"host_os\": \"{}\"", escape_json(&r.host_os));
         out.push_str("    },\n");
         out.push_str("    \"vulkan\": {\n");
-        let _ = writeln!(out, "      \"device_name\": \"{}\",", r.gpu_device_name);
+        let _ = writeln!(
+            out,
+            "      \"device_name\": \"{}\",",
+            escape_json(&r.gpu_device_name)
+        );
         let _ = writeln!(out, "      \"vendor_id\": \"0x{:04x}\",", r.vk_vendor_id);
         let _ = writeln!(out, "      \"device_id\": \"0x{:04x}\",", r.vk_device_id);
-        let _ = writeln!(out, "      \"api_version\": \"{}\",", r.vk_api_version);
-        let _ = writeln!(out, "      \"luid_hex\": \"{}\",", r.vk_luid_hex);
+        let _ = writeln!(
+            out,
+            "      \"api_version\": \"{}\",",
+            escape_json(&r.vk_api_version)
+        );
+        let _ = writeln!(
+            out,
+            "      \"luid_hex\": \"{}\",",
+            escape_json(&r.vk_luid_hex)
+        );
         let _ = writeln!(
             out,
             "      \"memory_budget_bytes\": {}",
@@ -400,17 +497,17 @@ impl FullComRunOutput {
         let _ = writeln!(
             out,
             "      \"device_name\": \"{}\",",
-            r.d3d12_device_name.as_deref().unwrap_or(&r.gpu_device_name)
+            escape_json(r.d3d12_device_name.as_deref().unwrap_or(&r.gpu_device_name))
         );
         let _ = writeln!(
             out,
             "      \"luid_hex\": \"{}\",",
-            r.d3d12_luid_hex.as_deref().unwrap_or(&r.vk_luid_hex)
+            escape_json(r.d3d12_luid_hex.as_deref().unwrap_or(&r.vk_luid_hex))
         );
         let _ = writeln!(
             out,
             "      \"shader_model\": \"{}\",",
-            r.d3d12_shader_model.as_deref().unwrap_or("6.7")
+            escape_json(r.d3d12_shader_model.as_deref().unwrap_or("6.7"))
         );
         let _ = writeln!(
             out,
@@ -1371,11 +1468,17 @@ fn execute_full_com_guest_or_simulate(
         let mapped = runtime.mapped.as_slice();
         let off = |rva: u32| rva as usize;
 
-        let reloc_probe = u64::from_le_bytes(
-            mapped[off(RDATA_RELOC_PTR_PROBE)..off(RDATA_RELOC_PTR_PROBE) + 8]
-                .try_into()
-                .unwrap(),
-        );
+        let reloc_bytes: [u8; 8] = mapped
+            .get(off(RDATA_RELOC_PTR_PROBE)..off(RDATA_RELOC_PTR_PROBE) + 8)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| {
+                AlError::new(
+                    al_core::ErrorKind::BackendFailure,
+                    "runtime::full_com_boot",
+                    "mapped image too small for RDATA_RELOC_PTR_PROBE",
+                )
+            })?;
+        let reloc_probe = u64::from_le_bytes(reloc_bytes);
         let expected_probe = runtime.mapped.base_addr() + u64::from(RDATA_WIN_TITLE);
         if reloc_probe != expected_probe {
             return Err(AlError::new(
@@ -1387,24 +1490,41 @@ fn execute_full_com_guest_or_simulate(
             ));
         }
 
+        let vstate_off = off(DATA_OUT_VOICE_STATE);
+        if mapped.len() < vstate_off.saturating_add(size_of::<XAudio2VoiceState>()) {
+            return Err(AlError::new(
+                al_core::ErrorKind::BackendFailure,
+                "runtime::full_com_boot",
+                "mapped image too small for DATA_OUT_VOICE_STATE",
+            ));
+        }
         let vstate: XAudio2VoiceState = unsafe {
-            ptr::read_unaligned(
-                mapped
-                    .as_ptr()
-                    .add(off(DATA_OUT_VOICE_STATE))
-                    .cast::<XAudio2VoiceState>(),
-            )
+            ptr::read_unaligned(mapped.as_ptr().add(vstate_off).cast::<XAudio2VoiceState>())
         };
-        let gi_kind = u32::from_le_bytes(
-            mapped[off(DATA_OUT_GI_KIND)..off(DATA_OUT_GI_KIND) + 4]
-                .try_into()
-                .unwrap(),
-        );
+        let gi_kind_bytes: [u8; 4] = mapped
+            .get(off(DATA_OUT_GI_KIND)..off(DATA_OUT_GI_KIND) + 4)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| {
+                AlError::new(
+                    al_core::ErrorKind::BackendFailure,
+                    "runtime::full_com_boot",
+                    "mapped image too small for DATA_OUT_GI_KIND",
+                )
+            })?;
+        let gi_kind = u32::from_le_bytes(gi_kind_bytes);
+        let gamepad_off = off(DATA_OUT_GAMEPAD_STATE);
+        if mapped.len() < gamepad_off.saturating_add(size_of::<GameInputGamepadState>()) {
+            return Err(AlError::new(
+                al_core::ErrorKind::BackendFailure,
+                "runtime::full_com_boot",
+                "mapped image too small for DATA_OUT_GAMEPAD_STATE",
+            ));
+        }
         let gamepad: GameInputGamepadState = unsafe {
             ptr::read_unaligned(
                 mapped
                     .as_ptr()
-                    .add(off(DATA_OUT_GAMEPAD_STATE))
+                    .add(gamepad_off)
                     .cast::<GameInputGamepadState>(),
             )
         };
@@ -1657,14 +1777,15 @@ fn drive_full_com_sequence_cross_platform(
         let f_pso: FnPso = vslot(dev, 10);
         let mut pso1: *mut GuestComObject = ptr::null_mut();
         let mut pso2: *mut GuestComObject = ptr::null_mut();
-        assert_eq!(
-            f_pso(dev, &pso_desc, &IID_ID3D12_PIPELINE_STATE, &mut pso1),
-            0
-        );
-        assert_eq!(
-            f_pso(dev, &pso_desc, &IID_ID3D12_PIPELINE_STATE, &mut pso2),
-            0
-        );
+        let hr1 = f_pso(dev, &pso_desc, &IID_ID3D12_PIPELINE_STATE, &mut pso1);
+        let hr2 = f_pso(dev, &pso_desc, &IID_ID3D12_PIPELINE_STATE, &mut pso2);
+        if hr1 != 0 || hr2 != 0 || pso1.is_null() || pso2.is_null() {
+            return Err(AlError::new(
+                al_core::ErrorKind::BackendFailure,
+                "runtime::full_com_boot",
+                format!("CreateGraphicsPipelineState failed (hr1=0x{hr1:08x}, hr2=0x{hr2:08x})"),
+            ));
+        }
 
         let hp = D3d12HeapProperties {
             kind: 2,
@@ -1938,10 +2059,24 @@ pub fn run_full_com_pipeline(live_gpu: bool) -> Result<FullComRunOutput, AlError
         "Wave32".to_owned()
     };
 
+    struct TempCacheDirGuard(std::path::PathBuf);
+    impl Drop for TempCacheDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static CACHE_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
     let uniq = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let cache_dir = std::env::temp_dir().join(format!("al_full_com_alsc_{uniq}"));
+    let seq = CACHE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let cache_dir = std::env::temp_dir().join(format!(
+        "al_full_com_alsc_{}_{}_{}",
+        std::process::id(),
+        uniq,
+        seq
+    ));
+    let _cache_guard = TempCacheDirGuard(cache_dir.clone());
     let shader_cache = Arc::new(LocalShaderCache::new(&cache_dir)?);
 
     let d3d_bridge = D3D12ComBridge::new(caps, budget, vk_dev, None, recorder.clone())?;

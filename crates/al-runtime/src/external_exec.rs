@@ -744,6 +744,59 @@ impl ExternalExecReport {
     }
 }
 
+/// Enforces strict `W^X` on Win32 `PAGE_*` protection flags by converting `PAGE_EXECUTE_READWRITE`
+/// (`0x40`) and `PAGE_EXECUTE_WRITECOPY` (`0x80`) (including when combined with modifier bits
+/// such as `PAGE_GUARD`, `PAGE_NOCACHE`, or `PAGE_WRITECOMBINE`) into `PAGE_READWRITE` (`0x04`).
+#[must_use]
+pub fn sanitize_vmem_protect(protect: u32) -> u32 {
+    const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+    let base = protect & 0xFF;
+    let mods = protect & !0xFF;
+    if base == al_hle::PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY {
+        mods | al_hle::PAGE_READWRITE
+    } else {
+        protect
+    }
+}
+
+/// Searches the first executable section of a mapped PE64 image for an aligned slack cave
+/// (`>= 128` contiguous `0x00` or `0xCC` bytes) suitable for AMD-ISA rewrite trampolines.
+#[must_use]
+pub fn find_exec_slack_rva(pe: &Pe64Image, mapped: &[u8]) -> Option<u32> {
+    const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+    let exec_sec = pe
+        .sections
+        .iter()
+        .find(|s| (s.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0)?;
+    let start = exec_sec.virtual_address as usize;
+    if start >= mapped.len() {
+        return None;
+    }
+    let end = start
+        .saturating_add(exec_sec.mapped_span() as usize)
+        .min(mapped.len());
+    if end.saturating_sub(start) <= 64 {
+        return None;
+    }
+    let slice = &mapped[start..end];
+    let mut run = 0usize;
+    for (idx, &b) in slice.iter().enumerate() {
+        if b == 0xCC || b == 0x00 {
+            run += 1;
+            if run >= 128 {
+                let raw_rva = start.checked_add(idx + 1)?.checked_sub(run)?;
+                let aligned = raw_rva.checked_add(31)? & !15;
+                if aligned.checked_add(96).is_some_and(|e| e <= end) {
+                    return u32::try_from(aligned).ok();
+                }
+            }
+        } else {
+            run = 0;
+        }
+    }
+    None
+}
+
 /// Splits a shell-style `--guest-args` string into individual argument tokens.
 #[must_use]
 pub fn parse_guest_args_string(raw: &str) -> Vec<String> {
@@ -840,7 +893,17 @@ pub fn inspect_external_pe64_bytes(
         })
         .collect();
 
-    let mut per_dll = Vec::with_capacity(pe.imports.len() + pe.delay_imports.len());
+    let dll_cap = pe
+        .imports
+        .len()
+        .checked_add(pe.delay_imports.len())
+        .ok_or_else(|| {
+            AlError::parse("runtime::external_exec", "import descriptor count overflow")
+        })?;
+    let mut per_dll = Vec::new();
+    per_dll
+        .try_reserve_exact(dll_cap)
+        .map_err(|_| AlError::parse("runtime::external_exec", "import table allocation failed"))?;
     let mut total_imports = 0usize;
     let mut hle_intercepted_imports = 0usize;
     let mut host_forwarded_imports = 0usize;
@@ -862,6 +925,13 @@ pub fn inspect_external_pe64_bytes(
     for (dll_name, first_thunk_rva, symbols) in descriptors {
         let canonical = canonical_module_name(dll_name);
         let api_set = is_api_set_name(dll_name);
+        let mut dll_syms = Vec::new();
+        dll_syms.try_reserve_exact(symbols.len()).map_err(|_| {
+            AlError::parse(
+                "runtime::external_exec",
+                "import symbol list allocation failed",
+            )
+        })?;
         let mut dll_audit = ExternalDllAudit {
             dll_name: dll_name.to_owned(),
             canonical_dll: canonical.clone(),
@@ -871,7 +941,7 @@ pub fn inspect_external_pe64_bytes(
             host_forwarded: 0,
             hle_stubbed: 0,
             unresolved: 0,
-            symbols: Vec::with_capacity(symbols.len()),
+            symbols: dll_syms,
         };
 
         for (idx, sym) in symbols.iter().enumerate() {
@@ -908,11 +978,16 @@ pub fn inspect_external_pe64_bytes(
             } else {
                 linux_unresolved_symbols.push(format!("{dll_name}!{sym_name}"));
             }
+            let slot_off = u32::try_from(idx)
+                .ok()
+                .and_then(|i| i.checked_mul(8))
+                .and_then(|o| first_thunk_rva.checked_add(o))
+                .unwrap_or(u32::MAX);
             dll_audit.symbols.push(ExternalSymbolBinding {
                 dll_name: dll_name.to_owned(),
                 canonical_dll: canonical.clone(),
                 symbol_name: sym_name,
-                iat_slot_rva: first_thunk_rva.saturating_add((idx as u32) * 8),
+                iat_slot_rva: slot_off,
                 kind,
             });
         }
@@ -2132,25 +2207,25 @@ mod x64_shared {
     }
 
     pub(super) unsafe fn write_cstr_buf(dst: *mut u8, cap: usize, value: &str) -> u32 {
-        if dst.is_null() || cap == 0 {
+        if dst.is_null() || (dst as usize) < 0x10000 || cap == 0 {
             return 0;
         }
         let bytes = value.as_bytes();
         let n = bytes.len().min(cap - 1);
         ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n);
         *dst.add(n) = 0;
-        n as u32
+        u32::try_from(n).unwrap_or(u32::MAX)
     }
 
     pub(super) unsafe fn write_wstr_buf(dst: *mut u16, cap: usize, value: &str) -> u32 {
-        if dst.is_null() || cap == 0 {
+        if dst.is_null() || (dst as usize) < 0x10000 || cap == 0 {
             return 0;
         }
-        let units: Vec<u16> = value.encode_utf16().collect();
-        let n = units.len().min(cap - 1);
+        let units: Vec<u16> = value.encode_utf16().take(cap - 1).collect();
+        let n = units.len();
         ptr::copy_nonoverlapping(units.as_ptr(), dst, n);
         *dst.add(n) = 0;
-        n as u32
+        u32::try_from(n).unwrap_or(u32::MAX)
     }
 
     pub(super) unsafe fn run_tls_callbacks(callbacks: &[u64], dll_handle: u64, reason: u32) {
@@ -2184,46 +2259,8 @@ mod x64_shared {
         arena.emit_stub(&stub)
     }
 
-    pub(super) fn sanitize_vmem_protect(protect: u32) -> u32 {
-        // Strict W^X enforcement: convert RWX (0x40) requests to RW (0x04).
-        if protect == al_hle::PAGE_EXECUTE_READWRITE {
-            al_hle::PAGE_READWRITE
-        } else {
-            protect
-        }
-    }
-
-    pub(super) fn find_exec_slack_rva(pe: &Pe64Image, mapped: &[u8]) -> Option<u32> {
-        const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
-        let exec_sec = pe
-            .sections
-            .iter()
-            .find(|s| (s.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0)?;
-        let start = exec_sec.virtual_address as usize;
-        let end = start
-            .saturating_add(exec_sec.mapped_span() as usize)
-            .min(mapped.len());
-        if end <= start + 64 {
-            return None;
-        }
-        let slice = &mapped[start..end];
-        let mut run = 0usize;
-        for (idx, &b) in slice.iter().enumerate() {
-            if b == 0xCC || b == 0x00 {
-                run += 1;
-                if run >= 128 {
-                    let raw_rva = start + idx + 1 - run;
-                    let aligned = (raw_rva + 31) & !15;
-                    if aligned + 96 <= end {
-                        return Some(aligned as u32);
-                    }
-                }
-            } else {
-                run = 0;
-            }
-        }
-        None
-    }
+    pub(super) use super::find_exec_slack_rva;
+    pub(super) use super::sanitize_vmem_protect;
 
     // Spec (Win32 argv quoting): https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-commandlinetoargvw
     // "Backslashes are interpreted literally, unless they immediately precede a double quotation mark.
@@ -3167,7 +3204,17 @@ mod win64_exec {
     }
 
     unsafe fn patch_loaded_sidecar_iat(env: &ExternalExecEnv, hmod: *mut c_void) {
-        if hmod.is_null() || ((hmod as usize) & 3) != 0 {
+        patch_loaded_sidecar_iat_depth(env, hmod, 0);
+    }
+
+    unsafe fn patch_loaded_sidecar_iat_depth(
+        env: &ExternalExecEnv,
+        hmod: *mut c_void,
+        depth: usize,
+    ) {
+        const MAX_SIDECAR_DEPTH: usize = 16;
+        const MAX_SIDECAR_IAT_SLOTS: usize = 65_536;
+        if depth >= MAX_SIDECAR_DEPTH || hmod.is_null() || ((hmod as usize) & 3) != 0 {
             return;
         }
         let hmod_u64 = hmod as usize as u64;
@@ -3195,11 +3242,13 @@ mod win64_exec {
         }
 
         let mut path_buf = [0u16; 512];
-        let path_len = GetModuleFileNameW(hmod, path_buf.as_mut_ptr(), path_buf.len() as u32);
+        let path_len = (GetModuleFileNameW(hmod, path_buf.as_mut_ptr(), path_buf.len() as u32)
+            as usize)
+            .min(path_buf.len());
         if path_len == 0 {
             return;
         }
-        let full_path = String::from_utf16_lossy(&path_buf[..path_len as usize]);
+        let full_path = String::from_utf16_lossy(&path_buf[..path_len]);
         if is_system_module_path(&full_path) {
             return;
         }
@@ -3219,7 +3268,11 @@ mod win64_exec {
             return;
         }
         let e_lfanew = ptr::read_unaligned((base + 0x3C) as *const u32) as usize;
-        if !(0x40..0x10000).contains(&e_lfanew) {
+        if !(0x40..0x10000).contains(&e_lfanew)
+            || !e_lfanew
+                .checked_add(4 + 20 + 128)
+                .is_some_and(|need| need <= mbi.region_size)
+        {
             return;
         }
         if ptr::read_unaligned((base + e_lfanew) as *const u32) != 0x0000_4550 {
@@ -3266,10 +3319,19 @@ mod win64_exec {
             let canon = canonical_module_name(&dll_name);
             if orig_first_thunk != 0 && orig_first_thunk < size_of_image {
                 let mut slot_idx = 0usize;
-                loop {
-                    let ilt_rva = orig_first_thunk.saturating_add(slot_idx * 8);
-                    let iat_rva = first_thunk.saturating_add(slot_idx * 8);
-                    if ilt_rva + 8 > size_of_image || iat_rva + 8 > size_of_image {
+                while slot_idx < MAX_SIDECAR_IAT_SLOTS {
+                    let Some(byte_off) = slot_idx.checked_mul(8) else {
+                        break;
+                    };
+                    let (Some(ilt_rva), Some(iat_rva)) = (
+                        orig_first_thunk.checked_add(byte_off),
+                        first_thunk.checked_add(byte_off),
+                    ) else {
+                        break;
+                    };
+                    if !ilt_rva.checked_add(8).is_some_and(|e| e <= size_of_image)
+                        || !iat_rva.checked_add(8).is_some_and(|e| e <= size_of_image)
+                    {
                         break;
                     }
                     let ilt_val = ptr::read_unaligned((base + ilt_rva) as *const u64);
@@ -3282,7 +3344,7 @@ mod win64_exec {
                             .map_or_else(|| format!("#{ord}"), str::to_owned)
                     } else {
                         let hint_rva = (ilt_val & 0xFFFF_FFFF) as usize;
-                        if hint_rva + 2 >= size_of_image {
+                        if !hint_rva.checked_add(2).is_some_and(|e| e < size_of_image) {
                             slot_idx += 1;
                             continue;
                         }
@@ -3316,7 +3378,7 @@ mod win64_exec {
             let child_w = to_wide_z(&dll_name);
             let child_hmod = GetModuleHandleW(child_w.as_ptr());
             if !child_hmod.is_null() {
-                patch_loaded_sidecar_iat(env, child_hmod);
+                patch_loaded_sidecar_iat_depth(env, child_hmod, depth + 1);
             }
         }
     }
@@ -3495,9 +3557,10 @@ mod win64_exec {
             return Some(found);
         }
         let mut buf = [0u16; 512];
-        let n = GetModuleFileNameW(h_module, buf.as_mut_ptr(), buf.len() as u32);
+        let n = (GetModuleFileNameW(h_module, buf.as_mut_ptr(), buf.len() as u32) as usize)
+            .min(buf.len());
         if n > 0 {
-            let full = String::from_utf16_lossy(&buf[..n as usize]);
+            let full = String::from_utf16_lossy(&buf[..n]);
             if let Some(file_name) = Path::new(&full).file_name().and_then(|x| x.to_str()) {
                 let canon = canonical_module_name(file_name);
                 env.hmod_to_canonical
@@ -4070,7 +4133,10 @@ mod win64_exec {
         cb_buffer: u32,
         _dw_flags: u32,
     ) -> i32 {
-        if pb_buffer.is_null() {
+        if cb_buffer == 0 {
+            return 0;
+        }
+        if pb_buffer.is_null() || (pb_buffer as usize) < 0x10000 {
             return 0xC000_000Du32 as i32;
         }
         let Some(env) = ExternalExecEnv::get_env() else {
@@ -4931,7 +4997,7 @@ mod win64_exec {
     // ---- Winsock2 Loopback-Enforced HLE Wrappers ----
 
     unsafe fn is_sockaddr_loopback_or_unspecified(addr: *const u8, addrlen: i32) -> bool {
-        if addr.is_null() || addrlen < 8 {
+        if addr.is_null() || (addr as usize) < 0x10000 || addrlen < 8 {
             return false;
         }
         let family = u16::from_le_bytes([*addr, *addr.add(1)]);
@@ -5206,8 +5272,11 @@ mod win64_exec {
         len: i32,
         af: i32,
     ) -> *mut Win64Hostent {
-        let is_local =
-            af == 2 && len == 4 && !addr.is_null() && std::slice::from_raw_parts(addr, 4)[0] == 127;
+        let is_local = af == 2
+            && len == 4
+            && !addr.is_null()
+            && (addr as usize) >= 0x10000
+            && std::slice::from_raw_parts(addr, 4)[0] == 127;
         if let Some(env) = ExternalExecEnv::get_env() {
             if !is_local {
                 env.recorder.record_hle_call(
@@ -6049,9 +6118,15 @@ mod win64_exec {
 
         // 4. Allocate RX thunk arena, pre-emit HLE catalog thunks, and bind EVERY IAT slot
         let total_iat: usize = pe.imports.iter().map(|d| d.symbols.len()).sum();
-        let mut thunk_arena = ExecutableThunkArena::new(
-            ((total_iat + PRE_EMIT_HLE_CATALOG.len() + 16) * 48).max(8192),
-        )?;
+        let thunk_bytes = total_iat
+            .checked_add(PRE_EMIT_HLE_CATALOG.len())
+            .and_then(|n| n.checked_add(16))
+            .and_then(|n| n.checked_mul(48))
+            .ok_or_else(|| {
+                AlError::parse("runtime::external_exec", "IAT thunk arena size overflow")
+            })?
+            .max(8192);
+        let mut thunk_arena = ExecutableThunkArena::new(thunk_bytes)?;
 
         {
             let mut thunks = env
@@ -6108,17 +6183,29 @@ mod win64_exec {
                                 .map_or_else(|| format!("#{ord}"), str::to_owned)
                         }
                     };
-                    let slot_rva = desc.first_thunk_rva.saturating_add((sym_idx as u32) * 8);
+                    let slot_rva = u32::try_from(sym_idx)
+                        .ok()
+                        .and_then(|i| i.checked_mul(8))
+                        .and_then(|o| desc.first_thunk_rva.checked_add(o))
+                        .ok_or_else(|| {
+                            AlError::parse(
+                                "runtime::external_exec",
+                                format!("IAT slot RVA overflow in `{}`", desc.dll_name),
+                            )
+                        })?;
                     let slot_off = slot_rva as usize;
-                    let slot_dst =
-                        mapped_slice
-                            .get_mut(slot_off..slot_off + 8)
-                            .ok_or_else(|| {
-                                AlError::parse(
-                                    "runtime::external_exec",
-                                    format!("IAT slot 0x{slot_rva:08x} out of bounds"),
-                                )
-                            })?;
+                    let slot_end = slot_off.checked_add(8).ok_or_else(|| {
+                        AlError::parse(
+                            "runtime::external_exec",
+                            format!("IAT slot 0x{slot_rva:08x} offset overflow"),
+                        )
+                    })?;
+                    let slot_dst = mapped_slice.get_mut(slot_off..slot_end).ok_or_else(|| {
+                        AlError::parse(
+                            "runtime::external_exec",
+                            format!("IAT slot 0x{slot_rva:08x} out of bounds"),
+                        )
+                    })?;
 
                     if let Some(hle_addr) = env.hle_thunk_for(&canonical, &sym_name) {
                         slot_dst.copy_from_slice(&hle_addr.to_le_bytes());
@@ -6451,7 +6538,7 @@ mod win64_exec {
                     std::mem::size_of::<MemoryBasicInformation>(),
                 )
             };
-            ok > 0 && (mbi.protect & PAGE_EXECUTE_READWRITE) != 0
+            ok > 0 && (mbi.protect & (PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0
         };
         if check_addr_rwx(mapped.base_addr()) {
             violations += 1;
@@ -6460,7 +6547,12 @@ mod win64_exec {
             if sec.protection == PageProtection::ExecuteRead && sec.mapped_bytes == 0 {
                 violations += 1;
             }
-            if sec.mapped_bytes > 0 && check_addr_rwx(mapped.base_addr() + u64::from(sec.rva)) {
+            if sec.mapped_bytes > 0
+                && mapped
+                    .base_addr()
+                    .checked_add(u64::from(sec.rva))
+                    .is_some_and(check_addr_rwx)
+            {
                 violations += 1;
             }
         }

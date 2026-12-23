@@ -285,32 +285,24 @@ impl GuestPeb {
         command_line: &str,
         process_heap: u64,
     ) -> Arc<Self> {
-        let mut image_w: Vec<u16> = image_path.encode_utf16().collect();
+        const MAX_UNICODE_STRING_CHARS: usize = (u16::MAX as usize / 2) - 1;
+        let mut image_w: Vec<u16> = image_path
+            .encode_utf16()
+            .take(MAX_UNICODE_STRING_CHARS)
+            .collect();
         image_w.push(0);
         let image_path_w = image_w.into_boxed_slice();
-        const MAX_UNICODE_STRING_BYTES: usize = (u16::MAX - 1) as usize;
-        let image_bytes = image_path_w
-            .len()
-            .saturating_sub(1)
-            .saturating_mul(2)
-            .min(MAX_UNICODE_STRING_BYTES) as u16;
-        let image_max_bytes = image_path_w
-            .len()
-            .saturating_mul(2)
-            .min(MAX_UNICODE_STRING_BYTES) as u16;
+        let image_bytes = ((image_path_w.len() - 1) * 2) as u16;
+        let image_max_bytes = (image_path_w.len() * 2) as u16;
 
-        let mut cmd_w: Vec<u16> = command_line.encode_utf16().collect();
+        let mut cmd_w: Vec<u16> = command_line
+            .encode_utf16()
+            .take(MAX_UNICODE_STRING_CHARS)
+            .collect();
         cmd_w.push(0);
         let command_line_w = cmd_w.into_boxed_slice();
-        let cmd_bytes = command_line_w
-            .len()
-            .saturating_sub(1)
-            .saturating_mul(2)
-            .min(MAX_UNICODE_STRING_BYTES) as u16;
-        let cmd_max_bytes = command_line_w
-            .len()
-            .saturating_mul(2)
-            .min(MAX_UNICODE_STRING_BYTES) as u16;
+        let cmd_bytes = ((command_line_w.len() - 1) * 2) as u16;
+        let cmd_max_bytes = (command_line_w.len() * 2) as u16;
 
         let params = Box::new(RtlUserProcessParameters64 {
             maximum_length: std::mem::size_of::<RtlUserProcessParameters64>() as u32,
@@ -418,6 +410,8 @@ struct AlignedTlsBlock {
     layout: Layout,
 }
 
+const MAX_STATIC_TLS_BYTES: usize = 64 * 1024 * 1024;
+
 impl AlignedTlsBlock {
     fn allocate(tmpl: &GuestStaticTlsTemplate) -> Result<Self, AlError> {
         let total = tmpl
@@ -425,6 +419,11 @@ impl AlignedTlsBlock {
             .len()
             .checked_add(tmpl.zero_fill_bytes as usize)
             .ok_or_else(|| backend_error("static TLS block size overflow"))?;
+        if total > MAX_STATIC_TLS_BYTES {
+            return Err(backend_error(format!(
+                "static TLS block size {total} exceeds safety cap ({MAX_STATIC_TLS_BYTES} bytes)"
+            )));
+        }
         let alloc_size = total.max(64);
         let align = tmpl.alignment.clamp(64, PAGE_SIZE).next_power_of_two();
         let layout = Layout::from_size_align(alloc_size, align)
@@ -793,10 +792,9 @@ impl LinuxVmMapping {
                 )
             };
             if fixed != MAP_FAILED && !fixed.is_null() {
-                return Ok(Self {
-                    base: NonNull::new(fixed.cast::<u8>()).expect("non-null mmap"),
-                    size,
-                });
+                let base = NonNull::new(fixed.cast::<u8>())
+                    .ok_or_else(|| backend_error("mmap returned null pointer"))?;
+                return Ok(Self { base, size });
             }
         }
         let extra = align.saturating_sub(PAGE_SIZE);
@@ -820,26 +818,43 @@ impl LinuxVmMapping {
             )));
         }
         let raw_addr = raw as usize;
-        let aligned_addr = (raw_addr + (align - 1)) & !(align - 1);
-        let prefix = aligned_addr - raw_addr;
+        let Some(aligned_addr) = raw_addr.checked_add(align - 1).map(|v| v & !(align - 1)) else {
+            // SAFETY: unmapping `raw` on arithmetic overflow before returning error.
+            unsafe {
+                let _ = munmap(raw, over_size);
+            }
+            return Err(backend_error("mmap aligned address overflow"));
+        };
+        let Some(suffix_start) = aligned_addr.checked_add(size) else {
+            // SAFETY: unmapping `raw` on arithmetic overflow before returning error.
+            unsafe {
+                let _ = munmap(raw, over_size);
+            }
+            return Err(backend_error("mmap aligned end overflow"));
+        };
+        let Some(raw_end) = raw_addr.checked_add(over_size) else {
+            // SAFETY: unmapping `raw` on arithmetic overflow before returning error.
+            unsafe {
+                let _ = munmap(raw, over_size);
+            }
+            return Err(backend_error("mmap raw end overflow"));
+        };
+        let prefix = aligned_addr.saturating_sub(raw_addr);
         if prefix > 0 {
             // SAFETY: unmapping unused unaligned head slice outside the retained span.
             unsafe {
                 let _ = munmap(raw, prefix);
             }
         }
-        let suffix_start = aligned_addr + size;
-        let raw_end = raw_addr + over_size;
         if raw_end > suffix_start {
             // SAFETY: unmapping unused unaligned tail slice outside the retained span.
             unsafe {
                 let _ = munmap(suffix_start as *mut c_void, raw_end - suffix_start);
             }
         }
-        Ok(Self {
-            base: NonNull::new(aligned_addr as *mut u8).expect("non-null aligned mmap"),
-            size,
-        })
+        let base = NonNull::new(aligned_addr as *mut u8)
+            .ok_or_else(|| backend_error("mmap aligned address was null"))?;
+        Ok(Self { base, size })
     }
 
     /// Maps `min_bytes` of `fd` at page-aligned `offset` with `MAP_SHARED` aligned to `align`.
@@ -853,6 +868,8 @@ impl LinuxVmMapping {
         align: usize,
         prot: LinuxVmProt,
     ) -> Result<Self, AlError> {
+        let offset_isize = isize::try_from(offset)
+            .map_err(|_| backend_error("map_shared_fd_aligned offset exceeds isize::MAX"))?;
         if fd < 0 || (offset as usize) % PAGE_SIZE != 0 {
             return Err(backend_error("map_shared_fd_aligned invalid fd or offset"));
         }
@@ -878,7 +895,7 @@ impl LinuxVmMapping {
                 posix_prot,
                 MAP_SHARED | MAP_FIXED,
                 fd,
-                offset as isize,
+                offset_isize,
             )
         };
         if mapped == MAP_FAILED || mapped.is_null() {
@@ -892,6 +909,14 @@ impl LinuxVmMapping {
     /// Creates an anonymous shared backing file via `memfd_create` sized to `size` bytes.
     pub fn create_anon_shared_file(size: usize) -> Result<std::fs::File, AlError> {
         use std::os::unix::io::FromRawFd;
+        let aligned = size
+            .max(PAGE_SIZE)
+            .checked_add(PAGE_SIZE - 1)
+            .map(|v| v & !(PAGE_SIZE - 1))
+            .ok_or_else(|| backend_error("memfd size overflow"))?;
+        if i64::try_from(aligned).is_err() {
+            return Err(backend_error("memfd size exceeds i64::MAX"));
+        }
         let name = b"al_anon_section\0";
         // SAFETY: `name` is a valid NUL-terminated C string; `MFD_CLOEXEC` prevents fd leaks.
         let fd = unsafe { syscall(SYS_MEMFD_CREATE, name.as_ptr(), MFD_CLOEXEC) };
@@ -900,7 +925,6 @@ impl LinuxVmMapping {
         }
         // SAFETY: `fd` is a newly created, uniquely owned file descriptor.
         let file = unsafe { std::fs::File::from_raw_fd(fd as i32) };
-        let aligned = size.max(PAGE_SIZE);
         file.set_len(aligned as u64)
             .map_err(|e| backend_error(format!("memfd set_len({aligned}) failed: {e}")))?;
         Ok(file)
@@ -986,8 +1010,9 @@ pub fn linux_mprotect_range(addr: u64, size: usize, prot: LinuxVmProt) -> Result
     let start = (addr as usize) & !(PAGE_SIZE - 1);
     let end = (addr as usize)
         .checked_add(size)
-        .ok_or_else(|| backend_error("linux_mprotect_range overflow"))?
-        .next_multiple_of(PAGE_SIZE);
+        .and_then(|v| v.checked_add(PAGE_SIZE - 1))
+        .map(|v| v & !(PAGE_SIZE - 1))
+        .ok_or_else(|| backend_error("linux_mprotect_range overflow"))?;
     // SAFETY: caller passes a guest-owned `mmap` virtual range.
     let rc = unsafe { mprotect(start as *mut c_void, end - start, prot.to_posix()) };
     if rc != 0 {
@@ -999,10 +1024,10 @@ pub fn linux_mprotect_range(addr: u64, size: usize, prot: LinuxVmProt) -> Result
     Ok(())
 }
 
-/// Counts any OS VMA overlapping `ranges` in `/proc/self/maps` that grants both write (`w`) and
-/// execute (`x`) permissions (`W^X` violation count; must always be `0`).
-pub fn count_rwx_mappings_in_proc_maps(ranges: &[(u64, usize)]) -> Result<u64, AlError> {
-    let maps = std::fs::read_to_string("/proc/self/maps")?;
+/// Pure parser helper: counts any VMA overlapping `ranges` in `/proc/self/maps` text that grants
+/// both write (`w`) and execute (`x`) permissions (`W^X` violation count; must always be `0`).
+#[must_use]
+pub fn count_rwx_mappings_in_maps_text(maps: &str, ranges: &[(u64, usize)]) -> u64 {
     let mut violations = 0u64;
     for line in maps.lines() {
         let mut parts = line.split_whitespace();
@@ -1024,18 +1049,28 @@ pub fn count_rwx_mappings_in_proc_maps(ranges: &[(u64, usize)]) -> Result<u64, A
         ) else {
             continue;
         };
+        if low >= high {
+            continue;
+        }
         if ranges.iter().any(|&(r_start, r_len)| {
             r_len > 0 && low < r_start.saturating_add(r_len as u64) && high > r_start
         }) {
-            violations += 1;
+            violations = violations.saturating_add(1);
         }
     }
-    Ok(violations)
+    violations
 }
 
-/// Reads the `/proc/self/maps` permission string (e.g. `"r-xp"`, `"r--p"`, `"rw-p"`) for `addr`.
-pub fn proc_maps_perms_for(addr: u64) -> Result<Option<String>, AlError> {
+/// Counts any OS VMA overlapping `ranges` in `/proc/self/maps` that grants both write (`w`) and
+/// execute (`x`) permissions (`W^X` violation count; must always be `0`).
+pub fn count_rwx_mappings_in_proc_maps(ranges: &[(u64, usize)]) -> Result<u64, AlError> {
     let maps = std::fs::read_to_string("/proc/self/maps")?;
+    Ok(count_rwx_mappings_in_maps_text(&maps, ranges))
+}
+
+/// Pure parser helper: extracts the `/proc/self/maps` permission string for `addr` from `maps`.
+#[must_use]
+pub fn parse_proc_maps_perms_in_text(maps: &str, addr: u64) -> Option<String> {
     for line in maps.lines() {
         let mut parts = line.split_whitespace();
         let Some(range_str) = parts.next() else {
@@ -1053,11 +1088,17 @@ pub fn proc_maps_perms_for(addr: u64) -> Result<Option<String>, AlError> {
         ) else {
             continue;
         };
-        if (low..high).contains(&addr) {
-            return Ok(Some(perms.to_owned()));
+        if low < high && (low..high).contains(&addr) {
+            return Some(perms.to_owned());
         }
     }
-    Ok(None)
+    None
+}
+
+/// Reads the `/proc/self/maps` permission string (e.g. `"r-xp"`, `"r--p"`, `"rw-p"`) for `addr`.
+pub fn proc_maps_perms_for(addr: u64) -> Result<Option<String>, AlError> {
+    let maps = std::fs::read_to_string("/proc/self/maps")?;
+    Ok(parse_proc_maps_perms_in_text(&maps, addr))
 }
 
 // ---- Clean Non-Local Exit Guard (`ExitProcess` / `ExitThread`) ----
@@ -1256,23 +1297,37 @@ impl Win64Context {
     }
 
     fn write_u16(&mut self, off: usize, v: u16) {
-        self.raw[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        if let Some(dst) = self.raw.get_mut(off..off + 2) {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
     }
 
     fn write_u32(&mut self, off: usize, v: u32) {
-        self.raw[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        if let Some(dst) = self.raw.get_mut(off..off + 4) {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
     }
 
     fn read_u32(&self, off: usize) -> u32 {
-        u32::from_le_bytes(self.raw[off..off + 4].try_into().unwrap())
+        match self.raw.get(off..off + 4) {
+            Some([b0, b1, b2, b3]) => u32::from_le_bytes([*b0, *b1, *b2, *b3]),
+            _ => 0,
+        }
     }
 
     fn write_u64(&mut self, off: usize, v: u64) {
-        self.raw[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        if let Some(dst) = self.raw.get_mut(off..off + 8) {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
     }
 
     fn read_u64(&self, off: usize) -> u64 {
-        u64::from_le_bytes(self.raw[off..off + 8].try_into().unwrap())
+        match self.raw.get(off..off + 8) {
+            Some([b0, b1, b2, b3, b4, b5, b6, b7]) => {
+                u64::from_le_bytes([*b0, *b1, *b2, *b3, *b4, *b5, *b6, *b7])
+            }
+            _ => 0,
+        }
     }
 }
 
@@ -1350,8 +1405,15 @@ pub fn register_guard_pages(
     let start = (addr as usize) & !(PAGE_SIZE - 1);
     let end = (addr as usize)
         .checked_add(size)
-        .ok_or_else(|| backend_error("register_guard_pages overflow"))?
-        .next_multiple_of(PAGE_SIZE);
+        .and_then(|v| v.checked_add(PAGE_SIZE - 1))
+        .map(|v| v & !(PAGE_SIZE - 1))
+        .ok_or_else(|| backend_error("register_guard_pages overflow"))?;
+    let page_count = (end - start) / PAGE_SIZE;
+    if page_count > MAX_GUARD_PAGES {
+        return Err(backend_error(format!(
+            "register_guard_pages requested {page_count} pages (max {MAX_GUARD_PAGES})"
+        )));
+    }
     let mut page = start;
     while page < end {
         let page_u64 = page as u64;
@@ -1398,11 +1460,13 @@ pub fn register_guard_pages(
             }
         }
         if !inserted {
+            unregister_guard_pages(start as u64, page.saturating_sub(start));
             return Err(backend_error("PAGE_GUARD slot table full"));
         }
         // SAFETY: `page` is page-aligned inside guest-owned virtual memory.
         let rc = unsafe { mprotect(page as *mut c_void, PAGE_SIZE, PROT_NONE) };
         if rc != 0 {
+            unregister_guard_pages(start as u64, (page - start).saturating_add(PAGE_SIZE));
             return Err(backend_error(format!(
                 "mprotect(PROT_NONE) for PAGE_GUARD at 0x{page:016x} failed"
             )));
@@ -1420,7 +1484,8 @@ pub fn unregister_guard_pages(addr: u64, size: usize) {
     let start = addr & !((PAGE_SIZE - 1) as u64);
     let end = addr
         .saturating_add(size as u64)
-        .next_multiple_of(PAGE_SIZE as u64);
+        .checked_add((PAGE_SIZE - 1) as u64)
+        .map_or(u64::MAX, |v| v & !((PAGE_SIZE - 1) as u64));
     for slot in &GUARD_PAGES {
         let p = slot.page_base.load(Ordering::Acquire);
         if p >= start && p < end {
@@ -1893,7 +1958,10 @@ impl GuestSignalBridge {
             guard.old_bus = old_bus;
             guard.old_ill = old_ill;
         }
-        guard.ref_count += 1;
+        guard.ref_count = guard
+            .ref_count
+            .checked_add(1)
+            .ok_or_else(|| backend_error("GuestSignalBridge ref_count overflow"))?;
         Ok(Self { _private: () })
     }
 }

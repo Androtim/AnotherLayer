@@ -7,8 +7,7 @@
 
 use crate::binder::{bind_and_prepare_pe64, Pe64Runtime, RuntimeBindConfig};
 use crate::pe64_boot::{
-    count_wx_violations, escape_json, format_luid_hex, write_cstr, write_u16, write_u32, write_u64,
-    X64Asm,
+    count_wx_violations, format_luid_hex, write_cstr, write_u16, write_u32, write_u64, X64Asm,
 };
 use al_core::{
     AlError, ErrorKind, FlightRecorder, HostCpuFeatures, ProvenanceMetadata, RunKind,
@@ -196,6 +195,32 @@ pub struct D3d12ComRunOutput {
     pub vk_device_id: u32,
 }
 
+fn escape_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn finite_f64(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
 impl D3d12ComRunOutput {
     /// Serializes a `#telemetry`-compatible JSON trace artifact for `--out`.
     #[must_use]
@@ -266,8 +291,12 @@ impl D3d12ComRunOutput {
             escape_json(&r.shader_wave_mode)
         );
         let _ = writeln!(out, "    \"validation_errors\": {},", r.validation_errors);
-        let _ = writeln!(out, "    \"gpu_ssim\": {:.6},", r.gpu_ssim);
-        let _ = writeln!(out, "    \"render_time_ms\": {:.3},", r.render_time_ms);
+        let _ = writeln!(out, "    \"gpu_ssim\": {:.6},", finite_f64(r.gpu_ssim));
+        let _ = writeln!(
+            out,
+            "    \"render_time_ms\": {:.3},",
+            finite_f64(r.render_time_ms)
+        );
         let _ = writeln!(out, "    \"wx_violations\": {},", r.wx_violations);
         let _ = writeln!(out, "    \"total_hle_events\": {},", r.total_hle_events);
         match r.png_saved_path.as_deref() {
@@ -821,8 +850,11 @@ pub(crate) fn emit_stack_arg_lea(a: &mut X64Asm<'_>, rsp_off: u8, target_rva: u3
 /// Calls COM interface vtable method `[rcx]->lpVtbl[slot]` (`mov rax, [rcx]; call [rax + slot*8]`).
 /// Caller must have loaded `rcx` with the COM object pointer and set `rdx`, `r8`, `r9`, `[rsp+0x20..]`.
 pub(crate) fn emit_vcall_rcx(a: &mut X64Asm<'_>, slot: usize) {
+    let disp = slot
+        .checked_mul(8)
+        .and_then(|bytes| i32::try_from(bytes).ok())
+        .expect("COM vtable slot offset fits in i32");
     a.emit(&[0x48, 0x8B, 0x01]); // mov rax, [rcx]
-    let disp = (slot * 8) as i32;
     if disp == 0 {
         a.emit(&[0xFF, 0x10]); // call [rax]
     } else if disp < 128 {
@@ -1217,13 +1249,16 @@ fn execute_d3d12_com_guest_or_simulate(
         let exit_code = runtime.execute_entry_point()? as i32;
         let mapped = runtime.mapped.as_slice();
         let off = |rva: u32| rva as usize;
+        let desc_off = off(DATA_ADAPTER_DESC1);
+        if mapped.len() < desc_off.saturating_add(size_of::<DxgiAdapterDesc1>()) {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "runtime::d3d12_com_boot",
+                "mapped image too small for DATA_ADAPTER_DESC1",
+            ));
+        }
         let desc: DxgiAdapterDesc1 = unsafe {
-            ptr::read_unaligned(
-                mapped
-                    .as_ptr()
-                    .add(off(DATA_ADAPTER_DESC1))
-                    .cast::<DxgiAdapterDesc1>(),
-            )
+            ptr::read_unaligned(mapped.as_ptr().add(desc_off).cast::<DxgiAdapterDesc1>())
         };
         let end_w = desc
             .description
@@ -1231,11 +1266,19 @@ fn execute_d3d12_com_guest_or_simulate(
             .position(|&c| c == 0)
             .unwrap_or(desc.description.len());
         let adapter_name = String::from_utf16_lossy(&desc.description[..end_w]);
+        let vram_off = off(DATA_VRAM_INFO);
+        if mapped.len() < vram_off.saturating_add(size_of::<DxgiQueryVideoMemoryInfo>()) {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "runtime::d3d12_com_boot",
+                "mapped image too small for DATA_VRAM_INFO",
+            ));
+        }
         let vram: DxgiQueryVideoMemoryInfo = unsafe {
             ptr::read_unaligned(
                 mapped
                     .as_ptr()
-                    .add(off(DATA_VRAM_INFO))
+                    .add(vram_off)
                     .cast::<DxgiQueryVideoMemoryInfo>(),
             )
         };
@@ -1773,7 +1816,25 @@ pub fn run_d3d12_com_pipeline(
     })?;
 
     if let Some(png_path) = png_out {
-        if let Some(parent) = png_path.parent() {
+        let expected_bytes = usize::try_from(frame.width)
+            .ok()
+            .and_then(|w| {
+                usize::try_from(frame.height)
+                    .ok()
+                    .and_then(|h| w.checked_mul(h))
+            })
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| {
+                AlError::invalid_input("runtime::d3d12_com_boot", "PNG dimensions overflow")
+            })?;
+        if frame.width == 0 || frame.height == 0 || frame.framebuffer_rgba8.len() != expected_bytes
+        {
+            return Err(AlError::invalid_input(
+                "runtime::d3d12_com_boot",
+                "rendered framebuffer dimensions do not match RGBA8 buffer length",
+            ));
+        }
+        if let Some(parent) = png_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| {
                 AlError::new(
                     ErrorKind::Io,
