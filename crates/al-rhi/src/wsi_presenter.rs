@@ -9379,6 +9379,26 @@ pub struct LiveVkSwapchain {
     graphics_fallback_count: u64,
     last_sync_present_at: Option<Instant>,
     cleaned_up: bool,
+    /// Window client extent seen at the last create/resize. A client extent that still equals this
+    /// has not been changed by the compositor or user since then.
+    last_client_extent: (u32, u32),
+}
+
+/// Picks the extent for a swapchain resize.
+///
+/// A client extent that differs from `last_seen_client` was changed by the compositor or user, so it
+/// wins. Otherwise the window has not reacted yet (on Wayland the new size arrives later in a
+/// configure event), so the requested `target` is used instead of the stale client extent.
+fn effective_resize_extent(
+    client: (u32, u32),
+    last_seen_client: (u32, u32),
+    target: (u32, u32),
+) -> (u32, u32) {
+    if client.0 > 0 && client.1 > 0 && client != last_seen_client {
+        client
+    } else {
+        target
+    }
 }
 
 impl LiveVkSwapchain {
@@ -9575,6 +9595,7 @@ impl LiveVkSwapchain {
         let slot_desc_pools = vec![0u64; slot_count];
 
         let logical = active_sc.as_ref().map_or((eff_w, eff_h), |sc| sc.extent);
+        let last_client_extent = native_win.as_ref().map_or((0, 0), |w| w.client_extent());
 
         Ok(Self {
             native_win,
@@ -9610,6 +9631,7 @@ impl LiveVkSwapchain {
             graphics_fallback_count: 0,
             last_sync_present_at: None,
             cleaned_up: false,
+            last_client_extent,
         })
     }
 
@@ -9763,12 +9785,16 @@ impl LiveVkSwapchain {
         if let Some(ref mut win) = self.native_win {
             win.sync_pending_resize();
         }
-        let eff = self
+        let client = self
             .native_win
             .as_ref()
-            .map(|w| w.client_extent())
-            .filter(|&(cw, ch)| cw > 0 && ch > 0)
-            .unwrap_or((target_w, target_h));
+            .map_or((0, 0), |w| w.client_extent());
+        let eff = if self.native_win.is_some() {
+            effective_resize_extent(client, self.last_client_extent, (target_w, target_h))
+        } else {
+            (target_w, target_h)
+        };
+        self.last_client_extent = client;
         let prev = self.active_sc.take();
         let next = match create_or_recreate_swapchain(
             vk_dev,
@@ -11017,6 +11043,19 @@ impl Drop for LiveVkSwapchain {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resize_prefers_requested_extent_until_the_window_reacts() {
+        use super::effective_resize_extent as pick;
+        // Wayland: the client extent has not changed yet, so the requested size wins.
+        assert_eq!(pick((512, 512), (512, 512), (800, 600)), (800, 600));
+        // The compositor or user resized the window since the last recreate: the client extent wins.
+        assert_eq!(pick((1024, 768), (512, 512), (800, 600)), (1024, 768));
+        // The window already follows the request (X11, Win32, or the configure event arrived).
+        assert_eq!(pick((800, 600), (512, 512), (800, 600)), (800, 600));
+        // A zero client extent is never used.
+        assert_eq!(pick((0, 0), (512, 512), (640, 480)), (640, 480));
+    }
+
     #[test]
     fn pointer_events_become_win32_mouse_messages() {
         let mut m = super::MouseState::default();
