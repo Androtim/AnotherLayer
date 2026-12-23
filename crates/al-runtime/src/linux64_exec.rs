@@ -10382,6 +10382,11 @@ unsafe extern "win64" fn hle_set_file_information_by_handle(
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
+    env.recorder.record_hle_call(
+        "KERNEL32.dll",
+        "SetFileInformationByHandle",
+        HleCallDisposition::Handled,
+    );
     let h = h_file as usize as u64;
     let entry = env
         .files
@@ -10590,6 +10595,77 @@ unsafe extern "win64" fn hle_get_file_attributes_a(path: *const u8) -> u32 {
             u32::MAX
         }
     }
+}
+
+fn set_file_attributes_impl(
+    env: &LinuxExecEnv,
+    api_name: &'static str,
+    raw: &str,
+    attrs: u32,
+) -> i32 {
+    const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
+    env.recorder
+        .record_hle_call("KERNEL32.dll", api_name, HleCallDisposition::Handled);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let host_path = resolve_linux_path(env, trimmed);
+    if host_path == Path::new(INVALID_GUEST_HOST_PATH) {
+        set_last_error(ERROR_ACCESS_DENIED);
+        return 0;
+    }
+    let meta = match fs::metadata(&host_path) {
+        Ok(m) => m,
+        Err(err) => {
+            set_last_error(io_err_to_win32(&err));
+            return 0;
+        }
+    };
+    let mut perms = meta.permissions();
+    let want_readonly = (attrs & FILE_ATTRIBUTE_READONLY) != 0;
+    if perms.readonly() != want_readonly {
+        perms.set_readonly(want_readonly);
+        if let Err(err) = fs::set_permissions(&host_path, perms) {
+            set_last_error(io_err_to_win32(&err));
+            return 0;
+        }
+    }
+    set_last_error(0);
+    1
+}
+
+unsafe extern "win64" fn hle_set_file_attributes_w(path: *const u16, attrs: u32) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let Some(raw) = read_wstr(path) else {
+        env.recorder.record_hle_call(
+            "KERNEL32.dll",
+            "SetFileAttributesW",
+            HleCallDisposition::Handled,
+        );
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    set_file_attributes_impl(&env, "SetFileAttributesW", &raw, attrs)
+}
+
+unsafe extern "win64" fn hle_set_file_attributes_a(path: *const u8, attrs: u32) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let Some(raw) = read_cstr(path) else {
+        env.recorder.record_hle_call(
+            "KERNEL32.dll",
+            "SetFileAttributesA",
+            HleCallDisposition::Handled,
+        );
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    set_file_attributes_impl(&env, "SetFileAttributesA", &raw, attrs)
 }
 
 unsafe extern "win64" fn hle_get_file_attributes_ex_w(

@@ -1082,6 +1082,12 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("kernel32.dll" | "kernelbase.dll", "GetFileAttributesExA") => {
             hle_get_file_attributes_ex_a as *const () as usize
         }
+        ("kernel32.dll" | "kernelbase.dll", "SetFileAttributesW") => {
+            hle_set_file_attributes_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetFileAttributesA") => {
+            hle_set_file_attributes_a as *const () as usize
+        }
         ("kernel32.dll" | "kernelbase.dll", "FindFirstFileW") => {
             hle_find_first_file_w as *const () as usize
         }

@@ -12309,3 +12309,142 @@ fn win64_fprintf_and_printf_thunks_preserve_stack_varargs() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn entry676_set_file_attributes_and_posix_rename() {
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _teb = GuestTeb::install().expect("install GuestTeb");
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    let pid = std::process::id();
+    let vfs_dir = std::env::temp_dir().join(format!("al_entry676_vfs_{pid}"));
+    let ext_dir = std::env::temp_dir().join(format!("al_entry676_ext_{pid}"));
+    let _ = fs::remove_dir_all(&vfs_dir);
+    let _ = fs::remove_dir_all(&ext_dir);
+    fs::create_dir_all(&vfs_dir).unwrap();
+    fs::create_dir_all(&ext_dir).unwrap();
+    let vfs_file = vfs_dir.join("mounted.txt");
+    let ext_file = ext_dir.join("unmapped.txt");
+    let ext_renamed = ext_dir.join("renamed.txt");
+    let ext_moved = ext_dir.join("moved.txt");
+    fs::write(&vfs_file, b"mounted").unwrap();
+    fs::write(&ext_file, b"unmapped").unwrap();
+
+    let env = build_unit_test_exec_env(&vfs_dir);
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+
+    let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let to_cstr = |s: &str| -> Vec<u8> { s.bytes().chain(std::iter::once(0)).collect() };
+
+    let ext_verbatim = format!(r"\\?\{}", ext_file.to_string_lossy().replace('/', "\\"));
+    let ext_renamed_verbatim = format!(r"\\?\{}", ext_renamed.to_string_lossy().replace('/', "\\"));
+    let ext_moved_verbatim = format!(r"\\?\{}", ext_moved.to_string_lossy().replace('/', "\\"));
+
+    // Verify symbol table routes both SetFileAttributesW and SetFileAttributesA to al-runtime.
+    assert_eq!(
+        hle_target_addr_for_symbol("kernel32.dll", "SetFileAttributesW"),
+        Some(hle_set_file_attributes_w as *const () as usize as u64)
+    );
+    assert_eq!(
+        hle_target_addr_for_symbol("kernel32.dll", "SetFileAttributesA"),
+        Some(hle_set_file_attributes_a as *const () as usize as u64)
+    );
+
+    unsafe {
+        // Mounted Win32 path: toggle readonly on and back off via SetFileAttributesW.
+        let w_vfs = to_wide("mounted.txt");
+        assert_eq!(hle_set_file_attributes_w(w_vfs.as_ptr(), 0x1), 1);
+        assert_eq!(get_last_error(), 0);
+        assert!(fs::metadata(&vfs_file).unwrap().permissions().readonly());
+        assert_eq!(hle_set_file_attributes_w(w_vfs.as_ptr(), 0x80), 1);
+        assert_eq!(get_last_error(), 0);
+        assert!(!fs::metadata(&vfs_file).unwrap().permissions().readonly());
+
+        // Unmapped host POSIX path in `\\?\\...` verbatim form (the exact sd.exe cross-dir case).
+        let w_ext = to_wide(&ext_verbatim);
+        assert_eq!(hle_set_file_attributes_w(w_ext.as_ptr(), 0x1), 1);
+        assert_eq!(get_last_error(), 0);
+        assert!(fs::metadata(&ext_file).unwrap().permissions().readonly());
+        assert_eq!(hle_set_file_attributes_w(w_ext.as_ptr(), 0x80), 1);
+        assert_eq!(get_last_error(), 0);
+        assert!(!fs::metadata(&ext_file).unwrap().permissions().readonly());
+
+        // ANSI variant also works on unmapped host POSIX paths.
+        let a_ext = to_cstr(&ext_file.to_string_lossy());
+        assert_eq!(hle_set_file_attributes_a(a_ext.as_ptr(), 0x80), 1);
+        assert_eq!(get_last_error(), 0);
+
+        // Missing file returns ERROR_FILE_NOT_FOUND.
+        let w_missing = to_wide("does_not_exist.txt");
+        assert_eq!(hle_set_file_attributes_w(w_missing.as_ptr(), 0x80), 0);
+        assert_eq!(get_last_error(), ERROR_FILE_NOT_FOUND);
+
+        // Traversal, UNC, and unmounted drives must still be rejected with ERROR_ACCESS_DENIED.
+        for bad in [
+            r"..\..\etc\passwd",
+            r"\\server\share\file.txt",
+            r"Z:\unmounted\file.txt",
+        ] {
+            let w_bad = to_wide(bad);
+            assert_eq!(hle_set_file_attributes_w(w_bad.as_ptr(), 0x80), 0, "{bad}");
+            assert_eq!(get_last_error(), ERROR_ACCESS_DENIED, "{bad}");
+        }
+
+        // Empty path and null pointer return ERROR_INVALID_PARAMETER.
+        let w_empty = to_wide("   ");
+        assert_eq!(hle_set_file_attributes_w(w_empty.as_ptr(), 0x80), 0);
+        assert_eq!(get_last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(hle_set_file_attributes_w(ptr::null(), 0x80), 0);
+        assert_eq!(get_last_error(), ERROR_INVALID_PARAMETER);
+
+        // Unmapped `\\?\\...` cross-dir MoveFileExW replace works end-to-end.
+        fs::write(&ext_moved, b"stale").unwrap();
+        let w_moved = to_wide(&ext_moved_verbatim);
+        assert_eq!(hle_move_file_ex_w(w_ext.as_ptr(), w_moved.as_ptr(), 0x1), 1);
+        assert_eq!(get_last_error(), 0);
+        assert!(!ext_file.exists());
+        assert_eq!(fs::read(&ext_moved).unwrap(), b"unmapped");
+
+        // Unmapped `\\?\\...` SetFileInformationByHandle(FileRenameInfoEx) works end-to-end.
+        let h = hle_create_file_w(
+            w_moved.as_ptr(),
+            0xC000_0000,
+            7,
+            ptr::null_mut(),
+            3,
+            0x80,
+            ptr::null_mut(),
+        );
+        assert_ne!(h, INVALID_HANDLE_VAL);
+        let ren_buf = build_file_rename_info_buf(0x1, 0, &ext_renamed_verbatim);
+        assert_eq!(
+            hle_set_file_information_by_handle(
+                h,
+                FILE_INFO_RENAME_EX,
+                ren_buf.as_ptr(),
+                ren_buf.len() as u32
+            ),
+            1
+        );
+        assert_eq!(get_last_error(), 0);
+        assert_eq!(hle_close_handle(h), 1);
+        assert!(!ext_moved.exists());
+        assert_eq!(fs::read(&ext_renamed).unwrap(), b"unmapped");
+    }
+
+    let _ = fs::remove_dir_all(&vfs_dir);
+    let _ = fs::remove_dir_all(&ext_dir);
+}
