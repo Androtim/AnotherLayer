@@ -25609,6 +25609,35 @@ unsafe fn read_object_attributes_root_and_name(
     (root_dir, name)
 }
 
+fn is_nt_cng_device_path(nt_path: &str) -> bool {
+    let normalized = nt_path.replace('/', "\\").to_ascii_lowercase();
+    normalized == r"\device\cng" || normalized == r"\device\ksecdd"
+}
+
+fn open_runtime_null_backed_handle(env: &LinuxExecEnv) -> Result<u64, u32> {
+    let host_path = PathBuf::from("/dev/null");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&host_path)
+        .map_err(|e| io_err_to_win32(&e))?;
+    let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    env.files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            h,
+            Arc::new(Mutex::new(LinuxOpenFile {
+                file,
+                cursor: 0,
+                host_path,
+                delete_on_close: false,
+                dir_enum: None,
+            })),
+        );
+    Ok(h)
+}
+
 fn nt_object_path_to_win32(nt_path: &str) -> String {
     if let Some(rest) = nt_path.strip_prefix(r"\??\") {
         return rest.to_owned();
@@ -25704,23 +25733,9 @@ unsafe extern "win64" fn hle_nt_open_file(
         return NT_OBJ_NAME_INVALID;
     }
 
-    if name_trimmed.eq_ignore_ascii_case(r"\Device\Null") {
-        match OpenOptions::new().read(true).write(true).open("/dev/null") {
-            Ok(file) => {
-                let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
-                env.files
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(
-                        h,
-                        Arc::new(Mutex::new(LinuxOpenFile {
-                            file,
-                            cursor: 0,
-                            host_path: PathBuf::from("/dev/null"),
-                            delete_on_close: false,
-                            dir_enum: None,
-                        })),
-                    );
+    if name_trimmed.eq_ignore_ascii_case(r"\Device\Null") || is_nt_cng_device_path(name_trimmed) {
+        match open_runtime_null_backed_handle(&env) {
+            Ok(h) => {
                 unsafe {
                     ptr::write_unaligned(file_handle, h as usize as *mut c_void);
                     ptr::write_unaligned(
@@ -26958,6 +26973,9 @@ static LINUX_CLI_BATCH_EXT_HOOKS: al_hle::win64_os_ext::cli_batch_ext::CliBatchR
 
 fn uv_hook_open_file_handle(raw: &str, desired_access: u32, win32_disp: u32) -> Result<usize, u32> {
     let env = LinuxExecEnv::get_env().ok_or(ERROR_ACCESS_DENIED)?;
+    if is_nt_cng_device_path(raw) {
+        return open_runtime_null_backed_handle(&env).map(|h| h as usize);
+    }
     let h = create_file_common(&env, raw, desired_access, win32_disp, "NtCreateFile");
     if h == INVALID_HANDLE_VAL {
         return Err(unsafe { hle_get_last_error() });
@@ -26967,27 +26985,7 @@ fn uv_hook_open_file_handle(raw: &str, desired_access: u32, win32_disp: u32) -> 
 
 fn uv_hook_open_afd_handle() -> Result<usize, u32> {
     let env = LinuxExecEnv::get_env().ok_or(ERROR_ACCESS_DENIED)?;
-    let host_path = PathBuf::from("/dev/null");
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&host_path)
-        .map_err(|e| io_err_to_win32(&e))?;
-    let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
-    env.files
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(
-            h,
-            Arc::new(Mutex::new(LinuxOpenFile {
-                file,
-                cursor: 0,
-                host_path,
-                delete_on_close: false,
-                dir_enum: None,
-            })),
-        );
-    Ok(h as usize)
+    open_runtime_null_backed_handle(&env).map(|h| h as usize)
 }
 
 fn uv_hook_is_known_file_handle(h: usize) -> bool {

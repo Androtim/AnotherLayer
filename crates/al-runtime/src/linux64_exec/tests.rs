@@ -11110,6 +11110,151 @@ fn entry624_sandboxed_createprocess_validation_and_handle_lifecycle() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn entry664_nt_open_file_device_cng_and_ksecdd_csprng_lifecycle() {
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _teb = GuestTeb::install().expect("install GuestTeb");
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("al_entry664_cng_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let env = build_unit_test_exec_env(&dir);
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+    al_hle::win64_os_ext::uv_ext::set_runtime_hooks(Some(&LINUX_UV_EXT_HOOKS));
+    let _uv_guard = LinuxUvExtHooksGuard;
+
+    #[repr(C)]
+    struct TestUnicodeString {
+        length: u16,
+        max_length: u16,
+        _pad: u32,
+        buffer: *const u16,
+    }
+    #[repr(C)]
+    struct TestObjectAttributes {
+        length: u32,
+        _pad: u32,
+        root_directory: *mut c_void,
+        object_name: *const TestUnicodeString,
+        attributes: u32,
+        _pad2: u32,
+        sec_desc: *mut c_void,
+        sec_qos: *mut c_void,
+    }
+
+    const IOCTL_KSEC_RNG: u32 = 0x0039_0004;
+    const IOCTL_KSEC_RANDOM_FILL_BUFFER: u32 = 0x0039_0008;
+    const STATUS_INVALID_HANDLE_NT: i32 = 0xC000_0008u32 as i32;
+
+    for (path, ioctl) in [
+        (r"\Device\CNG", IOCTL_KSEC_RANDOM_FILL_BUFFER),
+        (r"\device\ksecdd", IOCTL_KSEC_RNG),
+        ("/Device/cng", IOCTL_KSEC_RANDOM_FILL_BUFFER),
+    ] {
+        let path_w: Vec<u16> = path.encode_utf16().collect();
+        let us = TestUnicodeString {
+            length: (path_w.len() * 2) as u16,
+            max_length: (path_w.len() * 2) as u16,
+            _pad: 0,
+            buffer: path_w.as_ptr(),
+        };
+        let oa = TestObjectAttributes {
+            length: std::mem::size_of::<TestObjectAttributes>() as u32,
+            _pad: 0,
+            root_directory: ptr::null_mut(),
+            object_name: &us,
+            attributes: 0,
+            _pad2: 0,
+            sec_desc: ptr::null_mut(),
+            sec_qos: ptr::null_mut(),
+        };
+        let mut iosb = [0u64; 2];
+        let mut h_cng: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                hle_nt_open_file(
+                    &mut h_cng,
+                    0x0010_0001,
+                    (&raw const oa).cast::<c_void>(),
+                    &mut iosb,
+                    7,
+                    0x20,
+                )
+            },
+            STATUS_SUCCESS,
+            "NtOpenFile({path}) failed"
+        );
+        assert!(!h_cng.is_null());
+        assert_eq!(iosb[1], 1); // FILE_OPENED
+
+        let mut buf = [0u8; 32];
+        let mut ioctl_iosb = [0usize; 2];
+        let st = unsafe {
+            al_hle::win64_os_ext::uv_ext::hle_nt_device_io_control_file(
+                h_cng,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                (&raw mut ioctl_iosb).cast(),
+                ioctl,
+                ptr::null(),
+                0,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf.len() as u32,
+            )
+        };
+        assert_eq!(st, STATUS_SUCCESS, "IOCTL failed for {path}");
+        assert_eq!(ioctl_iosb[1], buf.len());
+        assert!(
+            buf.iter().any(|&b| b != 0),
+            "CSPRNG buffer remained all zeros for {path}"
+        );
+
+        assert_eq!(unsafe { hle_close_handle(h_cng) }, 1);
+        let st_after_close = unsafe {
+            al_hle::win64_os_ext::uv_ext::hle_nt_device_io_control_file(
+                h_cng,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                (&raw mut ioctl_iosb).cast(),
+                ioctl,
+                ptr::null(),
+                0,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf.len() as u32,
+            )
+        };
+        assert_eq!(st_after_close, STATUS_INVALID_HANDLE_NT);
+    }
+
+    // Also verify NtCreateFile hook routes \Device\CNG cleanly.
+    let h_create =
+        uv_hook_open_file_handle(r"\Device\CNG", 0x0010_0001, 3).expect("NtCreateFile hook");
+    assert_ne!(h_create, 0);
+    assert!(uv_hook_is_known_file_handle(h_create));
+    assert_eq!(unsafe { hle_close_handle(h_create as *mut c_void) }, 1);
+    assert!(!uv_hook_is_known_file_handle(h_create));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn entry631_named_pipe_overlapped_connect_iocp_and_broken_pipe() {
     let _serial = EXEC_SERIAL_LOCK
         .lock()
