@@ -1823,8 +1823,8 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("msvcrt.dll" | "ucrtbase.dll", "_configthreadlocale") => {
             hle_crt_configthreadlocale as *const () as usize
         }
-        ("msvcrt.dll" | "ucrtbase.dll", "fprintf") => hle_crt_fprintf as *const () as usize,
-        ("msvcrt.dll" | "ucrtbase.dll", "printf") => hle_crt_printf as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "fprintf") => al_win64_fprintf_thunk as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "printf") => al_win64_printf_thunk as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "vfprintf") => hle_crt_vfprintf as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "_vsnprintf" | "vsnprintf") => {
             hle_crt_vsnprintf as *const () as usize

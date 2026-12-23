@@ -22113,27 +22113,72 @@ unsafe extern "win64" fn hle_crt_vfprintf(
     }
 }
 
-unsafe extern "win64" fn hle_crt_fprintf(
-    stream: *mut c_void,
-    fmt: *const u8,
-    a2: u64,
-    a3: u64,
-) -> i32 {
+unsafe extern "win64" fn hle_crt_vprintf(fmt: *const u8, ap: *const u64) -> i32 {
     let Some(fmt_str) = read_cstr(fmt) else {
         return -1;
     };
-    let args = [a2, a3];
     let mut idx = 0usize;
     let formatted = format_crt_printf_with_reader(&fmt_str, || {
-        let v = args.get(idx).copied();
+        if ap.is_null() || (ap as usize) < 0x10000 {
+            return None;
+        }
+        let val = *ap.add(idx);
         idx += 1;
-        v
+        Some(val)
     });
-    if write_crt_stream(stream, formatted.as_bytes()) {
+    if std::io::stdout().write_all(formatted.as_bytes()).is_ok() {
         formatted.len() as i32
     } else {
         -1
     }
+}
+
+// Win64 variadic thunks spill register varargs into the caller-reserved 32-byte
+// shadow space ([rsp+0x08..0x28]) so they sit contiguously before stack varargs
+// ([rsp+0x28..]), yielding an arbitrary-length va_list without truncation.
+// Reserve a fresh 40-byte call frame (32-byte shadow + 8-byte alignment) before
+// calling the Rust handlers so callee home-space spills cannot clobber the va_list.
+std::arch::global_asm!(
+    ".pushsection .text,\"ax\",@progbits",
+    ".globl al_win64_fprintf_thunk",
+    ".type al_win64_fprintf_thunk, @function",
+    ".cfi_startproc",
+    "al_win64_fprintf_thunk:",
+    "mov [rsp + 0x18], r8",
+    "mov [rsp + 0x20], r9",
+    "lea r8, [rsp + 0x18]",
+    "sub rsp, 0x28",
+    ".cfi_adjust_cfa_offset 40",
+    "call {vfprintf}",
+    "add rsp, 0x28",
+    ".cfi_adjust_cfa_offset -40",
+    "ret",
+    ".cfi_endproc",
+    ".size al_win64_fprintf_thunk, .-al_win64_fprintf_thunk",
+    ".globl al_win64_printf_thunk",
+    ".type al_win64_printf_thunk, @function",
+    ".cfi_startproc",
+    "al_win64_printf_thunk:",
+    "mov [rsp + 0x10], rdx",
+    "mov [rsp + 0x18], r8",
+    "mov [rsp + 0x20], r9",
+    "lea rdx, [rsp + 0x10]",
+    "sub rsp, 0x28",
+    ".cfi_adjust_cfa_offset 40",
+    "call {vprintf}",
+    "add rsp, 0x28",
+    ".cfi_adjust_cfa_offset -40",
+    "ret",
+    ".cfi_endproc",
+    ".size al_win64_printf_thunk, .-al_win64_printf_thunk",
+    ".popsection",
+    vfprintf = sym hle_crt_vfprintf,
+    vprintf = sym hle_crt_vprintf,
+);
+
+extern "C" {
+    fn al_win64_fprintf_thunk();
+    fn al_win64_printf_thunk();
 }
 
 unsafe extern "win64" fn hle_crt_fwrite(
@@ -22153,24 +22198,6 @@ unsafe extern "win64" fn hle_crt_fwrite(
         nmemb
     } else {
         0
-    }
-}
-
-unsafe extern "win64" fn hle_crt_printf(fmt: *const u8, a1: u64, a2: u64, a3: u64) -> i32 {
-    let Some(fmt_str) = read_cstr(fmt) else {
-        return -1;
-    };
-    let args = [a1, a2, a3];
-    let mut idx = 0usize;
-    let formatted = format_crt_printf_with_reader(&fmt_str, || {
-        let v = args.get(idx).copied();
-        idx += 1;
-        v
-    });
-    if std::io::stdout().write_all(formatted.as_bytes()).is_ok() {
-        formatted.len() as i32
-    } else {
-        -1
     }
 }
 

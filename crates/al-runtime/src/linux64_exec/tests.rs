@@ -12215,3 +12215,97 @@ fn teb_deallocation_stack_and_pthread_bounds_match_current_thread() {
     assert_eq!(dealloc_stack, low);
     assert!(dealloc_stack > 0 && dealloc_stack < sp && sp < stack_base);
 }
+
+#[test]
+fn win64_fprintf_and_printf_thunks_preserve_stack_varargs() {
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _teb = GuestTeb::install().expect("install GuestTeb");
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("al_w64_fprintf_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let env = build_unit_test_exec_env(&dir);
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+
+    let out_host = dir.join("fprintf_out.txt");
+    let out_c = std::ffi::CString::new(out_host.to_str().unwrap()).unwrap();
+
+    unsafe {
+        // Verify symbol table routes msvcrt/ucrtbase fprintf & printf to the thunks.
+        assert_eq!(
+            hle_target_addr_for_symbol("msvcrt.dll", "fprintf"),
+            Some(al_win64_fprintf_thunk as *const () as usize as u64)
+        );
+        assert_eq!(
+            hle_target_addr_for_symbol("ucrtbase.dll", "fprintf"),
+            Some(al_win64_fprintf_thunk as *const () as usize as u64)
+        );
+        assert_eq!(
+            hle_target_addr_for_symbol("msvcrt.dll", "printf"),
+            Some(al_win64_printf_thunk as *const () as usize as u64)
+        );
+        assert_eq!(
+            hle_target_addr_for_symbol("ucrtbase.dll", "printf"),
+            Some(al_win64_printf_thunk as *const () as usize as u64)
+        );
+
+        let stream = hle_crt_fopen(out_c.as_ptr().cast(), c"wb".as_ptr().cast());
+        assert!(!stream.is_null());
+
+        type Win64Fprintf0 = unsafe extern "win64" fn(*mut c_void, *const u8) -> i32;
+        type Win64Fprintf6 =
+            unsafe extern "win64" fn(*mut c_void, *const u8, u64, u64, u64, u64, u64, u64) -> i32;
+
+        let fp0: Win64Fprintf0 = std::mem::transmute(al_win64_fprintf_thunk as *const () as usize);
+        let fp6: Win64Fprintf6 = std::mem::transmute(al_win64_fprintf_thunk as *const () as usize);
+
+        let n0 = fp0(stream, c"header\n".as_ptr().cast());
+        assert_eq!(n0, 7);
+
+        let n6 = fp6(
+            stream,
+            c"*** %s v%s %d-bit %s, by %s #%llu ***\n".as_ptr().cast(),
+            c"lz4".as_ptr() as usize as u64,
+            c"1.11.1".as_ptr() as usize as u64,
+            64u64,
+            c"multithread".as_ptr() as usize as u64,
+            c"Yann Collet".as_ptr() as usize as u64,
+            0x1_0000_0005u64,
+        );
+        let expected =
+            "header\n*** lz4 v1.11.1 64-bit multithread, by Yann Collet #4294967301 ***\n";
+        assert_eq!(n6 as usize, expected.len() - 7);
+        assert_eq!(hle_crt_fclose(stream), 0);
+
+        let content = fs::read_to_string(&out_host).expect("read fprintf output");
+        assert_eq!(content, expected);
+
+        // Also smoke-test al_win64_printf_thunk with 5 varargs (2 beyond r9).
+        type Win64Printf5 = unsafe extern "win64" fn(*const u8, u64, u64, u64, u64, u64) -> i32;
+        let pr5: Win64Printf5 = std::mem::transmute(al_win64_printf_thunk as *const () as usize);
+        let pn = pr5(
+            c"%s-%d-%x-%s-%llu\n".as_ptr().cast(),
+            c"ok".as_ptr() as usize as u64,
+            12u64,
+            0xabu64,
+            c"tail".as_ptr() as usize as u64,
+            9_000_000_001u64,
+        );
+        assert_eq!(pn, "ok-12-ab-tail-9000000001\n".len() as i32);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
