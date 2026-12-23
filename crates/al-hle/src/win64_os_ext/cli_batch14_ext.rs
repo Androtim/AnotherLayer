@@ -443,6 +443,36 @@ fn is_valid_process_handle(h_process: *mut c_void) -> bool {
     raw == INVALID_HANDLE_VAL || raw >= 0x1000
 }
 
+cli14_abi_fn!(pub hle_get_process_working_set_size(
+    h_process: *mut c_void,
+    lp_minimum_working_set_size: *mut usize,
+    lp_maximum_working_set_size: *mut usize,
+) -> i32 {
+    let st = &default_os_ext().cli_batch14_ext;
+    st.record_call(
+        KERNEL32_DLL,
+        "GetProcessWorkingSetSize",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_process_handle(h_process) {
+        st.set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if !is_valid_guest_mut_ptr(lp_minimum_working_set_size)
+        || !is_valid_guest_mut_ptr(lp_maximum_working_set_size)
+    {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: Output pointers validated writable above.
+    unsafe {
+        ptr::write_unaligned(lp_minimum_working_set_size, 204_800);
+        ptr::write_unaligned(lp_maximum_working_set_size, 1_413_120);
+    }
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
 cli14_abi_fn!(pub hle_get_process_working_set_size_ex(
     h_process: *mut c_void,
     lp_minimum_working_set_size: *mut usize,
@@ -747,6 +777,7 @@ pub fn classify_export(canonical_dll: &str, sym_name: &str) -> Option<ImportReso
             KERNEL32_DLL | KERNELBASE_DLL,
             "FindFirstStreamW"
             | "FindNextStreamW"
+            | "GetProcessWorkingSetSize"
             | "GetProcessWorkingSetSizeEx"
             | "SetProcessWorkingSetSizeEx",
         )
@@ -783,6 +814,9 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         }
         (KERNEL32_DLL | KERNELBASE_DLL, "FindNextStreamW") => {
             hle_find_next_stream_w as *const () as usize
+        }
+        (KERNEL32_DLL | KERNELBASE_DLL, "GetProcessWorkingSetSize") => {
+            hle_get_process_working_set_size as *const () as usize
         }
         (KERNEL32_DLL | KERNELBASE_DLL, "GetProcessWorkingSetSizeEx") => {
             hle_get_process_working_set_size_ex as *const () as usize
@@ -833,6 +867,7 @@ mod tests {
             ("advapi32.dll", "GetSecurityDescriptorLength"),
             ("kernel32.dll", "FindFirstStreamW"),
             ("kernel32.dll", "FindNextStreamW"),
+            ("kernel32.dll", "GetProcessWorkingSetSize"),
             ("kernel32.dll", "GetProcessWorkingSetSizeEx"),
             ("kernel32.dll", "SetProcessWorkingSetSizeEx"),
             ("propsys.dll", "PropVariantToBSTR"),
@@ -947,6 +982,32 @@ mod tests {
         let mut caller_free = 99i32;
         let dummy_cert = [0u8; 16];
         unsafe {
+            assert_eq!(
+                hle_get_process_working_set_size(
+                    INVALID_HANDLE_VAL as *mut c_void,
+                    &mut min_ws,
+                    &mut max_ws,
+                ),
+                1
+            );
+            assert_eq!(min_ws, 204_800);
+            assert_eq!(max_ws, 1_413_120);
+            assert_eq!(
+                hle_get_process_working_set_size(ptr::null_mut(), &mut min_ws, &mut max_ws),
+                0
+            );
+            assert_eq!(os.cli_batch14_ext.last_error(), ERROR_INVALID_HANDLE);
+            assert_eq!(
+                hle_get_process_working_set_size(
+                    INVALID_HANDLE_VAL as *mut c_void,
+                    ptr::null_mut(),
+                    &mut max_ws,
+                ),
+                0
+            );
+            assert_eq!(os.cli_batch14_ext.last_error(), ERROR_INVALID_PARAMETER);
+            min_ws = 0;
+            max_ws = 0;
             assert_eq!(
                 hle_get_process_working_set_size_ex(
                     INVALID_HANDLE_VAL as *mut c_void,
