@@ -11781,3 +11781,67 @@ fn register_wait_for_single_object_signals_timeout_and_unregister_ex() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn kuser_shared_data_is_read_only_and_advances_clocks_monotonically() {
+    let guard = map_kuser_shared_data().expect("map KUSER_SHARED_DATA at 0x7FFE0000");
+    let ro = 0x7FFE_0000usize as *const u8;
+
+    let perms = crate::linux_abi::proc_maps_perms_for(0x7FFE_0000)
+        .expect("read /proc/self/maps")
+        .expect("0x7FFE0000 mapped");
+    assert!(
+        perms.starts_with("r--"),
+        "KUSER_SHARED_DATA must be read-only to guest, got {perms}"
+    );
+
+    let read_ksystem_time = |offset: usize| -> u64 {
+        loop {
+            // SAFETY: `0x7FFE0000` is mapped readable for the lifetime of `guard`.
+            let h1 = unsafe {
+                (*AtomicI32::from_ptr(ro.add(offset + 4).cast_mut().cast())).load(Ordering::Acquire)
+            };
+            let lo = unsafe {
+                (*AtomicU32::from_ptr(ro.add(offset).cast_mut().cast())).load(Ordering::Acquire)
+            };
+            let h2 = unsafe {
+                (*AtomicI32::from_ptr(ro.add(offset + 8).cast_mut().cast())).load(Ordering::Acquire)
+            };
+            if h1 == h2 {
+                return (u64::from(h1 as u32) << 32) | u64::from(lo);
+            }
+        }
+    };
+
+    let int_t0 = read_ksystem_time(0x0008);
+    let sys_t0 = read_ksystem_time(0x0014);
+    let tick_t0 = read_ksystem_time(0x0320);
+    assert!(int_t0 >= 10_000_000);
+    assert!(sys_t0 > 116_444_736_000_000_000);
+    assert!(tick_t0 >= 64);
+
+    std::thread::sleep(Duration::from_millis(40));
+
+    let int_t1 = read_ksystem_time(0x0008);
+    let sys_t1 = read_ksystem_time(0x0014);
+    let tick_t1 = read_ksystem_time(0x0320);
+    assert!(
+        int_t1 > int_t0 + 100_000,
+        "InterruptTime did not advance: {int_t0} -> {int_t1}"
+    );
+    assert!(
+        sys_t1 > sys_t0 + 100_000,
+        "SystemTime did not advance: {sys_t0} -> {sys_t1}"
+    );
+    assert!(
+        tick_t1 > tick_t0,
+        "TickCountQuad did not advance: {tick_t0} -> {tick_t1}"
+    );
+
+    drop(guard);
+    assert_eq!(
+        crate::linux_abi::proc_maps_perms_for(0x7FFE_0000).expect("read /proc/self/maps"),
+        None,
+        "KUSER_SHARED_DATA should be unmapped on drop"
+    );
+}

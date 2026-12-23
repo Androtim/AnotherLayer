@@ -27538,10 +27538,241 @@ impl Drop for LinuxCliBatch8HooksGuard {
     }
 }
 
+/// Guard owning the guest `KUSER_SHARED_DATA` page at `0x7FFE0000`.
+///
+/// Uses a `memfd_create` + dual `MAP_SHARED` mapping when available so the guest
+/// view at `0x7FFE0000` remains strictly read-only (`PROT_READ`) while a
+/// lightweight host thread refreshes `InterruptTime`, `SystemTime`, and
+/// `TickCount` every millisecond using Windows NT's seqlock store order.
+struct KuserSharedDataGuard {
+    _static_fallback: Option<LinuxVmMapping>,
+    dual_view: Option<KuserDualView>,
+    stop: Option<Arc<(Mutex<bool>, Condvar)>>,
+    updater: Option<std::thread::JoinHandle<()>>,
+}
+
+struct KuserDualView {
+    ro_addr: usize,
+    rw_addr: usize,
+    size: usize,
+}
+
+impl Drop for KuserSharedDataGuard {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let (lock, cvar) = &*stop;
+            *lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.updater.take() {
+            let _ = handle.join();
+        }
+        if let Some(view) = self.dual_view.take() {
+            extern "C" {
+                fn munmap(addr: *mut c_void, len: usize) -> i32;
+            }
+            // SAFETY: Both addresses were returned by `mmap` with length `view.size`
+            // and the updater thread has already been joined above.
+            unsafe {
+                let _ = munmap(view.rw_addr as *mut c_void, view.size);
+                let _ = munmap(view.ro_addr as *mut c_void, view.size);
+            }
+        }
+    }
+}
+
+/// Computes current Windows FILETIME (100ns ticks since 1601-01-01 UTC).
+fn current_filetime_100ns() -> u64 {
+    let unix_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    ((unix_ns / 100) as u64).saturating_add(116_444_736_000_000_000)
+}
+
+/// Writes a Windows `KSYSTEM_TIME` triple using the NT lock-free seqlock order
+/// (`High2Time` -> `LowPart` -> `High1Time`) so readers checking
+/// `High1Time == High2Time` never observe a torn 64-bit timestamp.
+///
+/// # Safety
+/// `base` must point to a writable, page-aligned `PAGE_SIZE` mapping and
+/// `offset` must be 4-byte aligned with at least 12 bytes remaining.
+unsafe fn write_ksystem_time_seqlock(base: *mut u8, offset: usize, val: u64) {
+    let low = val as u32;
+    let high = (val >> 32) as i32;
+    (*AtomicI32::from_ptr(base.add(offset + 8).cast::<i32>())).store(high, Ordering::Release);
+    (*AtomicU32::from_ptr(base.add(offset).cast::<u32>())).store(low, Ordering::Release);
+    (*AtomicI32::from_ptr(base.add(offset + 4).cast::<i32>())).store(high, Ordering::Release);
+}
+
+/// Populates static fields of `KUSER_SHARED_DATA` once on creation.
+///
+/// # Safety
+/// `base` must point to a writable, zero-initialized, page-aligned `PAGE_SIZE` mapping.
+unsafe fn init_kuser_shared_data_page(base: *mut u8, start: Instant) {
+    ptr::write_unaligned(base.add(0x0004).cast::<u32>(), 0x0FA0_0000); // TickCountMultiplier (15.625ms * 2^24)
+    ptr::write_unaligned(base.add(0x0264).cast::<u32>(), 1); // NtProductWinNt
+    ptr::write_unaligned(base.add(0x0268), 1); // ProductTypeIsValid
+    ptr::write_unaligned(base.add(0x026C).cast::<u32>(), 10); // NtMajorVersion
+    ptr::write_unaligned(base.add(0x0270).cast::<u32>(), 0); // NtMinorVersion
+    for feat in [3usize, 6, 10, 12, 17, 18, 20, 21, 22, 23] {
+        ptr::write_unaligned(base.add(0x0274 + feat), 1);
+    }
+    ptr::write_unaligned(base.add(0x02D0).cast::<u32>(), 1); // ActiveProcessorCount
+    ptr::write_unaligned(base.add(0x0368).cast::<u64>(), 10_000_000); // QpcFrequency
+    refresh_kuser_shared_data_clocks(base, start);
+}
+
+/// Refreshes live clock fields (`TickCountLowDeprecated`, `InterruptTime`,
+/// `SystemTime`, and `TickCountQuad`) in `KUSER_SHARED_DATA`.
+///
+/// # Safety
+/// `base` must point to a writable, page-aligned `PAGE_SIZE` mapping.
+unsafe fn refresh_kuser_shared_data_clocks(base: *mut u8, start: Instant) {
+    let elapsed_100ns = (start.elapsed().as_nanos() / 100) as u64;
+    let interrupt_100ns = 10_000_000u64.saturating_add(elapsed_100ns); // 1s monotonic baseline
+    let filetime_100ns = current_filetime_100ns();
+    // 1 tick = 15.625ms = 156,250 * 100ns, matching TickCountMultiplier = 0x0FA0_0000.
+    let ticks = interrupt_100ns / 156_250;
+    (*AtomicU32::from_ptr(base.cast::<u32>())).store(ticks as u32, Ordering::Release);
+    write_ksystem_time_seqlock(base, 0x0008, interrupt_100ns);
+    write_ksystem_time_seqlock(base, 0x0014, filetime_100ns);
+    write_ksystem_time_seqlock(base, 0x0320, ticks);
+}
+
+/// Maps a dual-view (`memfd_create` + `MAP_SHARED`) read-only `KUSER_SHARED_DATA`
+/// page at `0x7FFE0000` with a live 1ms updater thread for runtimes (such as Go)
+/// that read `InterruptTime` / `SystemTime` / `TickCount` directly.
+fn map_kuser_shared_data_dual_view(kuser_va: u64) -> Option<KuserDualView> {
+    const PROT_READ: i32 = 0x1;
+    const PROT_WRITE: i32 = 0x2;
+    const MAP_SHARED: i32 = 0x01;
+    const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
+    const MFD_CLOEXEC: u32 = 0x0001;
+    const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+
+    extern "C" {
+        fn memfd_create(name: *const std::ffi::c_char, flags: u32) -> i32;
+        fn ftruncate(fd: i32, length: i64) -> i32;
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: isize,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+
+    let name = c"al_kuser_shared_data";
+    // SAFETY: Valid NUL-terminated static C string and documented Linux flags.
+    let fd = unsafe { memfd_create(name.as_ptr(), MFD_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` is a valid open memfd descriptor owned by this function.
+    let trunc_ok = unsafe { ftruncate(fd, PAGE_SIZE as i64) } == 0;
+    if !trunc_ok {
+        unsafe {
+            let _ = close(fd);
+        }
+        return None;
+    }
+    // SAFETY: Creating a private RW shared alias to the freshly truncated memfd.
+    let rw_ptr = unsafe {
+        mmap(
+            ptr::null_mut(),
+            PAGE_SIZE,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if rw_ptr == MAP_FAILED || rw_ptr.is_null() {
+        unsafe {
+            let _ = close(fd);
+        }
+        return None;
+    }
+    // SAFETY: Mapping the same backing page read-only at the exact fixed Windows VA.
+    let ro_ptr = unsafe {
+        mmap(
+            kuser_va as usize as *mut c_void,
+            PAGE_SIZE,
+            PROT_READ,
+            MAP_SHARED | MAP_FIXED_NOREPLACE,
+            fd,
+            0,
+        )
+    };
+    // SAFETY: Backing remains alive while either mapping is mapped.
+    unsafe {
+        let _ = close(fd);
+    }
+    if ro_ptr == MAP_FAILED || (ro_ptr as usize as u64) != kuser_va {
+        unsafe {
+            if ro_ptr != MAP_FAILED && !ro_ptr.is_null() {
+                let _ = munmap(ro_ptr, PAGE_SIZE);
+            }
+            let _ = munmap(rw_ptr, PAGE_SIZE);
+        }
+        return None;
+    }
+    Some(KuserDualView {
+        ro_addr: ro_ptr as usize,
+        rw_addr: rw_ptr as usize,
+        size: PAGE_SIZE,
+    })
+}
+
 /// Maps a read-only `KUSER_SHARED_DATA` page at Windows fixed VA `0x7FFE0000`
 /// for runtimes (such as Go) that read `InterruptTime` / `SystemTime` directly.
-fn map_kuser_shared_data() -> Option<LinuxVmMapping> {
+fn map_kuser_shared_data() -> Option<KuserSharedDataGuard> {
     const KUSER_SHARED_DATA_VA: u64 = 0x7FFE_0000;
+    let start = Instant::now();
+    if let Some(view) = map_kuser_shared_data_dual_view(KUSER_SHARED_DATA_VA) {
+        // SAFETY: `view.rw_addr` is a fresh zeroed page-aligned RW mapping owned by the guard.
+        unsafe {
+            init_kuser_shared_data_page(view.rw_addr as *mut u8, start);
+        }
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_bg = Arc::clone(&stop);
+        let rw_addr = view.rw_addr;
+        let updater = std::thread::Builder::new()
+            .name("al-kuser-clock".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*stop_bg;
+                let mut stopped = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !*stopped {
+                    let (guard, _) = cvar
+                        .wait_timeout(stopped, Duration::from_millis(1))
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    stopped = guard;
+                    if *stopped {
+                        break;
+                    }
+                    // SAFETY: Guard stops and joins this thread before unmapping `rw_addr`.
+                    unsafe {
+                        refresh_kuser_shared_data_clocks(rw_addr as *mut u8, start);
+                    }
+                }
+            })
+            .ok();
+        return Some(KuserSharedDataGuard {
+            _static_fallback: None,
+            dual_view: Some(view),
+            stop: Some(stop),
+            updater,
+        });
+    }
+
     let mapping = LinuxVmMapping::map_with_prot(
         Some(KUSER_SHARED_DATA_VA),
         PAGE_SIZE,
@@ -27552,38 +27783,17 @@ fn map_kuser_shared_data() -> Option<LinuxVmMapping> {
         return None;
     }
     let base = mapping.base_addr() as usize as *mut u8;
-    let unix_ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let filetime_100ns = ((unix_ns / 100) as u64).saturating_add(116_444_736_000_000_000);
-    let interrupt_100ns = 10_000_000u64; // 1s monotonic baseline
-                                         // SAFETY: `mapping` owns a `PAGE_SIZE` RW anonymous mapping at `0x7FFE0000`.
+    // SAFETY: `mapping` owns a `PAGE_SIZE` RW anonymous mapping at `0x7FFE0000`.
     unsafe {
-        let write_ksystem_time = |offset: usize, val: u64| {
-            let low = val as u32;
-            let high = (val >> 32) as i32;
-            ptr::write_unaligned(base.add(offset).cast::<u32>(), low);
-            ptr::write_unaligned(base.add(offset + 4).cast::<i32>(), high);
-            ptr::write_unaligned(base.add(offset + 8).cast::<i32>(), high);
-        };
-        ptr::write_unaligned(base.add(0x0000).cast::<u32>(), 1000);
-        ptr::write_unaligned(base.add(0x0004).cast::<u32>(), 0x0FA0_0000);
-        write_ksystem_time(0x0008, interrupt_100ns);
-        write_ksystem_time(0x0014, filetime_100ns);
-        ptr::write_unaligned(base.add(0x0264).cast::<u32>(), 1); // NtProductWinNt
-        ptr::write_unaligned(base.add(0x0268), 1); // ProductTypeIsValid
-        ptr::write_unaligned(base.add(0x026C).cast::<u32>(), 10); // NtMajorVersion
-        ptr::write_unaligned(base.add(0x0270).cast::<u32>(), 0); // NtMinorVersion
-        for feat in [3usize, 6, 10, 12, 17, 18, 20, 21, 22, 23] {
-            ptr::write_unaligned(base.add(0x0274 + feat), 1);
-        }
-        ptr::write_unaligned(base.add(0x02D0).cast::<u32>(), 1); // ActiveProcessorCount
-        write_ksystem_time(0x0320, 1000);
-        ptr::write_unaligned(base.add(0x0368).cast::<u64>(), 10_000_000);
+        init_kuser_shared_data_page(base, start);
     }
     let _ = linux_mprotect_range(base as usize as u64, PAGE_SIZE, LinuxVmProt::ReadOnly);
-    Some(mapping)
+    Some(KuserSharedDataGuard {
+        _static_fallback: Some(mapping),
+        dual_view: None,
+        stop: None,
+        updater: None,
+    })
 }
 
 fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, String>) {
