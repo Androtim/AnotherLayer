@@ -30,6 +30,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
+#[cfg(target_pointer_width = "64")]
+const MAX_VALID_GUEST_PTR: usize = 0x0000_7FFF_FFFF_FFFF;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_VALID_GUEST_PTR: usize = usize::MAX - 0x1000;
 const OLEAUT32_ERRINFO_MAGIC: u64 = 0x414C_4F4C_4545_5252;
 
 /// Maximum accepted `BSTR` payload size in bytes (64 MiB).
@@ -42,6 +46,8 @@ pub const MAX_SAFEARRAY_ELEMENTS: usize = 16 * 1024 * 1024;
 pub const MAX_SAFEARRAY_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum `VT_BYREF` indirection hops allowed in `VariantCopyInd` / conversions.
 const MAX_BYREF_DEPTH: usize = 16;
+/// Maximum nesting depth for recursive `SAFEARRAY(VT_VARIANT)` / `VARIANT(VT_ARRAY)` graphs.
+const MAX_VARIANT_NEST_DEPTH: usize = 16;
 
 // ---- HRESULT & Comparison Constants (`winerror.h` / `oleauto.h`) ----
 
@@ -204,12 +210,14 @@ const _: () = assert!(std::mem::size_of::<SystemTime>() == 16);
 
 #[inline]
 fn is_valid_guest_ptr<T>(p: *const T) -> bool {
-    !p.is_null() && (p as usize) >= MIN_VALID_GUEST_PTR
+    let addr = p as usize;
+    !p.is_null() && (MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr)
 }
 
 #[inline]
 fn is_valid_guest_mut_ptr<T>(p: *mut T) -> bool {
-    !p.is_null() && (p as usize) >= MIN_VALID_GUEST_PTR
+    let addr = p as usize;
+    !p.is_null() && (MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr)
 }
 
 /// Invokes `IUnknown::AddRef` through a valid COM vtable pointer.
@@ -424,6 +432,9 @@ impl OleAut32State {
     /// # Safety
     /// If `str_in` is non-null and `ui > 0`, it must be readable for at least `ui` UTF-16 units.
     pub unsafe fn sys_alloc_string_len(&self, str_in: *const u16, ui: u32) -> *mut u16 {
+        if !str_in.is_null() && !is_valid_guest_ptr(str_in) {
+            return ptr::null_mut();
+        }
         let count = ui as usize;
         let Some(byte_len) = count.checked_mul(2) else {
             return ptr::null_mut();
@@ -472,6 +483,9 @@ impl OleAut32State {
     /// # Safety
     /// If `psz` is non-null and `len > 0`, it must be readable for at least `len` bytes.
     pub unsafe fn sys_alloc_string_byte_len(&self, psz: *const u8, len: u32) -> *mut u16 {
+        if !psz.is_null() && !is_valid_guest_ptr(psz) {
+            return ptr::null_mut();
+        }
         let count = len as usize;
         if count > MAX_BSTR_BYTES {
             return ptr::null_mut();
@@ -616,6 +630,9 @@ impl OleAut32State {
         if !is_valid_guest_mut_ptr(pbstr) {
             return 0;
         }
+        if !psz.is_null() && !is_valid_guest_ptr(psz) {
+            return 0;
+        }
         let old = unsafe { ptr::read_unaligned(pbstr) };
         if psz.is_null() {
             self.sys_free_string(old);
@@ -647,6 +664,9 @@ impl OleAut32State {
         cch: u32,
     ) -> i32 {
         if !is_valid_guest_mut_ptr(pbstr) {
+            return 0;
+        }
+        if !psz.is_null() && !is_valid_guest_ptr(psz) {
             return 0;
         }
         let old = unsafe { ptr::read_unaligned(pbstr) };
@@ -743,6 +763,9 @@ impl OleAut32State {
 
         let mut total_elements: usize = 1;
         for b in &stored_bounds {
+            if (b.c_elements as usize) > MAX_SAFEARRAY_ELEMENTS {
+                return ptr::null_mut();
+            }
             let Some(prod) = total_elements.checked_mul(b.c_elements as usize) else {
                 return ptr::null_mut();
             };
@@ -858,10 +881,17 @@ impl OleAut32State {
     /// # Safety
     /// `psa` must be null or a valid `SAFEARRAY` created by this state.
     pub unsafe fn safe_array_destroy(&self, psa: *mut SafeArray) -> i32 {
+        unsafe { self.safe_array_destroy_depth(psa, 0) }
+    }
+
+    unsafe fn safe_array_destroy_depth(&self, psa: *mut SafeArray, depth: usize) -> i32 {
         if psa.is_null() {
             return S_OK;
         }
         if !is_valid_guest_mut_ptr(psa) {
+            return E_INVALIDARG;
+        }
+        if depth > MAX_VARIANT_NEST_DEPTH {
             return E_INVALIDARG;
         }
         let rec = {
@@ -883,7 +913,15 @@ impl OleAut32State {
         };
 
         if let Some((dp, dl)) = rec.data_alloc {
-            unsafe { self.cleanup_safe_array_elements(dp.as_ptr(), rec.vt, 0, rec.total_elements) };
+            unsafe {
+                self.cleanup_safe_array_elements_depth(
+                    dp.as_ptr(),
+                    rec.vt,
+                    0,
+                    rec.total_elements,
+                    depth,
+                )
+            };
             unsafe { dealloc(dp.as_ptr(), dl) };
         }
         unsafe { dealloc(rec.header_base.as_ptr(), rec.header_layout) };
@@ -891,6 +929,17 @@ impl OleAut32State {
     }
 
     unsafe fn cleanup_safe_array_elements(&self, base: *mut u8, vt: u16, start: usize, end: usize) {
+        unsafe { self.cleanup_safe_array_elements_depth(base, vt, start, end, 0) };
+    }
+
+    unsafe fn cleanup_safe_array_elements_depth(
+        &self,
+        base: *mut u8,
+        vt: u16,
+        start: usize,
+        end: usize,
+        depth: usize,
+    ) {
         match vt {
             VT_BSTR => {
                 for i in start..end {
@@ -911,7 +960,7 @@ impl OleAut32State {
             VT_VARIANT => {
                 for i in start..end {
                     let vp = base.wrapping_add(i * 24).cast::<Variant>();
-                    let _ = unsafe { self.variant_clear(vp) };
+                    let _ = unsafe { self.variant_clear_depth(vp, depth.saturating_add(1)) };
                 }
             }
             _ => {}
@@ -928,6 +977,15 @@ impl OleAut32State {
         psa: *const SafeArray,
         ppsa_out: *mut *mut SafeArray,
     ) -> i32 {
+        unsafe { self.safe_array_copy_depth(psa, ppsa_out, 0) }
+    }
+
+    unsafe fn safe_array_copy_depth(
+        &self,
+        psa: *const SafeArray,
+        ppsa_out: *mut *mut SafeArray,
+        depth: usize,
+    ) -> i32 {
         if !is_valid_guest_mut_ptr(ppsa_out) {
             return E_INVALIDARG;
         }
@@ -935,7 +993,7 @@ impl OleAut32State {
         if psa.is_null() {
             return S_OK;
         }
-        if !is_valid_guest_ptr(psa) {
+        if !is_valid_guest_ptr(psa) || depth > MAX_VARIANT_NEST_DEPTH {
             return E_INVALIDARG;
         }
         let hdr = unsafe { ptr::read_unaligned(psa) };
@@ -950,6 +1008,12 @@ impl OleAut32State {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&(psa as usize))
             .copied();
+
+        if let Some(rec) = rec_opt {
+            if hdr.c_dims != rec.c_dims || hdr.cb_elements != rec.cb_elements {
+                return E_INVALIDARG;
+            }
+        }
 
         let vt = rec_opt
             .map(|r| r.vt)
@@ -983,6 +1047,17 @@ impl OleAut32State {
         else {
             return E_OUTOFMEMORY;
         };
+
+        if let Some(rec) = rec_opt {
+            if new_rec.total_elements != rec.total_elements {
+                let _ = unsafe { self.safe_array_destroy(copy) };
+                return E_INVALIDARG;
+            }
+        }
+        if hdr.cb_elements != new_rec.cb_elements {
+            let _ = unsafe { self.safe_array_destroy(copy) };
+            return E_INVALIDARG;
+        }
 
         if let Some((dst_nn, _)) = new_rec.data_alloc {
             let src_data = hdr.pv_data.cast::<u8>();
@@ -1024,7 +1099,8 @@ impl OleAut32State {
                     for i in 0..new_rec.total_elements {
                         let sv = src_data.wrapping_add(i * 24).cast::<Variant>();
                         let dv = dst_data.wrapping_add(i * 24).cast::<Variant>();
-                        let hr = unsafe { self.variant_copy(dv, sv) };
+                        let hr =
+                            unsafe { self.variant_copy_depth(dv, sv, depth.saturating_add(1)) };
                         if hr != S_OK {
                             let _ = unsafe { self.safe_array_destroy(copy) };
                             return hr;
@@ -1032,10 +1108,6 @@ impl OleAut32State {
                     }
                 }
                 _ => {
-                    if hdr.cb_elements != new_rec.cb_elements {
-                        let _ = unsafe { self.safe_array_destroy(copy) };
-                        return E_INVALIDARG;
-                    }
                     let Some(bytes) = new_rec
                         .total_elements
                         .checked_mul(new_rec.cb_elements as usize)
@@ -1097,6 +1169,17 @@ impl OleAut32State {
         if c_dims == 0 || c_dims as usize > MAX_SAFEARRAY_DIMS {
             return E_INVALIDARG;
         }
+        if let Some(rec_dims) = self
+            .safe_arrays
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(psa as usize))
+            .map(|r| u32::from(r.c_dims))
+        {
+            if c_dims != rec_dims {
+                return E_INVALIDARG;
+            }
+        }
         if n_dim == 0 || n_dim > c_dims {
             return DISP_E_BADINDEX;
         }
@@ -1123,6 +1206,17 @@ impl OleAut32State {
         let c_dims = u32::from(unsafe { ptr::read_unaligned(&raw const (*psa).c_dims) });
         if c_dims == 0 || c_dims as usize > MAX_SAFEARRAY_DIMS {
             return E_INVALIDARG;
+        }
+        if let Some(rec_dims) = self
+            .safe_arrays
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(psa as usize))
+            .map(|r| u32::from(r.c_dims))
+        {
+            if c_dims != rec_dims {
+                return E_INVALIDARG;
+            }
         }
         if n_dim == 0 || n_dim > c_dims {
             return DISP_E_BADINDEX;
@@ -1461,7 +1555,7 @@ impl OleAut32State {
         };
 
         let dims = rec.c_dims as usize;
-        if dims == 0 {
+        if dims == 0 || hdr.c_dims != rec.c_dims || hdr.cb_elements != rec.cb_elements {
             return E_INVALIDARG;
         }
         let bounds_ptr = (psa as *mut u8).wrapping_add(24).cast::<SafeArrayBound>();
@@ -1471,6 +1565,9 @@ impl OleAut32State {
         let mut outer_elems: usize = 1;
         for i in 1..dims {
             let b = unsafe { ptr::read_unaligned(bounds_ptr.add(i)) };
+            if (b.c_elements as usize) > MAX_SAFEARRAY_ELEMENTS {
+                return E_INVALIDARG;
+            }
             let Some(p) = outer_elems.checked_mul(b.c_elements as usize) else {
                 return E_OUTOFMEMORY;
             };
@@ -1481,7 +1578,13 @@ impl OleAut32State {
         }
 
         let old_right_elems = old_right.c_elements as usize;
+        if outer_elems.checked_mul(old_right_elems) != Some(rec.total_elements) {
+            return E_INVALIDARG;
+        }
         let new_right_elems = new_bound.c_elements as usize;
+        if new_right_elems > MAX_SAFEARRAY_ELEMENTS {
+            return E_OUTOFMEMORY;
+        }
         let Some(new_total_elems) = outer_elems.checked_mul(new_right_elems) else {
             return E_OUTOFMEMORY;
         };
@@ -1600,7 +1703,11 @@ impl OleAut32State {
     /// # Safety
     /// `pvarg` must point to a readable/writable 24-byte Win64 `VARIANT`.
     pub unsafe fn variant_clear(&self, pvarg: *mut Variant) -> i32 {
-        if !is_valid_guest_mut_ptr(pvarg) {
+        unsafe { self.variant_clear_depth(pvarg, 0) }
+    }
+
+    unsafe fn variant_clear_depth(&self, pvarg: *mut Variant, depth: usize) -> i32 {
+        if !is_valid_guest_mut_ptr(pvarg) || depth > MAX_VARIANT_NEST_DEPTH {
             return E_INVALIDARG;
         }
         let raw = pvarg.cast::<u8>();
@@ -1610,7 +1717,7 @@ impl OleAut32State {
                 let psa =
                     unsafe { ptr::read_unaligned(raw.add(8).cast::<usize>()) } as *mut SafeArray;
                 if !psa.is_null() {
-                    let hr = unsafe { self.safe_array_destroy(psa) };
+                    let hr = unsafe { self.safe_array_destroy_depth(psa, depth.saturating_add(1)) };
                     if hr != S_OK {
                         return hr;
                     }
@@ -1640,6 +1747,17 @@ impl OleAut32State {
 
     /// Copies a `VARIANT` into an uninitialized local 24-byte buffer (deep copy / `AddRef`).
     unsafe fn clone_variant_value(&self, src: *const Variant) -> Result<Variant, i32> {
+        unsafe { self.clone_variant_value_depth(src, 0) }
+    }
+
+    unsafe fn clone_variant_value_depth(
+        &self,
+        src: *const Variant,
+        depth: usize,
+    ) -> Result<Variant, i32> {
+        if depth > MAX_VARIANT_NEST_DEPTH {
+            return Err(E_INVALIDARG);
+        }
         let mut out = Variant::default();
         unsafe {
             ptr::copy_nonoverlapping(src.cast::<u8>(), (&raw mut out).cast::<u8>(), 24);
@@ -1652,7 +1770,9 @@ impl OleAut32State {
             let src_psa = u64_from_data(&out.data, 0) as *const SafeArray;
             if !src_psa.is_null() {
                 let mut copied: *mut SafeArray = ptr::null_mut();
-                let hr = unsafe { self.safe_array_copy(src_psa, &mut copied) };
+                let hr = unsafe {
+                    self.safe_array_copy_depth(src_psa, &mut copied, depth.saturating_add(1))
+                };
                 if hr != S_OK {
                     return Err(hr);
                 }
@@ -1692,17 +1812,29 @@ impl OleAut32State {
     /// # Safety
     /// `dest` and `src` must point to valid 24-byte Win64 `VARIANT`s.
     pub unsafe fn variant_copy(&self, dest: *mut Variant, src: *const Variant) -> i32 {
-        if !is_valid_guest_mut_ptr(dest) || !is_valid_guest_ptr(src) {
+        unsafe { self.variant_copy_depth(dest, src, 0) }
+    }
+
+    unsafe fn variant_copy_depth(
+        &self,
+        dest: *mut Variant,
+        src: *const Variant,
+        depth: usize,
+    ) -> i32 {
+        if !is_valid_guest_mut_ptr(dest)
+            || !is_valid_guest_ptr(src)
+            || depth > MAX_VARIANT_NEST_DEPTH
+        {
             return E_INVALIDARG;
         }
         if ptr::eq(dest, src) {
             return S_OK;
         }
-        let mut cloned = match unsafe { self.clone_variant_value(src) } {
+        let mut cloned = match unsafe { self.clone_variant_value_depth(src, depth) } {
             Ok(v) => v,
             Err(hr) => return hr,
         };
-        let hr = unsafe { self.variant_clear(dest) };
+        let hr = unsafe { self.variant_clear_depth(dest, depth) };
         if hr != S_OK {
             unsafe { self.drop_variant_value(&mut cloned) };
             return hr;
@@ -2332,7 +2464,10 @@ impl ExactNum {
                     return Err(DISP_E_OVERFLOW);
                 }
                 let scaled = bankers_round(f * 10_000.0);
-                if scaled < -9_223_372_036_854_775_808.0 || scaled >= 9_223_372_036_854_775_808.0 {
+                if !scaled.is_finite()
+                    || scaled < -9_223_372_036_854_775_808.0
+                    || scaled >= 9_223_372_036_854_775_808.0
+                {
                     return Err(DISP_E_OVERFLOW);
                 }
                 Ok(scaled as i64)
@@ -2548,7 +2683,10 @@ fn parse_bstr_bool(s: &str) -> Result<bool, i32> {
         return Err(DISP_E_TYPEMISMATCH);
     }
     let val: f64 = trimmed.parse().map_err(|_| DISP_E_TYPEMISMATCH)?;
-    Ok(val != 0.0 && !val.is_nan())
+    if !val.is_finite() {
+        return Err(DISP_E_TYPEMISMATCH);
+    }
+    Ok(val != 0.0)
 }
 
 fn parse_bstr_exact_num(s: &str) -> Result<ExactNum, i32> {
@@ -3015,10 +3153,10 @@ impl ComErrorInfo {
     }
 
     unsafe fn from_create_ptr(this: *mut c_void) -> Option<*mut Self> {
-        if !is_valid_guest_mut_ptr(this) {
+        let off = std::mem::offset_of!(Self, vtbl_create);
+        if !is_valid_guest_mut_ptr(this) || (this as usize) < MIN_VALID_GUEST_PTR + off {
             return None;
         }
-        let off = std::mem::offset_of!(Self, vtbl_create);
         let obj = this.cast::<u8>().wrapping_sub(off).cast::<Self>();
         if unsafe { ptr::read_unaligned(&raw const (*obj).magic) } != OLEAUT32_ERRINFO_MAGIC {
             return None;
@@ -3056,17 +3194,37 @@ impl ComErrorInfo {
     }
 
     unsafe fn add_ref(obj: *mut Self) -> u32 {
-        unsafe { (*obj).ref_count.fetch_add(1, Ordering::Relaxed) + 1 }
+        let prev = unsafe { (*obj).ref_count.load(Ordering::Relaxed) };
+        if prev == u32::MAX {
+            return u32::MAX;
+        }
+        unsafe { (*obj).ref_count.fetch_add(1, Ordering::Relaxed) }.saturating_add(1)
     }
 
     unsafe fn release(obj: *mut Self) -> u32 {
-        let prev = unsafe { (*obj).ref_count.fetch_sub(1, Ordering::Release) };
-        if prev == 1 {
-            std::sync::atomic::fence(Ordering::Acquire);
-            unsafe { drop(Box::from_raw(obj)) };
-            0
-        } else {
-            prev.saturating_sub(1)
+        let mut cur = unsafe { (*obj).ref_count.load(Ordering::Acquire) };
+        loop {
+            if cur == 0 {
+                return 0;
+            }
+            match unsafe {
+                (*obj).ref_count.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+            } {
+                Ok(1) => {
+                    unsafe {
+                        ptr::write_unaligned(&raw mut (*obj).magic, 0);
+                        drop(Box::from_raw(obj));
+                    }
+                    return 0;
+                }
+                Ok(prev) => return prev - 1,
+                Err(actual) => cur = actual,
+            }
         }
     }
 }

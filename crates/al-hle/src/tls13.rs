@@ -46,6 +46,18 @@ pub const TLS_RECORD_HEADER_LEN: usize = 5;
 pub const MAX_HANDSHAKE_MSG_LEN: usize = 256 * 1024;
 /// Defensive cap on total DER certificate chain bytes inside a `Certificate` message.
 pub const MAX_CERTIFICATE_LIST_LEN: usize = 128 * 1024;
+/// Defensive cap on a single DER-encoded X.509 certificate.
+pub const MAX_X509_CERT_LEN: usize = 64 * 1024;
+/// Defensive cap on the number of certificates in a single chain.
+pub const MAX_CERT_CHAIN_LEN: usize = 32;
+/// Defensive cap on the number of extensions in a single X.509 certificate.
+const MAX_X509_EXTENSIONS: usize = 128;
+/// Defensive cap on the number of Subject Alternative Name entries per certificate.
+const MAX_X509_SAN_ENTRIES: usize = 256;
+/// Defensive cap on the number of extensions in a single TLS handshake message.
+const MAX_TLS_EXTENSIONS: usize = 64;
+/// Defensive cap on RSA public exponent byte length in X.509 SPKI.
+const MAX_RSA_EXPONENT_BYTES: usize = 64;
 /// Defensive cap on inbound framed buffer accumulation.
 pub const MAX_FRAMER_BUFFER_LEN: usize = 512 * 1024;
 
@@ -1378,13 +1390,20 @@ impl<'a> DerReader<'a> {
             return Err(Tls13Error::DecodeError("DER invalid length encoding"));
         }
         let mut len = 0usize;
-        for _ in 0..num_bytes {
+        for i in 0..num_bytes {
             let &b = self
                 .data
                 .get(self.pos)
                 .ok_or(Tls13Error::DecodeError("DER truncated long length"))?;
             self.pos += 1;
+            // X.690 Section 10.1: DER long-form length MUST be minimal (no leading 0x00).
+            if i == 0 && b == 0 {
+                return Err(Tls13Error::DecodeError("DER non-canonical length"));
+            }
             len = (len << 8) | (b as usize);
+        }
+        if len < 0x80 {
+            return Err(Tls13Error::DecodeError("DER non-canonical short length"));
         }
         Ok(len)
     }
@@ -1465,6 +1484,11 @@ pub fn parse_der_ecdsa_p256_sig(der_sig: &[u8]) -> Result<[u8; 64], Tls13Error> 
 
 /// Extracts a supported public key from an X.509 DER certificate (`Certificate ::= SEQUENCE { TBSCertificate, ... }`).
 pub fn extract_x509_spki_key(cert_der: &[u8]) -> Result<CertificatePublicKey, Tls13Error> {
+    if cert_der.len() > MAX_X509_CERT_LEN {
+        return Err(Tls13Error::InvalidCertificate(
+            "certificate exceeds size limit",
+        ));
+    }
     let mut outer = DerReader::new(cert_der);
     let cert_seq = outer.read_tlv(0x30)?;
     if !outer.is_empty() {
@@ -1493,6 +1517,9 @@ fn parse_spki(spki_body: &[u8]) -> Result<CertificatePublicKey, Tls13Error> {
     let mut r = DerReader::new(spki_body);
     let alg_id = r.read_tlv(0x30)?;
     let bit_string = r.read_tlv(0x03)?;
+    if !r.is_empty() {
+        return Err(Tls13Error::InvalidCertificate("trailing SPKI bytes"));
+    }
     if bit_string.is_empty() || bit_string[0] != 0x00 {
         return Err(Tls13Error::InvalidCertificate("invalid SPKI BIT STRING"));
     }
@@ -1503,6 +1530,11 @@ fn parse_spki(spki_body: &[u8]) -> Result<CertificatePublicKey, Tls13Error> {
 
     if oid == OID_EC_PUBLIC_KEY {
         let curve_oid = alg_r.read_tlv(0x06)?;
+        if !alg_r.is_empty() {
+            return Err(Tls13Error::InvalidCertificate(
+                "trailing EC SPKI algorithm parameters",
+            ));
+        }
         if curve_oid != OID_SECP256R1 {
             return Err(Tls13Error::InvalidCertificate("unsupported EC curve OID"));
         }
@@ -1525,18 +1557,40 @@ fn parse_spki(spki_body: &[u8]) -> Result<CertificatePublicKey, Tls13Error> {
         let mut rsa_r = DerReader::new(rsa_seq);
         let n_raw = rsa_r.read_tlv(0x02)?;
         let e_raw = rsa_r.read_tlv(0x02)?;
-        if n_raw.is_empty() || e_raw.is_empty() || (n_raw[0] & 0x80) != 0 || (e_raw[0] & 0x80) != 0
+        if !rsa_r.is_empty() {
+            return Err(Tls13Error::InvalidCertificate(
+                "trailing RSA public key fields",
+            ));
+        }
+        if n_raw.is_empty()
+            || e_raw.is_empty()
+            || (n_raw[0] & 0x80) != 0
+            || (e_raw[0] & 0x80) != 0
+            || (n_raw.len() > 1 && n_raw[0] == 0x00 && (n_raw[1] & 0x80) == 0)
+            || (e_raw.len() > 1 && e_raw[0] == 0x00 && (e_raw[1] & 0x80) == 0)
         {
             return Err(Tls13Error::InvalidCertificate("invalid RSA integers"));
         }
         let n_bytes = if n_raw[0] == 0x00 { &n_raw[1..] } else { n_raw };
         let e_bytes = if e_raw[0] == 0x00 { &e_raw[1..] } else { e_raw };
-        let n = BigUint::from_be_bytes(n_bytes);
-        let e = BigUint::from_be_bytes(e_bytes);
-        let bit_len = (n_bytes.len() * 8) as u32;
+        if n_bytes.is_empty()
+            || e_bytes.is_empty()
+            || e_bytes.len() > MAX_RSA_EXPONENT_BYTES
+            || (e_bytes.len() == 1 && e_bytes[0] < 3)
+            || e_bytes.last().map_or(true, |b| (b & 1) == 0)
+        {
+            return Err(Tls13Error::InvalidCertificate("invalid RSA exponent"));
+        }
+        let bit_len = n_bytes
+            .len()
+            .checked_mul(8)
+            .and_then(|bits| u32::try_from(bits).ok())
+            .ok_or(Tls13Error::InvalidCertificate("invalid RSA modulus"))?;
         if !(512..=4096).contains(&bit_len) || n_bytes.last().map_or(true, |b| (b & 1) == 0) {
             return Err(Tls13Error::InvalidCertificate("invalid RSA modulus"));
         }
+        let n = BigUint::from_be_bytes(n_bytes);
+        let e = BigUint::from_be_bytes(e_bytes);
         Ok(CertificatePublicKey::Rsa(RsaKey {
             bit_len,
             n,
@@ -1779,6 +1833,9 @@ fn parse_der_small_uint(bytes: &[u8]) -> Result<u32, Tls13Error> {
     if bytes.is_empty() || (bytes[0] & 0x80) != 0 {
         return Err(Tls13Error::InvalidCertificate("invalid DER integer"));
     }
+    if bytes.len() > 1 && bytes[0] == 0x00 && (bytes[1] & 0x80) == 0 {
+        return Err(Tls13Error::InvalidCertificate("non-canonical DER integer"));
+    }
     let trimmed = if bytes.len() > 1 && bytes[0] == 0x00 {
         &bytes[1..]
     } else {
@@ -1825,25 +1882,58 @@ fn parse_x509_sig_alg(alg_id_body: &[u8]) -> Result<X509SignatureAlgorithm, Tls1
             ));
         }
         let params_seq = r.read_tlv(0x30)?;
+        if !r.is_empty() {
+            return Err(Tls13Error::InvalidCertificate(
+                "trailing RSASSA-PSS parameters",
+            ));
+        }
         let mut pr = DerReader::new(params_seq);
         let mut hash = HashAlg::Sha256;
+        let mut saw_hash = false;
         let mut salt_len: Option<usize> = None;
         while !pr.is_empty() {
             let (tag, val) = pr.read_any_tlv()?;
             match tag {
                 // [0] hashAlgorithm
                 0xA0 => {
+                    if saw_hash {
+                        return Err(Tls13Error::InvalidCertificate(
+                            "duplicate RSASSA-PSS hashAlgorithm",
+                        ));
+                    }
+                    saw_hash = true;
                     let mut hr = DerReader::new(val);
                     let h_alg = hr.read_tlv(0x30)?;
+                    if !hr.is_empty() {
+                        return Err(Tls13Error::InvalidCertificate(
+                            "trailing RSASSA-PSS hashAlgorithm bytes",
+                        ));
+                    }
                     let mut h_oid_r = DerReader::new(h_alg);
                     let h_oid = h_oid_r.read_tlv(0x06)?;
                     hash = parse_hash_alg_oid(h_oid)?;
                 }
                 // [2] saltLength
                 0xA2 => {
+                    if salt_len.is_some() {
+                        return Err(Tls13Error::InvalidCertificate(
+                            "duplicate RSASSA-PSS saltLength",
+                        ));
+                    }
                     let mut sr = DerReader::new(val);
                     let sl_bytes = sr.read_tlv(0x02)?;
-                    salt_len = Some(parse_der_small_uint(sl_bytes)? as usize);
+                    if !sr.is_empty() {
+                        return Err(Tls13Error::InvalidCertificate(
+                            "trailing RSASSA-PSS saltLength bytes",
+                        ));
+                    }
+                    let sl = parse_der_small_uint(sl_bytes)? as usize;
+                    if sl > 512 {
+                        return Err(Tls13Error::InvalidCertificate(
+                            "RSASSA-PSS saltLength exceeds limit",
+                        ));
+                    }
+                    salt_len = Some(sl);
                 }
                 _ => {}
             }
@@ -1916,6 +2006,9 @@ fn parse_san_extension(
     }
     let mut r = DerReader::new(seq);
     while !r.is_empty() {
+        if san_dns.len().saturating_add(san_ips.len()) >= MAX_X509_SAN_ENTRIES {
+            return Err(Tls13Error::InvalidCertificate("too many SAN entries"));
+        }
         let (tag, val) = r.read_any_tlv()?;
         match tag {
             // [2] dNSName (IA5String)
@@ -1980,12 +2073,22 @@ fn parse_basic_constraints(ext_val: &[u8]) -> Result<(bool, Option<u32>), Tls13E
                 "unexpected BasicConstraints field tag",
             ));
         }
+        if !r.is_empty() {
+            return Err(Tls13Error::InvalidCertificate(
+                "trailing bytes in BasicConstraints sequence",
+            ));
+        }
     }
     Ok((is_ca, path_len))
 }
 
 /// Parses an X.509 v3 DER certificate into [`ParsedX509Certificate`].
 pub fn parse_x509_certificate(cert_der: &[u8]) -> Result<ParsedX509Certificate, Tls13Error> {
+    if cert_der.len() > MAX_X509_CERT_LEN {
+        return Err(Tls13Error::InvalidCertificate(
+            "certificate exceeds size limit",
+        ));
+    }
     let mut outer = DerReader::new(cert_der);
     let cert_seq = outer.read_tlv(0x30)?;
     if !outer.is_empty() {
@@ -2055,6 +2158,7 @@ pub fn parse_x509_certificate(cert_der: &[u8]) -> Result<ParsedX509Certificate, 
     let mut san_dns = Vec::new();
     let mut san_ips = Vec::new();
     let mut has_san_extension = false;
+    let mut has_basic_constraints = false;
     let mut is_ca = false;
     let mut path_len_constraint = None;
 
@@ -2063,23 +2167,52 @@ pub fn parse_x509_certificate(cert_der: &[u8]) -> Result<ParsedX509Certificate, 
         if ext_tag == 0xA3 {
             let mut exts_outer = DerReader::new(ext_val);
             let exts_seq = exts_outer.read_tlv(0x30)?;
+            if !exts_outer.is_empty() {
+                return Err(Tls13Error::InvalidCertificate(
+                    "trailing bytes in X.509 extensions wrapper",
+                ));
+            }
             let mut exts_r = DerReader::new(exts_seq);
+            let mut ext_count = 0usize;
             while !exts_r.is_empty() {
+                ext_count += 1;
+                if ext_count > MAX_X509_EXTENSIONS {
+                    return Err(Tls13Error::InvalidCertificate("too many X.509 extensions"));
+                }
                 let ext_seq = exts_r.read_tlv(0x30)?;
                 let mut er = DerReader::new(ext_seq);
                 let oid = er.read_tlv(0x06)?;
                 let (next_tag, next_val) = er.read_any_tlv()?;
                 let octet_val = if next_tag == 0x01 {
+                    if next_val.len() != 1 {
+                        return Err(Tls13Error::InvalidCertificate(
+                            "invalid X.509 extension critical flag",
+                        ));
+                    }
                     er.read_tlv(0x04)?
                 } else if next_tag == 0x04 {
                     next_val
                 } else {
                     return Err(Tls13Error::InvalidCertificate("invalid X.509 extension"));
                 };
+                if !er.is_empty() {
+                    return Err(Tls13Error::InvalidCertificate(
+                        "trailing bytes in X.509 extension",
+                    ));
+                }
                 if oid == OID_SUBJECT_ALT_NAME {
+                    if has_san_extension {
+                        return Err(Tls13Error::InvalidCertificate("duplicate SAN extension"));
+                    }
                     has_san_extension = true;
                     parse_san_extension(octet_val, &mut san_dns, &mut san_ips)?;
                 } else if oid == OID_BASIC_CONSTRAINTS {
+                    if has_basic_constraints {
+                        return Err(Tls13Error::InvalidCertificate(
+                            "duplicate BasicConstraints extension",
+                        ));
+                    }
+                    has_basic_constraints = true;
                     let (ca, pl) = parse_basic_constraints(octet_val)?;
                     is_ca = ca;
                     path_len_constraint = pl;
@@ -2286,6 +2419,9 @@ pub fn verify_x509_chain_with_options(
     if chain_ders.is_empty() {
         return Err(Tls13Error::InvalidCertificate("empty certificate chain"));
     }
+    if chain_ders.len() > MAX_CERT_CHAIN_LEN {
+        return Err(Tls13Error::InvalidCertificate("certificate chain too long"));
+    }
     let leaf = parse_x509_certificate(&chain_ders[0])?;
     if !options.ignore_date_invalid {
         check_cert_validity(&leaf, now_unix)?;
@@ -2432,9 +2568,17 @@ fn parse_server_hello(body: &[u8]) -> Result<ParsedServerHello, Tls13Error> {
     let mut key_share_group = None;
     let mut key_share_data = None;
     let mut cookie = None;
+    let mut seen_exts: Vec<u16> = Vec::new();
 
     while er.remaining() > 0 {
+        if seen_exts.len() >= MAX_TLS_EXTENSIONS {
+            return Err(Tls13Error::DecodeError("too many ServerHello extensions"));
+        }
         let et = er.read_u16()?;
+        if seen_exts.contains(&et) {
+            return Err(Tls13Error::IllegalParameter);
+        }
+        seen_exts.push(et);
         let ev = er.read_vec_u16()?;
         match et {
             ext_type::SUPPORTED_VERSIONS => {
@@ -2458,9 +2602,15 @@ fn parse_server_hello(body: &[u8]) -> Result<ParsedServerHello, Tls13Error> {
                 }
             }
             ext_type::COOKIE => {
+                if !is_hrr {
+                    return Err(Tls13Error::IllegalParameter);
+                }
                 let mut cr = WireReader::new(ev);
                 let c = cr.read_vec_u16()?.to_vec();
                 cr.expect_end()?;
+                if c.is_empty() {
+                    return Err(Tls13Error::DecodeError("empty HRR cookie"));
+                }
                 cookie = Some(c);
             }
             _ => {}
@@ -2478,14 +2628,41 @@ fn parse_server_hello(body: &[u8]) -> Result<ParsedServerHello, Tls13Error> {
     })
 }
 
+fn validate_tls_extensions_block(ext_bytes: &[u8]) -> Result<(), Tls13Error> {
+    let mut er = WireReader::new(ext_bytes);
+    let mut seen: Vec<u16> = Vec::new();
+    while er.remaining() > 0 {
+        if seen.len() >= MAX_TLS_EXTENSIONS {
+            return Err(Tls13Error::DecodeError("too many TLS extensions"));
+        }
+        let et = er.read_u16()?;
+        if seen.contains(&et) {
+            return Err(Tls13Error::IllegalParameter);
+        }
+        seen.push(et);
+        let _ev = er.read_vec_u16()?;
+    }
+    Ok(())
+}
+
 fn parse_encrypted_extensions(body: &[u8]) -> Result<Option<Vec<u8>>, Tls13Error> {
     let mut r = WireReader::new(body);
     let ext_bytes = r.read_vec_u16()?;
     r.expect_end()?;
     let mut er = WireReader::new(ext_bytes);
     let mut alpn = None;
+    let mut seen_exts: Vec<u16> = Vec::new();
     while er.remaining() > 0 {
+        if seen_exts.len() >= MAX_TLS_EXTENSIONS {
+            return Err(Tls13Error::DecodeError(
+                "too many EncryptedExtensions entries",
+            ));
+        }
         let et = er.read_u16()?;
+        if seen_exts.contains(&et) {
+            return Err(Tls13Error::IllegalParameter);
+        }
+        seen_exts.push(et);
         let ev = er.read_vec_u16()?;
         if et == ext_type::ALPN {
             let mut ar = WireReader::new(ev);
@@ -2494,6 +2671,9 @@ fn parse_encrypted_extensions(body: &[u8]) -> Result<Option<Vec<u8>>, Tls13Error
             let mut lr = WireReader::new(list);
             let proto = lr.read_vec_u8()?;
             lr.expect_end()?;
+            if proto.is_empty() {
+                return Err(Tls13Error::DecodeError("empty ALPN protocol"));
+            }
             alpn = Some(proto.to_vec());
         }
     }
@@ -2514,11 +2694,15 @@ fn parse_certificate_message(body: &[u8]) -> Result<Vec<Vec<u8>>, Tls13Error> {
     let mut lr = WireReader::new(list_bytes);
     let mut certs = Vec::new();
     while lr.remaining() > 0 {
+        if certs.len() >= MAX_CERT_CHAIN_LEN {
+            return Err(Tls13Error::InvalidCertificate("certificate chain too long"));
+        }
         let cert_data = lr.read_vec_u24()?.to_vec();
         if cert_data.is_empty() {
             return Err(Tls13Error::InvalidCertificate("empty cert entry"));
         }
-        let _exts = lr.read_vec_u16()?;
+        let exts = lr.read_vec_u16()?;
+        validate_tls_extensions_block(exts)?;
         certs.push(cert_data);
     }
     if certs.is_empty() {
@@ -2549,7 +2733,8 @@ fn parse_new_session_ticket(body: &[u8]) -> Result<NewSessionTicket, Tls13Error>
     if ticket.is_empty() {
         return Err(Tls13Error::DecodeError("empty session ticket"));
     }
-    let _exts = r.read_vec_u16()?;
+    let exts = r.read_vec_u16()?;
+    validate_tls_extensions_block(exts)?;
     r.expect_end()?;
     Ok(NewSessionTicket {
         lifetime_secs,
@@ -2862,8 +3047,16 @@ impl Tls13Client {
         for &group in &self.config.key_share_groups {
             self.key_shares.push(EphemeralKeyPair::generate(group)?);
         }
-        if self.key_shares.is_empty() {
+        if self.key_shares.is_empty() || self.config.cipher_suites.is_empty() {
             return Err(Tls13Error::InvalidParameter);
+        }
+        if self.config.server_name.len() > 65_500 {
+            return Err(Tls13Error::InvalidParameter);
+        }
+        for proto in &self.config.alpn_protocols {
+            if proto.is_empty() || proto.len() > 255 {
+                return Err(Tls13Error::InvalidParameter);
+            }
         }
 
         let record = self.encode_client_hello(None)?;
@@ -2960,9 +3153,15 @@ impl Tls13Client {
             write_vec_u16(&mut exts, &cookie_ext);
         }
 
+        if exts.len() > usize::from(u16::MAX) {
+            return Err(Tls13Error::InvalidParameter);
+        }
         write_vec_u16(&mut body, &exts);
 
         let hs_msg = wrap_handshake(HandshakeType::ClientHello, &body);
+        if hs_msg.len() > MAX_RECORD_PLAINTEXT_LEN {
+            return Err(Tls13Error::RecordOverflow);
+        }
         self.transcript.update(&hs_msg);
         Ok(frame_plaintext_record(
             ContentType::Handshake,
@@ -3030,6 +3229,11 @@ impl Tls13Client {
 
             match inner_ct {
                 ContentType::ChangeCipherSpec => {
+                    if self.read_cipher.is_some() {
+                        return Err(Tls13Error::UnexpectedMessage(
+                            "encrypted ChangeCipherSpec record",
+                        ));
+                    }
                     if payload != [0x01] {
                         return Err(Tls13Error::DecodeError("invalid ChangeCipherSpec body"));
                     }
@@ -3074,10 +3278,10 @@ impl Tls13Client {
         if payload.len() != 2 {
             return Err(Tls13Error::DecodeError("alert length != 2"));
         }
-        let level = if payload[0] == 1 {
-            AlertLevel::Warning
-        } else {
-            AlertLevel::Fatal
+        let level = match payload[0] {
+            1 => AlertLevel::Warning,
+            2 => AlertLevel::Fatal,
+            _ => return Err(Tls13Error::DecodeError("invalid alert level")),
         };
         let desc = AlertDescription::from_u8(payload[1]);
         if desc == AlertDescription::CloseNotify {
@@ -3217,6 +3421,11 @@ impl Tls13Client {
         let alg = sh.cipher_suite.hash_alg();
 
         if sh.is_hrr {
+            if !self.handshake_buf.is_empty() {
+                return Err(Tls13Error::UnexpectedMessage(
+                    "handshake message coalesced after HelloRetryRequest",
+                ));
+            }
             if self.hrr_received {
                 return Err(Tls13Error::TooManyHelloRetryRequests);
             }
@@ -3348,6 +3557,12 @@ impl Tls13Client {
         let update_req = body[0];
         if update_req > 1 {
             return Err(Tls13Error::IllegalParameter);
+        }
+        // RFC 8446 Section 5.1: handshake messages MUST NOT span key changes.
+        if !self.handshake_buf.is_empty() {
+            return Err(Tls13Error::UnexpectedMessage(
+                "handshake message spans key change",
+            ));
         }
         let read_cipher = self.read_cipher.as_mut().ok_or(Tls13Error::InvalidState)?;
         read_cipher.rekey()?;

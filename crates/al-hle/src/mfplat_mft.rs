@@ -693,12 +693,22 @@ fn encode_f32_to_pcm(samples: &[f32], encoding: PcmSampleEncoding) -> Vec<u8> {
     out
 }
 
-fn remix_channels_f32(samples: &[f32], in_ch: usize, out_ch: usize) -> Vec<f32> {
+fn remix_channels_f32(samples: &[f32], in_ch: usize, out_ch: usize) -> Result<Vec<f32>, i32> {
+    if in_ch == 0 || out_ch == 0 {
+        return Err(MF_E_INVALIDMEDIATYPE);
+    }
     if in_ch == out_ch {
-        return samples.to_vec();
+        return Ok(samples.to_vec());
     }
     let frames = samples.len() / in_ch;
-    let mut out = Vec::with_capacity(frames * out_ch);
+    let total_samples = frames.checked_mul(out_ch).ok_or(E_OUTOFMEMORY)?;
+    if total_samples
+        .checked_mul(4)
+        .map_or(true, |b| b > MF_MAX_BUFFER_BYTES)
+    {
+        return Err(E_OUTOFMEMORY);
+    }
+    let mut out = Vec::with_capacity(total_samples);
     for f in 0..frames {
         let frame = &samples[f * in_ch..(f + 1) * in_ch];
         if in_ch == 1 && out_ch == 2 {
@@ -717,20 +727,35 @@ fn remix_channels_f32(samples: &[f32], in_ch: usize, out_ch: usize) -> Vec<f32> 
             }
         }
     }
-    out
+    Ok(out)
 }
 
-fn resample_linear_f32(samples: &[f32], channels: usize, in_rate: u32, out_rate: u32) -> Vec<f32> {
+fn resample_linear_f32(
+    samples: &[f32],
+    channels: usize,
+    in_rate: u32,
+    out_rate: u32,
+) -> Result<Vec<f32>, i32> {
+    if channels == 0 || in_rate == 0 || out_rate == 0 {
+        return Err(MF_E_INVALIDMEDIATYPE);
+    }
     if in_rate == out_rate || samples.is_empty() {
-        return samples.to_vec();
+        return Ok(samples.to_vec());
     }
     let in_frames = samples.len() / channels;
     if in_frames == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let out_frames =
-        ((in_frames as u128 * u128::from(out_rate)) / u128::from(in_rate)).max(1) as usize;
-    let mut out = Vec::with_capacity(out_frames * channels);
+    let out_frames_u128 = ((in_frames as u128 * u128::from(out_rate)) / u128::from(in_rate)).max(1);
+    let out_frames = usize::try_from(out_frames_u128).map_err(|_| E_OUTOFMEMORY)?;
+    let total_samples = out_frames.checked_mul(channels).ok_or(E_OUTOFMEMORY)?;
+    if total_samples
+        .checked_mul(4)
+        .map_or(true, |b| b > MF_MAX_BUFFER_BYTES)
+    {
+        return Err(E_OUTOFMEMORY);
+    }
+    let mut out = Vec::with_capacity(total_samples);
     for o in 0..out_frames {
         let pos = (o as f64) * (f64::from(in_rate) / f64::from(out_rate));
         let idx0 = (pos.floor() as usize).min(in_frames - 1);
@@ -742,7 +767,7 @@ fn resample_linear_f32(samples: &[f32], channels: usize, in_rate: u32, out_rate:
             out.push(s0 + (s1 - s0) * frac);
         }
     }
-    out
+    Ok(out)
 }
 
 fn convert_pcm_bytes(
@@ -750,24 +775,42 @@ fn convert_pcm_bytes(
     src_fmt: PcmAudioFormat,
     dst_fmt: PcmAudioFormat,
 ) -> Result<Vec<u8>, i32> {
-    if src.len() % src_fmt.block_align() != 0 {
+    let block_align = src_fmt.block_align();
+    if block_align == 0 || src.len() % block_align != 0 {
         return Err(MF_E_INVALIDMEDIATYPE);
     }
     if src_fmt == dst_fmt {
+        if src.len() > MF_MAX_BUFFER_BYTES {
+            return Err(E_OUTOFMEMORY);
+        }
         return Ok(src.to_vec());
+    }
+    if src_fmt.sample_rate == 0 || dst_fmt.sample_rate == 0 {
+        return Err(MF_E_INVALIDMEDIATYPE);
+    }
+    let in_frames = src.len() / block_align;
+    let est_out_frames = if src_fmt.sample_rate == dst_fmt.sample_rate || in_frames == 0 {
+        in_frames as u128
+    } else {
+        ((in_frames as u128 * u128::from(dst_fmt.sample_rate)) / u128::from(src_fmt.sample_rate))
+            .max(1)
+    };
+    let est_out_bytes = est_out_frames.saturating_mul(dst_fmt.block_align() as u128);
+    if est_out_bytes > MF_MAX_BUFFER_BYTES as u128 {
+        return Err(E_OUTOFMEMORY);
     }
     let f32_in = decode_pcm_to_f32(src, src_fmt.encoding)?;
     let remixed = remix_channels_f32(
         &f32_in,
         src_fmt.channels as usize,
         dst_fmt.channels as usize,
-    );
+    )?;
     let resampled = resample_linear_f32(
         &remixed,
         dst_fmt.channels as usize,
         src_fmt.sample_rate,
         dst_fmt.sample_rate,
-    );
+    )?;
     Ok(encode_f32_to_pcm(&resampled, dst_fmt.encoding))
 }
 
@@ -1218,7 +1261,7 @@ impl VideoProcessorFormat {
             .map_err(|_| MF_E_INVALIDMEDIATYPE)?;
         let width = (frame_size >> 32) as u32;
         let height = (frame_size & 0xFFFF_FFFF) as u32;
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
             return Err(MF_E_INVALIDMEDIATYPE);
         }
         let (fps_num, fps_den) = store
@@ -1229,6 +1272,9 @@ impl VideoProcessorFormat {
             .get_u32(MF_MT_DEFAULT_STRIDE)
             .map(|v| v as i32)
             .unwrap_or(0);
+        if stride == i32::MIN {
+            return Err(MF_E_INVALIDMEDIATYPE);
+        }
         if stride != 0 {
             let min_row = pixel_fmt
                 .min_row_bytes(width)
@@ -1236,6 +1282,12 @@ impl VideoProcessorFormat {
             if (stride.unsigned_abs() as usize) < min_row {
                 return Err(MF_E_INVALIDMEDIATYPE);
             }
+        }
+        let frame_bytes = pixel_fmt
+            .frame_byte_size_with_stride(width, height, stride)
+            .ok_or(MF_E_INVALIDMEDIATYPE)?;
+        if frame_bytes > MF_MAX_BUFFER_BYTES {
+            return Err(MF_E_INVALIDMEDIATYPE);
         }
         let raw_matrix = store
             .get_u32(crate::mfplat_h264::MF_MT_YUV_MATRIX)
@@ -1601,7 +1653,9 @@ fn decode_h264_mft_packet(
             H264Decoder::new()
         });
     }
-    let dec = dec_opt.as_mut().expect("initialized above");
+    let Some(dec) = dec_opt.as_mut() else {
+        return Err(E_FAIL);
+    };
     let frame = if let Some(cfg) = &in_fmt.avcc {
         dec.decode_avcc_au(bytes, cfg.nal_length_size)?
     } else {
@@ -1698,7 +1752,9 @@ fn decode_hevc_mft_packet(
         }
         *dec_opt = Some(d);
     }
-    let dec = dec_opt.as_mut().expect("initialized above");
+    let Some(dec) = dec_opt.as_mut() else {
+        return Err(E_FAIL);
+    };
     let frames = if in_fmt.hvcc.is_some() {
         dec.decode_mp4_sample(bytes)?
     } else {
@@ -1812,7 +1868,9 @@ fn decode_vp9_mft_packet(
         }
         *dec_opt = Some(d);
     }
-    let dec = dec_opt.as_mut().expect("initialized above");
+    let Some(dec) = dec_opt.as_mut() else {
+        return Err(E_FAIL);
+    };
     let frames = dec.decode_packet(bytes)?;
     let dur = if in_dur > 0 {
         in_dur
@@ -1919,7 +1977,9 @@ fn decode_av1_mft_packet(
         }
         *dec_opt = Some(d);
     }
-    let dec = dec_opt.as_mut().expect("initialized above");
+    let Some(dec) = dec_opt.as_mut() else {
+        return Err(E_FAIL);
+    };
     let frames = dec.decode_temporal_unit(bytes)?;
     let dur = if in_dur > 0 {
         in_dur
@@ -2007,12 +2067,22 @@ fn decode_aac_mft_packet(
     // Handle ADTS-framed samples (one or more ADTS frames) or raw AAC raw_data_block.
     if bytes.len() >= 7 && bytes[0] == 0xFF && (bytes[1] & 0xF6) == 0xF0 {
         if let Ok(first_hdr) = AdtsFrameHeader::parse(bytes) {
-            if first_hdr.frame_length <= bytes.len() {
+            if first_hdr.frame_length > first_hdr.header_bytes
+                && first_hdr.frame_length <= bytes.len()
+            {
                 let mut pos = 0usize;
-                while pos + 7 <= bytes.len() {
+                while pos.saturating_add(7) <= bytes.len() {
                     let hdr = AdtsFrameHeader::parse(&bytes[pos..])?;
-                    let frame_end = pos.saturating_add(hdr.frame_length);
-                    if frame_end > bytes.len() {
+                    if hdr.frame_length <= hdr.header_bytes {
+                        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                    }
+                    let raw_start = pos
+                        .checked_add(hdr.header_bytes)
+                        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+                    let frame_end = pos
+                        .checked_add(hdr.frame_length)
+                        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+                    if frame_end > bytes.len() || raw_start > frame_end {
                         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
                     }
                     let cfg = hdr.to_audio_specific_config()?;
@@ -2025,9 +2095,14 @@ fn decode_aac_mft_packet(
                     if need_reinit {
                         *dec_opt = Some(AacDecoder::new(cfg));
                     }
-                    let dec = dec_opt.as_mut().expect("initialized");
-                    let raw = &bytes[pos + hdr.header_bytes..frame_end];
+                    let Some(dec) = dec_opt.as_mut() else {
+                        return Err(E_FAIL);
+                    };
+                    let raw = &bytes[raw_start..frame_end];
                     let samples = dec.decode_raw_data_block_f64(raw)?;
+                    if all_f64.len().saturating_add(samples.len()) > MF_MAX_BUFFER_BYTES / 4 {
+                        return Err(E_OUTOFMEMORY);
+                    }
                     all_f64.extend_from_slice(&samples);
                     pos = frame_end;
                 }
@@ -2043,7 +2118,9 @@ fn decode_aac_mft_packet(
             };
             *dec_opt = Some(AacDecoder::new(cfg));
         }
-        let dec = dec_opt.as_mut().expect("initialized");
+        let Some(dec) = dec_opt.as_mut() else {
+            return Err(E_FAIL);
+        };
         active_rate = dec.config().sample_rate;
         active_ch = dec.config().channels;
         all_f64 = dec.decode_raw_data_block_f64(bytes)?;
@@ -2120,15 +2197,18 @@ fn decode_vorbis_mft_packet(
             || bytes.starts_with(b"\x03vorbis")
             || bytes.starts_with(b"\x05vorbis"))
     {
+        if bytes.len() > 1024 * 1024 {
+            state.pending_headers.clear();
+            return Err(E_OUTOFMEMORY);
+        }
+        if state.pending_headers.len() >= 3 {
+            state.pending_headers.clear();
+        }
         state.pending_headers.push(bytes.to_vec());
         if state.pending_headers.len() == 3 {
-            let hdrs = Arc::new(VorbisHeaders::parse(
-                &state.pending_headers[0],
-                &state.pending_headers[1],
-                &state.pending_headers[2],
-            )?);
+            let pending = std::mem::take(&mut state.pending_headers);
+            let hdrs = Arc::new(VorbisHeaders::parse(&pending[0], &pending[1], &pending[2])?);
             state.decoder = Some(VorbisDecoder::new(hdrs));
-            state.pending_headers.clear();
         }
         return Err(MF_E_TRANSFORM_NEED_MORE_INPUT);
     }
@@ -2137,6 +2217,9 @@ fn decode_vorbis_mft_packet(
         .decoder
         .as_mut()
         .ok_or(MF_E_TRANSFORM_NEED_MORE_INPUT)?;
+    if dec.headers().id.channels == 0 || dec.headers().id.sample_rate == 0 {
+        return Err(MF_E_INVALIDMEDIATYPE);
+    }
     let samples_f64 = dec.decode_packet_f64(bytes)?;
     if samples_f64.is_empty() {
         return Err(MF_E_TRANSFORM_NEED_MORE_INPUT);
@@ -2199,17 +2282,22 @@ fn decode_mp3_bytes_to_pcm(
     while pos.saturating_add(4) <= end {
         if bytes[pos] == 0xFF && (bytes[pos + 1] & 0xE0) == 0xE0 {
             if let Some(hdr) = Mp3FrameHeader::parse(&bytes[pos..end]) {
-                let frame_end = pos.saturating_add(hdr.frame_bytes);
-                if frame_end <= end {
-                    let (_, samples) = dec.decode_frame_f64(&bytes[pos..frame_end])?;
-                    dec_ch = hdr.channels;
-                    dec_rate = hdr.sample_rate;
-                    all_f64.extend_from_slice(&samples);
-                    let dur = ((hdr.samples_per_frame as u128 * 10_000_000u128)
-                        / u128::from(hdr.sample_rate)) as i64;
-                    total_dur = total_dur.saturating_add(dur);
-                    pos = frame_end;
-                    continue;
+                if hdr.frame_bytes >= 4 && hdr.sample_rate > 0 {
+                    let frame_end = pos.saturating_add(hdr.frame_bytes);
+                    if frame_end <= end {
+                        let (_, samples) = dec.decode_frame_f64(&bytes[pos..frame_end])?;
+                        if all_f64.len().saturating_add(samples.len()) > MF_MAX_BUFFER_BYTES / 4 {
+                            return Err(E_OUTOFMEMORY);
+                        }
+                        dec_ch = hdr.channels;
+                        dec_rate = hdr.sample_rate;
+                        all_f64.extend_from_slice(&samples);
+                        let dur = ((hdr.samples_per_frame as u128 * 10_000_000u128)
+                            / u128::from(hdr.sample_rate)) as i64;
+                        total_dur = total_dur.saturating_add(dur);
+                        pos = frame_end;
+                        continue;
+                    }
                 }
             }
         }
@@ -2267,7 +2355,13 @@ fn parse_flac_input_media_type(store: &MfAttributesStore) -> Result<FlacMftInput
         Ok(b) => u16::try_from(b).map_err(|_| MF_E_INVALIDMEDIATYPE)?,
         Err(_) => stream_info.map_or(16, |si| si.bits_per_sample),
     };
-    if channels == 0 || channels > 8 || sample_rate == 0 || bits_per_sample == 0 {
+    if channels == 0
+        || channels > 8
+        || sample_rate == 0
+        || sample_rate > 655_350
+        || bits_per_sample == 0
+        || bits_per_sample > 32
+    {
         return Err(MF_E_INVALIDMEDIATYPE);
     }
     Ok(FlacMftInputFormat {
@@ -2323,14 +2417,32 @@ fn decode_flac_bytes_to_pcm(
 ) -> Result<(Vec<u8>, i64), i32> {
     if bytes.starts_with(b"fLaC") {
         let parsed = parse_flac(bytes)?;
+        let src_bps = u32::from(parsed.info.bits_per_sample);
+        if src_bps == 0 || src_bps > 32 || parsed.info.channels == 0 || parsed.info.sample_rate == 0
+        {
+            return Err(MF_E_INVALIDMEDIATYPE);
+        }
         let src_fmt = PcmAudioFormat {
             encoding: PcmSampleEncoding::I32,
             channels: parsed.info.channels,
             sample_rate: parsed.info.sample_rate,
         };
-        let src_bps = u32::from(parsed.info.bits_per_sample);
-        let mut raw_i32_bytes = Vec::with_capacity(parsed.total_decoded_samples as usize * 4);
+        let total_bytes = usize::try_from(parsed.total_decoded_samples)
+            .ok()
+            .and_then(|s| s.checked_mul(4))
+            .ok_or(E_OUTOFMEMORY)?;
+        if total_bytes > MF_MAX_BUFFER_BYTES {
+            return Err(E_OUTOFMEMORY);
+        }
+        let mut raw_i32_bytes = Vec::with_capacity(total_bytes);
         for frame in &parsed.frames {
+            if raw_i32_bytes
+                .len()
+                .saturating_add(frame.interleaved_i32.len().saturating_mul(4))
+                > MF_MAX_BUFFER_BYTES
+            {
+                return Err(E_OUTOFMEMORY);
+            }
             for &s in &frame.interleaved_i32 {
                 let v32 = if src_bps < 32 {
                     (i64::from(s) << (32 - src_bps)).clamp(i64::from(i32::MIN), i64::from(i32::MAX))
@@ -2355,15 +2467,28 @@ fn decode_flac_bytes_to_pcm(
         bits_per_sample: in_fmt.bits_per_sample,
         total_samples: 0,
     });
+    let src_bps = u32::from(info.bits_per_sample);
+    if src_bps == 0 || src_bps > 32 || info.channels == 0 || info.sample_rate == 0 {
+        return Err(MF_E_INVALIDMEDIATYPE);
+    }
     let mut pos = 0usize;
     let mut running_sample = 0u64;
     let mut raw_i32_bytes = Vec::new();
     let mut total_dur = 0i64;
     while pos < bytes.len() {
         let (frame, consumed) = decode_flac_frame(bytes, pos, &info, running_sample)?;
+        if consumed == 0 {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         running_sample = running_sample.saturating_add(frame.sample_count as u64);
         total_dur = total_dur.saturating_add(frame.duration_100ns);
-        let src_bps = u32::from(info.bits_per_sample);
+        if raw_i32_bytes
+            .len()
+            .saturating_add(frame.interleaved_i32.len().saturating_mul(4))
+            > MF_MAX_BUFFER_BYTES
+        {
+            return Err(E_OUTOFMEMORY);
+        }
         for &s in &frame.interleaved_i32 {
             let v32 = if src_bps < 32 {
                 (i64::from(s) << (32 - src_bps)).clamp(i64::from(i32::MIN), i64::from(i32::MAX))
@@ -2373,7 +2498,9 @@ fn decode_flac_bytes_to_pcm(
             };
             raw_i32_bytes.extend_from_slice(&v32.to_le_bytes());
         }
-        pos += consumed;
+        pos = pos
+            .checked_add(consumed)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     }
     let src_fmt = PcmAudioFormat {
         encoding: PcmSampleEncoding::I32,
@@ -2662,6 +2789,9 @@ unsafe fn extract_sample_bytes_and_attrs(
         if idx == 0 {
             if let Some(dxgi_buf) = buf_obj.as_dxgi_buffer() {
                 let pitch = dxgi_buf.pitch();
+                if pitch == i32::MIN {
+                    return Err(E_INVALIDARG);
+                }
                 if pitch != 0 {
                     stride_override = Some(if dxgi_buf.is_bottom_up() {
                         -pitch.abs()
@@ -2839,6 +2969,8 @@ unsafe fn mf_mft_get_stream_limits_impl(
         if !is_valid_guest_mut_ptr(p) {
             return E_POINTER;
         }
+    }
+    for p in [pdw_in_min, pdw_in_max, pdw_out_min, pdw_out_max] {
         unsafe { ptr::write_unaligned(p, 1) };
     }
     S_OK
@@ -3781,6 +3913,7 @@ unsafe fn mf_mft_set_output_type_impl(
             guard.flac_out = None;
             guard.mp3_out = None;
             guard.vorbis_out = None;
+            guard.opus_out = None;
             guard.aac_out = None;
             guard.h264_out = None;
             guard.hevc_out = None;
@@ -4587,7 +4720,12 @@ unsafe fn mf_mft_process_input_impl(
             if let Ok(sz) = attrs.get_u64(MF_MT_FRAME_SIZE) {
                 let nw = (sz >> 32) as u32;
                 let nh = (sz & 0xFFFF_FFFF) as u32;
-                if nw > 0 && nh > 0 && (nw != cur_in.width || nh != cur_in.height) {
+                if nw > 0
+                    && nh > 0
+                    && nw <= 16_384
+                    && nh <= 16_384
+                    && (nw != cur_in.width || nh != cur_in.height)
+                {
                     next_in.width = nw;
                     next_in.height = nh;
                     changed = true;
@@ -4602,7 +4740,29 @@ unsafe fn mf_mft_process_input_impl(
                 }
             }
             if let Ok(st) = attrs.get_u32(MF_MT_DEFAULT_STRIDE) {
-                next_in.stride = st as i32;
+                let candidate_stride = st as i32;
+                if candidate_stride == i32::MIN {
+                    return MF_E_INVALIDMEDIATYPE;
+                }
+                if candidate_stride != 0 {
+                    let Some(min_row) = next_in.pixel_fmt.min_row_bytes(next_in.width) else {
+                        return MF_E_INVALIDMEDIATYPE;
+                    };
+                    if (candidate_stride.unsigned_abs() as usize) < min_row {
+                        return MF_E_INVALIDMEDIATYPE;
+                    }
+                }
+                next_in.stride = candidate_stride;
+            }
+            let Some(frame_bytes) = next_in.pixel_fmt.frame_byte_size_with_stride(
+                next_in.width,
+                next_in.height,
+                next_in.stride,
+            ) else {
+                return MF_E_INVALIDMEDIATYPE;
+            };
+            if frame_bytes > MF_MAX_BUFFER_BYTES {
+                return E_OUTOFMEMORY;
             }
             if let Ok(mat) = attrs.get_u32(crate::mfplat_h264::MF_MT_YUV_MATRIX) {
                 next_in.matrix = YuvMatrix::from_mf_transfer_matrix(
@@ -4697,8 +4857,9 @@ unsafe fn mf_mft_process_output_impl(
                 let Some(queued) = guard.queued.take() else {
                     return MF_E_TRANSFORM_NEED_MORE_INPUT;
                 };
-                let in_fmt = guard.av1_in.clone().expect("checked above");
-                let out_fmt = guard.av1_out.expect("checked above");
+                let (Some(in_fmt), Some(out_fmt)) = (guard.av1_in.clone(), guard.av1_out) else {
+                    return MF_E_TRANSFORM_TYPE_NOT_SET;
+                };
                 match decode_av1_mft_packet(
                     &queued.bytes,
                     &mut guard.av1_decoder,
@@ -4727,8 +4888,9 @@ unsafe fn mf_mft_process_output_impl(
                 let Some(queued) = guard.queued.take() else {
                     return MF_E_TRANSFORM_NEED_MORE_INPUT;
                 };
-                let in_fmt = guard.vp9_in.clone().expect("checked above");
-                let out_fmt = guard.vp9_out.expect("checked above");
+                let (Some(in_fmt), Some(out_fmt)) = (guard.vp9_in.clone(), guard.vp9_out) else {
+                    return MF_E_TRANSFORM_TYPE_NOT_SET;
+                };
                 match decode_vp9_mft_packet(
                     &queued.bytes,
                     &mut guard.vp9_decoder,
@@ -4757,8 +4919,9 @@ unsafe fn mf_mft_process_output_impl(
                 let Some(queued) = guard.queued.take() else {
                     return MF_E_TRANSFORM_NEED_MORE_INPUT;
                 };
-                let in_fmt = guard.h264_in.clone().expect("checked above");
-                let out_fmt = guard.h264_out.expect("checked above");
+                let (Some(in_fmt), Some(out_fmt)) = (guard.h264_in.clone(), guard.h264_out) else {
+                    return MF_E_TRANSFORM_TYPE_NOT_SET;
+                };
                 match decode_h264_mft_packet(
                     &queued.bytes,
                     &mut guard.h264_decoder,
@@ -4785,8 +4948,9 @@ unsafe fn mf_mft_process_output_impl(
                 let Some(queued) = guard.queued.take() else {
                     return MF_E_TRANSFORM_NEED_MORE_INPUT;
                 };
-                let in_fmt = guard.hevc_in.clone().expect("checked above");
-                let out_fmt = guard.hevc_out.expect("checked above");
+                let (Some(in_fmt), Some(out_fmt)) = (guard.hevc_in.clone(), guard.hevc_out) else {
+                    return MF_E_TRANSFORM_TYPE_NOT_SET;
+                };
                 match decode_hevc_mft_packet(
                     &queued.bytes,
                     &mut guard.hevc_decoder,
@@ -4815,8 +4979,9 @@ unsafe fn mf_mft_process_output_impl(
             };
             match mft.kind {
                 BuiltinMftKind::PcmConverter => {
-                    let src_fmt = guard.pcm_in.expect("checked above");
-                    let dst_fmt = guard.pcm_out.expect("checked above");
+                    let (Some(src_fmt), Some(dst_fmt)) = (guard.pcm_in, guard.pcm_out) else {
+                        return MF_E_TRANSFORM_TYPE_NOT_SET;
+                    };
                     match convert_pcm_bytes(&queued.bytes, src_fmt, dst_fmt) {
                         Ok(out) => {
                             let out_frames = out.len() / dst_fmt.block_align().max(1);
@@ -4833,8 +4998,10 @@ unsafe fn mf_mft_process_output_impl(
                     }
                 }
                 BuiltinMftKind::FlacDecoder => {
-                    let in_fmt = guard.flac_in.clone().expect("checked above");
-                    let out_fmt = guard.flac_out.expect("checked above");
+                    let (Some(in_fmt), Some(out_fmt)) = (guard.flac_in.clone(), guard.flac_out)
+                    else {
+                        return MF_E_TRANSFORM_TYPE_NOT_SET;
+                    };
                     match decode_flac_bytes_to_pcm(&queued.bytes, &in_fmt, out_fmt) {
                         Ok((out, dec_dur)) => {
                             let dur = if queued.duration_100ns > 0 {
@@ -4848,8 +5015,9 @@ unsafe fn mf_mft_process_output_impl(
                     }
                 }
                 BuiltinMftKind::Mp3Decoder => {
-                    let in_fmt = guard.mp3_in.expect("checked above");
-                    let out_fmt = guard.mp3_out.expect("checked above");
+                    let (Some(in_fmt), Some(out_fmt)) = (guard.mp3_in, guard.mp3_out) else {
+                        return MF_E_TRANSFORM_TYPE_NOT_SET;
+                    };
                     match decode_mp3_bytes_to_pcm(
                         &queued.bytes,
                         &mut guard.mp3_decoder,
@@ -4868,8 +5036,10 @@ unsafe fn mf_mft_process_output_impl(
                     }
                 }
                 BuiltinMftKind::VorbisDecoder => {
-                    let in_fmt = guard.vorbis_in.clone().expect("checked above");
-                    let out_fmt = guard.vorbis_out.expect("checked above");
+                    let (Some(in_fmt), Some(out_fmt)) = (guard.vorbis_in.clone(), guard.vorbis_out)
+                    else {
+                        return MF_E_TRANSFORM_TYPE_NOT_SET;
+                    };
                     match decode_vorbis_mft_packet(
                         &queued.bytes,
                         &mut guard.vorbis_state,
@@ -4888,8 +5058,10 @@ unsafe fn mf_mft_process_output_impl(
                     }
                 }
                 BuiltinMftKind::OpusDecoder => {
-                    let in_fmt = guard.opus_in.clone().expect("checked above");
-                    let out_fmt = guard.opus_out.expect("checked above");
+                    let (Some(in_fmt), Some(out_fmt)) = (guard.opus_in.clone(), guard.opus_out)
+                    else {
+                        return MF_E_TRANSFORM_TYPE_NOT_SET;
+                    };
                     let dec = guard.opus_decoder.get_or_insert_with(|| {
                         crate::mfplat_com::mfplat_opus::OpusDecoder::new(
                             in_fmt.channels,
@@ -4900,10 +5072,14 @@ unsafe fn mf_mft_process_output_impl(
                     match dec.decode_packet(&queued.bytes) {
                         Ok(pcm) => {
                             let ch = dec.channels as usize;
+                            if ch == 0 {
+                                return MF_E_INVALIDMEDIATYPE;
+                            }
                             let total_frames = pcm.len() / ch;
                             let skip = guard.opus_pre_skip_rem.min(total_frames);
                             guard.opus_pre_skip_rem -= skip;
-                            let sliced = &pcm[skip * ch..];
+                            let skip_samples = skip.saturating_mul(ch).min(pcm.len());
+                            let sliced = &pcm[skip_samples..];
                             let out_enc = match out_fmt.encoding {
                                 PcmSampleEncoding::F32 => {
                                     crate::mfplat_com::mfplat_opus::OpusOutputFormat::Float32
@@ -4926,8 +5102,10 @@ unsafe fn mf_mft_process_output_impl(
                     }
                 }
                 BuiltinMftKind::AacDecoder => {
-                    let in_fmt = guard.aac_in.clone().expect("checked above");
-                    let out_fmt = guard.aac_out.expect("checked above");
+                    let (Some(in_fmt), Some(out_fmt)) = (guard.aac_in.clone(), guard.aac_out)
+                    else {
+                        return MF_E_TRANSFORM_TYPE_NOT_SET;
+                    };
                     match decode_aac_mft_packet(
                         &queued.bytes,
                         &mut guard.aac_decoder,
@@ -4946,8 +5124,9 @@ unsafe fn mf_mft_process_output_impl(
                     }
                 }
                 BuiltinMftKind::VideoProcessor => {
-                    let in_fmt = guard.vproc_in.expect("checked above");
-                    let out_fmt = guard.vproc_out.expect("checked above");
+                    let (Some(in_fmt), Some(out_fmt)) = (guard.vproc_in, guard.vproc_out) else {
+                        return MF_E_TRANSFORM_TYPE_NOT_SET;
+                    };
                     let stride = queued.stride_override.unwrap_or(in_fmt.stride);
                     let opts = ColorConvertOptions {
                         matrix: in_fmt.matrix,
@@ -4982,7 +5161,7 @@ unsafe fn mf_mft_process_output_impl(
                 | BuiltinMftKind::HevcDecoder
                 | BuiltinMftKind::Av1Decoder
                 | BuiltinMftKind::Vp9Decoder => {
-                    unreachable!("handled above")
+                    return E_FAIL;
                 }
             }
         }
@@ -5006,9 +5185,15 @@ unsafe fn mf_mft_process_output_impl(
             smp_state.set_sample_duration(dur);
         }
         let smp_obj = alloc_mf_com(MfComPayload::Sample(smp_state), mft.tracker.clone());
+        let Some(add_raw) = (unsafe { com_vtable_slot(smp_obj.cast(), 42) }) else {
+            unsafe {
+                crate::mfplat_com::mf_release_impl(buf_obj);
+                crate::mfplat_com::mf_release_impl(smp_obj);
+            }
+            return E_FAIL;
+        };
         let add_hr = unsafe {
-            let add_fn: crate::mfplat_com::MfSampleAddBufFn =
-                std::mem::transmute(com_vtable_slot(smp_obj.cast(), 42).unwrap_or(ptr::null()));
+            let add_fn: crate::mfplat_com::MfSampleAddBufFn = std::mem::transmute(add_raw);
             add_fn(smp_obj, buf_obj)
         };
         unsafe { crate::mfplat_com::mf_release_impl(buf_obj) };
