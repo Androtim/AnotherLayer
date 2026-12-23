@@ -43,7 +43,12 @@ const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
 /// Callback invoked when an FLS slot is freed or when a thread/fiber exits with a non-zero slot value.
 pub type FlsCallback = Arc<dyn Fn(u64) + Send + Sync>;
 
-#[derive(Debug, Default)]
+/// First user-allocatable TLS index (slot `0` is reserved to match Windows `ntdll`/`kernel32`).
+const FIRST_USER_TLS_SLOT: u32 = 1;
+/// First user-allocatable FLS index (slot `0` is reserved to match Windows `ntdll`/`kernel32`).
+const FIRST_USER_FLS_SLOT: u32 = 1;
+
+#[derive(Debug)]
 struct TlsTable {
     next_slot: u32,
     free_slots: Vec<u32>,
@@ -51,12 +56,33 @@ struct TlsTable {
     values: HashMap<(ThreadId, u32), u64>,
 }
 
-#[derive(Default)]
+impl Default for TlsTable {
+    fn default() -> Self {
+        Self {
+            next_slot: FIRST_USER_TLS_SLOT,
+            free_slots: Vec::new(),
+            active_slots: BTreeSet::new(),
+            values: HashMap::new(),
+        }
+    }
+}
+
 struct FlsTable {
     next_slot: u32,
     free_slots: Vec<u32>,
     callbacks: BTreeMap<u32, Option<FlsCallback>>,
     values: HashMap<(ThreadId, u32), u64>,
+}
+
+impl Default for FlsTable {
+    fn default() -> Self {
+        Self {
+            next_slot: FIRST_USER_FLS_SLOT,
+            free_slots: Vec::new(),
+            callbacks: BTreeMap::new(),
+            values: HashMap::new(),
+        }
+    }
 }
 
 impl std::fmt::Debug for FlsTable {
@@ -670,14 +696,8 @@ impl ThreadingRuntime {
             next_fiber_id: AtomicU64::new(0x0000_F1B0_0001_0000),
             fibers: Mutex::new(BTreeMap::new()),
             thread_current_fiber: Mutex::new(HashMap::new()),
-            tls: Arc::new(Mutex::new(TlsTable {
-                next_slot: 0,
-                ..TlsTable::default()
-            })),
-            fls: Arc::new(Mutex::new(FlsTable {
-                next_slot: 0,
-                ..FlsTable::default()
-            })),
+            tls: Arc::new(Mutex::new(TlsTable::default())),
+            fls: Arc::new(Mutex::new(FlsTable::default())),
             srw_locks,
             cond_vars: Mutex::new(BTreeMap::new()),
             init_onces: Mutex::new(BTreeMap::new()),
@@ -1138,7 +1158,7 @@ impl ThreadingRuntime {
         tid
     }
 
-    /// Allocates a dynamic TLS index (`TlsAlloc`).
+    /// Allocates a dynamic TLS index (`TlsAlloc`), reserving slot `0` like Windows.
     pub fn tls_alloc(&self, recorder: &FlightRecorder) -> u32 {
         let slot = {
             let mut tbl = self
@@ -1199,9 +1219,11 @@ impl ThreadingRuntime {
         val
     }
 
-    /// Releases a dynamic TLS slot across all threads (`TlsFree`).
+    /// Releases a dynamic TLS slot across all threads (`TlsFree`). Rejects reserved slot `0`.
     pub fn tls_free(&self, slot: u32, recorder: &FlightRecorder) -> bool {
-        let ok = {
+        let ok = if slot == 0 {
+            false
+        } else {
             let mut tbl = self
                 .tls
                 .lock()
@@ -1218,7 +1240,7 @@ impl ThreadingRuntime {
         ok
     }
 
-    /// Allocates a Fiber Local Storage slot (`FlsAlloc`) with an optional exit destructor callback.
+    /// Allocates a Fiber Local Storage slot (`FlsAlloc`) with an optional exit destructor callback, reserving slot `0`.
     pub fn fls_alloc(&self, callback: Option<FlsCallback>, recorder: &FlightRecorder) -> u32 {
         let slot = {
             let mut tbl = self
@@ -1283,9 +1305,11 @@ impl ThreadingRuntime {
         val
     }
 
-    /// Frees an FLS slot (`FlsFree`), invoking its destructor for every thread/fiber holding a non-zero value.
+    /// Frees an FLS slot (`FlsFree`), invoking its destructor for every thread/fiber holding a non-zero value. Rejects reserved slot `0`.
     pub fn fls_free(&self, slot: u32, recorder: &FlightRecorder) -> bool {
-        let (ok, callback, values_to_destroy) = {
+        let (ok, callback, values_to_destroy) = if slot == 0 {
+            (false, None, Vec::new())
+        } else {
             let mut tbl = self
                 .fls
                 .lock()
@@ -3831,16 +3855,23 @@ mod tests {
         let rt = Arc::new(ThreadingRuntime::default());
         let rec = test_recorder();
 
-        let mut slots = Vec::with_capacity(MAX_TLS_SLOTS as usize);
-        for i in 0..MAX_TLS_SLOTS {
+        // Slot 0 is reserved (matches Windows ntdll/kernel32) and cannot be used or freed.
+        assert!(!rt.tls_free(0, &rec));
+        assert!(!rt.tls_set_value(0, 0xDEAD_BEEF, &rec));
+        assert_eq!(rt.tls_get_value(0, &rec), 0);
+
+        let usable_slots = MAX_TLS_SLOTS - FIRST_USER_TLS_SLOT;
+        let mut slots = Vec::with_capacity(usable_slots as usize);
+        for i in 0..usable_slots {
             let s = rt.tls_alloc(&rec);
             assert_ne!(s, TLS_OUT_OF_INDEXES, "slot {i} should succeed");
+            assert!((FIRST_USER_TLS_SLOT..MAX_TLS_SLOTS).contains(&s));
             assert!(rt.tls_set_value(s, u64::from(i) + 1000, &rec));
             slots.push(s);
         }
-        assert_eq!(rt.active_tls_slot_count(), MAX_TLS_SLOTS as usize);
+        assert_eq!(rt.active_tls_slot_count(), usable_slots as usize);
 
-        // 1,089th slot must fail cleanly with TLS_OUT_OF_INDEXES.
+        // Next allocation past the 1,087 usable slots (1..=1087) must fail with TLS_OUT_OF_INDEXES.
         assert_eq!(rt.tls_alloc(&rec), TLS_OUT_OF_INDEXES);
 
         // Free one slot and verify reuse initializes to 0.
@@ -3860,6 +3891,53 @@ mod tests {
         assert_eq!(rt.active_tls_slot_count(), 0);
         assert_eq!(rt.tls_value_entry_count(), 0);
         assert_eq!(rec.snapshot(4096).rows_lost, 0);
+    }
+
+    #[test]
+    fn tls_and_fls_reserve_slot_zero_across_realloc_cycles() {
+        let rt = ThreadingRuntime::default();
+        let rec = test_recorder();
+
+        assert!(!rt.tls_free(0, &rec));
+        assert!(!rt.fls_free(0, &rec));
+        assert!(!rt.tls_set_value(0, 123, &rec));
+        assert!(!rt.fls_set_value(0, 456, &rec));
+        assert_eq!(rt.tls_get_value(0, &rec), 0);
+        assert_eq!(rt.fls_get_value(0, &rec), 0);
+
+        for cycle in 0..8u64 {
+            let t1 = rt.tls_alloc(&rec);
+            let t2 = rt.tls_alloc(&rec);
+            assert!((1..MAX_TLS_SLOTS).contains(&t1));
+            assert!((1..MAX_TLS_SLOTS).contains(&t2));
+            assert_ne!(t1, t2);
+            assert!(rt.tls_set_value(t1, 0xA000 + cycle, &rec));
+            assert_eq!(rt.tls_get_value(t1, &rec), 0xA000 + cycle);
+            assert!(rt.tls_free(t1, &rec));
+            assert!(rt.tls_free(t2, &rec));
+
+            let f1 = rt.fls_alloc(None, &rec);
+            let f2 = rt.fls_alloc(None, &rec);
+            assert!((1..MAX_FLS_SLOTS).contains(&f1));
+            assert!((1..MAX_FLS_SLOTS).contains(&f2));
+            assert_ne!(f1, f2);
+            assert!(rt.fls_set_value(f1, 0xB000 + cycle, &rec));
+            assert_eq!(rt.fls_get_value(f1, &rec), 0xB000 + cycle);
+            assert!(rt.fls_free(f1, &rec));
+            assert!(rt.fls_free(f2, &rec));
+        }
+
+        // Out-of-bounds indices must also fail safely.
+        assert!(!rt.tls_set_value(MAX_TLS_SLOTS, 1, &rec));
+        assert_eq!(rt.tls_get_value(MAX_TLS_SLOTS, &rec), 0);
+        assert!(!rt.tls_free(MAX_TLS_SLOTS, &rec));
+        assert!(!rt.fls_set_value(MAX_FLS_SLOTS, 1, &rec));
+        assert_eq!(rt.fls_get_value(MAX_FLS_SLOTS, &rec), 0);
+        assert!(!rt.fls_free(MAX_FLS_SLOTS, &rec));
+
+        assert_eq!(rt.active_tls_slot_count(), 0);
+        assert_eq!(rt.tls_value_entry_count(), 0);
+        assert_eq!(rt.fls_value_entry_count(), 0);
     }
 
     #[test]
