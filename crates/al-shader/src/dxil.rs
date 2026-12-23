@@ -566,13 +566,27 @@ struct DxilSpirvCtx<'a> {
     in_barycentrics: Option<u32>,
     in_layer_var: Option<u32>,
     in_viewport_index_var: Option<u32>,
+    in_shading_rate_var: Option<u32>,
+    in_clip_dist_var: Option<u32>,
+    in_clip_dist_count: u32,
+    in_clip_dist_offsets: BTreeMap<u32, u32>,
+    in_cull_dist_var: Option<u32>,
+    in_cull_dist_count: u32,
+    in_cull_dist_offsets: BTreeMap<u32, u32>,
     out_sample_mask: Option<u32>,
     out_stencil_ref: Option<u32>,
     out_layer_var: Option<u32>,
     out_viewport_index_var: Option<u32>,
+    out_clip_dist_var: Option<u32>,
+    out_clip_dist_count: u32,
+    out_clip_dist_offsets: BTreeMap<u32, u32>,
+    out_cull_dist_var: Option<u32>,
+    out_cull_dist_count: u32,
+    out_cull_dist_offsets: BTreeMap<u32, u32>,
     out_gs_prim_id_var: Option<u32>,
     out_prim_layer_var: Option<u32>,
     out_prim_viewport_index_var: Option<u32>,
+    out_prim_shading_rate_var: Option<u32>,
     depth_out_mode: u8, // 0=none, 1=replace, 2=greater, 3=less
     in_tess_coord: Option<u32>,
     in_prim_id: Option<u32>,
@@ -823,13 +837,27 @@ impl<'a> DxilSpirvCtx<'a> {
             in_barycentrics: None,
             in_layer_var: None,
             in_viewport_index_var: None,
+            in_shading_rate_var: None,
+            in_clip_dist_var: None,
+            in_clip_dist_count: 0,
+            in_clip_dist_offsets: BTreeMap::new(),
+            in_cull_dist_var: None,
+            in_cull_dist_count: 0,
+            in_cull_dist_offsets: BTreeMap::new(),
             out_sample_mask: None,
             out_stencil_ref: None,
             out_layer_var: None,
             out_viewport_index_var: None,
+            out_clip_dist_var: None,
+            out_clip_dist_count: 0,
+            out_clip_dist_offsets: BTreeMap::new(),
+            out_cull_dist_var: None,
+            out_cull_dist_count: 0,
+            out_cull_dist_offsets: BTreeMap::new(),
             out_gs_prim_id_var: None,
             out_prim_layer_var: None,
             out_prim_viewport_index_var: None,
+            out_prim_shading_rate_var: None,
             depth_out_mode: 0,
             in_tess_coord: None,
             in_prim_id: None,
@@ -3821,6 +3849,12 @@ impl<'a> DxilSpirvCtx<'a> {
                 || inp
                     .semantic_name
                     .eq_ignore_ascii_case("SV_VIEWPORTARRAYINDEX");
+            let is_shading_rate =
+                inp.sys_val_kind == 24 || inp.semantic_name.eq_ignore_ascii_case("SV_SHADINGRATE");
+            let is_clip_dist =
+                inp.sys_val_kind == 2 || inp.semantic_name.eq_ignore_ascii_case("SV_CLIPDISTANCE");
+            let is_cull_dist =
+                inp.sys_val_kind == 3 || inp.semantic_name.eq_ignore_ascii_case("SV_CULLDISTANCE");
             if self.module.stage == ShaderStage::Vertex && is_vid {
                 if self.in_vertex_id.is_none() {
                     let v = self.spv.alloc();
@@ -3930,6 +3964,32 @@ impl<'a> DxilSpirvCtx<'a> {
                     self.in_viewport_index_var = Some(v);
                     iface_vars.push(v);
                 }
+            } else if self.module.stage == ShaderStage::Fragment && is_shading_rate {
+                if self.in_shading_rate_var.is_none() {
+                    self.spv.cap(CAP_FRAGMENT_SHADING_RATE_KHR);
+                    self.spv.ext("SPV_KHR_fragment_shading_rate");
+                    let ptr_in_i32 = self.ptr_type(SC_INPUT, self.t_i32);
+                    let v = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_in_i32, v, SC_INPUT],
+                    );
+                    self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_SHADING_RATE_KHR]);
+                    self.spv.dec(v, DEC_FLAT, &[]);
+                    self.in_shading_rate_var = Some(v);
+                    iface_vars.push(v);
+                }
+            } else if self.module.stage == ShaderStage::Fragment && is_clip_dist {
+                let off = self.in_clip_dist_count;
+                self.in_clip_dist_offsets.insert(inp.sig_id, off);
+                let elems = inp.rows.max(1).saturating_mul(inp.cols.max(1));
+                self.in_clip_dist_count = self.in_clip_dist_count.saturating_add(elems).min(8);
+            } else if self.module.stage == ShaderStage::Fragment && is_cull_dist {
+                let off = self.in_cull_dist_count;
+                self.in_cull_dist_offsets.insert(inp.sig_id, off);
+                let elems = inp.rows.max(1).saturating_mul(inp.cols.max(1));
+                self.in_cull_dist_count = self.in_cull_dist_count.saturating_add(elems).min(8);
             } else if (is_gs || is_tess) && is_pos {
                 if self.in_pos_var.is_none() {
                     // Spec: Vulkan requires arrayed Input BuiltIn Position to be a member of a
@@ -4004,6 +4064,34 @@ impl<'a> DxilSpirvCtx<'a> {
                     }
                 }
             }
+        }
+        if self.in_clip_dist_count > 0 && self.in_clip_dist_var.is_none() {
+            self.spv.cap(CAP_CLIP_DISTANCE);
+            let arr_ty = self.array_type(self.t_f32, self.in_clip_dist_count);
+            let ptr_ty = self.ptr_type(SC_INPUT, arr_ty);
+            let v = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.types_globals,
+                OP_VARIABLE,
+                &[ptr_ty, v, SC_INPUT],
+            );
+            self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_CLIP_DISTANCE]);
+            self.in_clip_dist_var = Some(v);
+            iface_vars.push(v);
+        }
+        if self.in_cull_dist_count > 0 && self.in_cull_dist_var.is_none() {
+            self.spv.cap(CAP_CULL_DISTANCE);
+            let arr_ty = self.array_type(self.t_f32, self.in_cull_dist_count);
+            let ptr_ty = self.ptr_type(SC_INPUT, arr_ty);
+            let v = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.types_globals,
+                OP_VARIABLE,
+                &[ptr_ty, v, SC_INPUT],
+            );
+            self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_CULL_DISTANCE]);
+            self.in_cull_dist_var = Some(v);
+            iface_vars.push(v);
         }
 
         // Incoming TaskPayloadWorkgroupEXT variable for Mesh shaders
@@ -4104,10 +4192,13 @@ impl<'a> DxilSpirvCtx<'a> {
                     || po
                         .semantic_name
                         .eq_ignore_ascii_case("SV_VIEWPORTARRAYINDEX");
+                let is_vrs = po.sys_val_kind == 24
+                    || po.semantic_name.eq_ignore_ascii_case("SV_SHADINGRATE");
                 !is_cull
                     && !is_pid
                     && !is_layer
                     && !is_vp
+                    && !is_vrs
                     && (0..po.rows.max(1))
                         .any(|r| used_vert_locs.contains(&po.start_row.saturating_add(r)))
             });
@@ -4129,6 +4220,10 @@ impl<'a> DxilSpirvCtx<'a> {
                     || prim_out
                         .semantic_name
                         .eq_ignore_ascii_case("SV_VIEWPORTARRAYINDEX");
+                let is_vrs = prim_out.sys_val_kind == 24
+                    || prim_out
+                        .semantic_name
+                        .eq_ignore_ascii_case("SV_SHADINGRATE");
                 if is_cull {
                     if self.out_cull_prim_var.is_none() {
                         let arr_ty = self.array_type(self.t_bool, max_prims);
@@ -4190,6 +4285,24 @@ impl<'a> DxilSpirvCtx<'a> {
                         self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_VIEWPORT_INDEX]);
                         self.spv.dec(v, DEC_PER_PRIMITIVE_EXT, &[]);
                         self.out_prim_viewport_index_var = Some(v);
+                        iface_vars.push(v);
+                    }
+                } else if is_vrs {
+                    if self.out_prim_shading_rate_var.is_none() {
+                        self.spv.cap(CAP_FRAGMENT_SHADING_RATE_KHR);
+                        self.spv.ext("SPV_KHR_fragment_shading_rate");
+                        let arr_ty = self.array_type(self.t_i32, max_prims);
+                        let ptr_ty = self.ptr_type(SC_OUTPUT, arr_ty);
+                        let v = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.types_globals,
+                            OP_VARIABLE,
+                            &[ptr_ty, v, SC_OUTPUT],
+                        );
+                        self.spv
+                            .dec(v, DEC_BUILTIN, &[BUILTIN_PRIMITIVE_SHADING_RATE_KHR]);
+                        self.spv.dec(v, DEC_PER_PRIMITIVE_EXT, &[]);
+                        self.out_prim_shading_rate_var = Some(v);
                         iface_vars.push(v);
                     }
                 } else {
@@ -4267,6 +4380,10 @@ impl<'a> DxilSpirvCtx<'a> {
                         .eq_ignore_ascii_case("SV_VIEWPORTARRAYINDEX");
                 let is_prim_id_out = outp.sys_val_kind == 7
                     || outp.semantic_name.eq_ignore_ascii_case("SV_PRIMITIVEID");
+                let is_clip_out = outp.sys_val_kind == 2
+                    || outp.semantic_name.eq_ignore_ascii_case("SV_CLIPDISTANCE");
+                let is_cull_out = outp.sys_val_kind == 3
+                    || outp.semantic_name.eq_ignore_ascii_case("SV_CULLDISTANCE");
                 if is_hs && is_pos {
                     if self.hs_out_pos_arr_var.is_none() {
                         let t_per_vtx = self.spv.alloc();
@@ -4402,6 +4519,26 @@ impl<'a> DxilSpirvCtx<'a> {
                         self.out_gs_prim_id_var = Some(v);
                         iface_vars.push(v);
                     }
+                } else if matches!(
+                    self.module.stage,
+                    ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Domain
+                ) && is_clip_out
+                {
+                    let off = self.out_clip_dist_count;
+                    self.out_clip_dist_offsets.insert(outp.sig_id, off);
+                    let elems = outp.rows.max(1).saturating_mul(outp.cols.max(1));
+                    self.out_clip_dist_count =
+                        self.out_clip_dist_count.saturating_add(elems).min(8);
+                } else if matches!(
+                    self.module.stage,
+                    ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Domain
+                ) && is_cull_out
+                {
+                    let off = self.out_cull_dist_count;
+                    self.out_cull_dist_offsets.insert(outp.sig_id, off);
+                    let elems = outp.rows.max(1).saturating_mul(outp.cols.max(1));
+                    self.out_cull_dist_count =
+                        self.out_cull_dist_count.saturating_add(elems).min(8);
                 } else {
                     let loc_key = if self.gs_use_streams && outp.stream > 0 {
                         (outp.stream << 16) | (outp.start_row & 0xFFFF)
@@ -4438,6 +4575,34 @@ impl<'a> DxilSpirvCtx<'a> {
                         iface_vars.push(v);
                     }
                 }
+            }
+            if self.out_clip_dist_count > 0 && self.out_clip_dist_var.is_none() {
+                self.spv.cap(CAP_CLIP_DISTANCE);
+                let arr_ty = self.array_type(self.t_f32, self.out_clip_dist_count);
+                let ptr_ty = self.ptr_type(SC_OUTPUT, arr_ty);
+                let v = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_ty, v, SC_OUTPUT],
+                );
+                self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_CLIP_DISTANCE]);
+                self.out_clip_dist_var = Some(v);
+                iface_vars.push(v);
+            }
+            if self.out_cull_dist_count > 0 && self.out_cull_dist_var.is_none() {
+                self.spv.cap(CAP_CULL_DISTANCE);
+                let arr_ty = self.array_type(self.t_f32, self.out_cull_dist_count);
+                let ptr_ty = self.ptr_type(SC_OUTPUT, arr_ty);
+                let v = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_ty, v, SC_OUTPUT],
+                );
+                self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_CULL_DISTANCE]);
+                self.out_cull_dist_var = Some(v);
+                iface_vars.push(v);
             }
 
             // Ensure at least output 0 exists if Fragment/Vertex stores outputs without explicit signature metadata
@@ -7549,6 +7714,18 @@ impl<'a> DxilSpirvCtx<'a> {
                             || s.semantic_name
                                 .eq_ignore_ascii_case("SV_VIEWPORTARRAYINDEX")
                     });
+                    let is_shading_rate = sig.is_some_and(|s| {
+                        s.sys_val_kind == 24
+                            || s.semantic_name.eq_ignore_ascii_case("SV_SHADINGRATE")
+                    });
+                    let is_clip_dist = sig.is_some_and(|s| {
+                        s.sys_val_kind == 2
+                            || s.semantic_name.eq_ignore_ascii_case("SV_CLIPDISTANCE")
+                    });
+                    let is_cull_dist = sig.is_some_and(|s| {
+                        s.sys_val_kind == 3
+                            || s.semantic_name.eq_ignore_ascii_case("SV_CULLDISTANCE")
+                    });
                     let base_row = sig.map_or(sig_id, |s| s.start_row);
                     let row_count = sig.map_or(1, |s| s.rows.max(1));
                     let loc = base_row.saturating_add(row_const.unwrap_or(0));
@@ -7824,6 +8001,65 @@ impl<'a> DxilSpirvCtx<'a> {
                             let cu = self.const_u32(0);
                             self.bitcast_to(spv_ty, cu, self.t_u32)
                         }
+                    } else if self.module.stage == ShaderStage::Fragment && is_shading_rate {
+                        if let Some(var_id) = self.in_shading_rate_var {
+                            let iv = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_LOAD,
+                                &[self.t_i32, iv, var_id],
+                            );
+                            self.bitcast_to(spv_ty, iv, self.t_i32)
+                        } else {
+                            let cu = self.const_u32(0);
+                            self.bitcast_to(spv_ty, cu, self.t_u32)
+                        }
+                    } else if self.module.stage == ShaderStage::Fragment && is_clip_dist {
+                        if let Some(var_id) = self.in_clip_dist_var {
+                            let base_off =
+                                self.in_clip_dist_offsets.get(&sig_id).copied().unwrap_or(0);
+                            let cols = sig.map_or(1, |s| s.cols.max(1));
+                            let idx = base_off
+                                .saturating_add(row_const.unwrap_or(0).saturating_mul(cols))
+                                .saturating_add(col)
+                                .min(self.in_clip_dist_count.saturating_sub(1));
+                            let idx_c = self.const_u32(idx);
+                            let ptr_in_f32 = self.ptr_type(SC_INPUT, self.t_f32);
+                            let ep = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_in_f32, ep, var_id, idx_c],
+                            );
+                            let fv = self.spv.alloc();
+                            SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_f32, fv, ep]);
+                            self.bitcast_to(spv_ty, fv, self.t_f32)
+                        } else {
+                            self.const_f32(0.0)
+                        }
+                    } else if self.module.stage == ShaderStage::Fragment && is_cull_dist {
+                        if let Some(var_id) = self.in_cull_dist_var {
+                            let base_off =
+                                self.in_cull_dist_offsets.get(&sig_id).copied().unwrap_or(0);
+                            let cols = sig.map_or(1, |s| s.cols.max(1));
+                            let idx = base_off
+                                .saturating_add(row_const.unwrap_or(0).saturating_mul(cols))
+                                .saturating_add(col)
+                                .min(self.in_cull_dist_count.saturating_sub(1));
+                            let idx_c = self.const_u32(idx);
+                            let ptr_in_f32 = self.ptr_type(SC_INPUT, self.t_f32);
+                            let ep = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_in_f32, ep, var_id, idx_c],
+                            );
+                            let fv = self.spv.alloc();
+                            SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_f32, fv, ep]);
+                            self.bitcast_to(spv_ty, fv, self.t_f32)
+                        } else {
+                            self.const_f32(0.0)
+                        }
                     } else if let Some(&var_id) = self.in_loc_vars.get(&loc) {
                         let v4 = if self.in_per_vertex_locs.contains(&loc) {
                             let ptr_in_v4 = self.ptr_type(SC_INPUT, self.t_v4f32);
@@ -7997,6 +8233,12 @@ impl<'a> DxilSpirvCtx<'a> {
                 let is_prim_id_out = sig.is_some_and(|s| {
                     s.sys_val_kind == 7 || s.semantic_name.eq_ignore_ascii_case("SV_PRIMITIVEID")
                 });
+                let is_clip_out = sig.is_some_and(|s| {
+                    s.sys_val_kind == 2 || s.semantic_name.eq_ignore_ascii_case("SV_CLIPDISTANCE")
+                });
+                let is_cull_out = sig.is_some_and(|s| {
+                    s.sys_val_kind == 3 || s.semantic_name.eq_ignore_ascii_case("SV_CULLDISTANCE")
+                });
                 let out_stream = sig.map_or(0, |s| s.stream);
                 let base_row = sig.map_or(sig_id, |s| s.start_row);
                 let row_count = sig.map_or(1, |s| s.rows.max(1));
@@ -8038,6 +8280,58 @@ impl<'a> DxilSpirvCtx<'a> {
                         let (v_u, _) =
                             self.resolve_val_scalar(val_arg, func_values, Some(self.t_u32));
                         SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[sv, v_u]);
+                    }
+                } else if matches!(
+                    self.module.stage,
+                    ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Domain
+                ) && is_clip_out
+                {
+                    if let Some(cv) = self.out_clip_dist_var {
+                        let base_off = self
+                            .out_clip_dist_offsets
+                            .get(&sig_id)
+                            .copied()
+                            .unwrap_or(0);
+                        let cols = sig.map_or(1, |s| s.cols.max(1));
+                        let idx = base_off
+                            .saturating_add(row_const.unwrap_or(0).saturating_mul(cols))
+                            .saturating_add(col)
+                            .min(self.out_clip_dist_count.saturating_sub(1));
+                        let idx_c = self.const_u32(idx);
+                        let ptr_out_f32 = self.ptr_type(SC_OUTPUT, self.t_f32);
+                        let ep = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_ACCESS_CHAIN,
+                            &[ptr_out_f32, ep, cv, idx_c],
+                        );
+                        SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[ep, v_f]);
+                    }
+                } else if matches!(
+                    self.module.stage,
+                    ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Domain
+                ) && is_cull_out
+                {
+                    if let Some(cv) = self.out_cull_dist_var {
+                        let base_off = self
+                            .out_cull_dist_offsets
+                            .get(&sig_id)
+                            .copied()
+                            .unwrap_or(0);
+                        let cols = sig.map_or(1, |s| s.cols.max(1));
+                        let idx = base_off
+                            .saturating_add(row_const.unwrap_or(0).saturating_mul(cols))
+                            .saturating_add(col)
+                            .min(self.out_cull_dist_count.saturating_sub(1));
+                        let idx_c = self.const_u32(idx);
+                        let ptr_out_f32 = self.ptr_type(SC_OUTPUT, self.t_f32);
+                        let ep = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_ACCESS_CHAIN,
+                            &[ptr_out_f32, ep, cv, idx_c],
+                        );
+                        SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[ep, v_f]);
                     }
                 } else if self.module.stage == ShaderStage::Hull {
                     let inv_u = if let Some(v_inv) = self.in_invocation_id {
@@ -15384,6 +15678,10 @@ impl<'a> DxilSpirvCtx<'a> {
                     || s.semantic_name
                         .eq_ignore_ascii_case("SV_VIEWPORTARRAYINDEX")
             });
+        let is_prim_vrs = is_primitive
+            && sig.is_some_and(|s| {
+                s.sys_val_kind == 24 || s.semantic_name.eq_ignore_ascii_case("SV_SHADINGRATE")
+            });
         let loc = if is_primitive {
             self.prim_loc_map
                 .get(&sig_id)
@@ -15453,6 +15751,20 @@ impl<'a> DxilSpirvCtx<'a> {
                     &mut self.spv.body,
                     OP_ACCESS_CHAIN,
                     &[ptr_out_i32, elem_ptr, vp_var, elem_idx],
+                );
+                SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[elem_ptr, v_i]);
+            }
+            return;
+        }
+        if is_prim_vrs {
+            if let Some(vrs_var) = self.out_prim_shading_rate_var {
+                let (v_i, _) = self.resolve_val_scalar(val_arg, func_values, Some(self.t_i32));
+                let ptr_out_i32 = self.ptr_type(SC_OUTPUT, self.t_i32);
+                let elem_ptr = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_out_i32, elem_ptr, vrs_var, elem_idx],
                 );
                 SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[elem_ptr, v_i]);
             }
