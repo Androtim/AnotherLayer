@@ -29,10 +29,20 @@ const IOS_EOFBIT: i32 = 1;
 const IOS_FAILBIT: i32 = 2;
 const IOS_BADBIT: i32 = 4;
 
-// MSVC x64 `ios_base` field offsets (from `ios_base` subobject base).
+// MSVC x64 `ios_base` / `basic_ios<char>` field offsets (from `ios_base` subobject base).
 const IOS_STATE_OFFSET: usize = 0x10;
+const IOS_FMTFL_OFFSET: usize = 0x18;
 const IOS_PREC_OFFSET: usize = 0x20;
 const IOS_WIDE_OFFSET: usize = 0x28;
+const BASIC_IOS_RDBUF_OFFSET: usize = 0x48;
+const BASIC_IOS_TIE_OFFSET: usize = 0x50;
+const BASIC_IOS_FILL_OFFSET: usize = 0x58;
+const ISTREAM_GCOUNT_OFFSET: usize = 0x08;
+
+const IOS_DEC: i32 = 0x0200;
+const IOS_OCT: i32 = 0x0400;
+const IOS_HEX: i32 = 0x0800;
+const IOS_BASEFIELD: i32 = IOS_DEC | IOS_OCT | IOS_HEX;
 
 const TIMER_HANDLE_BASE: usize = 0x5452_0001;
 static NEXT_TIMER_HANDLE: AtomicUsize = AtomicUsize::new(TIMER_HANDLE_BASE);
@@ -185,6 +195,24 @@ static CERR_STREAMBUF_OBJ: [AtomicUsize; 16] = [
     AtomicUsize::new(0),
     AtomicUsize::new(0),
 ];
+static CIN_STREAMBUF_OBJ: [AtomicUsize; 16] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
 const MAX_STD_STREAM_WRITE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Standard output stream backed by the built-in `std::cout` / `std::cerr` singletons.
@@ -317,6 +345,24 @@ static CERR_OBJ: [AtomicUsize; 16] = [
     AtomicUsize::new(0),
     AtomicUsize::new(0),
 ];
+static CIN_OBJ: [AtomicUsize; 16] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
 static SINGLETON_INIT: OnceLock<()> = OnceLock::new();
 static C_LOCALE_NAME: &[u8] = b"C\0";
 static EMPTY_CSTR: &[u8] = b"\0";
@@ -414,9 +460,14 @@ fn ensure_singletons() {
         STD_STREAMBUF_OBJ[13].store(LOCALE_SINGLETON.as_ptr() as usize, Ordering::Release);
         CERR_STREAMBUF_OBJ[0].store(STREAMBUF_VTABLE.as_ptr() as usize, Ordering::Release);
         CERR_STREAMBUF_OBJ[13].store(LOCALE_SINGLETON.as_ptr() as usize, Ordering::Release);
+        CIN_STREAMBUF_OBJ[0].store(STREAMBUF_VTABLE.as_ptr() as usize, Ordering::Release);
+        CIN_STREAMBUF_OBJ[13].store(LOCALE_SINGLETON.as_ptr() as usize, Ordering::Release);
 
         init_std_ostream(&COUT_OBJ, &STD_STREAMBUF_OBJ);
         init_std_ostream(&CERR_OBJ, &CERR_STREAMBUF_OBJ);
+        init_std_ostream(&CIN_OBJ, &CIN_STREAMBUF_OBJ);
+        CIN_OBJ[1].store(0, Ordering::Release); // `_Chcount`
+        CIN_OBJ[12].store(COUT_OBJ.as_ptr() as usize, Ordering::Release); // tie `cin` -> `cout`
     });
 }
 
@@ -554,6 +605,20 @@ hcb2_abi_fn!(hle_smanip_setprec(ios: *mut u8, val: i64) {
 hcb2_abi_fn!(hle_smanip_setw(ios: *mut u8, val: i64) {
     if is_valid_mut_ptr(ios) {
         unsafe { ptr::write_unaligned(ios.add(IOS_WIDE_OFFSET).cast::<i64>(), val) };
+    }
+});
+
+hcb2_abi_fn!(hle_smanip_setbase(ios: *mut u8, base: i32) {
+    if is_valid_mut_ptr(ios) {
+        let bits = match base {
+            8 => IOS_OCT,
+            10 => IOS_DEC,
+            16 => IOS_HEX,
+            _ => 0,
+        };
+        let p = unsafe { ios.add(IOS_FMTFL_OFFSET).cast::<i32>() };
+        let old = unsafe { ptr::read_unaligned(p) };
+        unsafe { ptr::write_unaligned(p, (old & !IOS_BASEFIELD) | bits) };
     }
 });
 
@@ -907,6 +972,203 @@ hcb2_abi_fn!(pub hle_std_setw(
         }
     }
     ret_smanip
+});
+
+hcb2_abi_fn!(pub hle_std_setbase(
+    ret_smanip: *mut [usize; 2],
+    base: i32,
+) -> *mut [usize; 2] {
+    if is_valid_mut_ptr(ret_smanip) {
+        unsafe {
+            ptr::write_unaligned(
+                ret_smanip,
+                [
+                    hle_smanip_setbase as *const () as usize,
+                    (base as u32) as usize,
+                ],
+            );
+        }
+    }
+    ret_smanip
+});
+
+hcb2_abi_fn!(pub hle_basic_ios_fill(this: *const u8) -> i8 {
+    if !is_valid_ptr(this) {
+        return b' ' as i8;
+    }
+    unsafe { ptr::read_unaligned(this.add(BASIC_IOS_FILL_OFFSET).cast::<i8>()) }
+});
+
+hcb2_abi_fn!(pub hle_basic_ios_rdbuf(this: *const u8) -> *mut c_void {
+    if !is_valid_ptr(this) {
+        return ptr::null_mut();
+    }
+    unsafe { ptr::read_unaligned(this.add(BASIC_IOS_RDBUF_OFFSET).cast::<*mut c_void>()) }
+});
+
+hcb2_abi_fn!(pub hle_basic_ios_tie(this: *const u8) -> *mut c_void {
+    if !is_valid_ptr(this) {
+        return ptr::null_mut();
+    }
+    unsafe { ptr::read_unaligned(this.add(BASIC_IOS_TIE_OFFSET).cast::<*mut c_void>()) }
+});
+
+hcb2_abi_fn!(pub hle_ios_base_flags(this: *const u8) -> i32 {
+    if !is_valid_ptr(this) {
+        return 0;
+    }
+    unsafe { ptr::read_unaligned(this.add(IOS_FMTFL_OFFSET).cast::<i32>()) }
+});
+
+hcb2_abi_fn!(pub hle_ios_base_setf(this: *mut u8, newfmt: i32, mask: i32) -> i32 {
+    if !is_valid_mut_ptr(this) {
+        return 0;
+    }
+    let p = unsafe { this.add(IOS_FMTFL_OFFSET).cast::<i32>() };
+    let old = unsafe { ptr::read_unaligned(p) };
+    unsafe { ptr::write_unaligned(p, (old & !mask) | (newfmt & mask)) };
+    old
+});
+
+hcb2_abi_fn!(pub hle_ios_base_unsetf(this: *mut u8, mask: i32) {
+    if !is_valid_mut_ptr(this) {
+        return;
+    }
+    let p = unsafe { this.add(IOS_FMTFL_OFFSET).cast::<i32>() };
+    let old = unsafe { ptr::read_unaligned(p) };
+    unsafe { ptr::write_unaligned(p, old & !mask) };
+});
+
+hcb2_abi_fn!(pub hle_ios_base_width_get(this: *const u8) -> i64 {
+    if !is_valid_ptr(this) {
+        return 0;
+    }
+    unsafe { ptr::read_unaligned(this.add(IOS_WIDE_OFFSET).cast::<i64>()) }
+});
+
+hcb2_abi_fn!(pub hle_ios_base_width_set(this: *mut u8, new_width: i64) -> i64 {
+    if !is_valid_mut_ptr(this) {
+        return 0;
+    }
+    let p = unsafe { this.add(IOS_WIDE_OFFSET).cast::<i64>() };
+    let old = unsafe { ptr::read_unaligned(p) };
+    unsafe { ptr::write_unaligned(p, new_width) };
+    old
+});
+
+#[inline]
+unsafe fn write_sb_area(
+    this: *mut c_void,
+    ig_first_off: usize,
+    ig_next_off: usize,
+    ig_count_off: usize,
+    first: *mut u8,
+    next: *mut u8,
+    last: *mut u8,
+) {
+    if !is_valid_mut_ptr(this) {
+        return;
+    }
+    let base = this.cast::<u8>();
+    let pf = unsafe { ptr::read_unaligned(base.add(ig_first_off).cast::<*mut *mut u8>()) };
+    let pn = unsafe { ptr::read_unaligned(base.add(ig_next_off).cast::<*mut *mut u8>()) };
+    let pc = unsafe { ptr::read_unaligned(base.add(ig_count_off).cast::<*mut i32>()) };
+    if is_valid_mut_ptr(pf) {
+        unsafe { ptr::write_unaligned(pf, first) };
+    }
+    if is_valid_mut_ptr(pn) {
+        unsafe { ptr::write_unaligned(pn, next) };
+    }
+    if is_valid_mut_ptr(pc) {
+        let count = if !last.is_null() && !next.is_null() && (last as usize) >= (next as usize) {
+            ((last as usize) - (next as usize)).min(i32::MAX as usize) as i32
+        } else {
+            0
+        };
+        unsafe { ptr::write_unaligned(pc, count) };
+    }
+}
+
+hcb2_abi_fn!(pub hle_sb_gbump(this: *mut c_void, count: i32) {
+    if !is_valid_mut_ptr(this) {
+        return;
+    }
+    let base = this.cast::<u8>();
+    let pn = unsafe { ptr::read_unaligned(base.add(0x38).cast::<*mut *mut u8>()) };
+    let pc = unsafe { ptr::read_unaligned(base.add(0x50).cast::<*mut i32>()) };
+    if is_valid_mut_ptr(pn) {
+        let cur = unsafe { ptr::read_unaligned(pn) };
+        if !cur.is_null() {
+            unsafe { ptr::write_unaligned(pn, cur.wrapping_offset(count as isize)) };
+        }
+    }
+    if is_valid_mut_ptr(pc) {
+        let cur = unsafe { ptr::read_unaligned(pc) };
+        unsafe { ptr::write_unaligned(pc, cur.wrapping_sub(count)) };
+    }
+});
+
+hcb2_abi_fn!(pub hle_sb_setg(
+    this: *mut c_void,
+    first: *mut u8,
+    next: *mut u8,
+    last: *mut u8,
+) {
+    unsafe { write_sb_area(this, 0x18, 0x38, 0x50, first, next, last) };
+});
+
+hcb2_abi_fn!(pub hle_sb_setp2(this: *mut c_void, first: *mut u8, last: *mut u8) {
+    unsafe { write_sb_area(this, 0x20, 0x40, 0x58, first, first, last) };
+});
+
+hcb2_abi_fn!(pub hle_sb_setp3(
+    this: *mut c_void,
+    first: *mut u8,
+    next: *mut u8,
+    last: *mut u8,
+) {
+    unsafe { write_sb_area(this, 0x20, 0x40, 0x58, first, next, last) };
+});
+
+hcb2_abi_fn!(pub hle_istream_get_char(this: *mut c_void, out_ch: *mut u8) -> *mut c_void {
+    if is_valid_mut_ptr(this) {
+        unsafe {
+            ptr::write_unaligned(
+                this.cast::<u8>().add(ISTREAM_GCOUNT_OFFSET).cast::<i64>(),
+                0,
+            );
+        }
+        let ios = unsafe { ios_base_from_stream(this) };
+        if is_valid_mut_ptr(ios) {
+            let sb =
+                unsafe { ptr::read_unaligned(ios.add(BASIC_IOS_RDBUF_OFFSET).cast::<*mut u8>()) };
+            if is_valid_mut_ptr(sb) {
+                let pn = unsafe { ptr::read_unaligned(sb.add(0x38).cast::<*mut *mut u8>()) };
+                let pc = unsafe { ptr::read_unaligned(sb.add(0x50).cast::<*mut i32>()) };
+                if is_valid_mut_ptr(pn) && is_valid_mut_ptr(pc) {
+                    let cur = unsafe { ptr::read_unaligned(pn) };
+                    let cnt = unsafe { ptr::read_unaligned(pc) };
+                    if cnt > 0 && is_valid_mut_ptr(cur) {
+                        let ch = unsafe { ptr::read_unaligned(cur) };
+                        unsafe {
+                            ptr::write_unaligned(pn, cur.add(1));
+                            ptr::write_unaligned(pc, cnt - 1);
+                            ptr::write_unaligned(
+                                this.cast::<u8>().add(ISTREAM_GCOUNT_OFFSET).cast::<i64>(),
+                                1,
+                            );
+                        }
+                        if is_valid_mut_ptr(out_ch) {
+                            unsafe { ptr::write_unaligned(out_ch, ch) };
+                        }
+                        return this;
+                    }
+                }
+            }
+        }
+    }
+    unsafe { set_stream_state_bits(this, IOS_EOFBIT | IOS_FAILBIT) };
+    this
 });
 
 hcb2_abi_fn!(pub hle_sb_eback(this: *const c_void) -> *mut u8 {
@@ -1493,6 +1755,52 @@ pub fn lookup_export(module_stem: &str, sym_name: &str) -> Option<u64> {
         ("msvcp140.dll", "?setw@std@@YA?AU?$_Smanip@_J@1@_J@Z") => {
             hle_std_setw as *const () as usize
         }
+        ("msvcp140.dll", "?setbase@std@@YA?AU?$_Smanip@H@1@H@Z") => {
+            hle_std_setbase as *const () as usize
+        }
+        ("msvcp140.dll", "?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADXZ") => {
+            hle_basic_ios_fill as *const () as usize
+        }
+        ("msvcp140.dll", "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@XZ") => {
+            hle_basic_ios_rdbuf as *const () as usize
+        }
+        ("msvcp140.dll", "?tie@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_ostream@DU?$char_traits@D@std@@@2@XZ") => {
+            hle_basic_ios_tie as *const () as usize
+        }
+        ("msvcp140.dll", "?flags@ios_base@std@@QEBAHXZ") => {
+            hle_ios_base_flags as *const () as usize
+        }
+        ("msvcp140.dll", "?setf@ios_base@std@@QEAAHHH@Z") => {
+            hle_ios_base_setf as *const () as usize
+        }
+        ("msvcp140.dll", "?unsetf@ios_base@std@@QEAAXH@Z") => {
+            hle_ios_base_unsetf as *const () as usize
+        }
+        ("msvcp140.dll", "?width@ios_base@std@@QEBA_JXZ") => {
+            hle_ios_base_width_get as *const () as usize
+        }
+        ("msvcp140.dll", "?width@ios_base@std@@QEAA_J_J@Z") => {
+            hle_ios_base_width_set as *const () as usize
+        }
+        ("msvcp140.dll", "?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z") => {
+            hle_sb_gbump as *const () as usize
+        }
+        ("msvcp140.dll", "?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z") => {
+            hle_sb_setg as *const () as usize
+        }
+        ("msvcp140.dll", "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z") => {
+            hle_sb_setp2 as *const () as usize
+        }
+        ("msvcp140.dll", "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z") => {
+            hle_sb_setp3 as *const () as usize
+        }
+        ("msvcp140.dll", "?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@AEAD@Z") => {
+            hle_istream_get_char as *const () as usize
+        }
+        ("msvcp140.dll", "?cin@std@@3V?$basic_istream@DU?$char_traits@D@std@@@1@A") => {
+            ensure_singletons();
+            CIN_OBJ.as_ptr() as usize
+        }
         ("msvcp140.dll", "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A") => {
             ensure_singletons();
             COUT_OBJ.as_ptr() as usize
@@ -1659,6 +1967,10 @@ mod tests {
             ("msvcp140.dll", "??0_Locinfo@std@@QEAA@PEBD@Z"),
             (
                 "msvcp140.dll",
+                "?cin@std@@3V?$basic_istream@DU?$char_traits@D@std@@@1@A",
+            ),
+            (
+                "msvcp140.dll",
                 "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A",
             ),
             (
@@ -1699,6 +2011,116 @@ mod tests {
             assert!(lookup_export("wldap32.dll", ord).is_some());
         }
         assert!(lookup_export("kernel32.dll", "DefinitelyMissingWave2").is_none());
+    }
+
+    #[test]
+    fn iostream_ios_streambuf_and_cin_exports_work() {
+        let extra = [
+            "?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADXZ",
+            "?flags@ios_base@std@@QEBAHXZ",
+            "?setf@ios_base@std@@QEAAHHH@Z",
+            "?unsetf@ios_base@std@@QEAAXH@Z",
+            "?width@ios_base@std@@QEBA_JXZ",
+            "?width@ios_base@std@@QEAA_J_J@Z",
+            "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@XZ",
+            "?tie@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_ostream@DU?$char_traits@D@std@@@2@XZ",
+            "?setbase@std@@YA?AU?$_Smanip@H@1@H@Z",
+            "?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z",
+            "?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z",
+            "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z",
+            "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z",
+            "?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@AEAD@Z",
+            "?cin@std@@3V?$basic_istream@DU?$char_traits@D@std@@@1@A",
+        ];
+        for sym in extra {
+            assert_eq!(
+                classify_export("msvcp140.dll", sym),
+                Some(ImportResolution::HleImplemented),
+                "missing classify for msvcp140.dll!{sym}"
+            );
+            assert!(lookup_export("msvcp140.dll", sym).is_some());
+        }
+
+        ensure_singletons();
+        let cin_ptr = CIN_OBJ.as_ptr() as *mut u8;
+        let cin_ios = unsafe { ios_base_from_stream(cin_ptr.cast()) };
+        unsafe {
+            assert_eq!(hle_basic_ios_fill(cin_ios), b' ' as i8);
+            assert_eq!(
+                hle_basic_ios_rdbuf(cin_ios),
+                CIN_STREAMBUF_OBJ.as_ptr() as *mut c_void
+            );
+            assert_eq!(hle_basic_ios_tie(cin_ios), COUT_OBJ.as_ptr() as *mut c_void);
+            assert_eq!(hle_ios_base_flags(cin_ios), 0x201);
+            assert_eq!(hle_ios_base_setf(cin_ios, IOS_HEX, IOS_BASEFIELD), 0x201);
+            assert_eq!(hle_ios_base_flags(cin_ios), IOS_HEX | 1);
+            hle_ios_base_unsetf(cin_ios, IOS_HEX);
+            assert_eq!(hle_ios_base_flags(cin_ios), 1);
+
+            let mut manip = [0usize; 2];
+            hle_std_setbase(&mut manip, 16);
+            assert_eq!(manip[1], 16);
+            hle_smanip_setbase(cin_ios, 16);
+            assert_eq!(hle_ios_base_flags(cin_ios), IOS_HEX | 1);
+            hle_smanip_setbase(cin_ios, 10);
+            assert_eq!(hle_ios_base_flags(cin_ios), IOS_DEC | 1);
+
+            assert_eq!(hle_ios_base_width_get(cin_ios), 0);
+            assert_eq!(hle_ios_base_width_set(cin_ios, 12), 0);
+            assert_eq!(hle_ios_base_width_get(cin_ios), 12);
+            hle_ios_base_width_set(cin_ios, 0);
+
+            let mut data = *b"abc";
+            let mut gfirst: *mut u8 = ptr::null_mut();
+            let mut gnext: *mut u8 = ptr::null_mut();
+            let mut gcount: i32 = 0;
+            let mut pfirst: *mut u8 = ptr::null_mut();
+            let mut pnext: *mut u8 = ptr::null_mut();
+            let mut pcount: i32 = 0;
+            let mut sb = [0usize; 16];
+            sb[3] = (&raw mut gfirst) as usize;
+            sb[4] = (&raw mut pfirst) as usize;
+            sb[7] = (&raw mut gnext) as usize;
+            sb[8] = (&raw mut pnext) as usize;
+            sb[10] = (&raw mut gcount) as usize;
+            sb[11] = (&raw mut pcount) as usize;
+            let sb_ptr = sb.as_mut_ptr().cast::<c_void>();
+            hle_sb_setg(
+                sb_ptr,
+                data.as_mut_ptr(),
+                data.as_mut_ptr(),
+                data.as_mut_ptr().add(3),
+            );
+            assert_eq!(gcount, 3);
+            hle_sb_gbump(sb_ptr, 1);
+            assert_eq!(gnext, data.as_mut_ptr().add(1));
+            assert_eq!(gcount, 2);
+
+            hle_sb_setp2(sb_ptr, data.as_mut_ptr(), data.as_mut_ptr().add(3));
+            assert_eq!(pcount, 3);
+            hle_sb_setp3(
+                sb_ptr,
+                data.as_mut_ptr(),
+                data.as_mut_ptr().add(1),
+                data.as_mut_ptr().add(3),
+            );
+            assert_eq!(pnext, data.as_mut_ptr().add(1));
+            assert_eq!(pcount, 2);
+
+            let vb: [i32; 2] = [0, 0x10];
+            let mut is_obj = [0usize; 16];
+            is_obj[0] = vb.as_ptr() as usize;
+            is_obj[11] = sb_ptr as usize;
+            let mut ch = 0u8;
+            hle_istream_get_char(is_obj.as_mut_ptr().cast(), &mut ch);
+            assert_eq!(ch, b'b');
+            assert_eq!(is_obj[1], 1);
+            hle_istream_get_char(is_obj.as_mut_ptr().cast(), &mut ch);
+            assert_eq!(ch, b'c');
+            hle_istream_get_char(is_obj.as_mut_ptr().cast(), &mut ch);
+            assert_eq!(is_obj[1], 0);
+            assert_ne!((is_obj[4] as i32) & (IOS_EOFBIT | IOS_FAILBIT), 0);
+        }
     }
 
     #[test]
