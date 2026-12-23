@@ -576,7 +576,9 @@ const GLSL_STD_450_FMA: u32 = 50;
 const GLSL_STD_450_FREXP_STRUCT: u32 = 52;
 const GLSL_STD_450_LDEXP: u32 = 53;
 const GLSL_STD_450_PACK_HALF_2X16: u32 = 58;
+const GLSL_STD_450_PACK_DOUBLE_2X32: u32 = 59;
 const GLSL_STD_450_UNPACK_HALF_2X16: u32 = 62;
+const GLSL_STD_450_UNPACK_DOUBLE_2X32: u32 = 65;
 const GLSL_STD_450_LENGTH: u32 = 66;
 const GLSL_STD_450_DISTANCE: u32 = 67;
 const GLSL_STD_450_CROSS: u32 = 68;
@@ -10309,6 +10311,36 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         "shader::spirv",
                         format!(
                             "GLSL.std.450 UnpackHalf2x16 %{} requires scalar 32-bit int operand and vec2<f32> result (res %{}, arg0 %{a0_ty})",
+                            ec.res_id, ec.res_ty
+                        ),
+                    ));
+                }
+            }
+            GLSL_STD_450_PACK_DOUBLE_2X32 => {
+                check_arity(1)?;
+                let a0_ty = require_id_type("GLSL.std.450 PackDouble2x32 arg0", ec.args[0])?;
+                if float_types.get(&ec.res_ty).copied() != Some(64)
+                    || !matches!(numeric_shape(a0_ty), Some((false, 32, 2)))
+                {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 PackDouble2x32 %{} requires vec2<u32> operand and f64 result (res %{}, arg0 %{a0_ty})",
+                            ec.res_id, ec.res_ty
+                        ),
+                    ));
+                }
+            }
+            GLSL_STD_450_UNPACK_DOUBLE_2X32 => {
+                check_arity(1)?;
+                let a0_ty = require_id_type("GLSL.std.450 UnpackDouble2x32 arg0", ec.args[0])?;
+                if !matches!(numeric_shape(ec.res_ty), Some((false, 32, 2)))
+                    || float_types.get(&a0_ty).copied() != Some(64)
+                {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 UnpackDouble2x32 %{} requires f64 operand and vec2<u32> result (res %{}, arg0 %{a0_ty})",
                             ec.res_id, ec.res_ty
                         ),
                     ));
