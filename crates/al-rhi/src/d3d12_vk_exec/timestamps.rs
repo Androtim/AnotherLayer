@@ -825,6 +825,20 @@ impl D3d12VkExecutor {
             return;
         }
         if *in_render_pass {
+            // Pipeline-statistics queries may bracket either graphics draws or a compute
+            // Dispatch immediately following an open render pass. Deferring begin until the
+            // next draw or dispatch prevents closing the render pass for Dispatch from
+            // prematurely ending the query before vkCmdDispatch executes.
+            if is_pipeline_statistics_query_type(query_type) {
+                if !pre_reset_unused.contains(&(query_heap_id, index)) {
+                    self.end_render_pass_with_queries(vk_cmd, in_render_pass, active);
+                    if let Some(qh) = self.query_heaps.get(&query_heap_id) {
+                        unsafe { (self.fns.cmd_reset_query_pool)(vk_cmd, qh.pool, index, 1) };
+                    }
+                }
+                deferred.push((query_heap_id, query_type, index));
+                return;
+            }
             if !pre_reset_unused.remove(&(query_heap_id, index)) {
                 self.end_render_pass_with_queries(vk_cmd, in_render_pass, active);
                 if let Some(qh) = self.query_heaps.get(&query_heap_id) {
@@ -871,6 +885,7 @@ impl D3d12VkExecutor {
                 .rposition(|&(h, _, i)| h == query_heap_id && i == index)
             {
                 let (_, qt, _) = deferred.remove(pos);
+                pre_reset_unused.remove(&(query_heap_id, index));
                 if let Some(qh) = self.query_heaps.get_mut(&query_heap_id) {
                     if qh.pool != VK_NULL_HANDLE && slot < qh.count as usize {
                         let flags = if qt == D3D12_QUERY_TYPE_OCCLUSION

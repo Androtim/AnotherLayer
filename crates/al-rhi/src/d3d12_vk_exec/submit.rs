@@ -6773,6 +6773,13 @@ impl D3d12VkExecutor {
                             if let (Some(t), Some(prof)) = (t_rp0, self.profiler.as_mut()) {
                                 prof.counters.cpu_render_pass_ns += t.elapsed().as_nanos() as u64;
                             }
+                        } else if !deferred_occlusion_begins.is_empty() {
+                            self.flush_deferred_occlusion_queries_in_pass(
+                                vk_cmd,
+                                pre_reset_unused,
+                                &mut deferred_occlusion_begins,
+                                &mut active_occlusion_queries,
+                            );
                         }
 
                         let t_pso0 = if prof_on {
