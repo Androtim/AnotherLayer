@@ -41,9 +41,21 @@ pub const EXCEPTION_MAXIMUM_PARAMETERS: usize = 15;
 /// Hard per-thread nested exception recursion cap preventing infinite handler loops.
 pub const MAX_NESTED_EXCEPTION_DEPTH: usize = 16;
 
-/// Opaque handle returned by [`VehManager::add_vectored_exception_handler`].
+/// Opaque handle returned by [`VehManager::add_vectored_exception_handler`] or
+/// [`VehManager::add_vectored_continue_handler`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VehHandle(pub u64);
+
+impl VehHandle {
+    /// Win32 null/invalid handler handle constant.
+    pub const NULL: Self = Self(0);
+
+    /// Returns `true` if this handle is null (`0`).
+    #[must_use]
+    pub const fn is_null(self) -> bool {
+        self.0 == 0
+    }
+}
 
 /// Guest Win64 `EXCEPTION_RECORD` equivalent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,12 +145,15 @@ struct VehEntry {
     callback: VehCallback,
 }
 
-/// Thread-safe ordered guest Vectored Exception Handler chain.
+/// Thread-safe ordered guest Vectored Exception Handler (VEH) and Vectored Continue
+/// Handler (VCH) chains.
 pub struct VehManager {
     next_id: Arc<AtomicU64>,
     chain: Mutex<VecDeque<VehEntry>>,
+    continue_chain: Mutex<VecDeque<VehEntry>>,
     dispatched_count: AtomicU64,
     continued_count: AtomicU64,
+    continue_dispatched_count: AtomicU64,
     recursion_guarded_count: AtomicU64,
     guard_faults_recovered: AtomicU64,
 }
@@ -175,24 +190,35 @@ impl Drop for NestDepthGuard {
 }
 
 impl VehManager {
-    /// Creates an empty thread-safe VEH manager sharing the runtime handle generator.
+    /// Creates an empty thread-safe VEH/VCH manager sharing the runtime handle generator.
     #[must_use]
     pub fn new(next_id: Arc<AtomicU64>) -> Self {
         Self {
             next_id,
             chain: Mutex::new(VecDeque::new()),
+            continue_chain: Mutex::new(VecDeque::new()),
             dispatched_count: AtomicU64::new(0),
             continued_count: AtomicU64::new(0),
+            continue_dispatched_count: AtomicU64::new(0),
             recursion_guarded_count: AtomicU64::new(0),
             guard_faults_recovered: AtomicU64::new(0),
+        }
+    }
+
+    fn alloc_handle(&self) -> VehHandle {
+        loop {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let raw = 0xE000_0000_0000_0000u64 | id;
+            if raw != 0 {
+                return VehHandle(raw);
+            }
         }
     }
 
     /// Win32 `AddVectoredExceptionHandler(First, Handler)`:
     /// if `first != 0`, prepends to the front of the chain; if `first == 0`, appends to the back.
     pub fn add_vectored_exception_handler(&self, first: u32, handler: VehCallback) -> VehHandle {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let handle = VehHandle(0xE000_0000 | id);
+        let handle = self.alloc_handle();
         let entry = VehEntry {
             handle,
             callback: handler,
@@ -209,11 +235,78 @@ impl VehManager {
         handle
     }
 
+    /// Null-checked Win32 `AddVectoredExceptionHandler(First, Handler)`:
+    /// returns [`VehHandle::NULL`] when `handler` is `None`.
+    pub fn add_vectored_exception_handler_checked(
+        &self,
+        first: u32,
+        handler: Option<VehCallback>,
+    ) -> VehHandle {
+        let Some(cb) = handler else {
+            return VehHandle::NULL;
+        };
+        self.add_vectored_exception_handler(first, cb)
+    }
+
     /// Win32 `RemoveVectoredExceptionHandler(Handle)`:
-    /// returns `1` (`TRUE`) if removed, or `0` (`FALSE`) if not found.
+    /// returns `1` (`TRUE`) if removed, or `0` (`FALSE`) if null or not found.
     pub fn remove_vectored_exception_handler(&self, handle: VehHandle) -> u32 {
+        if handle.is_null() {
+            return 0;
+        }
         let mut guard = self
             .chain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = guard.iter().position(|e| e.handle == handle) {
+            guard.remove(pos);
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Win32 `AddVectoredContinueHandler(First, Handler)`:
+    /// if `first != 0`, prepends to the front of the continue chain; if `first == 0`, appends.
+    pub fn add_vectored_continue_handler(&self, first: u32, handler: VehCallback) -> VehHandle {
+        let handle = self.alloc_handle();
+        let entry = VehEntry {
+            handle,
+            callback: handler,
+        };
+        let mut guard = self
+            .continue_chain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if first != 0 {
+            guard.push_front(entry);
+        } else {
+            guard.push_back(entry);
+        }
+        handle
+    }
+
+    /// Null-checked Win32 `AddVectoredContinueHandler(First, Handler)`:
+    /// returns [`VehHandle::NULL`] when `handler` is `None`.
+    pub fn add_vectored_continue_handler_checked(
+        &self,
+        first: u32,
+        handler: Option<VehCallback>,
+    ) -> VehHandle {
+        let Some(cb) = handler else {
+            return VehHandle::NULL;
+        };
+        self.add_vectored_continue_handler(first, cb)
+    }
+
+    /// Win32 `RemoveVectoredContinueHandler(Handle)`:
+    /// returns `1` (`TRUE`) if removed, or `0` (`FALSE`) if null or not found.
+    pub fn remove_vectored_continue_handler(&self, handle: VehHandle) -> u32 {
+        if handle.is_null() {
+            return 0;
+        }
+        let mut guard = self
+            .continue_chain
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(pos) = guard.iter().position(|e| e.handle == handle) {
@@ -231,6 +324,21 @@ impl VehManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
+    }
+
+    /// Number of currently registered Vectored Continue Handlers.
+    #[must_use]
+    pub fn continue_handler_count(&self) -> usize {
+        self.continue_chain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Number of times the Vectored Continue Handler chain has been dispatched.
+    #[must_use]
+    pub fn continue_dispatched_count(&self) -> u64 {
+        self.continue_dispatched_count.load(Ordering::Relaxed)
     }
 
     /// Snapshot metrics (`(dispatched, continued, recursion_guarded, guard_faults_recovered)`).
@@ -301,6 +409,7 @@ impl VehManager {
                     return VehDispatchResult::NoncontinuableViolation { handler_index: idx };
                 }
                 self.continued_count.fetch_add(1, Ordering::Relaxed);
+                self.dispatch_continue_handlers(ptrs.record, ptrs.context);
                 return VehDispatchResult::ContinueExecution {
                     handler_index: idx,
                     handlers_invoked: invoked,
@@ -308,6 +417,45 @@ impl VehManager {
             }
         }
 
+        VehDispatchResult::ContinueSearch {
+            handlers_invoked: invoked,
+        }
+    }
+
+    /// Dispatches registered Vectored Continue Handlers across a lock-free snapshot.
+    /// Called automatically when a VEH handler resumes execution on a continuable exception.
+    pub fn dispatch_continue_handlers(
+        &self,
+        record: &mut GuestExceptionRecord,
+        context: &mut GuestContextRecord,
+    ) -> VehDispatchResult {
+        let snapshot: Vec<VehCallback> = {
+            let guard = self
+                .continue_chain
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_empty() {
+                return VehDispatchResult::ContinueSearch {
+                    handlers_invoked: 0,
+                };
+            }
+            guard.iter().map(|e| Arc::clone(&e.callback)).collect()
+        };
+
+        self.continue_dispatched_count
+            .fetch_add(1, Ordering::Relaxed);
+        let mut invoked = 0usize;
+        for (idx, cb) in snapshot.iter().enumerate() {
+            invoked += 1;
+            let mut ptrs = GuestExceptionPointers { record, context };
+            let disposition = cb(&mut ptrs);
+            if disposition == EXCEPTION_CONTINUE_EXECUTION {
+                return VehDispatchResult::ContinueExecution {
+                    handler_index: idx,
+                    handlers_invoked: invoked,
+                };
+            }
+        }
         VehDispatchResult::ContinueSearch {
             handlers_invoked: invoked,
         }
@@ -724,5 +872,231 @@ mod tests {
         }
         assert_eq!(handled.load(Ordering::Relaxed), 8 * 25);
         assert_eq!(veh.handler_count(), 1);
+    }
+
+    #[test]
+    fn veh_continue_handlers_null_rejection_and_self_removal() {
+        let veh = Arc::new(VehManager::new(Arc::new(AtomicU64::new(1))));
+        let log = Arc::new(Mutex::new(Vec::<u32>::new()));
+
+        // Null callback rejection and null/invalid handle removal
+        assert!(veh
+            .add_vectored_exception_handler_checked(1, None)
+            .is_null());
+        assert!(veh.add_vectored_continue_handler_checked(1, None).is_null());
+        assert_eq!(veh.remove_vectored_exception_handler(VehHandle::NULL), 0);
+        assert_eq!(veh.remove_vectored_continue_handler(VehHandle::NULL), 0);
+        assert_eq!(veh.remove_vectored_exception_handler(VehHandle(0xDEAD)), 0);
+        assert_eq!(veh.remove_vectored_continue_handler(VehHandle(0xDEAD)), 0);
+
+        // Self-removing VEH handler during active dispatch does not deadlock
+        let self_handle = Arc::new(Mutex::new(VehHandle::NULL));
+        let veh_c = Arc::clone(&veh);
+        let sh_c = Arc::clone(&self_handle);
+        let log_c = Arc::clone(&log);
+        let h_self = veh.add_vectored_exception_handler(
+            1,
+            Arc::new(move |_| {
+                log_c.lock().unwrap().push(1);
+                let h = *sh_c.lock().unwrap();
+                let removed = veh_c.remove_vectored_exception_handler(h);
+                assert_eq!(removed, 1);
+                assert_eq!(veh_c.remove_vectored_exception_handler(h), 0);
+                EXCEPTION_CONTINUE_SEARCH
+            }),
+        );
+        *self_handle.lock().unwrap() = h_self;
+
+        // Second VEH handler handles exception -> triggers VCH chain
+        let log_c = Arc::clone(&log);
+        let h_fix = veh.add_vectored_exception_handler(
+            0,
+            Arc::new(move |ptrs| {
+                log_c.lock().unwrap().push(2);
+                ptrs.context.rbx = 0x42;
+                EXCEPTION_CONTINUE_EXECUTION
+            }),
+        );
+
+        // Register VCH handlers with prepend/append order
+        let log_c = Arc::clone(&log);
+        let vch_last = veh.add_vectored_continue_handler(
+            0,
+            Arc::new(move |ptrs| {
+                log_c.lock().unwrap().push(20);
+                ptrs.context.rcx = 0x99;
+                EXCEPTION_CONTINUE_EXECUTION
+            }),
+        );
+        let log_c = Arc::clone(&log);
+        let vch_first = veh.add_vectored_continue_handler(
+            1,
+            Arc::new(move |_| {
+                log_c.lock().unwrap().push(10);
+                EXCEPTION_CONTINUE_SEARCH
+            }),
+        );
+        let log_c = Arc::clone(&log);
+        let vch_never = veh.add_vectored_continue_handler(
+            0,
+            Arc::new(move |_| {
+                log_c.lock().unwrap().push(999);
+                EXCEPTION_CONTINUE_SEARCH
+            }),
+        );
+
+        // Cross-list removal must return 0
+        assert_eq!(veh.remove_vectored_exception_handler(vch_first), 0);
+        assert_eq!(veh.remove_vectored_continue_handler(h_fix), 0);
+
+        let mut ctx = GuestContextRecord::default();
+        let res = veh
+            .raise_exception(EXCEPTION_BREAKPOINT, 0, &[], &mut ctx, None)
+            .expect("handled with continue handlers");
+        assert!(matches!(res, VehDispatchResult::ContinueExecution { .. }));
+        assert_eq!(ctx.rbx, 0x42);
+        assert_eq!(ctx.rcx, 0x99);
+        assert_eq!(*log.lock().unwrap(), vec![1, 2, 10, 20]);
+        assert_eq!(veh.continue_dispatched_count(), 1);
+        assert_eq!(veh.handler_count(), 1);
+
+        // Noncontinuable exception must NOT invoke continue handlers
+        log.lock().unwrap().clear();
+        let err = veh
+            .raise_exception(0xE000_0002, EXCEPTION_NONCONTINUABLE, &[], &mut ctx, None)
+            .expect_err("noncontinuable rejected");
+        assert_eq!(err.kind(), ErrorKind::PolicyViolation);
+        assert_eq!(veh.continue_dispatched_count(), 1);
+        assert_eq!(*log.lock().unwrap(), vec![2]);
+
+        assert_eq!(veh.remove_vectored_continue_handler(vch_first), 1);
+        assert_eq!(veh.remove_vectored_continue_handler(vch_last), 1);
+        assert_eq!(veh.remove_vectored_continue_handler(vch_never), 1);
+        assert_eq!(veh.remove_vectored_continue_handler(vch_last), 0);
+        assert_eq!(veh.remove_vectored_exception_handler(h_fix), 1);
+        assert_eq!(veh.handler_count(), 0);
+        assert_eq!(veh.continue_handler_count(), 0);
+    }
+
+    #[test]
+    fn veh_fuzz_1000_add_remove_dispatch_no_panics() {
+        let veh = Arc::new(VehManager::new(Arc::new(AtomicU64::new(1))));
+        let mut live_veh: Vec<VehHandle> = Vec::new();
+        let mut live_vch: Vec<VehHandle> = Vec::new();
+        let mut rng = 0x517c_c1b7_2722_0a95u64;
+        let next = |s: &mut u64| -> u64 {
+            *s ^= *s >> 12;
+            *s ^= *s << 25;
+            *s ^= *s >> 27;
+            s.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+
+        for iter in 0..1_000u32 {
+            let op = next(&mut rng) % 8;
+            match op {
+                0 | 1 => {
+                    let first = (next(&mut rng) & 1) as u32;
+                    let mode = (next(&mut rng) % 3) as i32;
+                    let disp = match mode {
+                        0 => EXCEPTION_CONTINUE_EXECUTION,
+                        1 => EXCEPTION_CONTINUE_SEARCH,
+                        _ => 42, // unexpected disposition must safely continue search
+                    };
+                    let cb = if (next(&mut rng) % 16) == 0 {
+                        None
+                    } else {
+                        Some(Arc::new(move |_: &mut GuestExceptionPointers<'_>| disp) as VehCallback)
+                    };
+                    let h = veh.add_vectored_exception_handler_checked(first, cb);
+                    if !h.is_null() {
+                        live_veh.push(h);
+                    }
+                }
+                2 => {
+                    let first = (next(&mut rng) & 1) as u32;
+                    let h = veh.add_vectored_continue_handler(
+                        first,
+                        Arc::new(|_| EXCEPTION_CONTINUE_SEARCH),
+                    );
+                    live_vch.push(h);
+                }
+                3 => {
+                    if !live_veh.is_empty() {
+                        let idx = (next(&mut rng) as usize) % live_veh.len();
+                        let h = live_veh.swap_remove(idx);
+                        assert_eq!(veh.remove_vectored_exception_handler(h), 1);
+                        assert_eq!(veh.remove_vectored_exception_handler(h), 0);
+                    } else {
+                        assert_eq!(
+                            veh.remove_vectored_exception_handler(VehHandle(next(&mut rng))),
+                            0
+                        );
+                    }
+                }
+                4 => {
+                    if !live_vch.is_empty() {
+                        let idx = (next(&mut rng) as usize) % live_vch.len();
+                        let h = live_vch.swap_remove(idx);
+                        assert_eq!(veh.remove_vectored_continue_handler(h), 1);
+                        assert_eq!(veh.remove_vectored_continue_handler(h), 0);
+                    } else {
+                        assert_eq!(
+                            veh.remove_vectored_continue_handler(VehHandle(next(&mut rng))),
+                            0
+                        );
+                    }
+                }
+                5 => {
+                    let flags = if (next(&mut rng) & 7) == 0 {
+                        EXCEPTION_NONCONTINUABLE
+                    } else {
+                        0
+                    };
+                    let mut ctx = GuestContextRecord {
+                        rip: 0x0001_4000_0000 + u64::from(iter),
+                        ..GuestContextRecord::default()
+                    };
+                    let _ = veh.raise_exception(
+                        EXCEPTION_BREAKPOINT,
+                        flags,
+                        &[1, 2, 3],
+                        &mut ctx,
+                        None,
+                    );
+                }
+                6 => {
+                    let mut rec =
+                        GuestExceptionRecord::new(EXCEPTION_BREAKPOINT, 0, 0x1000, &[0; 24]);
+                    assert_eq!(
+                        rec.exception_information.len(),
+                        EXCEPTION_MAXIMUM_PARAMETERS
+                    );
+                    let mut ctx = GuestContextRecord::default();
+                    let _ = veh.dispatch_continue_handlers(&mut rec, &mut ctx);
+                }
+                _ => {
+                    let veh_c = Arc::clone(&veh);
+                    let h_temp = veh.add_vectored_exception_handler(
+                        1,
+                        Arc::new(move |_| {
+                            let _ = veh_c.handler_count();
+                            EXCEPTION_CONTINUE_SEARCH
+                        }),
+                    );
+                    let mut ctx = GuestContextRecord::default();
+                    let _ = veh.raise_exception(EXCEPTION_GUARD_PAGE, 0, &[], &mut ctx, None);
+                    assert_eq!(veh.remove_vectored_exception_handler(h_temp), 1);
+                }
+            }
+        }
+
+        for h in live_veh {
+            assert_eq!(veh.remove_vectored_exception_handler(h), 1);
+        }
+        for h in live_vch {
+            assert_eq!(veh.remove_vectored_continue_handler(h), 1);
+        }
+        assert_eq!(veh.handler_count(), 0);
+        assert_eq!(veh.continue_handler_count(), 0);
     }
 }

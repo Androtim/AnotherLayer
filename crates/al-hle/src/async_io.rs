@@ -21,7 +21,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub const ERROR_SUCCESS: u32 = 0;
+pub const ERROR_INVALID_HANDLE: u32 = 6;
 pub const ERROR_HANDLE_EOF: u32 = 38;
+pub const ERROR_INVALID_PARAMETER: u32 = 87;
+pub const WAIT_TIMEOUT: u32 = 258;
+pub const ERROR_ABANDONED_WAIT_0: u32 = 735;
 pub const ERROR_OPERATION_ABORTED: u32 = 995;
 pub const ERROR_IO_INCOMPLETE: u32 = 996;
 pub const ERROR_IO_PENDING: u32 = 997;
@@ -30,6 +34,15 @@ pub const INVALID_HANDLE_VALUE: u64 = u64::MAX;
 
 const ASYNC_READ_CHUNK_BYTES: usize = 16 * 1024;
 const DEFAULT_IO_WORKERS: usize = 4;
+const MAX_IOCP_CONCURRENCY: usize = 64;
+
+fn clamp_iocp_concurrency(requested: u32, fallback_workers: usize) -> u32 {
+    if requested == 0 {
+        u32::try_from(fallback_workers.clamp(1, MAX_IOCP_CONCURRENCY)).unwrap_or(1)
+    } else {
+        requested.min(MAX_IOCP_CONCURRENCY as u32)
+    }
+}
 
 /// Opaque Win64-compatible I/O Completion Port handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -77,27 +90,31 @@ struct IocpPortInner {
 
 #[derive(Debug)]
 struct IocpPortState {
+    max_concurrent_threads: u32,
     inner: Mutex<IocpPortInner>,
     cv: Condvar,
 }
 
 impl IocpPortState {
-    fn new() -> Self {
+    fn new(max_concurrent_threads: u32) -> Self {
         Self {
+            max_concurrent_threads,
             inner: Mutex::new(IocpPortInner::default()),
             cv: Condvar::new(),
         }
     }
 
-    fn push(&self, pkt: QueuedCompletionStatus) {
+    fn push(&self, pkt: QueuedCompletionStatus) -> bool {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.closed {
-            guard.queue.push_back(pkt);
-            self.cv.notify_one();
+        if guard.closed {
+            return false;
         }
+        guard.queue.push_back(pkt);
+        self.cv.notify_one();
+        true
     }
 
     fn close(&self) {
@@ -123,6 +140,7 @@ struct RequestInner {
 struct OverlappedRequestState {
     id: OverlappedRequestId,
     file_handle: VfsHandle,
+    issuer_thread_id: thread::ThreadId,
     overlapped_ptr: u64,
     event_handle: Option<u64>,
     canceled: AtomicBool,
@@ -140,6 +158,7 @@ impl OverlappedRequestState {
         Self {
             id,
             file_handle,
+            issuer_thread_id: thread::current().id(),
             overlapped_ptr,
             event_handle,
             canceled: AtomicBool::new(false),
@@ -295,6 +314,11 @@ impl AsyncIoManager {
         self.live_worker_threads.load(Ordering::Acquire)
     }
 
+    /// Returns the clamped concurrency limit configured on an open completion port.
+    pub fn port_concurrency(&self, port: IoCompletionPortHandle) -> Result<u32, AlError> {
+        Ok(self.lookup_port(port)?.max_concurrent_threads)
+    }
+
     /// Win32 `CreateIoCompletionPort` shim.
     ///
     /// - When `existing_port` is `None`, allocates a new completion port.
@@ -306,48 +330,72 @@ impl AsyncIoManager {
         file_handle: Option<VfsHandle>,
         existing_port: Option<IoCompletionPortHandle>,
         completion_key: u64,
-        _number_of_concurrent_threads: u32,
+        number_of_concurrent_threads: u32,
         recorder: &FlightRecorder,
     ) -> Result<IoCompletionPortHandle, AlError> {
-        if let Some(fh) = file_handle {
-            if fh.0 != INVALID_HANDLE_VALUE {
+        let valid_fh = match file_handle {
+            Some(fh) if fh.0 != INVALID_HANDLE_VALUE => {
                 let _ = vfs.resolve_open_handle(fh)?;
+                Some(fh)
             }
-        }
-
-        let port_handle = match existing_port {
-            Some(existing) => {
-                let ports = self
-                    .ports
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !ports.contains_key(&existing.0) {
-                    return Err(AlError::invalid_input(
-                        "hle::async_io",
-                        format!("unknown IoCompletionPortHandle {}", existing.0),
-                    ));
-                }
-                existing
-            }
-            None => {
-                let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
-                let port = IoCompletionPortHandle(id);
-                self.ports
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(id, Arc::new(IocpPortState::new()));
-                port
-            }
+            _ => None,
         };
 
-        if let Some(fh) = file_handle {
-            if fh.0 != INVALID_HANDLE_VALUE {
+        // Per Win32 spec, an existing completion port cannot be passed with INVALID_HANDLE_VALUE.
+        if existing_port.is_some() && valid_fh.is_none() {
+            return Err(AlError::invalid_input(
+                "hle::async_io",
+                format!(
+                    "CreateIoCompletionPort requires a valid file handle when existing_port is specified (ERROR_INVALID_PARAMETER={ERROR_INVALID_PARAMETER})"
+                ),
+            ));
+        }
+
+        let concurrency = clamp_iocp_concurrency(
+            number_of_concurrent_threads,
+            self.live_worker_count().max(1),
+        );
+
+        let port_handle = {
+            let mut ports = self
+                .ports
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let port_h = match existing_port {
+                Some(existing) => {
+                    if existing.0 == 0
+                        || existing.0 == INVALID_HANDLE_VALUE
+                        || !ports.contains_key(&existing.0)
+                    {
+                        return Err(AlError::invalid_input(
+                            "hle::async_io",
+                            format!(
+                                "unknown IoCompletionPortHandle {} (ERROR_INVALID_HANDLE={ERROR_INVALID_HANDLE})",
+                                existing.0
+                            ),
+                        ));
+                    }
+                    existing
+                }
+                None => {
+                    let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
+                    let port = IoCompletionPortHandle(id);
+                    ports.insert(id, Arc::new(IocpPortState::new(concurrency)));
+                    port
+                }
+            };
+
+            // Lock order is strictly `ports` -> `file_ports` to prevent associate/close races.
+            if let Some(fh) = valid_fh {
                 let mut map = self
                     .file_ports
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some((prev_port, _)) = map.get(&fh) {
-                    if *prev_port != port_handle {
+                    if *prev_port != port_h {
+                        if existing_port.is_none() {
+                            ports.remove(&port_h.0);
+                        }
                         return Err(AlError::new(
                             ErrorKind::PolicyViolation,
                             "hle::async_io",
@@ -358,9 +406,10 @@ impl AsyncIoManager {
                         ));
                     }
                 }
-                map.insert(fh, (port_handle, completion_key));
+                map.insert(fh, (port_h, completion_key));
             }
-        }
+            port_h
+        };
 
         recorder.record_hle_call(
             "KERNEL32.dll",
@@ -380,14 +429,22 @@ impl AsyncIoManager {
         recorder: &FlightRecorder,
     ) -> Result<(), AlError> {
         let port_state = self.lookup_port(port)?;
-        port_state.push(QueuedCompletionStatus {
+        if !port_state.push(QueuedCompletionStatus {
             completion_key,
             overlapped_ptr,
             request_id: OverlappedRequestId(0),
             bytes_transferred,
             error_code: ERROR_SUCCESS,
             data: Vec::new(),
-        });
+        }) {
+            return Err(AlError::invalid_input(
+                "hle::async_io",
+                format!(
+                    "IoCompletionPortHandle {} closed (ERROR_ABANDONED_WAIT_0={ERROR_ABANDONED_WAIT_0})",
+                    port.0
+                ),
+            ));
+        }
         recorder.record_hle_call(
             "KERNEL32.dll",
             "PostQueuedCompletionStatus",
@@ -449,6 +506,10 @@ impl AsyncIoManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if q.shutdown {
                 self.active_requests.fetch_sub(1, Ordering::AcqRel);
+                self.requests
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&req_id.0);
                 return Err(AlError::new(
                     ErrorKind::Io,
                     "hle::async_io",
@@ -540,7 +601,7 @@ impl AsyncIoManager {
         let deadline = if timeout_ms == INFINITE {
             None
         } else {
-            Some(Instant::now() + Duration::from_millis(u64::from(timeout_ms)))
+            Instant::now().checked_add(Duration::from_millis(u64::from(timeout_ms)))
         };
 
         let mut guard = port_state
@@ -563,7 +624,10 @@ impl AsyncIoManager {
             if guard.closed {
                 return Err(AlError::invalid_input(
                     "hle::async_io",
-                    format!("IoCompletionPortHandle {} closed", port.0),
+                    format!(
+                        "IoCompletionPortHandle {} closed (ERROR_ABANDONED_WAIT_0={ERROR_ABANDONED_WAIT_0})",
+                        port.0
+                    ),
                 ));
             }
             if timeout_ms == 0 {
@@ -608,6 +672,58 @@ impl AsyncIoManager {
         }
     }
 
+    /// Cancels pending overlapped I/O issued by the calling thread on `handle` (`CancelIo` shim).
+    pub fn cancel_io(&self, handle: VfsHandle, recorder: &FlightRecorder) -> Result<u32, AlError> {
+        let caller = thread::current().id();
+        let port_state = self.lookup_file_port_state(handle);
+        let matching: Vec<Arc<OverlappedRequestState>> = {
+            let reqs = self
+                .requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reqs.values()
+                .filter(|r| r.file_handle == handle && r.issuer_thread_id == caller)
+                .cloned()
+                .collect()
+        };
+
+        let mut canceled_count = 0u32;
+        for req in matching {
+            req.canceled.store(true, Ordering::Release);
+            if finalize_request(
+                &req,
+                port_state.as_ref().map(|(p, k)| (p, *k)),
+                &self.threading,
+                &self.active_requests,
+                OverlappedIoStatus::Canceled,
+                ERROR_OPERATION_ABORTED,
+                Vec::new(),
+            ) {
+                canceled_count += 1;
+            }
+        }
+
+        recorder.record_hle_call("KERNEL32.dll", "CancelIo", HleCallDisposition::Handled);
+        Ok(canceled_count)
+    }
+
+    fn lookup_file_port_state(&self, handle: VfsHandle) -> Option<(Arc<IocpPortState>, u64)> {
+        let ports = self
+            .ports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let associated = self
+            .file_ports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&handle)
+            .copied()?;
+        ports
+            .get(&associated.0 .0)
+            .cloned()
+            .map(|p| (p, associated.1))
+    }
+
     /// Cancels pending overlapped I/O on `handle` (`CancelIoEx` shim).
     ///
     /// If `overlapped_ptr` is `Some(ptr)`, cancels matching pending requests for `ptr`;
@@ -619,23 +735,7 @@ impl AsyncIoManager {
         overlapped_ptr: Option<u64>,
         recorder: &FlightRecorder,
     ) -> Result<u32, AlError> {
-        let associated_port = {
-            let map = self
-                .file_ports
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.get(&handle).copied()
-        };
-        let port_state = if let Some((port_h, key)) = associated_port {
-            self.ports
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&port_h.0)
-                .cloned()
-                .map(|p| (p, key))
-        } else {
-            None
-        };
+        let port_state = self.lookup_file_port_state(handle);
 
         let matching: Vec<Arc<OverlappedRequestState>> = {
             let reqs = self
@@ -669,6 +769,25 @@ impl AsyncIoManager {
 
         recorder.record_hle_call("KERNEL32.dll", "CancelIoEx", HleCallDisposition::Handled);
         Ok(canceled_count)
+    }
+
+    /// Queries or waits on an overlapped I/O request with explicit millisecond timeout
+    /// (`GetOverlappedResultEx` shim).
+    pub fn get_overlapped_result_ex(
+        &self,
+        request_id: OverlappedRequestId,
+        timeout_ms: u32,
+        _alertable: bool,
+        recorder: &FlightRecorder,
+    ) -> Result<OverlappedResult, AlError> {
+        let wait = timeout_ms != 0;
+        let res = self.get_overlapped_result(request_id, wait, timeout_ms, recorder)?;
+        recorder.record_hle_call(
+            "KERNEL32.dll",
+            "GetOverlappedResultEx",
+            HleCallDisposition::Handled,
+        );
+        Ok(res)
     }
 
     /// Queries or waits on an overlapped I/O request (`GetOverlappedResult` shim).
@@ -837,17 +956,22 @@ impl AsyncIoManager {
 
     /// Closes an IOCP handle (`CloseHandle` on `IoCompletionPortHandle`).
     pub fn close_port(&self, port: IoCompletionPortHandle, recorder: &FlightRecorder) -> bool {
-        let removed = self
-            .ports
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&port.0);
+        let removed = {
+            let mut ports = self
+                .ports
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let r = ports.remove(&port.0);
+            if r.is_some() {
+                self.file_ports
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .retain(|_, (p_h, _)| *p_h != port);
+            }
+            r
+        };
         if let Some(p) = removed {
             p.close();
-            self.file_ports
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .retain(|_, (p_h, _)| *p_h != port);
             recorder.record_hle_call("KERNEL32.dll", "CloseHandle", HleCallDisposition::Handled);
             true
         } else {
@@ -856,6 +980,15 @@ impl AsyncIoManager {
     }
 
     fn lookup_port(&self, port: IoCompletionPortHandle) -> Result<Arc<IocpPortState>, AlError> {
+        if port.0 == 0 || port.0 == INVALID_HANDLE_VALUE {
+            return Err(AlError::invalid_input(
+                "hle::async_io",
+                format!(
+                    "invalid IoCompletionPortHandle {} (ERROR_INVALID_HANDLE={ERROR_INVALID_HANDLE})",
+                    port.0
+                ),
+            ));
+        }
         self.ports
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -864,7 +997,10 @@ impl AsyncIoManager {
             .ok_or_else(|| {
                 AlError::invalid_input(
                     "hle::async_io",
-                    format!("unknown IoCompletionPortHandle {}", port.0),
+                    format!(
+                        "unknown IoCompletionPortHandle {} (ERROR_INVALID_HANDLE={ERROR_INVALID_HANDLE})",
+                        port.0
+                    ),
                 )
             })
     }
@@ -1433,6 +1569,271 @@ mod tests {
         mgr.on_vfs_handle_closed(fh, &rec);
         assert!(mgr.close_port(port, &rec));
         assert_eq!(mgr.open_port_count(), 0);
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn iocp_fifo_timeout_abandoned_wait_and_concurrency_clamping() {
+        let sandbox = make_temp_sandbox("iocp_semantics");
+        fs::write(sandbox.join("data.bin"), b"0123456789ABCDEF").unwrap();
+
+        let next_id = Arc::new(AtomicU64::new(0x6000));
+        let vfs = Arc::new(VfsRouter::new(Arc::clone(&next_id)));
+        vfs.mount_root("T:\\", &sandbox).unwrap();
+        let rec = test_recorder();
+        let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_id)));
+        let mgr = Arc::new(AsyncIoManager::with_workers(
+            Arc::clone(&next_id),
+            threading,
+            3,
+        ));
+
+        // Concurrency value 0 defaults to live workers; huge values clamp to MAX_IOCP_CONCURRENCY
+        let p_default = mgr
+            .create_io_completion_port(&vfs, None, None, 0, 0, &rec)
+            .unwrap();
+        assert_eq!(mgr.port_concurrency(p_default).unwrap(), 3);
+        let p_clamped = mgr
+            .create_io_completion_port(&vfs, None, None, 0, u32::MAX, &rec)
+            .unwrap();
+        assert_eq!(
+            mgr.port_concurrency(p_clamped).unwrap(),
+            MAX_IOCP_CONCURRENCY as u32
+        );
+
+        // Passing existing_port without valid file_handle must fail with ERROR_INVALID_PARAMETER
+        let err = mgr
+            .create_io_completion_port(&vfs, None, Some(p_default), 0, 0, &rec)
+            .unwrap_err();
+        assert!(err.message().contains(&ERROR_INVALID_PARAMETER.to_string()));
+        let err2 = mgr
+            .create_io_completion_port(
+                &vfs,
+                Some(VfsHandle(INVALID_HANDLE_VALUE)),
+                Some(p_default),
+                0,
+                0,
+                &rec,
+            )
+            .unwrap_err();
+        assert!(err2
+            .message()
+            .contains(&ERROR_INVALID_PARAMETER.to_string()));
+
+        // Strict FIFO delivery
+        for seq in 1..=5u32 {
+            mgr.post_queued_completion_status(
+                p_default,
+                seq,
+                u64::from(seq) * 10,
+                u64::from(seq),
+                &rec,
+            )
+            .unwrap();
+        }
+        for seq in 1..=5u32 {
+            let pkt = mgr
+                .get_queued_completion_status(p_default, 0, &rec)
+                .unwrap()
+                .expect("FIFO packet");
+            assert_eq!(pkt.bytes_transferred, seq);
+            assert_eq!(pkt.completion_key, u64::from(seq) * 10);
+            assert_eq!(pkt.overlapped_ptr, u64::from(seq));
+        }
+
+        // Zero and short timeout return None / empty Vec (WAIT_TIMEOUT)
+        assert!(mgr
+            .get_queued_completion_status(p_default, 0, &rec)
+            .unwrap()
+            .is_none());
+        assert!(mgr
+            .get_queued_completion_status_ex(p_default, 4, 15, &rec)
+            .unwrap()
+            .is_empty());
+
+        // Closing port wakes blocked waiter with ERROR_ABANDONED_WAIT_0
+        let mgr_w = Arc::clone(&mgr);
+        let rec_w = rec.clone();
+        let waiter =
+            thread::spawn(move || mgr_w.get_queued_completion_status(p_default, INFINITE, &rec_w));
+        thread::sleep(Duration::from_millis(25));
+        assert!(mgr.close_port(p_default, &rec));
+        let wait_err = waiter.join().unwrap().unwrap_err();
+        assert!(wait_err
+            .message()
+            .contains(&ERROR_ABANDONED_WAIT_0.to_string()));
+
+        // Closed/invalid port rejection
+        assert!(mgr
+            .post_queued_completion_status(p_default, 1, 2, 3, &rec)
+            .is_err());
+        assert!(mgr
+            .get_queued_completion_status(IoCompletionPortHandle(0), 0, &rec)
+            .is_err());
+        assert!(mgr
+            .get_queued_completion_status(IoCompletionPortHandle(INVALID_HANDLE_VALUE), 0, &rec)
+            .is_err());
+        assert!(!mgr.close_port(p_default, &rec));
+        assert!(mgr.close_port(p_clamped, &rec));
+
+        // CancelIo only cancels requests issued by the calling thread
+        let mgr_s = Arc::new(AsyncIoManager::with_workers(
+            Arc::clone(&next_id),
+            Arc::new(ThreadingRuntime::new(Arc::clone(&next_id))),
+            1,
+        ));
+        let big_bytes = deterministic_asset_bytes(2 * 1024 * 1024);
+        fs::write(sandbox.join("big_cancel.bin"), &big_bytes).unwrap();
+        let fh = vfs.create_file("T:\\big_cancel.bin", false, &rec).unwrap();
+        let mut rids = Vec::new();
+        for i in 0..6u64 {
+            rids.push(
+                mgr_s
+                    .read_file_overlapped(&vfs, fh, 0, 1024 * 1024, 0x100 + i, None, &rec)
+                    .unwrap(),
+            );
+        }
+        // Calling cancel_io from a different thread must cancel 0 requests
+        let mgr_other = Arc::clone(&mgr_s);
+        let rec_other = rec.clone();
+        let canceled_other = thread::spawn(move || mgr_other.cancel_io(fh, &rec_other).unwrap())
+            .join()
+            .unwrap();
+        assert_eq!(canceled_other, 0);
+        let canceled_here = mgr_s.cancel_io(fh, &rec).unwrap();
+        assert!(canceled_here >= 1);
+        for rid in rids {
+            let ov = mgr_s
+                .get_overlapped_result_ex(rid, 5_000, false, &rec)
+                .unwrap();
+            assert!(ov.completed);
+            assert!(mgr_s.release_request(rid));
+        }
+        assert!(vfs.close_handle(fh, &rec));
+        mgr_s.on_vfs_handle_closed(fh, &rec);
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn iocp_fuzz_1000_stress_and_malformed_inputs_no_panics() {
+        let sandbox = make_temp_sandbox("iocp_fuzz");
+        fs::write(sandbox.join("fuzz.bin"), deterministic_asset_bytes(4096)).unwrap();
+
+        let next_id = Arc::new(AtomicU64::new(0x7000));
+        let vfs = Arc::new(VfsRouter::new(Arc::clone(&next_id)));
+        vfs.mount_root("T:\\", &sandbox).unwrap();
+        let rec = test_recorder();
+        let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_id)));
+        let mgr = AsyncIoManager::with_workers(Arc::clone(&next_id), threading, 2);
+        let fh = vfs.create_file("T:\\fuzz.bin", true, &rec).unwrap();
+
+        let mut ports: Vec<IoCompletionPortHandle> = Vec::new();
+        let mut reqs: Vec<OverlappedRequestId> = Vec::new();
+        let mut rng = 0xd6e8_feb8_6659_fd93u64;
+        let next = |s: &mut u64| -> u64 {
+            *s ^= *s >> 12;
+            *s ^= *s << 25;
+            *s ^= *s >> 27;
+            s.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+
+        for _ in 0..1_000u32 {
+            match next(&mut rng) % 9 {
+                0 => {
+                    let conc = (next(&mut rng) % 200) as u32;
+                    if let Ok(p) = mgr.create_io_completion_port(&vfs, None, None, 0, conc, &rec) {
+                        ports.push(p);
+                    }
+                }
+                1 => {
+                    let p = ports
+                        .get((next(&mut rng) as usize) % ports.len().max(1))
+                        .copied()
+                        .unwrap_or(IoCompletionPortHandle(next(&mut rng)));
+                    let _ = mgr.post_queued_completion_status(
+                        p,
+                        next(&mut rng) as u32,
+                        next(&mut rng),
+                        next(&mut rng),
+                        &rec,
+                    );
+                }
+                2 => {
+                    let p = ports
+                        .get((next(&mut rng) as usize) % ports.len().max(1))
+                        .copied()
+                        .unwrap_or(IoCompletionPortHandle(0));
+                    let _ = mgr.get_queued_completion_status(p, 0, &rec);
+                }
+                3 => {
+                    let p = ports
+                        .get((next(&mut rng) as usize) % ports.len().max(1))
+                        .copied()
+                        .unwrap_or(IoCompletionPortHandle(INVALID_HANDLE_VALUE));
+                    let max_entries = (next(&mut rng) % 16) as usize;
+                    let _ = mgr.get_queued_completion_status_ex(p, max_entries, 0, &rec);
+                }
+                4 => {
+                    let off = next(&mut rng) % 8192;
+                    let len = (next(&mut rng) % 1024) as usize;
+                    if let Ok(rid) =
+                        mgr.read_file_overlapped(&vfs, fh, off, len, next(&mut rng), None, &rec)
+                    {
+                        reqs.push(rid);
+                    }
+                }
+                5 => {
+                    let ptr = if (next(&mut rng) & 1) == 0 {
+                        Some(next(&mut rng))
+                    } else {
+                        None
+                    };
+                    let _ = mgr.cancel_io_ex(fh, ptr, &rec);
+                }
+                6 => {
+                    if let Some(&rid) = reqs.get((next(&mut rng) as usize) % reqs.len().max(1)) {
+                        let _ = mgr.get_overlapped_result_ex(rid, 0, false, &rec);
+                    } else {
+                        let _ = mgr.get_overlapped_result(
+                            OverlappedRequestId(next(&mut rng)),
+                            false,
+                            0,
+                            &rec,
+                        );
+                    }
+                }
+                7 => {
+                    let bogus = VfsHandle(next(&mut rng));
+                    let _ = mgr.read_file_overlapped(&vfs, bogus, 0, 16, 0, None, &rec);
+                }
+                _ => {
+                    if !ports.is_empty() && (next(&mut rng) % 4) == 0 {
+                        let idx = (next(&mut rng) as usize) % ports.len();
+                        let p = ports.swap_remove(idx);
+                        let _ = mgr.close_port(p, &rec);
+                    } else if !reqs.is_empty() {
+                        let idx = (next(&mut rng) as usize) % reqs.len();
+                        let rid = reqs[idx];
+                        if mgr.release_request(rid) {
+                            reqs.swap_remove(idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        for rid in reqs {
+            let _ = mgr.get_overlapped_result(rid, true, 5_000, &rec);
+            assert!(mgr.release_request(rid));
+        }
+        for p in ports {
+            assert!(mgr.close_port(p, &rec));
+        }
+        assert!(vfs.close_handle(fh, &rec));
+        mgr.on_vfs_handle_closed(fh, &rec);
+        assert_eq!(mgr.open_port_count(), 0);
+        assert_eq!(mgr.active_request_count(), 0);
+        assert_eq!(mgr.retained_request_count(), 0);
         let _ = fs::remove_dir_all(&sandbox);
     }
 }
