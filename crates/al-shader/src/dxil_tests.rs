@@ -10844,25 +10844,25 @@ fn entry306_dxil_sm66_compute_mesh_amp_shader_derivatives() {
             ShaderStage::Compute,
             DXOP_DERIV_COARSE_X,
             "dx.op.derivCoarseX.f32",
-            OP_DPDX,
+            OP_DPDX_COARSE,
         ),
         (
             ShaderStage::Compute,
             DXOP_DERIV_FINE_Y,
             "dx.op.derivFineY.f32",
-            OP_DPDY,
+            OP_DPDY_FINE,
         ),
         (
             ShaderStage::Mesh,
             DXOP_DERIV_FINE_X,
             "dx.op.derivFineX.f32",
-            OP_DPDX,
+            OP_DPDX_FINE,
         ),
         (
             ShaderStage::Amplification,
             DXOP_DERIV_COARSE_Y,
             "dx.op.derivCoarseY.f32",
-            OP_DPDY,
+            OP_DPDY_COARSE,
         ),
     ] {
         let module = build_deriv_module(stage, deriv_op, deriv_name);

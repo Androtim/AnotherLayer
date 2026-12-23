@@ -2151,30 +2151,32 @@ fn parse_function_block(
                             Some(LlvmType::Pointer { addr_space, .. }) => *addr_space,
                             _ => 0,
                         };
-                        let mut walked_elem_ty =
+                        let mut walked_elem_ty: Option<usize> =
                             if rec.code == FUNC_CODE_INST_GEP && rec.ops.len() >= 2 {
-                                rec.ops[1] as usize
+                                Some(rec.ops[1] as usize)
                             } else {
                                 match types.get(ptr_ty) {
-                                    Some(LlvmType::Pointer { pointee, .. }) => *pointee,
-                                    _ => 0,
+                                    Some(LlvmType::Pointer { pointee, .. }) => Some(*pointee),
+                                    _ => None,
                                 }
                             };
-                        for &idx_val in indices.iter().skip(1) {
-                            walked_elem_ty = match types.get(walked_elem_ty) {
-                                Some(LlvmType::Array { elem, .. })
-                                | Some(LlvmType::Vector { elem, .. }) => *elem,
-                                Some(LlvmType::Struct { fields, .. }) => {
-                                    let ci = resolve_const_u32_in_values(idx_val, &values)
-                                        .unwrap_or(0)
-                                        as usize;
-                                    fields.get(ci).copied().unwrap_or(walked_elem_ty)
-                                }
-                                _ => break,
-                            };
+                        if let Some(ref mut cur_ty) = walked_elem_ty {
+                            for &idx_val in indices.iter().skip(1) {
+                                *cur_ty = match types.get(*cur_ty) {
+                                    Some(LlvmType::Array { elem, .. })
+                                    | Some(LlvmType::Vector { elem, .. }) => *elem,
+                                    Some(LlvmType::Struct { fields, .. }) => {
+                                        let ci = resolve_const_u32_in_values(idx_val, &values)
+                                            .unwrap_or(0)
+                                            as usize;
+                                        fields.get(ci).copied().unwrap_or(*cur_ty)
+                                    }
+                                    _ => break,
+                                };
+                            }
                         }
-                        let res_ptr_ty = if walked_elem_ty != 0 {
-                            find_or_insert_ptr_type(types, walked_elem_ty, base_addr_space)?
+                        let res_ptr_ty = if let Some(elem_ty) = walked_elem_ty {
+                            find_or_insert_ptr_type(types, elem_ty, base_addr_space)?
                         } else {
                             ptr_ty
                         };
@@ -12616,18 +12618,19 @@ impl<'a> DxilSpirvCtx<'a> {
                             );
                             self.bitcast_to(spv_ty, sel, self.t_i32)
                         }
-                        DXOP_DERIV_COARSE_X | DXOP_DERIV_FINE_X => {
+                        DXOP_DERIV_COARSE_X | DXOP_DERIV_COARSE_Y | DXOP_DERIV_FINE_X
+                        | DXOP_DERIV_FINE_Y => {
                             let (x, _) =
                                 self.resolve_val_scalar(arg0, func_values, Some(self.t_f32));
+                            self.spv.cap(CAP_DERIVATIVE_CONTROL);
+                            let deriv_op = match opcode {
+                                DXOP_DERIV_COARSE_X => OP_DPDX_COARSE,
+                                DXOP_DERIV_COARSE_Y => OP_DPDY_COARSE,
+                                DXOP_DERIV_FINE_X => OP_DPDX_FINE,
+                                _ => OP_DPDY_FINE,
+                            };
                             let id = self.spv.alloc();
-                            SpvEmitter::inst(&mut self.spv.body, OP_DPDX, &[self.t_f32, id, x]);
-                            self.bitcast_to(spv_ty, id, self.t_f32)
-                        }
-                        DXOP_DERIV_COARSE_Y | DXOP_DERIV_FINE_Y => {
-                            let (x, _) =
-                                self.resolve_val_scalar(arg0, func_values, Some(self.t_f32));
-                            let id = self.spv.alloc();
-                            SpvEmitter::inst(&mut self.spv.body, OP_DPDY, &[self.t_f32, id, x]);
+                            SpvEmitter::inst(&mut self.spv.body, deriv_op, &[self.t_f32, id, x]);
                             self.bitcast_to(spv_ty, id, self.t_f32)
                         }
                         DXOP_LOG => {
