@@ -2475,7 +2475,7 @@ struct BridgeState {
 impl BridgeState {
     fn alloc_gpu_va(&mut self, byte_span: u64) -> u64 {
         let gpu_va = self.next_gpu_va;
-        let stride = byte_span.max(65536).next_multiple_of(65536);
+        let stride = align_up_u64_saturating(byte_span.max(65536), 65536);
         self.next_gpu_va = self.next_gpu_va.saturating_add(stride);
         gpu_va
     }
@@ -9303,6 +9303,35 @@ fn is_valid_mut_ptr<T>(ptr: *mut T) -> bool {
     is_valid_guest_addr(ptr as usize)
 }
 
+const MAX_PRIVATE_DATA_BYTES: u32 = 16 * 1024 * 1024;
+const MAX_SWAPCHAIN_DIM: u32 = 16_384;
+const MAX_DXGI_FORMAT: u32 = 256;
+const MAX_PAGEABLE_BATCH: usize = 65_536;
+const MAX_BUFFER_RESOURCE_BYTES: u64 = 1u64 << 40;
+
+#[inline]
+fn is_valid_slice_range<T>(ptr: *const T, count: usize) -> bool {
+    if count == 0 {
+        return true;
+    }
+    let addr = ptr as usize;
+    if !is_valid_guest_addr(addr) {
+        return false;
+    }
+    let Some(byte_len) = count.checked_mul(size_of::<T>()) else {
+        return false;
+    };
+    let Some(last) = addr.checked_add(byte_len.saturating_sub(1)) else {
+        return false;
+    };
+    last <= MAX_VALID_GUEST_PTR
+}
+
+#[inline]
+fn same_bridge(a: &GuestComObject, b: &GuestComObject) -> bool {
+    Arc::ptr_eq(&a.bridge, &b.bridge)
+}
+
 unsafe fn valid_obj<'a>(this: *mut GuestComObject) -> Option<&'a GuestComObject> {
     if !is_valid_mut_ptr(this) || !this.is_aligned() {
         return None;
@@ -9312,6 +9341,39 @@ unsafe fn valid_obj<'a>(this: *mut GuestComObject) -> Option<&'a GuestComObject>
         return None;
     }
     Some(&*this)
+}
+
+unsafe fn valid_child_of<'a>(
+    owner: &GuestComObject,
+    ptr: *mut GuestComObject,
+    expected_kind: ComObjectKind,
+) -> Option<&'a GuestComObject> {
+    let child = valid_obj(ptr)?;
+    if child.kind != expected_kind || !same_bridge(owner, child) {
+        return None;
+    }
+    Some(child)
+}
+
+fn add_ref_saturating(rc: &AtomicU32) -> u32 {
+    let mut cur = rc.load(Ordering::Relaxed);
+    loop {
+        if cur == u32::MAX {
+            return u32::MAX;
+        }
+        let next = cur + 1;
+        match rc.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+fn try_alloc_zeroed(len: usize) -> Option<Pin<Box<[u8]>>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).ok()?;
+    buf.resize(len, 0);
+    Some(Pin::new(buf.into_boxed_slice()))
 }
 
 fn supports_iid(kind: ComObjectKind, iid: &Guid) -> bool {
@@ -9470,12 +9532,20 @@ unsafe fn iunknown_query_interface_impl(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> i32 {
-    if ppv.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(ppv) {
+        return if ppv.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *ppv = ptr::null_mut();
-    if riid.is_null() {
-        return E_POINTER;
+    if !is_valid_ptr(riid) {
+        return if riid.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
@@ -9500,7 +9570,7 @@ unsafe fn iunknown_query_interface_impl(
         return S_OK;
     }
     if supports_iid(obj.kind, &iid) {
-        obj.ref_count.fetch_add(1, Ordering::Relaxed);
+        add_ref_saturating(&obj.ref_count);
         *ppv = this.cast();
         S_OK
     } else {
@@ -9512,7 +9582,7 @@ unsafe fn iunknown_add_ref_impl(this: *mut GuestComObject) -> u32 {
     let Some(obj) = valid_obj(this) else {
         return 0;
     };
-    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+    add_ref_saturating(&obj.ref_count)
 }
 
 unsafe fn iunknown_release_impl(this: *mut GuestComObject) -> u32 {
@@ -9523,18 +9593,23 @@ unsafe fn iunknown_release_impl(this: *mut GuestComObject) -> u32 {
         return 0;
     }
     let rc_ptr = ptr::addr_of!((*this).ref_count);
-    let prev = (*rc_ptr).fetch_sub(1, Ordering::AcqRel);
-    match prev {
-        0 => {
-            (*rc_ptr).store(0, Ordering::Release);
-            0
+    let mut cur = (*rc_ptr).load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return 0;
         }
-        1 => {
-            let boxed = Box::from_raw(this);
-            drop(boxed);
-            0
+        let next = cur - 1;
+        match (*rc_ptr).compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                if next == 0 {
+                    ptr::write_unaligned(ptr::addr_of_mut!((*this).magic), 0);
+                    let boxed = Box::from_raw(this);
+                    drop(boxed);
+                }
+                return next;
+            }
+            Err(observed) => cur = observed,
         }
-        _ => prev - 1,
     }
 }
 
@@ -9557,14 +9632,21 @@ unsafe fn d3d12_get_device_impl(
     riid: *const Guid,
     pp_device: *mut *mut GuestComObject,
 ) -> i32 {
-    if pp_device.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_device) {
+        return if pp_device.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_device = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if !supports_iid(ComObjectKind::D3d12Device, &iid) {
             return E_NOINTERFACE;
@@ -9600,7 +9682,7 @@ unsafe fn raw_iunknown_add_ref(ptr_val: usize) {
         return;
     }
     let vtbl = ptr::read_unaligned(ptr_val as *const *const *const c_void);
-    if vtbl.is_null() {
+    if !is_valid_ptr(vtbl) {
         return;
     }
     let p_fn = ptr::read_unaligned(vtbl.add(1));
@@ -9618,7 +9700,7 @@ unsafe fn raw_iunknown_release(ptr_val: usize) {
         return;
     }
     let vtbl = ptr::read_unaligned(ptr_val as *const *const *const c_void);
-    if vtbl.is_null() {
+    if !is_valid_ptr(vtbl) {
         return;
     }
     let p_fn = ptr::read_unaligned(vtbl.add(2));
@@ -9640,7 +9722,10 @@ unsafe fn obj_get_private_data_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if guid.is_null() || p_data_size.is_null() {
+    if !is_valid_ptr(guid) || !is_valid_mut_ptr(p_data_size) {
+        return E_INVALIDARG;
+    }
+    if !p_data.is_null() && !is_valid_mut_ptr(p_data) {
         return E_INVALIDARG;
     }
     let gkey = guid_to_key(&ptr::read_unaligned(guid));
@@ -9701,7 +9786,7 @@ unsafe fn obj_set_private_data_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if guid.is_null() {
+    if !is_valid_ptr(guid) {
         return E_INVALIDARG;
     }
     let gkey = guid_to_key(&ptr::read_unaligned(guid));
@@ -9717,7 +9802,9 @@ unsafe fn obj_set_private_data_impl(
             _ => None,
         }
     } else {
-        if !is_valid_ptr(p_data) {
+        if data_size > MAX_PRIVATE_DATA_BYTES
+            || !is_valid_slice_range(p_data.cast::<u8>(), data_size as usize)
+        {
             return E_INVALIDARG;
         }
         let slice = std::slice::from_raw_parts(p_data.cast::<u8>(), data_size as usize);
@@ -9748,7 +9835,7 @@ unsafe fn obj_set_private_data_interface_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if guid.is_null() {
+    if !is_valid_ptr(guid) {
         return E_INVALIDARG;
     }
     let gkey = guid_to_key(&ptr::read_unaligned(guid));
@@ -9811,8 +9898,12 @@ unsafe fn dxgi_factory_enum_adapters_named(
     pp_adapter: *mut *mut GuestComObject,
     symbol_name: &'static str,
 ) -> i32 {
-    if pp_adapter.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_adapter) {
+        return if pp_adapter.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_adapter = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
@@ -9855,8 +9946,12 @@ unsafe fn dxgi_factory_enum_adapter_by_luid_impl(
     riid: *const Guid,
     ppv_adapter: *mut *mut GuestComObject,
 ) -> i32 {
-    if ppv_adapter.is_null() || riid.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(ppv_adapter) || !is_valid_ptr(riid) {
+        return if ppv_adapter.is_null() || riid.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *ppv_adapter = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
@@ -9886,8 +9981,12 @@ unsafe fn dxgi_factory_enum_warp_adapter_impl(
     riid: *const Guid,
     ppv_adapter: *mut *mut GuestComObject,
 ) -> i32 {
-    if ppv_adapter.is_null() || riid.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(ppv_adapter) || !is_valid_ptr(riid) {
+        return if ppv_adapter.is_null() || riid.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *ppv_adapter = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
@@ -9923,8 +10022,12 @@ unsafe fn create_swapchain_common(
     spec: DxgiSwapChainCreateSpec,
     pp_swapchain: *mut *mut GuestComObject,
 ) -> i32 {
-    if pp_swapchain.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_swapchain) {
+        return if pp_swapchain.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_swapchain = ptr::null_mut();
     let DxgiSwapChainCreateSpec {
@@ -9937,6 +10040,9 @@ unsafe fn create_swapchain_common(
         flags,
         d3d11_device,
     } = spec;
+    if width > MAX_SWAPCHAIN_DIM || height > MAX_SWAPCHAIN_DIM || format > MAX_DXGI_FORMAT {
+        return E_INVALIDARG;
+    }
     let w = width.max(64);
     let h = height.max(64);
     let fmt = if format == 0 {
@@ -10127,7 +10233,10 @@ unsafe fn dxgi_factory_create_swapchain_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if p_desc.is_null() {
+    if !is_valid_ptr(p_desc) {
+        if is_valid_mut_ptr(pp_swapchain) {
+            *pp_swapchain = ptr::null_mut();
+        }
         return E_INVALIDARG;
     }
     let desc = ptr::read_unaligned(p_desc);
@@ -10160,11 +10269,17 @@ unsafe fn dxgi_factory_create_swapchain_for_hwnd_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if p_desc.is_null() {
+    if !is_valid_ptr(p_desc) {
+        if is_valid_mut_ptr(pp_swapchain) {
+            *pp_swapchain = ptr::null_mut();
+        }
         return E_INVALIDARG;
     }
     let desc = ptr::read_unaligned(p_desc);
     let fullscreen = if !p_fs_desc.is_null() {
+        if !is_valid_ptr(p_fs_desc) {
+            return E_INVALIDARG;
+        }
         ptr::read_unaligned(p_fs_desc.cast::<DxgiSwapChainFullscreenDesc>()).windowed == 0
     } else {
         false
@@ -10197,7 +10312,10 @@ unsafe fn dxgi_factory_create_swapchain_for_core_window_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if p_desc.is_null() {
+    if !is_valid_ptr(p_desc) {
+        if is_valid_mut_ptr(pp_swapchain) {
+            *pp_swapchain = ptr::null_mut();
+        }
         return E_INVALIDARG;
     }
     let desc = ptr::read_unaligned(p_desc);
@@ -10228,7 +10346,10 @@ unsafe fn dxgi_factory_create_swapchain_for_composition_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if p_desc.is_null() {
+    if !is_valid_ptr(p_desc) {
+        if is_valid_mut_ptr(pp_swapchain) {
+            *pp_swapchain = ptr::null_mut();
+        }
         return E_INVALIDARG;
     }
     let desc = ptr::read_unaligned(p_desc);
@@ -10285,8 +10406,12 @@ unsafe fn dxgi_factory_get_window_association_impl(
     this: *mut GuestComObject,
     p_hwnd: *mut u64,
 ) -> i32 {
-    if p_hwnd.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(p_hwnd) {
+        return if p_hwnd.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
@@ -10360,6 +10485,9 @@ unsafe fn dxgi_factory5_check_feature_support_impl(
     if p_data.is_null() {
         return E_POINTER;
     }
+    if !is_valid_slice_range(p_data.cast::<u8>(), data_size as usize) {
+        return E_INVALIDARG;
+    }
     obj.bridge.recorder.record_hle_call(
         "dxgi.dll",
         "IDXGIFactory5::CheckFeatureSupport",
@@ -10380,12 +10508,20 @@ unsafe fn dxgi_factory6_enum_adapter_by_gpu_preference_impl(
     riid: *const Guid,
     ppv_adapter: *mut *mut GuestComObject,
 ) -> i32 {
-    if ppv_adapter.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(ppv_adapter) {
+        return if ppv_adapter.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *ppv_adapter = ptr::null_mut();
-    if riid.is_null() {
-        return E_POINTER;
+    if !is_valid_ptr(riid) {
+        return if riid.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
@@ -10547,8 +10683,12 @@ unsafe fn dxgi_adapter_get_desc_impl(
     this: *mut GuestComObject,
     p_desc: *mut DxgiAdapterDesc,
 ) -> i32 {
-    if p_desc.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(p_desc) {
+        return if p_desc.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
@@ -10578,8 +10718,12 @@ unsafe fn dxgi_adapter_get_desc1_impl(
     this: *mut GuestComObject,
     p_desc: *mut DxgiAdapterDesc1,
 ) -> i32 {
-    if p_desc.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(p_desc) {
+        return if p_desc.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
@@ -10598,8 +10742,12 @@ unsafe fn dxgi_adapter_get_desc2_impl(
     this: *mut GuestComObject,
     p_desc: *mut DxgiAdapterDesc2,
 ) -> i32 {
-    if p_desc.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(p_desc) {
+        return if p_desc.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
@@ -10632,8 +10780,12 @@ unsafe fn dxgi_adapter_get_desc3_impl(
     this: *mut GuestComObject,
     p_desc: *mut DxgiAdapterDesc3,
 ) -> i32 {
-    if p_desc.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(p_desc) {
+        return if p_desc.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
@@ -10720,8 +10872,12 @@ unsafe fn dxgi_adapter_query_video_memory_info_impl(
     segment_group: u32,
     p_info: *mut DxgiQueryVideoMemoryInfo,
 ) -> i32 {
-    if p_info.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(p_info) {
+        return if p_info.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
@@ -10771,8 +10927,12 @@ unsafe fn dxgi_adapter_enum_outputs_impl(
     output_idx: u32,
     pp_output: *mut *mut GuestComObject,
 ) -> i32 {
-    if pp_output.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_output) {
+        return if pp_output.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_output = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
@@ -10817,7 +10977,7 @@ fn output_device_name_utf16() -> [u16; 32] {
 }
 
 unsafe fn dxgi_output_get_desc_impl(this: *mut GuestComObject, p_desc: *mut DxgiOutputDesc) -> i32 {
-    if p_desc.is_null() {
+    if !is_valid_mut_ptr(p_desc) {
         return E_INVALIDARG;
     }
     if valid_obj(this).is_none() {
@@ -10844,7 +11004,7 @@ unsafe fn dxgi_output6_get_desc1_impl(
     this: *mut GuestComObject,
     p_desc: *mut DxgiOutputDesc1,
 ) -> i32 {
-    if p_desc.is_null() {
+    if !is_valid_mut_ptr(p_desc) {
         return E_INVALIDARG;
     }
     if valid_obj(this).is_none() {
@@ -10881,8 +11041,12 @@ unsafe fn dxgi_output6_check_hardware_composition_support_impl(
     this: *mut GuestComObject,
     p_flags: *mut u32,
 ) -> i32 {
-    if p_flags.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(p_flags) {
+        return if p_flags.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     if valid_obj(this).is_none() {
         return E_INVALIDARG;
@@ -10896,8 +11060,12 @@ unsafe fn dxgi_adapter3_register_budget_notification_impl(
     h_event: *mut c_void,
     p_cookie: *mut u32,
 ) -> i32 {
-    if p_cookie.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(p_cookie) {
+        return if p_cookie.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     ptr::write_unaligned(p_cookie, 0);
     let Some(obj) = valid_obj(this) else {
@@ -11088,7 +11256,7 @@ unsafe fn dxgi_swapchain_present_impl(
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.present_count += 1;
+        st.present_count = st.present_count.saturating_add(1);
         let global_idx = st.present_count;
         let sc = match st.swapchains.get_mut(&obj.id) {
             Some(s) => s,
@@ -11107,8 +11275,8 @@ unsafe fn dxgi_swapchain_present_impl(
             .get(cur_idx)
             .copied()
             .unwrap_or(0);
-        sc.present_count += 1;
-        sc.current_backbuffer = (sc.current_backbuffer + 1) % sc.buffer_count.max(1);
+        sc.present_count = sc.present_count.saturating_add(1);
+        sc.current_backbuffer = sc.current_backbuffer.wrapping_add(1) % sc.buffer_count.max(1);
         (
             global_idx,
             sc.present_count,
@@ -11338,13 +11506,20 @@ unsafe fn dxgi_swapchain_get_buffer_impl(
     riid: *const Guid,
     pp_surface: *mut *mut GuestComObject,
 ) -> i32 {
-    if pp_surface.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_surface) {
+        return if pp_surface.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_surface = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
+    if !riid.is_null() && !is_valid_ptr(riid) {
+        return E_INVALIDARG;
+    }
     let requested_iid = (!riid.is_null()).then(|| ptr::read_unaligned(riid));
     let (res_id, width, height, format, d3d11_state_opt) = {
         let st = obj
@@ -11400,8 +11575,12 @@ unsafe fn dxgi_swapchain_get_desc_impl(
     this: *mut GuestComObject,
     p_desc: *mut DxgiSwapChainDesc,
 ) -> i32 {
-    if p_desc.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(p_desc) {
+        return if p_desc.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
@@ -11443,8 +11622,12 @@ unsafe fn dxgi_swapchain_get_desc1_impl(
     this: *mut GuestComObject,
     p_desc: *mut DxgiSwapChainDesc1,
 ) -> i32 {
-    if p_desc.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(p_desc) {
+        return if p_desc.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
@@ -11520,9 +11703,15 @@ unsafe fn dxgi_swapchain_get_fullscreen_state_impl(
         .get(&obj.id)
         .is_some_and(|sc| sc.fullscreen);
     if !p_fullscreen.is_null() {
+        if !is_valid_mut_ptr(p_fullscreen) {
+            return E_INVALIDARG;
+        }
         ptr::write_unaligned(p_fullscreen, i32::from(fullscreen));
     }
     if !pp_target.is_null() {
+        if !is_valid_mut_ptr(pp_target) {
+            return E_INVALIDARG;
+        }
         *pp_target = if fullscreen {
             obj.bridge.alloc_com(ComObjectKind::DxgiOutput6, 1)
         } else {
@@ -11541,8 +11730,12 @@ unsafe fn dxgi_swapchain_get_fullscreen_desc_impl(
     this: *mut GuestComObject,
     p_desc: *mut DxgiSwapChainFullscreenDesc,
 ) -> i32 {
-    if p_desc.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(p_desc) {
+        return if p_desc.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
@@ -11600,6 +11793,10 @@ unsafe fn dxgi_swapchain_resize_buffers_impl(
         (w, h, Some((cw, ch))) => (if w == 0 { cw } else { w }, if h == 0 { ch } else { h }),
         (w, h, None) => (w, h),
     };
+    if target_w > MAX_SWAPCHAIN_DIM || target_h > MAX_SWAPCHAIN_DIM || new_format > MAX_DXGI_FORMAT
+    {
+        return E_INVALIDARG;
+    }
     let is_zero_minimized = target_w == 0 || target_h == 0;
 
     let mut dropped_bb_ids = Vec::<u64>::new();
@@ -11610,7 +11807,7 @@ unsafe fn dxgi_swapchain_resize_buffers_impl(
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.resize_count += 1;
+        st.resize_count = st.resize_count.saturating_add(1);
         let sc_snapshot = st.swapchains.get(&obj.id).cloned();
         let Some(mut sc) = sc_snapshot else {
             return E_INVALIDARG;
@@ -12306,14 +12503,18 @@ unsafe fn dxgi_swapchain_set_hdr_metadata_impl(
             Vec::new()
         }
         DXGI_HDR_METADATA_TYPE_HDR10 => {
-            if (size as usize) != size_of::<DxgiHdrMetadataHdr10>() || p_metadata.is_null() {
+            if (size as usize) != size_of::<DxgiHdrMetadataHdr10>()
+                || !is_valid_slice_range(p_metadata.cast::<u8>(), size as usize)
+            {
                 return E_INVALIDARG;
             }
             let bytes = std::slice::from_raw_parts(p_metadata.cast::<u8>(), size as usize);
             bytes.to_vec()
         }
         DXGI_HDR_METADATA_TYPE_HDR10PLUS => {
-            if size != DXGI_HDR_METADATA_HDR10PLUS_BYTES || p_metadata.is_null() {
+            if size != DXGI_HDR_METADATA_HDR10PLUS_BYTES
+                || !is_valid_slice_range(p_metadata.cast::<u8>(), size as usize)
+            {
                 return E_INVALIDARG;
             }
             let bytes = std::slice::from_raw_parts(p_metadata.cast::<u8>(), size as usize);
@@ -12374,17 +12575,24 @@ unsafe fn d3d12_dev_create_command_queue_impl(
     riid: *const Guid,
     pp_queue: *mut *mut GuestComObject,
 ) -> i32 {
-    if pp_queue.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_queue) {
+        return if pp_queue.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_queue = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if p_desc.is_null() {
+    if !is_valid_ptr(p_desc) {
         return E_INVALIDARG;
     }
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if !supports_iid(ComObjectKind::D3d12CommandQueue, &iid) {
             return E_NOINTERFACE;
@@ -12415,14 +12623,21 @@ unsafe fn d3d12_dev_create_command_allocator_impl(
     riid: *const Guid,
     pp_alloc: *mut *mut GuestComObject,
 ) -> i32 {
-    if pp_alloc.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_alloc) {
+        return if pp_alloc.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_alloc = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if !supports_iid(ComObjectKind::D3d12CommandAllocator, &iid) {
             return E_NOINTERFACE;
@@ -12600,10 +12815,19 @@ fn bridge_pipeline_cache_identity(bridge: &D3D12ComBridge) -> PipelineCacheIdent
 }
 
 unsafe fn read_guest_bytecode_slice<'a>(addr: u64, len: u64) -> &'a [u8] {
-    if !is_valid_guest_addr_u64(addr) || len == 0 || len > 64 * 1024 * 1024 {
+    if len == 0 || len > 64 * 1024 * 1024 {
         return &[];
     }
-    std::slice::from_raw_parts(addr as usize as *const u8, len as usize)
+    let Ok(addr_usize) = usize::try_from(addr) else {
+        return &[];
+    };
+    let Ok(len_usize) = usize::try_from(len) else {
+        return &[];
+    };
+    if !is_valid_slice_range(addr_usize as *const u8, len_usize) {
+        return &[];
+    }
+    std::slice::from_raw_parts(addr_usize as *const u8, len_usize)
 }
 
 fn hash_input_elements(elems: &[D3d12ExecInputElement], words: &mut Vec<u32>) {
@@ -12712,7 +12936,14 @@ unsafe fn try_load_cached_pso_blob(
     if !is_valid_guest_addr_u64(cached_ptr) || cached_len > 64 * 1024 * 1024 {
         return Err(E_INVALIDARG);
     }
-    let slice = std::slice::from_raw_parts(cached_ptr as usize as *const u8, cached_len as usize);
+    let (Ok(ptr_usize), Ok(len_usize)) = (usize::try_from(cached_ptr), usize::try_from(cached_len))
+    else {
+        return Err(E_INVALIDARG);
+    };
+    if !is_valid_slice_range(ptr_usize as *const u8, len_usize) {
+        return Err(E_INVALIDARG);
+    }
+    let slice = std::slice::from_raw_parts(ptr_usize as *const u8, len_usize);
     let identity = bridge_pipeline_cache_identity(bridge);
     let payload = decode_pipeline_blob(slice, &identity)?;
     if payload.desc_hash != expected_hash || payload.is_compute != expected_is_compute {
@@ -13036,6 +13267,9 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
         return E_INVALIDARG;
     }
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if !supports_iid(ComObjectKind::D3d12PipelineState, &iid) {
             return E_NOINTERFACE;
@@ -13244,6 +13478,9 @@ unsafe fn d3d12_dev_create_compute_pso_impl(
         return E_INVALIDARG;
     };
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if !supports_iid(ComObjectKind::D3d12PipelineState, &iid) {
             return E_NOINTERFACE;
@@ -13358,6 +13595,9 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
         return E_INVALIDARG;
     }
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if !supports_iid(ComObjectKind::D3d12PipelineState, &iid) {
             return E_NOINTERFACE;
@@ -13873,6 +14113,9 @@ unsafe fn d3d12_dev1_create_pipeline_library_impl(
         return E_INVALIDARG;
     };
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if !supports_iid(ComObjectKind::D3d12PipelineLibrary, &iid) {
             return E_NOINTERFACE;
@@ -13881,7 +14124,9 @@ unsafe fn d3d12_dev1_create_pipeline_library_impl(
     let entries = if blob_length == 0 {
         BTreeMap::new()
     } else {
-        if !is_valid_ptr(p_library_blob) || blob_length > 256 * 1024 * 1024 {
+        if blob_length > 256 * 1024 * 1024
+            || !is_valid_slice_range(p_library_blob.cast::<u8>(), blob_length)
+        {
             return E_INVALIDARG;
         }
         let slice = std::slice::from_raw_parts(p_library_blob.cast::<u8>(), blob_length);
@@ -13919,7 +14164,7 @@ unsafe fn d3d12_plib_store_pipeline_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    let Some(pso_obj) = valid_obj(p_pipeline) else {
+    let Some(pso_obj) = valid_child_of(obj, p_pipeline, ComObjectKind::D3d12PipelineState) else {
         return E_INVALIDARG;
     };
     let Some(name) = read_widestring_guest(p_name) else {
@@ -13964,6 +14209,9 @@ unsafe fn d3d12_plib_load_graphics_pipeline_impl(
         return E_INVALIDARG;
     }
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if !supports_iid(ComObjectKind::D3d12PipelineState, &iid) {
             return E_NOINTERFACE;
@@ -14028,6 +14276,9 @@ unsafe fn d3d12_plib_load_compute_pipeline_impl(
         return E_INVALIDARG;
     }
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if !supports_iid(ComObjectKind::D3d12PipelineState, &iid) {
             return E_NOINTERFACE;
@@ -14094,7 +14345,7 @@ unsafe fn d3d12_plib_serialize_impl(
     p_data: *mut c_void,
     data_size_in_bytes: usize,
 ) -> i32 {
-    if p_data.is_null() {
+    if !is_valid_mut_ptr(p_data) || !is_valid_slice_range(p_data.cast::<u8>(), data_size_in_bytes) {
         return E_INVALIDARG;
     }
     let Some(obj) = valid_obj(this) else {
@@ -14138,6 +14389,9 @@ unsafe fn d3d12_plib1_load_pipeline_impl(
         return E_INVALIDARG;
     }
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if !supports_iid(ComObjectKind::D3d12PipelineState, &iid) {
             return E_NOINTERFACE;
@@ -14366,24 +14620,35 @@ unsafe fn d3d12_dev_create_command_list_impl(
     riid: *const Guid,
     pp_cmd_list: *mut *mut GuestComObject,
 ) -> i32 {
-    if pp_cmd_list.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_cmd_list) {
+        return if pp_cmd_list.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_cmd_list = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if valid_obj(p_allocator).is_none() {
+    if valid_child_of(obj, p_allocator, ComObjectKind::D3d12CommandAllocator).is_none() {
         return E_INVALIDARG;
     }
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if !supports_iid(ComObjectKind::D3d12GraphicsCommandList, &iid) {
             return E_NOINTERFACE;
         }
     }
     let mut initial_ops = Vec::new();
-    if let Some(pso) = valid_obj(p_initial_state) {
+    if !p_initial_state.is_null() {
+        let Some(pso) = valid_child_of(obj, p_initial_state, ComObjectKind::D3d12PipelineState)
+        else {
+            return E_INVALIDARG;
+        };
         initial_ops.push(RecordedD3d12Op::SetPipelineState(pso.id));
     }
     let mut st = obj
@@ -14419,17 +14684,24 @@ unsafe fn d3d12_dev_create_descriptor_heap_impl(
     riid: *const Guid,
     pp_heap: *mut *mut GuestComObject,
 ) -> i32 {
-    if pp_heap.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_heap) {
+        return if pp_heap.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_heap = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if p_desc.is_null() {
+    if !is_valid_ptr(p_desc) {
         return E_INVALIDARG;
     }
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if !supports_iid(ComObjectKind::D3d12DescriptorHeap, &iid) {
             return E_NOINTERFACE;
@@ -14477,20 +14749,28 @@ unsafe fn d3d12_dev_create_root_signature_impl(
     riid: *const Guid,
     pp_root_sig: *mut *mut GuestComObject,
 ) -> i32 {
-    if pp_root_sig.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_root_sig) {
+        return if pp_root_sig.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_root_sig = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if !supports_iid(ComObjectKind::D3d12RootSignature, &iid) {
             return E_NOINTERFACE;
         }
     }
-    let bytes = if !p_blob.is_null() && blob_len > 0 && blob_len <= 1024 * 1024 {
+    let bytes = if blob_len > 0 && blob_len <= 1024 * 1024 && is_valid_slice_range(p_blob, blob_len)
+    {
         std::slice::from_raw_parts(p_blob, blob_len).to_vec()
     } else {
         b"ALRS".to_vec()
@@ -14528,7 +14808,7 @@ unsafe fn d3d12_dev_create_cbv_impl(
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let entry = if !p_desc.is_null() {
+    let entry = if is_valid_ptr(p_desc) {
         let base = p_desc.cast::<u8>();
         let buf_va = ptr::read_unaligned(base.cast::<u64>());
         let sz = ptr::read_unaligned(base.add(8).cast::<u32>());
@@ -14583,7 +14863,7 @@ unsafe fn d3d12_dev_create_srv_impl(
             return;
         }
     }
-    let Some(res) = valid_obj(p_resource) else {
+    let Some(res) = valid_child_of(obj, p_resource, ComObjectKind::D3d12Resource) else {
         st.descriptors.insert(dest.ptr, D3d12DescriptorEntry::Empty);
         return;
     };
@@ -14592,7 +14872,7 @@ unsafe fn d3d12_dev_create_srv_impl(
         .get(&res.id)
         .map(|r| r.desc)
         .unwrap_or_default();
-    let entry = if p_desc.is_null() {
+    let entry = if !is_valid_ptr(p_desc) {
         let is_buf = res_desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
         let dim = if is_buf {
             1
@@ -14753,13 +15033,14 @@ unsafe fn d3d12_dev_create_uav_impl(
     let Some(obj) = valid_obj(this) else {
         return;
     };
-    let counter_resource_id = valid_obj(p_counter).map(|c| c.id);
+    let counter_resource_id =
+        valid_child_of(obj, p_counter, ComObjectKind::D3d12Resource).map(|c| c.id);
     let mut st = obj
         .bridge
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !p_desc.is_null() {
+    if is_valid_ptr(p_desc) {
         let base = p_desc.cast::<u8>();
         let view_dim = ptr::read_unaligned(base.add(4).cast::<u32>());
         if view_dim == 11 {
@@ -14869,7 +15150,7 @@ unsafe fn d3d12_dev_create_uav_impl(
                 let first = ptr::read_unaligned(base.add(12).cast::<u32>());
                 let raw_cnt = ptr::read_unaligned(base.add(16).cast::<u32>());
                 let avail_slices = if view_dim == 8 {
-                    (max_slices >> mip_slice).max(1)
+                    (max_slices >> mip_slice.min(31)).max(1)
                 } else {
                     max_slices
                 };
@@ -14926,7 +15207,7 @@ unsafe fn d3d12_dev_create_rtv_impl(
     let Some(obj) = valid_obj(this) else {
         return;
     };
-    let Some(res) = valid_obj(p_resource) else {
+    let Some(res) = valid_child_of(obj, p_resource, ComObjectKind::D3d12Resource) else {
         return;
     };
     let mut st = obj
@@ -14940,7 +15221,7 @@ unsafe fn d3d12_dev_create_rtv_impl(
         .map(|r| r.desc)
         .unwrap_or_default();
     let max_slices = u32::from(res_desc.depth_or_array_size.max(1));
-    let rtv_tuple = if !p_desc.is_null() {
+    let rtv_tuple = if is_valid_ptr(p_desc) {
         let base = p_desc.cast::<u8>();
         let view_dim = ptr::read_unaligned(base.add(4).cast::<u32>());
         match view_dim {
@@ -14950,7 +15231,7 @@ unsafe fn d3d12_dev_create_rtv_impl(
                 let first = ptr::read_unaligned(base.add(12).cast::<u32>());
                 let raw_cnt = ptr::read_unaligned(base.add(16).cast::<u32>());
                 let avail = if view_dim == 8 {
-                    (max_slices >> mip).max(1)
+                    (max_slices >> mip.min(31)).max(1)
                 } else {
                     max_slices
                 };
@@ -14977,7 +15258,7 @@ unsafe fn d3d12_dev_create_rtv_impl(
     } else {
         (0, 0, max_slices)
     };
-    let rtv_dxgi_format = if !p_desc.is_null() {
+    let rtv_dxgi_format = if is_valid_ptr(p_desc) {
         ptr::read_unaligned(p_desc.cast::<u32>())
     } else {
         0
@@ -15006,7 +15287,7 @@ unsafe fn d3d12_dev_create_dsv_impl(
     let Some(obj) = valid_obj(this) else {
         return;
     };
-    let Some(res) = valid_obj(p_resource) else {
+    let Some(res) = valid_child_of(obj, p_resource, ComObjectKind::D3d12Resource) else {
         return;
     };
     let mut st = obj
@@ -15020,7 +15301,7 @@ unsafe fn d3d12_dev_create_dsv_impl(
         .map(|r| r.desc)
         .unwrap_or_default();
     let max_slices = u32::from(res_desc.depth_or_array_size.max(1));
-    let (mip_slice, first_slice, slice_cnt) = if !p_desc.is_null() {
+    let (mip_slice, first_slice, slice_cnt) = if is_valid_ptr(p_desc) {
         let base = p_desc.cast::<u8>();
         let view_dim = ptr::read_unaligned(base.add(4).cast::<u32>());
         match view_dim {
@@ -15066,7 +15347,7 @@ unsafe fn d3d12_dev_create_sampler_impl(
     let Some(obj) = valid_obj(this) else {
         return;
     };
-    let entry = if !p_desc.is_null() {
+    let entry = if is_valid_ptr(p_desc) {
         let base = p_desc.cast::<u8>();
         let border_rgba = [
             ptr::read_unaligned(base.add(28).cast::<f32>()),
@@ -15124,8 +15405,8 @@ unsafe fn d3d12_dev_copy_descriptors_impl(
     let Some(obj) = valid_obj(this) else {
         return;
     };
-    if p_dst_starts.is_null()
-        || p_src_starts.is_null()
+    if !is_valid_ptr(p_dst_starts)
+        || !is_valid_ptr(p_src_starts)
         || num_dst_ranges == 0
         || num_src_ranges == 0
     {
@@ -15133,27 +15414,37 @@ unsafe fn d3d12_dev_copy_descriptors_impl(
     }
     let inc = u64::from(DESCRIPTOR_INCREMENT_SIZE);
     let mut dst_handles = Vec::new();
-    for i in 0..(num_dst_ranges as usize).min(1024) {
+    let dst_ranges = (num_dst_ranges as usize).min(1024);
+    let dst_sizes_valid = !p_dst_sizes.is_null() && is_valid_slice_range(p_dst_sizes, dst_ranges);
+    if !is_valid_slice_range(p_dst_starts, dst_ranges) {
+        return;
+    }
+    for i in 0..dst_ranges {
         let base = ptr::read_unaligned(p_dst_starts.add(i)).ptr;
-        let cnt = if p_dst_sizes.is_null() {
-            1
-        } else {
+        let cnt = if dst_sizes_valid {
             ptr::read_unaligned(p_dst_sizes.add(i))
+        } else {
+            1
         };
         for j in 0..cnt.min(4096) {
-            dst_handles.push(base.saturating_add(u64::from(j) * inc));
+            dst_handles.push(base.saturating_add(u64::from(j).saturating_mul(inc)));
         }
     }
     let mut src_handles = Vec::new();
-    for i in 0..(num_src_ranges as usize).min(1024) {
+    let src_ranges = (num_src_ranges as usize).min(1024);
+    let src_sizes_valid = !p_src_sizes.is_null() && is_valid_slice_range(p_src_sizes, src_ranges);
+    if !is_valid_slice_range(p_src_starts, src_ranges) {
+        return;
+    }
+    for i in 0..src_ranges {
         let base = ptr::read_unaligned(p_src_starts.add(i)).ptr;
-        let cnt = if p_src_sizes.is_null() {
-            1
-        } else {
+        let cnt = if src_sizes_valid {
             ptr::read_unaligned(p_src_sizes.add(i))
+        } else {
+            1
         };
         for j in 0..cnt.min(4096) {
-            src_handles.push(base.saturating_add(u64::from(j) * inc));
+            src_handles.push(base.saturating_add(u64::from(j).saturating_mul(inc)));
         }
     }
     let mut st = obj
@@ -15275,17 +15566,24 @@ unsafe fn d3d12_dev_create_committed_resource_core(
     pp_resource: *mut *mut GuestComObject,
     api_name: &str,
 ) -> i32 {
-    if pp_resource.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_resource) {
+        return if pp_resource.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_resource = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if p_heap_props.is_null() || p_desc.is_null() {
+    if !is_valid_ptr(p_heap_props) || !is_valid_ptr(p_desc) {
         return E_INVALIDARG;
     }
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if !supports_iid(ComObjectKind::D3d12Resource, &iid) {
             return E_NOINTERFACE;
@@ -15295,6 +15593,9 @@ unsafe fn d3d12_dev_create_committed_resource_core(
     let eff_heap_kind = effective_heap_kind(&heap);
     let host_upload_capable = heap_props_host_upload_capable(&heap, eff_heap_kind);
     let desc = ptr::read_unaligned(p_desc);
+    if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER && desc.width > MAX_BUFFER_RESOURCE_BYTES {
+        return E_OUTOFMEMORY;
+    }
     let backing_len = resource_backing_len(&desc);
     let has_live_vk = obj
         .bridge
@@ -15305,7 +15606,10 @@ unsafe fn d3d12_dev_create_committed_resource_core(
     // DEFAULT heap (kind == 1) resources live in GPU VRAM when Vulkan is active; avoid
     // eagerly allocating multi-GiB mirror buffers in system RAM unless mapped or in CPU fallback.
     let cpu_backing = if (eff_heap_kind != 1 || !has_live_vk) && backing_len > 0 {
-        Some(Pin::new(vec![0u8; backing_len].into_boxed_slice()))
+        match try_alloc_zeroed(backing_len) {
+            Some(buf) => Some(buf),
+            None => return E_OUTOFMEMORY,
+        }
     } else {
         None
     };
@@ -15489,6 +15793,9 @@ unsafe fn d3d12_dev4_create_command_list1_impl(
         return E_INVALIDARG;
     };
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if !supports_iid(ComObjectKind::D3d12GraphicsCommandList, &iid) {
             return E_NOINTERFACE;
@@ -15562,14 +15869,21 @@ unsafe fn d3d12_dev_create_fence_impl(
     riid: *const Guid,
     pp_fence: *mut *mut GuestComObject,
 ) -> i32 {
-    if pp_fence.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_fence) {
+        return if pp_fence.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_fence = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if !supports_iid(ComObjectKind::D3d12Fence, &iid) {
             return E_NOINTERFACE;
@@ -15865,8 +16179,18 @@ unsafe fn d3d12_dev_check_feature_support_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if p_feature_support_data.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(p_feature_support_data) {
+        return if p_feature_support_data.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
+    }
+    if !is_valid_slice_range(
+        p_feature_support_data.cast::<u8>(),
+        feature_support_data_size as usize,
+    ) {
+        return E_INVALIDARG;
     }
     match feature {
         // D3D12_FEATURE_D3D12_OPTIONS (0)
@@ -16066,12 +16390,15 @@ unsafe fn d3d12_dev_check_feature_support_impl(
             let mut fl =
                 ptr::read_unaligned(p_feature_support_data.cast::<D3d12FeatureDataFeatureLevels>());
             let mut best = 0xC100u32; // D3D_FEATURE_LEVEL_12_1
-            if !fl.p_feature_levels_requested.is_null() && fl.num_feature_levels > 0 {
+            if is_valid_ptr(fl.p_feature_levels_requested) && fl.num_feature_levels > 0 {
                 let mut picked = 0u32;
-                for i in 0..(fl.num_feature_levels as usize).min(16) {
-                    let cand = ptr::read_unaligned(fl.p_feature_levels_requested.add(i));
-                    if cand <= 0xC100 && cand > picked {
-                        picked = cand;
+                let n = (fl.num_feature_levels as usize).min(16);
+                if is_valid_slice_range(fl.p_feature_levels_requested, n) {
+                    for i in 0..n {
+                        let cand = ptr::read_unaligned(fl.p_feature_levels_requested.add(i));
+                        if cand <= 0xC100 && cand > picked {
+                            picked = cand;
+                        }
                     }
                 }
                 if picked != 0 {
@@ -16270,27 +16597,26 @@ unsafe fn d3d12_dev_get_resource_allocation_info_impl(
                     vk_align.max(65536)
                 };
                 let eff_sz = if is_small_4k {
-                    vk_sz.max(raw_bytes).next_multiple_of(4096).max(4096)
+                    align_up_u64_saturating(vk_sz.max(raw_bytes), 4096).max(4096)
                 } else {
-                    vk_sz.max(raw_bytes).next_multiple_of(eff_align).max(65536)
+                    align_up_u64_saturating(vk_sz.max(raw_bytes), eff_align).max(65536)
                 };
                 align = align.max(eff_align);
-                let aligned_total = total.next_multiple_of(eff_align);
+                let aligned_total = align_up_u64_saturating(total, eff_align);
                 total = aligned_total.saturating_add(eff_sz);
             } else {
                 if small_4k_requested {
                     align = align.max(4096);
-                    total = total
-                        .next_multiple_of(4096)
-                        .saturating_add(raw_bytes.next_multiple_of(4096).max(4096));
+                    total = align_up_u64_saturating(total, 4096)
+                        .saturating_add(align_up_u64_saturating(raw_bytes, 4096).max(4096));
                 } else {
                     align = align.max(65536);
                     let sz = if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-                        desc.width.next_multiple_of(65536).max(65536)
+                        align_up_u64_saturating(desc.width, 65536).max(65536)
                     } else {
-                        raw_bytes.next_multiple_of(65536).max(65536)
+                        align_up_u64_saturating(raw_bytes, 65536).max(65536)
                     };
-                    total = total.next_multiple_of(65536).saturating_add(sz);
+                    total = align_up_u64_saturating(total, 65536).saturating_add(sz);
                 }
             }
         }
@@ -16357,7 +16683,7 @@ unsafe fn d3d12_dev_get_resource_allocation_info1_impl(
                 p_resource_descs.add(i),
             );
             let align = single.alignment.max(4096);
-            let offset = total_size.next_multiple_of(align);
+            let offset = align_up_u64_saturating(total_size, align);
             if !p_resource_allocation_info1.is_null() {
                 ptr::write_unaligned(
                     p_resource_allocation_info1.add(i),
@@ -16445,17 +16771,24 @@ unsafe fn d3d12_dev_create_heap_impl(
     riid: *const Guid,
     pp_heap: *mut *mut GuestComObject,
 ) -> i32 {
-    if pp_heap.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_heap) {
+        return if pp_heap.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_heap = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if p_desc.is_null() {
+    if !is_valid_ptr(p_desc) {
         return E_INVALIDARG;
     }
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if !supports_iid(ComObjectKind::D3d12Heap, &iid) {
             return E_NOINTERFACE;
@@ -16465,6 +16798,9 @@ unsafe fn d3d12_dev_create_heap_impl(
     let eff_heap_kind = effective_heap_kind(&desc.properties);
     let host_upload_capable = heap_props_host_upload_capable(&desc.properties, eff_heap_kind);
     let len = (desc.size_in_bytes as usize).clamp(4096, 128 * 1024 * 1024);
+    let Some(data) = try_alloc_zeroed(len) else {
+        return E_OUTOFMEMORY;
+    };
     let vram_charged_bytes = if eff_heap_kind == 1 {
         desc.size_in_bytes
     } else {
@@ -16486,7 +16822,7 @@ unsafe fn d3d12_dev_create_heap_impl(
             desc,
             heap_kind: eff_heap_kind,
             host_upload_capable,
-            data: Pin::new(vec![0u8; len].into_boxed_slice()),
+            data,
             vram_charged_bytes,
             placed_ref_count: 0,
             com_released: false,
@@ -16526,20 +16862,27 @@ unsafe fn d3d12_dev_create_placed_resource_impl(
     riid: *const Guid,
     pp_resource: *mut *mut GuestComObject,
 ) -> i32 {
-    if pp_resource.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_resource) {
+        return if pp_resource.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_resource = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    let Some(heap_obj) = valid_obj(p_heap) else {
+    let Some(heap_obj) = valid_child_of(obj, p_heap, ComObjectKind::D3d12Heap) else {
         return E_INVALIDARG;
     };
-    if p_desc.is_null() {
+    if !is_valid_ptr(p_desc) {
         return E_INVALIDARG;
     }
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if !supports_iid(ComObjectKind::D3d12Resource, &iid) {
             return E_NOINTERFACE;
@@ -16547,6 +16890,12 @@ unsafe fn d3d12_dev_create_placed_resource_impl(
     }
     let desc = ptr::read_unaligned(p_desc);
     let needed = resource_backing_len(&desc);
+    let Ok(heap_offset_usize) = usize::try_from(heap_offset) else {
+        return E_INVALIDARG;
+    };
+    let Some(end_offset) = heap_offset_usize.checked_add(needed) else {
+        return E_INVALIDARG;
+    };
     let mut st = obj
         .bridge
         .state
@@ -16557,10 +16906,10 @@ unsafe fn d3d12_dev_create_placed_resource_impl(
     };
     let heap_kind = heap.heap_kind;
     let host_upload_capable = heap.host_upload_capable || matches!(heap_kind, 2 | 4);
-    if (heap_offset as usize).saturating_add(needed) > heap.data.len() {
+    if end_offset > heap.data.len() {
         return E_INVALIDARG;
     }
-    heap.placed_ref_count += 1;
+    heap.placed_ref_count = heap.placed_ref_count.saturating_add(1);
     let id = st.next_id;
     st.next_id += 1;
     let va_span = if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -16611,6 +16960,9 @@ unsafe fn d3d12_dev_create_reserved_resource_core(
         return E_INVALIDARG;
     };
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if !supports_iid(ComObjectKind::D3d12Resource, &iid) {
             return E_NOINTERFACE;
@@ -16821,7 +17173,7 @@ unsafe fn d3d12_dev_get_resource_tiling_impl(
     let Some(obj) = valid_obj(this) else {
         return;
     };
-    let Some(res_obj) = valid_obj(p_tiled_resource) else {
+    let Some(res_obj) = valid_child_of(obj, p_tiled_resource, ComObjectKind::D3d12Resource) else {
         return;
     };
     let tiling = {
@@ -16846,13 +17198,18 @@ unsafe fn d3d12_dev_get_resource_tiling_impl(
             return;
         }
     };
-    if !p_num_tiles_for_entire_resource.is_null() {
+    if !is_valid_mut_ptr(p_num_tiles_for_entire_resource)
+        && !p_num_tiles_for_entire_resource.is_null()
+    {
+        return;
+    }
+    if is_valid_mut_ptr(p_num_tiles_for_entire_resource) {
         ptr::write_unaligned(
             p_num_tiles_for_entire_resource,
             tiling.num_tiles_for_entire_resource,
         );
     }
-    if !p_packed_mip_desc.is_null() {
+    if is_valid_mut_ptr(p_packed_mip_desc) {
         ptr::write_unaligned(
             p_packed_mip_desc,
             D3d12PackedMipInfo {
@@ -16865,7 +17222,7 @@ unsafe fn d3d12_dev_get_resource_tiling_impl(
             },
         );
     }
-    if !p_standard_tile_shape.is_null() {
+    if is_valid_mut_ptr(p_standard_tile_shape) {
         ptr::write_unaligned(
             p_standard_tile_shape,
             D3d12TileShape {
@@ -16875,12 +17232,12 @@ unsafe fn d3d12_dev_get_resource_tiling_impl(
             },
         );
     }
-    if !p_num_subresource_tilings.is_null() {
+    if is_valid_mut_ptr(p_num_subresource_tilings) {
         let first = first_subresource_tiling_to_get as usize;
         let avail = tiling.subresource_tilings.len().saturating_sub(first);
         if p_subresource_tilings.is_null() {
             ptr::write_unaligned(p_num_subresource_tilings, avail as u32);
-        } else {
+        } else if is_valid_mut_ptr(p_subresource_tilings) {
             let cap = ptr::read_unaligned(p_num_subresource_tilings) as usize;
             let count = cap.min(avail);
             for (i, sub) in tiling.subresource_tilings[first..first + count]
@@ -16904,19 +17261,29 @@ unsafe fn d3d12_dev_get_resource_tiling_impl(
 }
 
 unsafe fn collect_pageable_ids(
+    owner: &GuestComObject,
     num_objects: u32,
     pp_objects: *const *mut GuestComObject,
 ) -> Option<Vec<u64>> {
     if num_objects == 0 {
         return Some(Vec::new());
     }
-    if !is_valid_ptr(pp_objects) {
+    let count = num_objects as usize;
+    if count > MAX_PAGEABLE_BATCH || !is_valid_slice_range(pp_objects, count) {
         return None;
     }
-    let mut ids = Vec::with_capacity((num_objects as usize).min(4096));
-    for i in 0..(num_objects as usize) {
+    let mut ids = Vec::with_capacity(count.min(4096));
+    for i in 0..count {
         let ptr_obj = ptr::read_unaligned(pp_objects.add(i));
         let obj = valid_obj(ptr_obj)?;
+        if !same_bridge(owner, obj)
+            || !matches!(
+                obj.kind,
+                ComObjectKind::D3d12Resource | ComObjectKind::D3d12Heap
+            )
+        {
+            return None;
+        }
         ids.push(obj.id);
     }
     Some(ids)
@@ -17007,7 +17374,7 @@ unsafe fn d3d12_dev_make_resident_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    let Some(ids) = collect_pageable_ids(num_objects, pp_objects) else {
+    let Some(ids) = collect_pageable_ids(obj, num_objects, pp_objects) else {
         return E_INVALIDARG;
     };
     let hr = apply_make_resident_ids(&obj.bridge, &ids, false);
@@ -17029,7 +17396,7 @@ unsafe fn d3d12_dev_evict_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    let Some(ids) = collect_pageable_ids(num_objects, pp_objects) else {
+    let Some(ids) = collect_pageable_ids(obj, num_objects, pp_objects) else {
         return E_INVALIDARG;
     };
     let mut evict_res = Vec::new();
@@ -17092,12 +17459,15 @@ unsafe fn d3d12_dev1_set_residency_priority_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if num_objects > 0 && p_priorities.is_null() {
+    if num_objects > 0 && !is_valid_ptr(p_priorities) {
         return E_INVALIDARG;
     }
-    let Some(ids) = collect_pageable_ids(num_objects, pp_objects) else {
+    let Some(ids) = collect_pageable_ids(obj, num_objects, pp_objects) else {
         return E_INVALIDARG;
     };
+    if !is_valid_slice_range(p_priorities, ids.len()) {
+        return E_INVALIDARG;
+    }
     {
         let mut st = obj
             .bridge
@@ -17132,10 +17502,10 @@ unsafe fn d3d12_dev3_enqueue_make_resident_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    let Some(fence_obj) = valid_obj(p_fence_to_signal) else {
+    let Some(fence_obj) = valid_child_of(obj, p_fence_to_signal, ComObjectKind::D3d12Fence) else {
         return E_INVALIDARG;
     };
-    let Some(ids) = collect_pageable_ids(num_objects, pp_objects) else {
+    let Some(ids) = collect_pageable_ids(obj, num_objects, pp_objects) else {
         return E_INVALIDARG;
     };
     let deny_overbudget = (flags & D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET) != 0;
@@ -17262,11 +17632,11 @@ unsafe fn d3d12_dev_get_copyable_footprints_impl(
     p_total_bytes: *mut u64,
 ) {
     let _ = valid_obj(this);
-    if p_resource_desc.is_null() {
+    if !is_valid_ptr(p_resource_desc) {
         return;
     }
     if num_subresources == 0 {
-        if !p_total_bytes.is_null() {
+        if is_valid_mut_ptr(p_total_bytes) {
             ptr::write_unaligned(p_total_bytes, 0);
         }
         return;
@@ -17274,10 +17644,11 @@ unsafe fn d3d12_dev_get_copyable_footprints_impl(
     let desc = ptr::read_unaligned(p_resource_desc);
     let mut offset = base_offset;
     let mut total = 0u64;
-    for i in 0..num_subresources as usize {
+    let count = (num_subresources as usize).min(4096);
+    for i in 0..count {
         let sub = (first_subresource as usize).saturating_add(i);
         let info = compute_subresource_footprint(&desc, sub);
-        if !p_layouts.is_null() {
+        if is_valid_mut_ptr(p_layouts) {
             ptr::write_unaligned(
                 p_layouts.add(i),
                 D3d12PlacedSubresourceFootprint {
@@ -17292,10 +17663,10 @@ unsafe fn d3d12_dev_get_copyable_footprints_impl(
                 },
             );
         }
-        if !p_num_rows.is_null() {
+        if is_valid_mut_ptr(p_num_rows) {
             ptr::write_unaligned(p_num_rows.add(i), info.num_rows);
         }
-        if !p_row_size_in_bytes.is_null() {
+        if is_valid_mut_ptr(p_row_size_in_bytes) {
             ptr::write_unaligned(p_row_size_in_bytes.add(i), info.row_bytes);
         }
         total = offset
@@ -17306,7 +17677,7 @@ unsafe fn d3d12_dev_get_copyable_footprints_impl(
             D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
         ));
     }
-    if !p_total_bytes.is_null() {
+    if is_valid_mut_ptr(p_total_bytes) {
         ptr::write_unaligned(p_total_bytes, total);
     }
 }
@@ -17317,14 +17688,21 @@ unsafe fn d3d12_dev_create_query_heap_impl(
     riid: *const Guid,
     pp_heap: *mut *mut GuestComObject,
 ) -> i32 {
-    if pp_heap.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_heap) {
+        return if pp_heap.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_heap = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if !supports_iid(ComObjectKind::D3d12QueryHeap, &iid) {
             return E_NOINTERFACE;
@@ -17336,8 +17714,10 @@ unsafe fn d3d12_dev_create_query_heap_impl(
             count: 16,
             node_mask: 0,
         }
-    } else {
+    } else if is_valid_ptr(p_desc) {
         ptr::read_unaligned(p_desc)
+    } else {
+        return E_INVALIDARG;
     };
     let eff_desc = D3d12QueryHeapDesc {
         count: desc.count.max(1),
@@ -17379,14 +17759,21 @@ unsafe fn d3d12_dev_create_command_signature_impl(
     riid: *const Guid,
     pp_sig: *mut *mut GuestComObject,
 ) -> i32 {
-    if pp_sig.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_sig) {
+        return if pp_sig.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_sig = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
     if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if !supports_iid(ComObjectKind::D3d12CommandSignature, &iid) {
             return E_NOINTERFACE;
@@ -17397,34 +17784,39 @@ unsafe fn d3d12_dev_create_command_signature_impl(
         args: vec![D3d12IndirectArgKind::DrawIndexed],
     };
     if !p_desc.is_null() {
+        if !is_valid_ptr(p_desc) {
+            return E_INVALIDARG;
+        }
         let desc = ptr::read_unaligned(p_desc);
         let mut args = Vec::new();
-        if is_valid_guest_addr_u64(desc.p_argument_descs) && desc.num_argument_descs > 0 {
+        if desc.num_argument_descs > 0 {
             let cnt = (desc.num_argument_descs as usize).min(32);
-            let base = desc.p_argument_descs as usize as *const u8;
-            for i in 0..cnt {
-                let ap = base.add(i * 16);
-                let kind = ptr::read_unaligned(ap.cast::<u32>());
-                let f0 = ptr::read_unaligned(ap.add(4).cast::<u32>());
-                let f1 = ptr::read_unaligned(ap.add(8).cast::<u32>());
-                let f2 = ptr::read_unaligned(ap.add(12).cast::<u32>());
-                let item = match kind {
-                    0 => D3d12IndirectArgKind::Draw,
-                    1 => D3d12IndirectArgKind::DrawIndexed,
-                    2 => D3d12IndirectArgKind::Dispatch,
-                    3 => D3d12IndirectArgKind::VertexBufferView { slot: f0 },
-                    4 => D3d12IndirectArgKind::IndexBufferView,
-                    5 => D3d12IndirectArgKind::Constant {
-                        root_param_idx: f0,
-                        dest_offset: f1,
-                        num_values: f2.max(1),
-                    },
-                    6 => D3d12IndirectArgKind::Cbv { root_param_idx: f0 },
-                    7 => D3d12IndirectArgKind::Srv { root_param_idx: f0 },
-                    8 => D3d12IndirectArgKind::Uav { root_param_idx: f0 },
-                    _ => D3d12IndirectArgKind::DrawIndexed,
-                };
-                args.push(item);
+            if is_valid_slice_range(desc.p_argument_descs as usize as *const u8, cnt * 16) {
+                let base = desc.p_argument_descs as usize as *const u8;
+                for i in 0..cnt {
+                    let ap = base.add(i * 16);
+                    let kind = ptr::read_unaligned(ap.cast::<u32>());
+                    let f0 = ptr::read_unaligned(ap.add(4).cast::<u32>());
+                    let f1 = ptr::read_unaligned(ap.add(8).cast::<u32>());
+                    let f2 = ptr::read_unaligned(ap.add(12).cast::<u32>());
+                    let item = match kind {
+                        0 => D3d12IndirectArgKind::Draw,
+                        1 => D3d12IndirectArgKind::DrawIndexed,
+                        2 => D3d12IndirectArgKind::Dispatch,
+                        3 => D3d12IndirectArgKind::VertexBufferView { slot: f0 },
+                        4 => D3d12IndirectArgKind::IndexBufferView,
+                        5 => D3d12IndirectArgKind::Constant {
+                            root_param_idx: f0,
+                            dest_offset: f1,
+                            num_values: f2.max(1),
+                        },
+                        6 => D3d12IndirectArgKind::Cbv { root_param_idx: f0 },
+                        7 => D3d12IndirectArgKind::Srv { root_param_idx: f0 },
+                        8 => D3d12IndirectArgKind::Uav { root_param_idx: f0 },
+                        _ => D3d12IndirectArgKind::DrawIndexed,
+                    };
+                    args.push(item);
+                }
             }
         }
         let min_stride: u32 = if args.is_empty() {
@@ -17585,9 +17977,18 @@ unsafe fn d3d12_dev5_get_rt_prebuild_info_impl(
     } else {
         let num_descs = u64::from(inputs.num_descs.max(1));
         D3d12RaytracingAsPrebuildInfo {
-            result_data_max_size_in_bytes: (num_descs * 256).next_multiple_of(256).max(4096),
-            scratch_data_size_in_bytes: (num_descs * 256).next_multiple_of(256).max(4096),
-            update_scratch_data_size_in_bytes: (num_descs * 128).next_multiple_of(256).max(2048),
+            result_data_max_size_in_bytes: align_up_u64_saturating(
+                num_descs.saturating_mul(256),
+                256,
+            )
+            .max(4096),
+            scratch_data_size_in_bytes: align_up_u64_saturating(num_descs.saturating_mul(256), 256)
+                .max(4096),
+            update_scratch_data_size_in_bytes: align_up_u64_saturating(
+                num_descs.saturating_mul(128),
+                256,
+            )
+            .max(2048),
         }
     };
     ptr::write_unaligned(p_info, info);
@@ -17615,14 +18016,14 @@ fn compute_local_cbv_byte_offsets(parsed_rs: &ParsedRootSignature) -> BTreeMap<u
                 reg_space,
                 ..
             } => {
-                byte_off = byte_off.next_multiple_of(8);
+                byte_off = align_up_u32_saturating(byte_off, 8);
                 if kind == 2 && reg_space == 0 {
                     offsets.insert(shader_reg, byte_off);
                 }
                 byte_off = byte_off.saturating_add(8);
             }
             ParsedRootParam::DescriptorTable { .. } => {
-                byte_off = byte_off.next_multiple_of(8).saturating_add(8);
+                byte_off = align_up_u32_saturating(byte_off, 8).saturating_add(8);
             }
         }
     }
@@ -17647,14 +18048,21 @@ unsafe fn d3d12_dev5_create_state_object_impl(
     riid: *const Guid,
     pp_state_object: *mut *mut GuestComObject,
 ) -> i32 {
-    if pp_state_object.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_state_object) {
+        return if pp_state_object.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_state_object = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
     let ret_props = if !riid.is_null() {
+        if !is_valid_ptr(riid) {
+            return E_INVALIDARG;
+        }
         let iid = ptr::read_unaligned(riid);
         if iid == IID_ID3D12_STATE_OBJECT_PROPERTIES {
             true
@@ -17666,7 +18074,7 @@ unsafe fn d3d12_dev5_create_state_object_impl(
     } else {
         false
     };
-    if p_desc.is_null() {
+    if !is_valid_ptr(p_desc) {
         return E_INVALIDARG;
     }
     let desc = ptr::read_unaligned(p_desc);
@@ -18351,13 +18759,18 @@ unsafe fn d3d12_queue_execute_command_lists_impl(
     let Some(obj) = valid_obj(this) else {
         return;
     };
-    if num_lists == 0 || pp_lists.is_null() {
+    if num_lists == 0 || !is_valid_ptr(pp_lists) {
         return;
     }
-    let mut ids = Vec::with_capacity(num_lists as usize);
-    for idx in 0..(num_lists as usize) {
+    let count = (num_lists as usize).min(4096);
+    if !is_valid_slice_range(pp_lists, count) {
+        return;
+    }
+    let mut ids = Vec::with_capacity(count);
+    for idx in 0..count {
         let cmd_ptr = ptr::read_unaligned(pp_lists.add(idx));
-        if let Some(cmd_obj) = valid_obj(cmd_ptr) {
+        if let Some(cmd_obj) = valid_child_of(obj, cmd_ptr, ComObjectKind::D3d12GraphicsCommandList)
+        {
             ids.push(cmd_obj.id);
         }
     }
@@ -18633,7 +19046,7 @@ unsafe fn d3d12_queue_signal_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    let Some(fence_obj) = valid_obj(p_fence) else {
+    let Some(fence_obj) = valid_child_of(obj, p_fence, ComObjectKind::D3d12Fence) else {
         return E_INVALIDARG;
     };
     let has_vk = obj.bridge.vk_exec.lock().is_ok_and(|g| g.is_some());
@@ -18669,7 +19082,7 @@ unsafe fn d3d12_queue_signal_impl(
                 true
             }
         });
-        st.fence_signals += 1;
+        st.fence_signals = st.fence_signals.saturating_add(1);
         (qkind, waits, evs)
     };
     let waiter = {
@@ -18728,7 +19141,7 @@ unsafe fn d3d12_queue_wait_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    let Some(fence_obj) = valid_obj(p_fence) else {
+    let Some(fence_obj) = valid_child_of(obj, p_fence, ComObjectKind::D3d12Fence) else {
         return E_INVALIDARG;
     };
     {
@@ -18737,6 +19150,9 @@ unsafe fn d3d12_queue_wait_impl(
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !st.fences.contains_key(&fence_obj.id) {
+            return E_INVALIDARG;
+        }
         st.pending_queue_waits
             .entry(obj.id)
             .or_default()
@@ -18820,10 +19236,10 @@ unsafe fn d3d12_queue_update_tile_mappings_impl(
     let Some(obj) = valid_obj(this) else {
         return;
     };
-    let Some(res_obj) = valid_obj(p_resource) else {
+    let Some(res_obj) = valid_child_of(obj, p_resource, ComObjectKind::D3d12Resource) else {
         return;
     };
-    let heap_id = valid_obj(p_heap).map(|h| h.id);
+    let heap_id = valid_child_of(obj, p_heap, ComObjectKind::D3d12Heap).map(|h| h.id);
     let mut regions: Vec<(D3d12ExecTileCoordinate, D3d12ExecTileRegion)> =
         if num_resource_regions == 0 {
             let total_tiles = obj
@@ -18845,14 +19261,19 @@ unsafe fn d3d12_queue_update_tile_mappings_impl(
                 },
             )]
         } else {
-            let mut out = Vec::with_capacity(num_resource_regions as usize);
-            for i in 0..(num_resource_regions as usize) {
-                let c = if p_resource_region_start_coordinates.is_null() {
-                    D3d12TiledResourceCoordinate::default()
-                } else {
+            let region_cnt = (num_resource_regions as usize).min(4096);
+            let coords_ok = is_valid_slice_range(p_resource_region_start_coordinates, region_cnt);
+            let sizes_ok = is_valid_slice_range(p_resource_region_sizes, region_cnt);
+            let mut out = Vec::with_capacity(region_cnt);
+            for i in 0..region_cnt {
+                let c = if coords_ok {
                     ptr::read_unaligned(p_resource_region_start_coordinates.add(i))
+                } else {
+                    D3d12TiledResourceCoordinate::default()
                 };
-                let r = if p_resource_region_sizes.is_null() {
+                let r = if sizes_ok {
+                    ptr::read_unaligned(p_resource_region_sizes.add(i))
+                } else {
                     D3d12TileRegionSize {
                         num_tiles: 1,
                         use_box: 1,
@@ -18860,8 +19281,6 @@ unsafe fn d3d12_queue_update_tile_mappings_impl(
                         height: 1,
                         depth: 1,
                     }
-                } else {
-                    ptr::read_unaligned(p_resource_region_sizes.add(i))
                 };
                 out.push((
                     D3d12ExecTileCoordinate {
@@ -18892,7 +19311,7 @@ unsafe fn d3d12_queue_update_tile_mappings_impl(
                 r.num_tiles
             }
         })
-        .sum();
+        .fold(0u32, u32::saturating_add);
     if regions.len() == 1 && regions[0].1.num_tiles == 0 && !regions[0].1.use_box {
         let total_tiles = obj
             .bridge
@@ -18904,26 +19323,28 @@ unsafe fn d3d12_queue_update_tile_mappings_impl(
             .map_or(0, |t| t.num_tiles_for_entire_resource);
         regions[0].1.num_tiles = total_tiles;
     }
-    let mut ranges = Vec::with_capacity(num_ranges as usize);
-    for i in 0..(num_ranges as usize) {
-        let raw_flag = if p_range_flags.is_null() {
-            0
-        } else {
+    let range_cnt = (num_ranges as usize).min(4096);
+    let flags_ok = is_valid_slice_range(p_range_flags, range_cnt);
+    let offsets_ok = is_valid_slice_range(p_heap_range_start_offsets, range_cnt);
+    let counts_ok = is_valid_slice_range(p_range_tile_counts, range_cnt);
+    let mut ranges = Vec::with_capacity(range_cnt);
+    for i in 0..range_cnt {
+        let raw_flag = if flags_ok {
             ptr::read_unaligned(p_range_flags.add(i))
-        };
-        let heap_off = if p_heap_range_start_offsets.is_null() {
+        } else {
             0
-        } else {
-            ptr::read_unaligned(p_heap_range_start_offsets.add(i))
         };
-        let tile_count = if p_range_tile_counts.is_null() {
-            if num_ranges == 1 {
-                total_region_tiles.max(1)
-            } else {
-                1
-            }
+        let heap_off = if offsets_ok {
+            ptr::read_unaligned(p_heap_range_start_offsets.add(i))
         } else {
+            0
+        };
+        let tile_count = if counts_ok {
             ptr::read_unaligned(p_range_tile_counts.add(i))
+        } else if range_cnt == 1 {
+            total_region_tiles.max(1)
+        } else {
+            1
         };
         ranges.push(D3d12ExecTileRange {
             flag: D3d12ExecTileRangeFlag::from_raw(raw_flag),
@@ -19115,10 +19536,18 @@ unsafe fn d3d12_cl_reset_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if valid_obj(p_allocator).is_none() {
+    if valid_child_of(obj, p_allocator, ComObjectKind::D3d12CommandAllocator).is_none() {
         return E_INVALIDARG;
     }
-    let init_pso_id = valid_obj(p_initial_state).map(|p| p.id);
+    let init_pso_id = if !p_initial_state.is_null() {
+        let Some(pso) = valid_child_of(obj, p_initial_state, ComObjectKind::D3d12PipelineState)
+        else {
+            return E_INVALIDARG;
+        };
+        Some(pso.id)
+    } else {
+        None
+    };
     let mut st = obj
         .bridge
         .state
@@ -19253,10 +19682,13 @@ unsafe fn d3d12_cl_rs_set_viewports_impl(
     num_viewports: u32,
     p_viewports: *const D3d12Viewport,
 ) {
-    if num_viewports == 0 || p_viewports.is_null() {
+    if num_viewports == 0 || !is_valid_ptr(p_viewports) {
         return;
     }
     let count = (num_viewports as usize).min(16);
+    if !is_valid_slice_range(p_viewports, count) {
+        return;
+    }
     let mut vps = Vec::with_capacity(count);
     for i in 0..count {
         vps.push(ptr::read_unaligned(p_viewports.add(i)));
@@ -19269,10 +19701,13 @@ unsafe fn d3d12_cl_rs_set_scissor_rects_impl(
     num_rects: u32,
     p_rects: *const D3d12Rect,
 ) {
-    if num_rects == 0 || p_rects.is_null() {
+    if num_rects == 0 || !is_valid_ptr(p_rects) {
         return;
     }
     let count = (num_rects as usize).min(16);
+    if !is_valid_slice_range(p_rects, count) {
+        return;
+    }
     let mut rects = Vec::with_capacity(count);
     for i in 0..count {
         rects.push(ptr::read_unaligned(p_rects.add(i)));
@@ -19287,7 +19722,11 @@ unsafe fn d3d12_cl_execute_bundle_impl(
     let Some(target) = valid_obj(this) else {
         return;
     };
-    let Some(bundle) = valid_obj(p_command_list) else {
+    let Some(bundle) = valid_child_of(
+        target,
+        p_command_list,
+        ComObjectKind::D3d12GraphicsCommandList,
+    ) else {
         return;
     };
     if target.id == bundle.id {
@@ -19327,7 +19766,10 @@ unsafe fn d3d12_cl_execute_bundle_impl(
 }
 
 unsafe fn d3d12_cl_set_pipeline_state_impl(this: *mut GuestComObject, p_pso: *mut GuestComObject) {
-    if let Some(pso) = valid_obj(p_pso) {
+    let Some(cl) = valid_obj(this) else {
+        return;
+    };
+    if let Some(pso) = valid_child_of(cl, p_pso, ComObjectKind::D3d12PipelineState) {
         record_cmd_op(this, RecordedD3d12Op::SetPipelineState(pso.id));
     }
 }
@@ -19337,14 +19779,22 @@ unsafe fn d3d12_cl_resource_barrier_impl(
     num_barriers: u32,
     p_barriers: *const D3d12ResourceBarrier,
 ) {
-    if num_barriers == 0 || p_barriers.is_null() {
+    let Some(cl) = valid_obj(this) else {
+        return;
+    };
+    if num_barriers == 0 || !is_valid_ptr(p_barriers) {
         return;
     }
     let count = (num_barriers as usize).min(4096);
+    if !is_valid_slice_range(p_barriers, count) {
+        return;
+    }
     for i in 0..count {
         let b = ptr::read_unaligned(p_barriers.add(i));
         if b.kind == 0 {
-            if let Some(res) = valid_obj(b.transition.p_resource) {
+            if let Some(res) =
+                valid_child_of(cl, b.transition.p_resource, ComObjectKind::D3d12Resource)
+            {
                 record_cmd_op(
                     this,
                     RecordedD3d12Op::Barrier {
@@ -19355,13 +19805,16 @@ unsafe fn d3d12_cl_resource_barrier_impl(
                 );
             }
         } else if b.kind == 1 {
-            let before_id = valid_obj(b.transition.p_resource).map_or(0, |r| r.id);
+            let before_id =
+                valid_child_of(cl, b.transition.p_resource, ComObjectKind::D3d12Resource)
+                    .map_or(0, |r| r.id);
             let after_ptr = ptr::read_unaligned(
                 ptr::addr_of!(b.transition)
                     .cast::<*mut GuestComObject>()
                     .add(1),
             );
-            let after_id = valid_obj(after_ptr).map_or(0, |r| r.id);
+            let after_id =
+                valid_child_of(cl, after_ptr, ComObjectKind::D3d12Resource).map_or(0, |r| r.id);
             record_cmd_op(
                 this,
                 RecordedD3d12Op::AliasingBarrier {
@@ -19378,20 +19831,29 @@ unsafe fn d3d12_cl7_barrier_impl(
     num_barrier_groups: u32,
     p_barrier_groups: *const D3d12BarrierGroup,
 ) {
-    if num_barrier_groups == 0 || p_barrier_groups.is_null() {
+    let Some(cl) = valid_obj(this) else {
+        return;
+    };
+    if num_barrier_groups == 0 || !is_valid_ptr(p_barrier_groups) {
         return;
     }
     let groups = (num_barrier_groups as usize).min(64);
+    if !is_valid_slice_range(p_barrier_groups, groups) {
+        return;
+    }
     let mut exec_barriers = Vec::new();
     for gi in 0..groups {
         let g = ptr::read_unaligned(p_barrier_groups.add(gi));
-        if g.num_barriers == 0 || g.p_barriers.is_null() {
+        if g.num_barriers == 0 || !is_valid_ptr(g.p_barriers) {
             continue;
         }
         let count = (g.num_barriers as usize).min(4096);
         match g.kind {
             0 => {
                 let ptr_gb = g.p_barriers.cast::<D3d12GlobalBarrier>();
+                if !is_valid_slice_range(ptr_gb, count) {
+                    continue;
+                }
                 for bi in 0..count {
                     let gb = ptr::read_unaligned(ptr_gb.add(bi));
                     exec_barriers.push(D3d12ExecEnhancedBarrier::Global(
@@ -19406,9 +19868,14 @@ unsafe fn d3d12_cl7_barrier_impl(
             }
             1 => {
                 let ptr_tb = g.p_barriers.cast::<D3d12TextureBarrier>();
+                if !is_valid_slice_range(ptr_tb, count) {
+                    continue;
+                }
                 for bi in 0..count {
                     let tb = ptr::read_unaligned(ptr_tb.add(bi));
-                    if let Some(res) = valid_obj(tb.p_resource) {
+                    if let Some(res) =
+                        valid_child_of(cl, tb.p_resource, ComObjectKind::D3d12Resource)
+                    {
                         exec_barriers.push(D3d12ExecEnhancedBarrier::Texture(
                             D3d12ExecEnhancedTextureBarrier {
                                 sync_before: tb.sync_before,
@@ -19427,9 +19894,14 @@ unsafe fn d3d12_cl7_barrier_impl(
             }
             2 => {
                 let ptr_bb = g.p_barriers.cast::<D3d12BufferBarrier>();
+                if !is_valid_slice_range(ptr_bb, count) {
+                    continue;
+                }
                 for bi in 0..count {
                     let bb = ptr::read_unaligned(ptr_bb.add(bi));
-                    if let Some(res) = valid_obj(bb.p_resource) {
+                    if let Some(res) =
+                        valid_child_of(cl, bb.p_resource, ComObjectKind::D3d12Resource)
+                    {
                         exec_barriers.push(D3d12ExecEnhancedBarrier::Buffer(
                             D3d12ExecEnhancedBufferBarrier {
                                 sync_before: bb.sync_before,
@@ -19462,13 +19934,20 @@ unsafe fn d3d12_cl_set_descriptor_heaps_impl(
     num_heaps: u32,
     pp_heaps: *const *mut GuestComObject,
 ) {
-    if num_heaps == 0 || pp_heaps.is_null() {
+    let Some(cl) = valid_obj(this) else {
+        return;
+    };
+    if num_heaps == 0 || !is_valid_ptr(pp_heaps) {
         return;
     }
-    let mut heap_ids = Vec::with_capacity((num_heaps as usize).min(4));
-    for i in 0..(num_heaps as usize).min(4) {
+    let count = (num_heaps as usize).min(4);
+    if !is_valid_slice_range(pp_heaps, count) {
+        return;
+    }
+    let mut heap_ids = Vec::with_capacity(count);
+    for i in 0..count {
         let hp = ptr::read_unaligned(pp_heaps.add(i));
-        if let Some(h) = valid_obj(hp) {
+        if let Some(h) = valid_child_of(cl, hp, ComObjectKind::D3d12DescriptorHeap) {
             heap_ids.push(h.id);
         }
     }
@@ -19479,7 +19958,10 @@ unsafe fn d3d12_cl_set_cmp_root_sig_impl(
     this: *mut GuestComObject,
     p_root_sig: *mut GuestComObject,
 ) {
-    if let Some(rs) = valid_obj(p_root_sig) {
+    let Some(cl) = valid_obj(this) else {
+        return;
+    };
+    if let Some(rs) = valid_child_of(cl, p_root_sig, ComObjectKind::D3d12RootSignature) {
         record_cmd_op(this, RecordedD3d12Op::SetComputeRootSignature(rs.id));
     }
 }
@@ -19488,7 +19970,10 @@ unsafe fn d3d12_cl_set_gfx_root_sig_impl(
     this: *mut GuestComObject,
     p_root_sig: *mut GuestComObject,
 ) {
-    if let Some(rs) = valid_obj(p_root_sig) {
+    let Some(cl) = valid_obj(this) else {
+        return;
+    };
+    if let Some(rs) = valid_child_of(cl, p_root_sig, ComObjectKind::D3d12RootSignature) {
         record_cmd_op(this, RecordedD3d12Op::SetGraphicsRootSignature(rs.id));
     }
 }
@@ -19560,10 +20045,13 @@ unsafe fn d3d12_cl_set_cmp_root_consts_impl(
     p_src_data: *const u32,
     dest_offset: u32,
 ) {
-    if p_src_data.is_null() || num_32bit_values == 0 {
+    if !is_valid_ptr(p_src_data) || num_32bit_values == 0 {
         return;
     }
     let cnt = (num_32bit_values as usize).min(256);
+    if !is_valid_slice_range(p_src_data, cnt) {
+        return;
+    }
     let values = std::slice::from_raw_parts(p_src_data, cnt).to_vec();
     record_cmd_op(
         this,
@@ -19582,10 +20070,13 @@ unsafe fn d3d12_cl_set_gfx_root_consts_impl(
     p_src_data: *const u32,
     dest_offset: u32,
 ) {
-    if p_src_data.is_null() || num_32bit_values == 0 {
+    if !is_valid_ptr(p_src_data) || num_32bit_values == 0 {
         return;
     }
     let cnt = (num_32bit_values as usize).min(256);
+    if !is_valid_slice_range(p_src_data, cnt) {
+        return;
+    }
     let values = std::slice::from_raw_parts(p_src_data, cnt).to_vec();
     record_cmd_op(
         this,
@@ -19676,10 +20167,13 @@ unsafe fn d3d12_cl_ia_set_vertex_buffers_impl(
     num_views: u32,
     p_views: *const D3d12VertexBufferView,
 ) {
-    if num_views == 0 || p_views.is_null() {
+    if num_views == 0 || !is_valid_ptr(p_views) {
         return;
     }
     let count = (num_views as usize).min(16);
+    if !is_valid_slice_range(p_views, count) {
+        return;
+    }
     let mut views = Vec::with_capacity(count);
     for i in 0..count {
         views.push(ptr::read_unaligned(p_views.add(i)));
@@ -19698,32 +20192,37 @@ unsafe fn d3d12_cl_om_set_render_targets_impl(
     p_dsv: *const D3d12CpuDescriptorHandle,
 ) {
     let mut rtvs = Vec::new();
-    if num_rt_descriptors > 0 && !p_rt_descriptors.is_null() {
+    if num_rt_descriptors > 0 && is_valid_ptr(p_rt_descriptors) {
         let count = (num_rt_descriptors as usize).min(8);
         if rt_single_range != 0 {
             let base = ptr::read_unaligned(p_rt_descriptors).ptr;
             for i in 0..count {
-                rtvs.push(base + (i as u64) * u64::from(DESCRIPTOR_INCREMENT_SIZE));
+                rtvs.push(base.saturating_add(
+                    (i as u64).saturating_mul(u64::from(DESCRIPTOR_INCREMENT_SIZE)),
+                ));
             }
-        } else {
+        } else if is_valid_slice_range(p_rt_descriptors, count) {
             for i in 0..count {
                 rtvs.push(ptr::read_unaligned(p_rt_descriptors.add(i)).ptr);
             }
         }
     }
-    let dsv = if p_dsv.is_null() {
-        None
-    } else {
+    let dsv = if is_valid_ptr(p_dsv) {
         Some(ptr::read_unaligned(p_dsv).ptr)
+    } else {
+        None
     };
     record_cmd_op(this, RecordedD3d12Op::SetRenderTargets { rtvs, dsv });
 }
 
 unsafe fn read_d3d12_rects(num_rects: u32, p_rects: *const D3d12Rect) -> Vec<D3d12Rect> {
-    if num_rects == 0 || p_rects.is_null() {
+    if num_rects == 0 || !is_valid_ptr(p_rects) {
         return Vec::new();
     }
     let count = (num_rects as usize).min(1024);
+    if !is_valid_slice_range(p_rects, count) {
+        return Vec::new();
+    }
     let mut rects = Vec::with_capacity(count);
     for i in 0..count {
         rects.push(ptr::read_unaligned(p_rects.add(i)));
@@ -19760,7 +20259,7 @@ unsafe fn d3d12_cl_clear_rtv_impl(
     num_rects: u32,
     p_rects: *const D3d12Rect,
 ) {
-    if color_rgba.is_null() {
+    if !is_valid_ptr(color_rgba) {
         return;
     }
     let color = ptr::read_unaligned(color_rgba);
@@ -19783,7 +20282,13 @@ unsafe fn d3d12_cl_copy_buffer_region_impl(
     src_offset: u64,
     num_bytes: u64,
 ) {
-    let (Some(dst), Some(src)) = (valid_obj(p_dst), valid_obj(p_src)) else {
+    let Some(cl) = valid_obj(this) else {
+        return;
+    };
+    let (Some(dst), Some(src)) = (
+        valid_child_of(cl, p_dst, ComObjectKind::D3d12Resource),
+        valid_child_of(cl, p_src, ComObjectKind::D3d12Resource),
+    ) else {
         return;
     };
     record_cmd_op(
@@ -19807,13 +20312,18 @@ unsafe fn d3d12_cl_copy_texture_region_impl(
     p_src: *const D3d12TextureCopyLocation,
     p_src_box: *const D3d12Box,
 ) {
-    if p_dst.is_null() || p_src.is_null() {
+    let Some(cl) = valid_obj(this) else {
+        return;
+    };
+    if !is_valid_ptr(p_dst) || !is_valid_ptr(p_src) {
         return;
     }
     let dst_loc = ptr::read_unaligned(p_dst);
     let src_loc = ptr::read_unaligned(p_src);
-    let (Some(dst), Some(src)) = (valid_obj(dst_loc.p_resource), valid_obj(src_loc.p_resource))
-    else {
+    let (Some(dst), Some(src)) = (
+        valid_child_of(cl, dst_loc.p_resource, ComObjectKind::D3d12Resource),
+        valid_child_of(cl, src_loc.p_resource, ComObjectKind::D3d12Resource),
+    ) else {
         return;
     };
     let dst_is_fp = dst_loc.kind == 1;
@@ -19864,7 +20374,13 @@ unsafe fn d3d12_cl_copy_resource_impl(
     p_dst: *mut GuestComObject,
     p_src: *mut GuestComObject,
 ) {
-    let (Some(dst), Some(src)) = (valid_obj(p_dst), valid_obj(p_src)) else {
+    let Some(cl) = valid_obj(this) else {
+        return;
+    };
+    let (Some(dst), Some(src)) = (
+        valid_child_of(cl, p_dst, ComObjectKind::D3d12Resource),
+        valid_child_of(cl, p_src, ComObjectKind::D3d12Resource),
+    ) else {
         return;
     };
     record_cmd_op(
@@ -19882,7 +20398,10 @@ unsafe fn d3d12_cl_begin_query_impl(
     query_type: u32,
     index: u32,
 ) {
-    let Some(qh) = valid_obj(p_query_heap) else {
+    let Some(cl) = valid_obj(this) else {
+        return;
+    };
+    let Some(qh) = valid_child_of(cl, p_query_heap, ComObjectKind::D3d12QueryHeap) else {
         return;
     };
     record_cmd_op(
@@ -20013,7 +20532,10 @@ unsafe fn d3d12_cl_end_query_impl(
     query_type: u32,
     index: u32,
 ) {
-    let Some(qh) = valid_obj(p_query_heap) else {
+    let Some(cl) = valid_obj(this) else {
+        return;
+    };
+    let Some(qh) = valid_child_of(cl, p_query_heap, ComObjectKind::D3d12QueryHeap) else {
         return;
     };
     record_cmd_op(
@@ -20035,7 +20557,13 @@ unsafe fn d3d12_cl_resolve_query_data_impl(
     p_dst_buffer: *mut GuestComObject,
     aligned_dst_offset: u64,
 ) {
-    let (Some(qh), Some(dst)) = (valid_obj(p_query_heap), valid_obj(p_dst_buffer)) else {
+    let Some(cl) = valid_obj(this) else {
+        return;
+    };
+    let (Some(qh), Some(dst)) = (
+        valid_child_of(cl, p_query_heap, ComObjectKind::D3d12QueryHeap),
+        valid_child_of(cl, p_dst_buffer, ComObjectKind::D3d12Resource),
+    ) else {
         return;
     };
     record_cmd_op(
@@ -20060,10 +20588,17 @@ unsafe fn d3d12_cl_execute_indirect_impl(
     p_count_buffer: *mut GuestComObject,
     count_buffer_offset: u64,
 ) {
-    let (Some(sig), Some(arg)) = (valid_obj(p_cmd_sig), valid_obj(p_arg_buffer)) else {
+    let Some(cl) = valid_obj(this) else {
         return;
     };
-    let count_res_id = valid_obj(p_count_buffer).map(|c| c.id);
+    let (Some(sig), Some(arg)) = (
+        valid_child_of(cl, p_cmd_sig, ComObjectKind::D3d12CommandSignature),
+        valid_child_of(cl, p_arg_buffer, ComObjectKind::D3d12Resource),
+    ) else {
+        return;
+    };
+    let count_res_id =
+        valid_child_of(cl, p_count_buffer, ComObjectKind::D3d12Resource).map(|c| c.id);
     record_cmd_op(
         this,
         RecordedD3d12Op::ExecuteIndirect {
@@ -20122,10 +20657,16 @@ unsafe fn d3d12_cl_copy_tiles_impl(
     buffer_offset: u64,
     flags: u32,
 ) {
-    let (Some(tiled), Some(buf)) = (valid_obj(p_tiled_resource), valid_obj(p_buffer)) else {
+    let Some(cl) = valid_obj(this) else {
         return;
     };
-    if p_coord.is_null() || p_region.is_null() {
+    let (Some(tiled), Some(buf)) = (
+        valid_child_of(cl, p_tiled_resource, ComObjectKind::D3d12Resource),
+        valid_child_of(cl, p_buffer, ComObjectKind::D3d12Resource),
+    ) else {
+        return;
+    };
+    if !is_valid_ptr(p_coord) || !is_valid_ptr(p_region) {
         return;
     }
     let coord = ptr::read_unaligned(p_coord);
@@ -20133,7 +20674,11 @@ unsafe fn d3d12_cl_copy_tiles_impl(
     let num_tiles = if region.num_tiles > 0 {
         region.num_tiles
     } else if region.use_box != 0 {
-        region.width.max(1) * u32::from(region.height.max(1)) * u32::from(region.depth.max(1))
+        region
+            .width
+            .max(1)
+            .saturating_mul(u32::from(region.height.max(1)))
+            .saturating_mul(u32::from(region.depth.max(1)))
     } else {
         1
     };
@@ -20176,7 +20721,13 @@ unsafe fn d3d12_cl_resolve_subresource_impl(
     src_subresource: u32,
     _format: u32,
 ) {
-    let (Some(dst), Some(src)) = (valid_obj(p_dst), valid_obj(p_src)) else {
+    let Some(cl) = valid_obj(this) else {
+        return;
+    };
+    let (Some(dst), Some(src)) = (
+        valid_child_of(cl, p_dst, ComObjectKind::D3d12Resource),
+        valid_child_of(cl, p_src, ComObjectKind::D3d12Resource),
+    ) else {
         return;
     };
     record_cmd_op(
@@ -20206,10 +20757,16 @@ unsafe fn d3d12_cl1_resolve_subresource_region_impl(
     _format: u32,
     _resolve_mode: u32,
 ) {
-    let (Some(dst), Some(src)) = (valid_obj(p_dst), valid_obj(p_src)) else {
+    let Some(cl) = valid_obj(this) else {
         return;
     };
-    let src_rect = if !p_src_rect.is_null() {
+    let (Some(dst), Some(src)) = (
+        valid_child_of(cl, p_dst, ComObjectKind::D3d12Resource),
+        valid_child_of(cl, p_src, ComObjectKind::D3d12Resource),
+    ) else {
+        return;
+    };
+    let src_rect = if is_valid_ptr(p_src_rect) {
         let r = ptr::read_unaligned(p_src_rect);
         Some([r.left, r.top, r.right, r.bottom])
     } else {
@@ -20378,15 +20935,24 @@ unsafe fn d3d12_cl12_copy_buffer_regions_impl(
     p_sizes: *const u64,
 ) {
     if num_regions == 0
-        || pp_dst.is_null()
-        || p_dst_offsets.is_null()
-        || pp_src.is_null()
-        || p_src_offsets.is_null()
-        || p_sizes.is_null()
+        || !is_valid_ptr(pp_dst)
+        || !is_valid_ptr(p_dst_offsets)
+        || !is_valid_ptr(pp_src)
+        || !is_valid_ptr(p_src_offsets)
+        || !is_valid_ptr(p_sizes)
     {
         return;
     }
-    for i in 0..(num_regions as usize).min(4096) {
+    let count = (num_regions as usize).min(4096);
+    if !is_valid_slice_range(pp_dst, count)
+        || !is_valid_slice_range(p_dst_offsets, count)
+        || !is_valid_slice_range(pp_src, count)
+        || !is_valid_slice_range(p_src_offsets, count)
+        || !is_valid_slice_range(p_sizes, count)
+    {
+        return;
+    }
+    for i in 0..count {
         let p_dst = ptr::read_unaligned(pp_dst.add(i));
         let p_src = ptr::read_unaligned(pp_src.add(i));
         let dst_off = ptr::read_unaligned(p_dst_offsets.add(i));
@@ -20504,10 +21070,14 @@ unsafe fn d3d12_cl12_copy_resources_impl(
     pp_dst: *const *mut GuestComObject,
     pp_src: *const *mut GuestComObject,
 ) {
-    if num_pairs == 0 || pp_dst.is_null() || pp_src.is_null() {
+    if num_pairs == 0 || !is_valid_ptr(pp_dst) || !is_valid_ptr(pp_src) {
         return;
     }
-    for i in 0..(num_pairs as usize).min(4096) {
+    let count = (num_pairs as usize).min(4096);
+    if !is_valid_slice_range(pp_dst, count) || !is_valid_slice_range(pp_src, count) {
+        return;
+    }
+    for i in 0..count {
         let p_dst = ptr::read_unaligned(pp_dst.add(i));
         let p_src = ptr::read_unaligned(pp_src.add(i));
         d3d12_cl_copy_resource_impl(this, p_dst, p_src);
@@ -20620,12 +21190,19 @@ unsafe fn d3d12_cl12_fill_buffers_impl(
     num_fill_descs: u32,
     p_fill_descs: *const D3d12FillBufferDesc,
 ) {
-    if num_fill_descs == 0 || p_fill_descs.is_null() {
+    if num_fill_descs == 0 || !is_valid_ptr(p_fill_descs) {
         return;
     }
-    for i in 0..(num_fill_descs as usize).min(4096) {
+    let count = (num_fill_descs as usize).min(4096);
+    if !is_valid_slice_range(p_fill_descs, count) {
+        return;
+    }
+    for i in 0..count {
         let d = ptr::read_unaligned(p_fill_descs.add(i));
-        let Some(buf) = valid_obj(d.p_buffer) else {
+        let Some(cl) = valid_obj(this) else {
+            return;
+        };
+        let Some(buf) = valid_child_of(cl, d.p_buffer, ComObjectKind::D3d12Resource) else {
             continue;
         };
         let raw_bytes: [u8; 16] = {
@@ -20766,24 +21343,33 @@ unsafe fn d3d12_res_map_impl(
     p_read_range: *const D3d12Range,
     pp_data: *mut *mut c_void,
 ) -> i32 {
-    if pp_data.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_data) {
+        return if pp_data.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_data = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
+    if obj.kind != ComObjectKind::D3d12Resource {
+        return E_INVALIDARG;
+    }
     // Spec: `pReadRange == NULL` indicates the entire subresource may be read by CPU;
     // `End <= Begin` indicates the CPU will not read any GPU-written data.
     let read_range = if p_read_range.is_null() {
         Some((0u64, u64::MAX))
-    } else {
+    } else if is_valid_ptr(p_read_range) {
         let rr = unsafe { ptr::read_unaligned(p_read_range) };
         if rr.end > rr.begin {
             Some((rr.begin, rr.end))
         } else {
             None
         }
+    } else {
+        return E_INVALIDARG;
     };
     sync_pending_async_readbacks_for_map(&obj.bridge, obj.id, read_range);
     let mut st = obj
@@ -20807,7 +21393,8 @@ unsafe fn d3d12_res_map_impl(
             if offset < heap.data.len() {
                 *pp_data = unsafe { heap.data.as_mut_ptr().add(offset) }.cast::<c_void>();
                 if is_readback_capable {
-                    *st.mapped_readback_counts.entry(obj.id).or_insert(0) += 1;
+                    let c = st.mapped_readback_counts.entry(obj.id).or_insert(0);
+                    *c = c.saturating_add(1);
                 }
                 return S_OK;
             }
@@ -20816,14 +21403,18 @@ unsafe fn d3d12_res_map_impl(
     }
     if entry.cpu_backing.is_none() {
         let bytes = resource_backing_len(&entry.desc);
-        entry.cpu_backing = Some(Pin::new(vec![0u8; bytes].into_boxed_slice()));
+        let Some(buf) = try_alloc_zeroed(bytes) else {
+            return E_OUTOFMEMORY;
+        };
+        entry.cpu_backing = Some(buf);
     }
     let ptr_mut = entry
         .cpu_backing
         .as_mut()
         .map_or(ptr::null_mut(), |b| b.as_mut_ptr().cast::<c_void>());
     if is_readback_capable {
-        *st.mapped_readback_counts.entry(obj.id).or_insert(0) += 1;
+        let c = st.mapped_readback_counts.entry(obj.id).or_insert(0);
+        *c = c.saturating_add(1);
     }
     *pp_data = ptr_mut;
     S_OK
@@ -20839,9 +21430,11 @@ unsafe fn d3d12_res_unmap_impl(
     };
     let written_range = if p_written_range.is_null() {
         None
-    } else {
+    } else if is_valid_ptr(p_written_range) {
         let range = ptr::read_unaligned(p_written_range);
         (range.end > range.begin).then_some(range)
+    } else {
+        return;
     };
     let mut st = obj
         .bridge
@@ -22198,6 +22791,8 @@ mod entry511_async_query_readback_tests {
 
     #[test]
     fn non_canonical_high_guest_ptrs_rejected() {
+        let bridge = make_synthetic_bridge();
+        let dev = bridge.create_d3d12_device();
         let low = 0x0000_0000_0000_1000usize as *mut GuestComObject;
         let high_non_canon = 0x645f_3fa8_0000_0000usize as *mut GuestComObject;
         let kernel_hi = 0xFFFF_8000_0000_0000usize as *mut GuestComObject;
@@ -22211,8 +22806,14 @@ mod entry511_async_query_readback_tests {
                 assert!(read_widestring_guest(bad.cast::<u16>()).is_none());
                 assert!(read_guest_bytecode_slice(bad as usize as u64, 16).is_empty());
                 assert!(parse_d3d12_input_elements(bad as usize as u64, 1).is_empty());
-                assert!(collect_pageable_ids(1, bad.cast::<*mut GuestComObject>()).is_none());
+                let owner = valid_obj(dev).unwrap();
+                assert!(
+                    collect_pageable_ids(owner, 1, bad.cast::<*mut GuestComObject>()).is_none()
+                );
             }
+        }
+        unsafe {
+            iunknown_release_impl(dev);
         }
     }
 
@@ -22312,5 +22913,1508 @@ mod entry511_async_query_readback_tests {
 
         pso.input_elements.retain(|e| e.input_slot_class == 0);
         assert!(compute_per_instance_vb_shifts(Some(&pso), &active_vbs, 3).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod entry719_d3d12_dxgi_hardening_fuzz_tests {
+    use super::*;
+
+    fn new_cpu_bridge() -> Arc<D3D12ComBridge> {
+        let sim =
+            crate::SimulatedRhiDevice::vulkan_baseline("AnotherLayer Sim", 4 * 1024 * 1024 * 1024);
+        let caps = sim.capabilities().clone();
+        let budget = sim.query_memory_budget().expect("budget");
+        let rec = FlightRecorder::new(al_core::ProvenanceMetadata::new(
+            "entry719-d3d12-dxgi-hardening-fuzz",
+            "AnotherLayer",
+            "0.1.0",
+            al_core::HostCpuFeatures::default(),
+            false,
+            al_core::RunKind::SyntheticUnitHarness,
+        ));
+        D3D12ComBridge::new(caps, budget, None, None, rec).expect("synthetic D3D12ComBridge")
+    }
+
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn next_u32(&mut self) -> u32 {
+            self.next_u64() as u32
+        }
+        fn next_usize(&mut self, bound: usize) -> usize {
+            (self.next_u64() as usize) % bound.max(1)
+        }
+    }
+
+    fn bogus_ptr<T>(seed: u64) -> *mut T {
+        match seed % 6 {
+            0 => ptr::null_mut(),
+            1 => 0x10usize as *mut T,
+            2 => 0x0000_0000_0000_FFFEusize as *mut T,
+            3 => 0xDEAD_BEEF_DEAD_BEEFusize as *mut T,
+            4 => 0x8000_0000_0000_0000usize as *mut T,
+            _ => usize::MAX as *mut T,
+        }
+    }
+
+    #[test]
+    fn hardening_d3d12_refcount_saturation_and_stale_release() {
+        let bridge = new_cpu_bridge();
+        let dev = bridge.create_d3d12_device();
+        unsafe {
+            // Saturating AddRef never wraps to 0.
+            (*dev).ref_count.store(u32::MAX - 1, Ordering::Relaxed);
+            assert_eq!(iunknown_add_ref_impl(dev), u32::MAX);
+            assert_eq!(iunknown_add_ref_impl(dev), u32::MAX);
+            let mut out: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                iunknown_query_interface_impl(dev, &IID_ID3D12_DEVICE, &mut out),
+                S_OK
+            );
+            assert_eq!((*dev).ref_count.load(Ordering::Relaxed), u32::MAX);
+
+            // Reset refcount back to 1 and verify release destroys cleanly.
+            (*dev).ref_count.store(1, Ordering::Relaxed);
+            assert_eq!(iunknown_release_impl(dev), 0);
+
+            // Invalid/non-canonical pointers return safely without dereferencing.
+            for s in 0..6u64 {
+                let bad: *mut GuestComObject = bogus_ptr(s);
+                assert_eq!(iunknown_add_ref_impl(bad), 0);
+                assert_eq!(iunknown_release_impl(bad), 0);
+                assert_eq!(
+                    iunknown_query_interface_impl(bad, &IID_IUNKNOWN, &mut out),
+                    E_INVALIDARG
+                );
+            }
+            assert_eq!(
+                iunknown_query_interface_impl(ptr::null_mut(), ptr::null(), bogus_ptr(3)),
+                E_INVALIDARG
+            );
+        }
+        assert_eq!(bridge.leaked_com_object_count(), 0);
+    }
+
+    #[test]
+    fn hardening_d3d12_overflow_bounds_and_cross_device_checks() {
+        let bridge_a = new_cpu_bridge();
+        let bridge_b = new_cpu_bridge();
+        let dev_a = bridge_a.create_d3d12_device();
+        let dev_b = bridge_b.create_d3d12_device();
+        unsafe {
+            // 1. Huge buffer width and allocation info alignment cannot panic.
+            let huge_buf = D3d12ResourceDesc {
+                dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                width: u64::MAX,
+                height: 1,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: DXGI_FORMAT_UNKNOWN,
+                ..Default::default()
+            };
+            let mut alloc_info = D3d12ResourceAllocationInfo::default();
+            d3d12_dev_get_resource_allocation_info_impl(dev_a, &mut alloc_info, 0, 1, &huge_buf);
+            assert!(alloc_info.alignment >= 4096);
+            let mut info1 = D3d12ResourceAllocationInfo1::default();
+            d3d12_dev_get_resource_allocation_info1_impl(
+                dev_a,
+                &mut alloc_info,
+                0,
+                1,
+                &huge_buf,
+                &mut info1,
+            );
+            assert!(info1.size_in_bytes >= 4096);
+
+            // 2. Oversized CreateCommittedResource returns E_OUTOFMEMORY cleanly.
+            let default_hp = D3d12HeapProperties {
+                kind: 1,
+                ..Default::default()
+            };
+            let mut res_out: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(
+                d3d12_dev_create_committed_resource_impl(
+                    dev_a,
+                    &default_hp,
+                    0,
+                    &huge_buf,
+                    0,
+                    ptr::null(),
+                    &IID_ID3D12_RESOURCE,
+                    &mut res_out,
+                ),
+                E_OUTOFMEMORY
+            );
+            assert!(res_out.is_null());
+
+            // 3. GetCopyableFootprints with u32::MAX subresources returns immediately.
+            let small_tex = D3d12ResourceDesc {
+                dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                width: 64,
+                height: 64,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ..Default::default()
+            };
+            let mut total_bytes = 0u64;
+            d3d12_dev_get_copyable_footprints_impl(
+                dev_a,
+                &small_tex,
+                u32::MAX,
+                u32::MAX,
+                u64::MAX - 10,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut total_bytes,
+            );
+
+            // 4. Cross-device object mismatches are rejected.
+            let q_desc = D3d12CommandQueueDesc::default();
+            let mut q_a: *mut GuestComObject = ptr::null_mut();
+            let mut alloc_b: *mut GuestComObject = ptr::null_mut();
+            let mut fence_b: *mut GuestComObject = ptr::null_mut();
+            let mut heap_b: *mut GuestComObject = ptr::null_mut();
+            let mut cl_out: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(
+                d3d12_dev_create_command_queue_impl(
+                    dev_a,
+                    &q_desc,
+                    &IID_ID3D12_COMMAND_QUEUE,
+                    &mut q_a
+                ),
+                S_OK
+            );
+            assert_eq!(
+                d3d12_dev_create_command_allocator_impl(
+                    dev_b,
+                    0,
+                    &IID_ID3D12_COMMAND_ALLOCATOR,
+                    &mut alloc_b
+                ),
+                S_OK
+            );
+            assert_eq!(
+                d3d12_dev_create_fence_impl(dev_b, 0, 0, &IID_ID3D12_FENCE, &mut fence_b),
+                S_OK
+            );
+            let heap_desc = D3d12HeapDesc {
+                size_in_bytes: 65536,
+                properties: default_hp,
+                alignment: 65536,
+                flags: 0,
+            };
+            assert_eq!(
+                d3d12_dev_create_heap_impl(dev_b, &heap_desc, &IID_ID3D12_HEAP, &mut heap_b),
+                S_OK
+            );
+
+            assert_eq!(
+                d3d12_dev_create_command_list_impl(
+                    dev_a,
+                    0,
+                    0,
+                    alloc_b,
+                    ptr::null_mut(),
+                    &IID_ID3D12_GRAPHICS_COMMAND_LIST,
+                    &mut cl_out,
+                ),
+                E_INVALIDARG
+            );
+            assert_eq!(d3d12_queue_signal_impl(q_a, fence_b, 42), E_INVALIDARG);
+            assert_eq!(d3d12_queue_wait_impl(q_a, fence_b, 42), E_INVALIDARG);
+            let small_buf = D3d12ResourceDesc {
+                dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                width: 256,
+                height: 1,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: DXGI_FORMAT_UNKNOWN,
+                ..Default::default()
+            };
+            assert_eq!(
+                d3d12_dev_create_placed_resource_impl(
+                    dev_a,
+                    heap_b,
+                    0,
+                    &small_buf,
+                    0,
+                    ptr::null(),
+                    &IID_ID3D12_RESOURCE,
+                    &mut res_out,
+                ),
+                E_INVALIDARG
+            );
+
+            // 5. Same-device placed resource offset overflow is rejected.
+            let mut heap_a: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(
+                d3d12_dev_create_heap_impl(dev_a, &heap_desc, &IID_ID3D12_HEAP, &mut heap_a),
+                S_OK
+            );
+            assert_eq!(
+                d3d12_dev_create_placed_resource_impl(
+                    dev_a,
+                    heap_a,
+                    u64::MAX - 16,
+                    &small_buf,
+                    0,
+                    ptr::null(),
+                    &IID_ID3D12_RESOURCE,
+                    &mut res_out,
+                ),
+                E_INVALIDARG
+            );
+
+            // 6. Queue ExecuteCommandLists / UpdateTileMappings / MakeResident with u32::MAX do not OOM or hang.
+            d3d12_queue_execute_command_lists_impl(q_a, u32::MAX, bogus_ptr(3));
+            let ids_buf = [ptr::null_mut(); 1];
+            assert_eq!(
+                d3d12_dev_make_resident_impl(dev_a, u32::MAX, ids_buf.as_ptr()),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                d3d12_dev_evict_impl(dev_a, u32::MAX, ids_buf.as_ptr()),
+                E_INVALIDARG
+            );
+
+            // 7. Descriptor RTV/UAV 3D shift overflow with mip >= 32 is safe.
+            let mut tex_a: *mut GuestComObject = ptr::null_mut();
+            let tex3d = D3d12ResourceDesc {
+                dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                width: 8,
+                height: 8,
+                depth_or_array_size: 8,
+                mip_levels: 4,
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ..Default::default()
+            };
+            assert_eq!(
+                d3d12_dev_create_committed_resource_impl(
+                    dev_a,
+                    &default_hp,
+                    0,
+                    &tex3d,
+                    0,
+                    ptr::null(),
+                    &IID_ID3D12_RESOURCE,
+                    &mut tex_a,
+                ),
+                S_OK
+            );
+            let mut rtv_desc = [0u32; 6];
+            rtv_desc[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            rtv_desc[1] = 8; // Texture3D
+            rtv_desc[2] = u32::MAX; // mip >= 32
+            d3d12_dev_create_rtv_impl(
+                dev_a,
+                tex_a,
+                rtv_desc.as_ptr().cast(),
+                D3d12CpuDescriptorHandle { ptr: 0xDEAD_1000 },
+            );
+            d3d12_dev_create_uav_impl(
+                dev_a,
+                tex_a,
+                ptr::null_mut(),
+                rtv_desc.as_ptr().cast(),
+                D3d12CpuDescriptorHandle { ptr: 0xDEAD_1020 },
+            );
+
+            // 8. PrivateData oversized / non-canonical pointers are rejected.
+            assert_eq!(
+                obj_set_private_data_impl(dev_a, &IID_IUNKNOWN, u32::MAX, bogus_ptr(3)),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                obj_set_private_data_impl(dev_a, bogus_ptr(3), 4, bogus_ptr(1)),
+                E_INVALIDARG
+            );
+
+            // 9. GPU VA alignment near u64::MAX does not panic.
+            {
+                let mut st = bridge_a.state.lock().unwrap();
+                let _ = st.alloc_gpu_va(u64::MAX);
+            }
+
+            // 10. CopyTiles box overflow is safe.
+            let mut alloc_a: *mut GuestComObject = ptr::null_mut();
+            let mut cl_a: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(
+                d3d12_dev_create_command_allocator_impl(
+                    dev_a,
+                    0,
+                    &IID_ID3D12_COMMAND_ALLOCATOR,
+                    &mut alloc_a
+                ),
+                S_OK
+            );
+            assert_eq!(
+                d3d12_dev_create_command_list_impl(
+                    dev_a,
+                    0,
+                    0,
+                    alloc_a,
+                    ptr::null_mut(),
+                    &IID_ID3D12_GRAPHICS_COMMAND_LIST,
+                    &mut cl_a,
+                ),
+                S_OK
+            );
+            let coord = D3d12TiledResourceCoordinate::default();
+            let huge_region = D3d12TileRegionSize {
+                num_tiles: 0,
+                use_box: 1,
+                width: u32::MAX,
+                height: u16::MAX,
+                depth: u16::MAX,
+            };
+            d3d12_cl_copy_tiles_impl(cl_a, tex_a, &coord, &huge_region, tex_a, 0, 0);
+            let _ = d3d12_cl_close_impl(cl_a);
+
+            // 11. SetRoot32BitConstants and UpdateTileMappings reject bad pointers/huge counts.
+            d3d12_cl_set_cmp_root_consts_impl(cl_a, 0, u32::MAX, bogus_ptr(3), 0);
+            d3d12_cl_set_gfx_root_consts_impl(cl_a, 0, u32::MAX, bogus_ptr(4), 0);
+            d3d12_queue_update_tile_mappings_impl(
+                q_a,
+                tex_a,
+                u32::MAX,
+                bogus_ptr(3),
+                bogus_ptr(4),
+                heap_a,
+                u32::MAX,
+                bogus_ptr(3),
+                bogus_ptr(4),
+                bogus_ptr(5),
+                0,
+            );
+
+            // 12. CheckFeatureSupport rejects non-canonical pointers and out-of-range size.
+            assert_eq!(
+                d3d12_dev_check_feature_support_impl(dev_a, 0, bogus_ptr(3), 64),
+                E_INVALIDARG
+            );
+            let mut feat_buf = [0u8; 64];
+            assert_eq!(
+                d3d12_dev_check_feature_support_impl(
+                    dev_a,
+                    0,
+                    feat_buf.as_mut_ptr().cast(),
+                    u32::MAX
+                ),
+                E_INVALIDARG
+            );
+
+            // Release all COM objects cleanly.
+            iunknown_release_impl(cl_a);
+            iunknown_release_impl(alloc_a);
+            iunknown_release_impl(tex_a);
+            iunknown_release_impl(heap_a);
+            iunknown_release_impl(q_a);
+            iunknown_release_impl(dev_a);
+
+            iunknown_release_impl(heap_b);
+            iunknown_release_impl(fence_b);
+            iunknown_release_impl(alloc_b);
+            iunknown_release_impl(dev_b);
+        }
+        assert_eq!(bridge_a.leaked_com_object_count(), 0);
+        assert_eq!(bridge_b.leaked_com_object_count(), 0);
+    }
+
+    #[test]
+    fn hardening_dxgi_bounds_null_and_non_canonical_pointers() {
+        let bridge = new_cpu_bridge();
+        let factory = bridge.create_dxgi_factory4();
+        let dev = bridge.create_d3d12_device();
+        unsafe {
+            let mut adapter: *mut GuestComObject = ptr::null_mut();
+            let mut missing_adapter: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(
+                dxgi_factory_enum_adapters1_impl(factory, 0, &mut adapter),
+                S_OK
+            );
+            assert_eq!(
+                dxgi_factory_enum_adapters1_impl(factory, u32::MAX, &mut missing_adapter),
+                DXGI_ERROR_NOT_FOUND
+            );
+            assert!(missing_adapter.is_null());
+            assert_eq!(
+                dxgi_factory_enum_adapters1_impl(factory, 0, bogus_ptr(3)),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                dxgi_factory_enum_adapters1_impl(factory, 0, ptr::null_mut()),
+                E_POINTER
+            );
+
+            // CheckFeatureSupport rejects non-canonical pointers and wrapping sizes.
+            let mut tearing = 0u32;
+            assert_eq!(
+                dxgi_factory5_check_feature_support_impl(
+                    factory,
+                    DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                    (&mut tearing as *mut u32).cast(),
+                    4,
+                ),
+                S_OK
+            );
+            assert_eq!(tearing, 1);
+            assert_eq!(
+                dxgi_factory5_check_feature_support_impl(
+                    factory,
+                    DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                    (&mut tearing as *mut u32).cast(),
+                    u32::MAX,
+                ),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                dxgi_factory5_check_feature_support_impl(
+                    factory,
+                    DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                    bogus_ptr(3),
+                    4,
+                ),
+                E_INVALIDARG
+            );
+
+            // Swapchain rejects u32::MAX dims and bogus format.
+            let mut sc: *mut GuestComObject = ptr::null_mut();
+            let bad_desc = DxgiSwapChainDesc1 {
+                width: u32::MAX,
+                height: u32::MAX,
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                buffer_count: 2,
+                ..Default::default()
+            };
+            assert_eq!(
+                dxgi_factory_create_swapchain_for_hwnd_impl(
+                    factory,
+                    dev,
+                    0,
+                    &bad_desc,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    &mut sc,
+                ),
+                E_INVALIDARG
+            );
+            let bad_fmt_desc = DxgiSwapChainDesc1 {
+                width: 64,
+                height: 64,
+                format: u32::MAX,
+                buffer_count: 2,
+                ..Default::default()
+            };
+            assert_eq!(
+                dxgi_factory_create_swapchain_for_hwnd_impl(
+                    factory,
+                    dev,
+                    0,
+                    &bad_fmt_desc,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    &mut sc,
+                ),
+                E_INVALIDARG
+            );
+
+            // Valid 0x0 swapchain falls back cleanly, ResizeBuffers rejects extreme dims/format.
+            let zero_desc = DxgiSwapChainDesc1 {
+                width: 0,
+                height: 0,
+                format: 0,
+                buffer_count: u32::MAX,
+                ..Default::default()
+            };
+            assert_eq!(
+                dxgi_factory_create_swapchain_for_hwnd_impl(
+                    factory,
+                    dev,
+                    0,
+                    &zero_desc,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    &mut sc,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                dxgi_swapchain_resize_buffers_impl(sc, 2, u32::MAX, 64, 0, 0),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                dxgi_swapchain_resize_buffers_impl(sc, 2, 64, 64, u32::MAX, 0),
+                E_INVALIDARG
+            );
+            assert_eq!(dxgi_swapchain_resize_buffers_impl(sc, 0, 0, 0, 0, 0), S_OK);
+            assert_eq!(dxgi_swapchain_present_impl(sc, 0, 0), S_OK);
+
+            // GetBuffer out of range & bad pointers.
+            let mut bb: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(
+                dxgi_swapchain_get_buffer_impl(sc, u32::MAX, &IID_ID3D12_RESOURCE, &mut bb),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                dxgi_swapchain_get_buffer_impl(sc, 0, bogus_ptr(3), &mut bb),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                dxgi_swapchain_get_buffer_impl(sc, 0, &IID_ID3D12_RESOURCE, bogus_ptr(4)),
+                E_INVALIDARG
+            );
+
+            // SetHDRMetaData rejects non-canonical metadata pointers.
+            assert_eq!(
+                dxgi_swapchain_set_hdr_metadata_impl(
+                    sc,
+                    DXGI_HDR_METADATA_TYPE_HDR10,
+                    size_of::<DxgiHdrMetadataHdr10>() as u32,
+                    bogus_ptr(3),
+                ),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                dxgi_swapchain_set_hdr_metadata_impl(
+                    sc,
+                    DXGI_HDR_METADATA_TYPE_HDR10PLUS,
+                    DXGI_HDR_METADATA_HDR10PLUS_BYTES,
+                    bogus_ptr(4),
+                ),
+                E_INVALIDARG
+            );
+
+            // Adapter QueryVideoMemoryInfo and Output GetDesc reject bad pointers.
+            assert_eq!(
+                dxgi_adapter_query_video_memory_info_impl(adapter, 0, 0, bogus_ptr(3)),
+                E_INVALIDARG
+            );
+            let mut info = DxgiQueryVideoMemoryInfo::default();
+            assert_eq!(
+                dxgi_adapter_query_video_memory_info_impl(adapter, u32::MAX, 0, &mut info),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                dxgi_adapter_query_video_memory_info_impl(adapter, 0, u32::MAX, &mut info),
+                E_INVALIDARG
+            );
+            let mut output: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(
+                dxgi_adapter_enum_outputs_impl(adapter, 0, &mut output),
+                S_OK
+            );
+            assert_eq!(
+                dxgi_output_get_desc_impl(output, bogus_ptr(3)),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                dxgi_output6_get_desc1_impl(output, bogus_ptr(4)),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                dxgi_output6_check_hardware_composition_support_impl(output, bogus_ptr(5)),
+                E_INVALIDARG
+            );
+
+            iunknown_release_impl(output);
+            iunknown_release_impl(sc);
+            iunknown_release_impl(adapter);
+            iunknown_release_impl(dev);
+            iunknown_release_impl(factory);
+        }
+        assert_eq!(bridge.leaked_com_object_count(), 0);
+    }
+
+    #[test]
+    fn fuzz_1000_d3d12_com_sequences() {
+        let mut rng = SplitMix64(0x0719_D3D1_2C0F_0001);
+        let bridge = new_cpu_bridge();
+        let other_bridge = new_cpu_bridge();
+        unsafe {
+            let dev = bridge.create_d3d12_device();
+            let other_dev = other_bridge.create_d3d12_device();
+            let mut queues: Vec<*mut GuestComObject> = Vec::new();
+            let mut allocs: Vec<*mut GuestComObject> = Vec::new();
+            let mut lists: Vec<*mut GuestComObject> = Vec::new();
+            let mut resources: Vec<*mut GuestComObject> = Vec::new();
+            let mut heaps: Vec<*mut GuestComObject> = Vec::new();
+            let mut desc_heaps: Vec<*mut GuestComObject> = Vec::new();
+            let mut fences: Vec<*mut GuestComObject> = Vec::new();
+            let mut root_sigs: Vec<*mut GuestComObject> = Vec::new();
+            let mut query_heaps: Vec<*mut GuestComObject> = Vec::new();
+            let mut cmd_sigs: Vec<*mut GuestComObject> = Vec::new();
+
+            let mut foreign_fence: *mut GuestComObject = ptr::null_mut();
+            let _ =
+                d3d12_dev_create_fence_impl(other_dev, 0, 0, &IID_ID3D12_FENCE, &mut foreign_fence);
+
+            for case_idx in 0..1000usize {
+                let op = rng.next_usize(18);
+                let bad_mode = (case_idx % 7) == 0;
+                match op {
+                    0 => {
+                        let desc = D3d12CommandQueueDesc {
+                            kind: rng.next_u32() % 5,
+                            priority: rng.next_u32() as i32,
+                            flags: rng.next_u32(),
+                            node_mask: rng.next_u32(),
+                        };
+                        let mut q: *mut GuestComObject = ptr::null_mut();
+                        if d3d12_dev_create_command_queue_impl(
+                            dev,
+                            if bad_mode {
+                                bogus_ptr(rng.next_u64())
+                            } else {
+                                &desc
+                            },
+                            &IID_ID3D12_COMMAND_QUEUE,
+                            &mut q,
+                        ) == S_OK
+                        {
+                            queues.push(q);
+                        }
+                    }
+                    1 => {
+                        let mut a: *mut GuestComObject = ptr::null_mut();
+                        let riid: *const Guid = if bad_mode {
+                            bogus_ptr::<Guid>(rng.next_u64()).cast_const()
+                        } else {
+                            &IID_ID3D12_COMMAND_ALLOCATOR
+                        };
+                        if d3d12_dev_create_command_allocator_impl(
+                            dev,
+                            rng.next_u32() % 6,
+                            riid,
+                            &mut a,
+                        ) == S_OK
+                        {
+                            allocs.push(a);
+                        }
+                    }
+                    2 => {
+                        if let Some(&alloc) = allocs.first() {
+                            let mut cl: *mut GuestComObject = ptr::null_mut();
+                            let alloc_arg = if bad_mode {
+                                bogus_ptr(rng.next_u64())
+                            } else {
+                                alloc
+                            };
+                            if d3d12_dev_create_command_list_impl(
+                                dev,
+                                0,
+                                rng.next_u32() % 4,
+                                alloc_arg,
+                                if bad_mode {
+                                    foreign_fence
+                                } else {
+                                    ptr::null_mut()
+                                },
+                                &IID_ID3D12_GRAPHICS_COMMAND_LIST,
+                                &mut cl,
+                            ) == S_OK
+                            {
+                                lists.push(cl);
+                            }
+                        }
+                    }
+                    3 => {
+                        let hp = D3d12HeapProperties {
+                            kind: (rng.next_u32() % 6) + 1,
+                            cpu_page_property: rng.next_u32() % 4,
+                            memory_pool_preference: rng.next_u32() % 3,
+                            ..Default::default()
+                        };
+                        let dim = if bad_mode {
+                            rng.next_u32()
+                        } else {
+                            match rng.next_usize(3) {
+                                0 => D3D12_RESOURCE_DIMENSION_BUFFER,
+                                1 => D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                _ => D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                            }
+                        };
+                        let desc = D3d12ResourceDesc {
+                            dimension: dim,
+                            alignment: 0,
+                            width: if bad_mode {
+                                u64::MAX
+                            } else {
+                                (rng.next_u64() % 256).max(1)
+                            },
+                            height: if bad_mode {
+                                u32::MAX
+                            } else {
+                                (rng.next_u32() % 64).max(1)
+                            },
+                            depth_or_array_size: if bad_mode {
+                                u16::MAX
+                            } else {
+                                (rng.next_u32() % 8).max(1) as u16
+                            },
+                            mip_levels: if bad_mode {
+                                u16::MAX
+                            } else {
+                                (rng.next_u32() % 4).max(1) as u16
+                            },
+                            format: rng.next_u32() % 130,
+                            sample_desc: DxgiSampleDesc {
+                                count: 1,
+                                quality: 0,
+                            },
+                            layout: 0,
+                            flags: rng.next_u32() % 8,
+                        };
+                        let mut r: *mut GuestComObject = ptr::null_mut();
+                        if bad_mode
+                            || dim == D3D12_RESOURCE_DIMENSION_BUFFER && desc.width <= 4096
+                            || (dim != D3D12_RESOURCE_DIMENSION_BUFFER
+                                && desc.width <= 64
+                                && desc.height <= 64)
+                        {
+                            let res_desc = if dim != D3D12_RESOURCE_DIMENSION_BUFFER && bad_mode {
+                                // Keep CPU backing safe from multi-GiB texture allocs during fuzz.
+                                D3d12ResourceDesc {
+                                    dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                                    width: u64::MAX,
+                                    ..desc
+                                }
+                            } else {
+                                desc
+                            };
+                            if d3d12_dev_create_committed_resource_impl(
+                                dev,
+                                &hp,
+                                0,
+                                &res_desc,
+                                rng.next_u32(),
+                                ptr::null(),
+                                &IID_ID3D12_RESOURCE,
+                                &mut r,
+                            ) == S_OK
+                            {
+                                resources.push(r);
+                            }
+                        }
+                    }
+                    4 => {
+                        let desc = D3d12HeapDesc {
+                            size_in_bytes: if bad_mode { 0 } else { 65536 },
+                            properties: D3d12HeapProperties {
+                                kind: (rng.next_u32() % 4) + 1,
+                                ..Default::default()
+                            },
+                            alignment: 65536,
+                            flags: rng.next_u32(),
+                        };
+                        let mut h: *mut GuestComObject = ptr::null_mut();
+                        if d3d12_dev_create_heap_impl(dev, &desc, &IID_ID3D12_HEAP, &mut h) == S_OK
+                        {
+                            heaps.push(h);
+                        }
+                    }
+                    5 => {
+                        if let Some(&h) = heaps.first() {
+                            let desc = D3d12ResourceDesc {
+                                dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                                width: if bad_mode { u64::MAX } else { 256 },
+                                height: 1,
+                                depth_or_array_size: 1,
+                                mip_levels: 1,
+                                ..Default::default()
+                            };
+                            let mut r: *mut GuestComObject = ptr::null_mut();
+                            let off = if bad_mode {
+                                u64::MAX - (rng.next_u64() % 128)
+                            } else {
+                                (rng.next_u64() % 1024) & !255
+                            };
+                            if d3d12_dev_create_placed_resource_impl(
+                                dev,
+                                if bad_mode { foreign_fence } else { h },
+                                off,
+                                &desc,
+                                0,
+                                ptr::null(),
+                                &IID_ID3D12_RESOURCE,
+                                &mut r,
+                            ) == S_OK
+                            {
+                                resources.push(r);
+                            }
+                        }
+                    }
+                    6 => {
+                        let desc = D3d12DescriptorHeapDesc {
+                            kind: rng.next_u32() % 6,
+                            num_descriptors: if bad_mode {
+                                u32::MAX
+                            } else {
+                                (rng.next_u32() % 64).max(1)
+                            },
+                            flags: rng.next_u32() % 2,
+                            node_mask: 0,
+                        };
+                        let mut dh: *mut GuestComObject = ptr::null_mut();
+                        if d3d12_dev_create_descriptor_heap_impl(
+                            dev,
+                            if bad_mode {
+                                bogus_ptr(rng.next_u64())
+                            } else {
+                                &desc
+                            },
+                            &IID_ID3D12_DESCRIPTOR_HEAP,
+                            &mut dh,
+                        ) == S_OK
+                        {
+                            desc_heaps.push(dh);
+                        }
+                    }
+                    7 => {
+                        let mut f: *mut GuestComObject = ptr::null_mut();
+                        if d3d12_dev_create_fence_impl(
+                            dev,
+                            rng.next_u64(),
+                            0,
+                            &IID_ID3D12_FENCE,
+                            &mut f,
+                        ) == S_OK
+                        {
+                            fences.push(f);
+                        }
+                    }
+                    8 => {
+                        let blob = [rng.next_u32() as u8; 16];
+                        let mut rs: *mut GuestComObject = ptr::null_mut();
+                        let len = if bad_mode { usize::MAX } else { blob.len() };
+                        if d3d12_dev_create_root_signature_impl(
+                            dev,
+                            0,
+                            if bad_mode {
+                                bogus_ptr(rng.next_u64())
+                            } else {
+                                blob.as_ptr()
+                            },
+                            len,
+                            &IID_ID3D12_ROOT_SIGNATURE,
+                            &mut rs,
+                        ) == S_OK
+                        {
+                            root_sigs.push(rs);
+                        }
+                    }
+                    9 => {
+                        let desc = D3d12QueryHeapDesc {
+                            ty: rng.next_u32() % 8,
+                            count: if bad_mode {
+                                0
+                            } else {
+                                (rng.next_u32() % 32).max(1)
+                            },
+                            node_mask: 0,
+                        };
+                        let mut qh: *mut GuestComObject = ptr::null_mut();
+                        if d3d12_dev_create_query_heap_impl(
+                            dev,
+                            if bad_mode {
+                                bogus_ptr(rng.next_u64())
+                            } else {
+                                &desc
+                            },
+                            &IID_ID3D12_QUERY_HEAP,
+                            &mut qh,
+                        ) == S_OK
+                        {
+                            query_heaps.push(qh);
+                        }
+                    }
+                    10 => {
+                        let desc = D3d12CommandSignatureDesc {
+                            byte_stride: rng.next_u32(),
+                            num_argument_descs: if bad_mode { u32::MAX } else { 0 },
+                            p_argument_descs: if bad_mode { rng.next_u64() } else { 0 },
+                            node_mask: 0,
+                        };
+                        let mut cs: *mut GuestComObject = ptr::null_mut();
+                        if d3d12_dev_create_command_signature_impl(
+                            dev,
+                            if bad_mode {
+                                bogus_ptr(rng.next_u64())
+                            } else {
+                                &desc
+                            },
+                            ptr::null_mut(),
+                            &IID_ID3D12_COMMAND_SIGNATURE,
+                            &mut cs,
+                        ) == S_OK
+                        {
+                            cmd_sigs.push(cs);
+                        }
+                    }
+                    11 => {
+                        if let Some(&q) = queues.get(rng.next_usize(queues.len().max(1))) {
+                            let f = if bad_mode {
+                                foreign_fence
+                            } else if let Some(&lf) =
+                                fences.get(rng.next_usize(fences.len().max(1)))
+                            {
+                                lf
+                            } else {
+                                bogus_ptr(rng.next_u64())
+                            };
+                            let _ = d3d12_queue_signal_impl(q, f, rng.next_u64());
+                            let _ = d3d12_queue_wait_impl(q, f, rng.next_u64());
+                            if bad_mode {
+                                d3d12_queue_execute_command_lists_impl(
+                                    q,
+                                    u32::MAX,
+                                    bogus_ptr(rng.next_u64()),
+                                );
+                            }
+                        }
+                    }
+                    12 => {
+                        if let Some(&r) = resources.get(rng.next_usize(resources.len().max(1))) {
+                            let rr = D3d12Range {
+                                begin: rng.next_u64(),
+                                end: rng.next_u64(),
+                            };
+                            let mut p: *mut c_void = ptr::null_mut();
+                            let _ = d3d12_res_map_impl(
+                                r,
+                                rng.next_u32(),
+                                if bad_mode {
+                                    bogus_ptr(rng.next_u64())
+                                } else {
+                                    &rr
+                                },
+                                &mut p,
+                            );
+                            d3d12_res_unmap_impl(
+                                r,
+                                rng.next_u32(),
+                                if bad_mode {
+                                    bogus_ptr(rng.next_u64())
+                                } else {
+                                    &rr
+                                },
+                            );
+                            let mut out_desc = D3d12ResourceDesc::default();
+                            let _ = d3d12_res_get_desc_impl(r, &mut out_desc);
+                            let _ = d3d12_res_get_gpu_va_impl(r);
+                        }
+                    }
+                    13 => {
+                        let desc = D3d12ResourceDesc {
+                            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            width: if bad_mode {
+                                u64::MAX
+                            } else {
+                                rng.next_u64() % 65536
+                            },
+                            height: 1,
+                            depth_or_array_size: 1,
+                            mip_levels: 1,
+                            ..Default::default()
+                        };
+                        let mut info = D3d12ResourceAllocationInfo::default();
+                        d3d12_dev_get_resource_allocation_info_impl(dev, &mut info, 0, 1, &desc);
+                        let mut total = 0u64;
+                        d3d12_dev_get_copyable_footprints_impl(
+                            dev,
+                            &desc,
+                            rng.next_u32(),
+                            if bad_mode { u32::MAX } else { 0 },
+                            rng.next_u64(),
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            &mut total,
+                        );
+                    }
+                    14 => {
+                        if let Some(&cl) = lists.get(rng.next_usize(lists.len().max(1))) {
+                            d3d12_cl_draw_instanced_impl(cl, rng.next_u32(), rng.next_u32(), 0, 0);
+                            d3d12_cl_dispatch_impl(cl, rng.next_u32() % 64, rng.next_u32() % 64, 1);
+                            d3d12_cl_set_cmp_root_consts_impl(
+                                cl,
+                                0,
+                                if bad_mode { u32::MAX } else { 0 },
+                                bogus_ptr(rng.next_u64()),
+                                0,
+                            );
+                            d3d12_cl_set_gfx_root_consts_impl(
+                                cl,
+                                0,
+                                if bad_mode { u32::MAX } else { 0 },
+                                bogus_ptr(rng.next_u64()),
+                                0,
+                            );
+                            d3d12_cl_om_set_render_targets_impl(
+                                cl,
+                                if bad_mode { u32::MAX } else { 0 },
+                                bogus_ptr(rng.next_u64()),
+                                1,
+                                bogus_ptr(rng.next_u64()),
+                            );
+                            if let Some(&r) = resources.first() {
+                                d3d12_cl_copy_buffer_region_impl(
+                                    cl,
+                                    r,
+                                    rng.next_u64(),
+                                    if bad_mode { foreign_fence } else { r },
+                                    rng.next_u64(),
+                                    rng.next_u64(),
+                                );
+                                d3d12_cl_copy_resource_impl(
+                                    cl,
+                                    r,
+                                    if bad_mode { foreign_fence } else { r },
+                                );
+                            }
+                            if rng.next_usize(3) == 0 {
+                                let _ = d3d12_cl_close_impl(cl);
+                            }
+                        }
+                    }
+                    15 => {
+                        if let Some(&f) = fences.get(rng.next_usize(fences.len().max(1))) {
+                            let _ = d3d12_fence_signal_impl(f, rng.next_u64());
+                            let _ = d3d12_fence_get_completed_value_impl(f);
+                        }
+                    }
+                    16 => {
+                        let mut data = [0u8; 64];
+                        let feat = rng.next_u32() % 64;
+                        let sz = if bad_mode {
+                            u32::MAX
+                        } else {
+                            data.len() as u32
+                        };
+                        let p = if bad_mode {
+                            bogus_ptr(rng.next_u64())
+                        } else {
+                            data.as_mut_ptr().cast()
+                        };
+                        let _ = d3d12_dev_check_feature_support_impl(dev, feat, p, sz);
+                    }
+                    _ => {
+                        // Randomized AddRef / Release churn on created objects.
+                        if let Some(obj) = resources.pop() {
+                            if rng.next_usize(2) == 0 {
+                                assert!(iunknown_add_ref_impl(obj) >= 2);
+                                assert!(iunknown_release_impl(obj) >= 1);
+                            }
+                            assert_eq!(iunknown_release_impl(obj), 0);
+                        }
+                    }
+                }
+            }
+
+            // Clean up all remaining live objects and verify zero leaks.
+            for p in cmd_sigs {
+                iunknown_release_impl(p);
+            }
+            for p in query_heaps {
+                iunknown_release_impl(p);
+            }
+            for p in root_sigs {
+                iunknown_release_impl(p);
+            }
+            for p in fences {
+                iunknown_release_impl(p);
+            }
+            for p in desc_heaps {
+                iunknown_release_impl(p);
+            }
+            for p in heaps {
+                iunknown_release_impl(p);
+            }
+            for p in resources {
+                iunknown_release_impl(p);
+            }
+            for p in lists {
+                iunknown_release_impl(p);
+            }
+            for p in allocs {
+                iunknown_release_impl(p);
+            }
+            for p in queues {
+                iunknown_release_impl(p);
+            }
+            iunknown_release_impl(dev);
+
+            iunknown_release_impl(foreign_fence);
+            iunknown_release_impl(other_dev);
+        }
+        assert_eq!(bridge.leaked_com_object_count(), 0);
+        assert_eq!(other_bridge.leaked_com_object_count(), 0);
+    }
+
+    #[test]
+    fn fuzz_1000_dxgi_com_sequences() {
+        let mut rng = SplitMix64(0x0719_D3D1_2D90_0002);
+        let bridge = new_cpu_bridge();
+        unsafe {
+            let factory = bridge.create_dxgi_factory4();
+            let dev = bridge.create_d3d12_device();
+            let mut adapter: *mut GuestComObject = ptr::null_mut();
+            let mut output: *mut GuestComObject = ptr::null_mut();
+            assert_eq!(
+                dxgi_factory_enum_adapters1_impl(factory, 0, &mut adapter),
+                S_OK
+            );
+            assert_eq!(
+                dxgi_adapter_enum_outputs_impl(adapter, 0, &mut output),
+                S_OK
+            );
+            let mut swapchains: Vec<*mut GuestComObject> = Vec::new();
+
+            for case_idx in 0..1000usize {
+                let op = rng.next_usize(12);
+                let bad_mode = (case_idx % 5) == 0;
+                match op {
+                    0 => {
+                        let w = if bad_mode {
+                            u32::MAX
+                        } else {
+                            rng.next_u32() % 512
+                        };
+                        let h = if bad_mode {
+                            u32::MAX
+                        } else {
+                            rng.next_u32() % 512
+                        };
+                        let fmt = if bad_mode {
+                            u32::MAX
+                        } else {
+                            [0, 28, 29, 87, 91][rng.next_usize(5)]
+                        };
+                        let desc = DxgiSwapChainDesc1 {
+                            width: w,
+                            height: h,
+                            format: fmt,
+                            buffer_count: if bad_mode {
+                                u32::MAX
+                            } else {
+                                rng.next_u32() % 8
+                            },
+                            flags: rng.next_u32(),
+                            ..Default::default()
+                        };
+                        let mut sc: *mut GuestComObject = ptr::null_mut();
+                        if swapchains.len() < 8
+                            && dxgi_factory_create_swapchain_for_hwnd_impl(
+                                factory,
+                                dev,
+                                0,
+                                if bad_mode && (case_idx % 2 == 0) {
+                                    bogus_ptr(rng.next_u64())
+                                } else {
+                                    &desc
+                                },
+                                if bad_mode {
+                                    bogus_ptr(rng.next_u64())
+                                } else {
+                                    ptr::null()
+                                },
+                                ptr::null_mut(),
+                                &mut sc,
+                            ) == S_OK
+                        {
+                            swapchains.push(sc);
+                        }
+                    }
+                    1 => {
+                        if let Some(&sc) = swapchains.get(rng.next_usize(swapchains.len().max(1))) {
+                            let w = if bad_mode {
+                                u32::MAX
+                            } else {
+                                rng.next_u32() % 512
+                            };
+                            let h = if bad_mode {
+                                u32::MAX
+                            } else {
+                                rng.next_u32() % 512
+                            };
+                            let fmt = if bad_mode {
+                                u32::MAX
+                            } else {
+                                [0, 28, 87][rng.next_usize(3)]
+                            };
+                            let _ = dxgi_swapchain_resize_buffers_impl(
+                                sc,
+                                rng.next_u32() % 8,
+                                w,
+                                h,
+                                fmt,
+                                rng.next_u32(),
+                            );
+                        }
+                    }
+                    2 => {
+                        if let Some(&sc) = swapchains.get(rng.next_usize(swapchains.len().max(1))) {
+                            let _ =
+                                dxgi_swapchain_present_impl(sc, rng.next_u32() % 8, rng.next_u32());
+                        }
+                    }
+                    3 => {
+                        if let Some(&sc) = swapchains.get(rng.next_usize(swapchains.len().max(1))) {
+                            let mut bb: *mut GuestComObject = ptr::null_mut();
+                            let idx = if bad_mode {
+                                u32::MAX
+                            } else {
+                                rng.next_u32() % 6
+                            };
+                            let hr = dxgi_swapchain_get_buffer_impl(
+                                sc,
+                                idx,
+                                if bad_mode {
+                                    bogus_ptr(rng.next_u64())
+                                } else {
+                                    &IID_ID3D12_RESOURCE
+                                },
+                                if bad_mode {
+                                    bogus_ptr(rng.next_u64())
+                                } else {
+                                    &mut bb
+                                },
+                            );
+                            if hr == S_OK && !bb.is_null() {
+                                iunknown_release_impl(bb);
+                            }
+                        }
+                    }
+                    4 => {
+                        let mut info = DxgiQueryVideoMemoryInfo::default();
+                        let node = if bad_mode {
+                            u32::MAX
+                        } else {
+                            rng.next_u32() % 2
+                        };
+                        let seg = if bad_mode {
+                            u32::MAX
+                        } else {
+                            rng.next_u32() % 3
+                        };
+                        let _ = dxgi_adapter_query_video_memory_info_impl(
+                            adapter,
+                            node,
+                            seg,
+                            if bad_mode {
+                                bogus_ptr(rng.next_u64())
+                            } else {
+                                &mut info
+                            },
+                        );
+                        let _ = dxgi_adapter3_set_video_memory_reservation_impl(
+                            adapter,
+                            node,
+                            seg,
+                            if bad_mode {
+                                u64::MAX
+                            } else {
+                                rng.next_u64() % 1024
+                            },
+                        );
+                    }
+                    5 => {
+                        let mut v = 0u32;
+                        let _ = dxgi_factory5_check_feature_support_impl(
+                            factory,
+                            rng.next_u32() % 4,
+                            if bad_mode {
+                                bogus_ptr(rng.next_u64())
+                            } else {
+                                (&mut v as *mut u32).cast()
+                            },
+                            if bad_mode { u32::MAX } else { 4 },
+                        );
+                    }
+                    6 => {
+                        let mut out_a: *mut GuestComObject = ptr::null_mut();
+                        let hr = dxgi_factory6_enum_adapter_by_gpu_preference_impl(
+                            factory,
+                            if bad_mode {
+                                u32::MAX
+                            } else {
+                                rng.next_u32() % 3
+                            },
+                            if bad_mode {
+                                u32::MAX
+                            } else {
+                                rng.next_u32() % 4
+                            },
+                            if bad_mode {
+                                bogus_ptr(rng.next_u64())
+                            } else {
+                                &IID_IDXGI_ADAPTER3
+                            },
+                            if bad_mode {
+                                bogus_ptr(rng.next_u64())
+                            } else {
+                                &mut out_a
+                            },
+                        );
+                        if hr == S_OK && !out_a.is_null() {
+                            iunknown_release_impl(out_a);
+                        }
+                    }
+                    7 => {
+                        let mut d: DxgiAdapterDesc = std::mem::zeroed();
+                        let mut d1: DxgiAdapterDesc1 = std::mem::zeroed();
+                        let mut d2: DxgiAdapterDesc2 = std::mem::zeroed();
+                        let mut d3: DxgiAdapterDesc3 = std::mem::zeroed();
+                        let _ = dxgi_adapter_get_desc_impl(
+                            adapter,
+                            if bad_mode {
+                                bogus_ptr(rng.next_u64())
+                            } else {
+                                &mut d
+                            },
+                        );
+                        let _ = dxgi_adapter_get_desc1_impl(
+                            adapter,
+                            if bad_mode {
+                                bogus_ptr(rng.next_u64())
+                            } else {
+                                &mut d1
+                            },
+                        );
+                        let _ = dxgi_adapter_get_desc2_impl(
+                            adapter,
+                            if bad_mode {
+                                bogus_ptr(rng.next_u64())
+                            } else {
+                                &mut d2
+                            },
+                        );
+                        let _ = dxgi_adapter_get_desc3_impl(
+                            adapter,
+                            if bad_mode {
+                                bogus_ptr(rng.next_u64())
+                            } else {
+                                &mut d3
+                            },
+                        );
+                    }
+                    8 => {
+                        let mut od: DxgiOutputDesc = std::mem::zeroed();
+                        let mut od1: DxgiOutputDesc1 = std::mem::zeroed();
+                        let mut flags = 0u32;
+                        let _ = dxgi_output_get_desc_impl(
+                            output,
+                            if bad_mode {
+                                bogus_ptr(rng.next_u64())
+                            } else {
+                                &mut od
+                            },
+                        );
+                        let _ = dxgi_output6_get_desc1_impl(
+                            output,
+                            if bad_mode {
+                                bogus_ptr(rng.next_u64())
+                            } else {
+                                &mut od1
+                            },
+                        );
+                        let _ = dxgi_output6_check_hardware_composition_support_impl(
+                            output,
+                            if bad_mode {
+                                bogus_ptr(rng.next_u64())
+                            } else {
+                                &mut flags
+                            },
+                        );
+                    }
+                    9 => {
+                        if let Some(&sc) = swapchains.get(rng.next_usize(swapchains.len().max(1))) {
+                            let hdr10 = DxgiHdrMetadataHdr10::default();
+                            let _ = dxgi_swapchain_set_hdr_metadata_impl(
+                                sc,
+                                rng.next_u32() % 4,
+                                if bad_mode {
+                                    u32::MAX
+                                } else {
+                                    size_of::<DxgiHdrMetadataHdr10>() as u32
+                                },
+                                if bad_mode {
+                                    bogus_ptr(rng.next_u64())
+                                } else {
+                                    (&hdr10 as *const DxgiHdrMetadataHdr10).cast()
+                                },
+                            );
+                            let mut sup = 0u32;
+                            let _ = dxgi_swapchain_check_color_space_support_impl(
+                                sc,
+                                rng.next_u32() % 20,
+                                &mut sup,
+                            );
+                            let _ = dxgi_swapchain_set_color_space1_impl(sc, rng.next_u32() % 20);
+                        }
+                    }
+                    10 => {
+                        if let Some(&sc) = swapchains.get(rng.next_usize(swapchains.len().max(1))) {
+                            let mut sd = DxgiSwapChainDesc::default();
+                            let mut sd1 = DxgiSwapChainDesc1::default();
+                            let mut fs = 0i32;
+                            let _ = dxgi_swapchain_get_desc_impl(
+                                sc,
+                                if bad_mode {
+                                    bogus_ptr(rng.next_u64())
+                                } else {
+                                    &mut sd
+                                },
+                            );
+                            let _ = dxgi_swapchain_get_desc1_impl(
+                                sc,
+                                if bad_mode {
+                                    bogus_ptr(rng.next_u64())
+                                } else {
+                                    &mut sd1
+                                },
+                            );
+                            let _ = dxgi_swapchain_set_fullscreen_state_impl(
+                                sc,
+                                rng.next_u32() as i32,
+                                ptr::null_mut(),
+                            );
+                            let _ = dxgi_swapchain_get_fullscreen_state_impl(
+                                sc,
+                                if bad_mode {
+                                    bogus_ptr(rng.next_u64())
+                                } else {
+                                    &mut fs
+                                },
+                                ptr::null_mut(),
+                            );
+                            let _ = dxgi_swapchain_get_current_backbuffer_index_impl(sc);
+                        }
+                    }
+                    _ => {
+                        if let Some(sc) = swapchains.pop() {
+                            assert_eq!(iunknown_release_impl(sc), 0);
+                        }
+                    }
+                }
+            }
+
+            for sc in swapchains {
+                iunknown_release_impl(sc);
+            }
+            iunknown_release_impl(output);
+            iunknown_release_impl(adapter);
+            iunknown_release_impl(dev);
+            iunknown_release_impl(factory);
+        }
+        assert_eq!(bridge.leaked_com_object_count(), 0);
     }
 }
