@@ -482,8 +482,16 @@ hcb6_abi_fn!(pub hle_vcomp_for_dynamic_next_i8(
     1
 });
 
-// MSVC x64 `_vcomp_fork(BOOL ifval, int nargs, void *fn, arg0..arg15)`.
+// MSVC x64 `_vcomp_fork(BOOL ifval, int nargs, void *fn, arg0..arg31)`.
 // Dispatches the outlined parallel region directly on the calling thread (`tid=0`, `nthreads=1`).
+// DirectXTex `texconv.exe` BC3/BC7 encoders pass 18+ arguments, so we forward up to 32.
+macro_rules! vcomp_fork_arm {
+    ($fn_ptr:expr; $($arg:expr),* $(; $($ty:ty),*)?) => {{
+        let f: hcb6_fn_ptr!(fn($($($ty),*)?)) = std::mem::transmute($fn_ptr);
+        f($($arg),*);
+    }};
+}
+
 hcb6_abi_fn!(pub hle_vcomp_fork(
     _ifval: i32,
     nargs: i32,
@@ -504,96 +512,60 @@ hcb6_abi_fn!(pub hle_vcomp_fork(
     a13: u64,
     a14: u64,
     a15: u64,
+    a16: u64,
+    a17: u64,
+    a18: u64,
+    a19: u64,
+    a20: u64,
+    a21: u64,
+    a22: u64,
+    a23: u64,
+    a24: u64,
+    a25: u64,
+    a26: u64,
+    a27: u64,
+    a28: u64,
+    a29: u64,
+    a30: u64,
+    a31: u64,
 ) -> () {
     if fn_ptr < MIN_VALID_GUEST_PTR || nargs < 0 {
         return;
     }
     match nargs {
-        0 => {
-            let f: hcb6_fn_ptr!(fn()) = std::mem::transmute(fn_ptr);
-            f();
-        }
-        1 => {
-            let f: hcb6_fn_ptr!(fn(u64)) = std::mem::transmute(fn_ptr);
-            f(a0);
-        }
-        2 => {
-            let f: hcb6_fn_ptr!(fn(u64, u64)) = std::mem::transmute(fn_ptr);
-            f(a0, a1);
-        }
-        3 => {
-            let f: hcb6_fn_ptr!(fn(u64, u64, u64)) = std::mem::transmute(fn_ptr);
-            f(a0, a1, a2);
-        }
-        4 => {
-            let f: hcb6_fn_ptr!(fn(u64, u64, u64, u64)) = std::mem::transmute(fn_ptr);
-            f(a0, a1, a2, a3);
-        }
-        5 => {
-            let f: hcb6_fn_ptr!(fn(u64, u64, u64, u64, u64)) = std::mem::transmute(fn_ptr);
-            f(a0, a1, a2, a3, a4);
-        }
-        6 => {
-            let f: hcb6_fn_ptr!(fn(u64, u64, u64, u64, u64, u64)) = std::mem::transmute(fn_ptr);
-            f(a0, a1, a2, a3, a4, a5);
-        }
-        7 => {
-            let f: hcb6_fn_ptr!(fn(u64, u64, u64, u64, u64, u64, u64)) = std::mem::transmute(fn_ptr);
-            f(a0, a1, a2, a3, a4, a5, a6);
-        }
-        8 => {
-            let f: hcb6_fn_ptr!(fn(u64, u64, u64, u64, u64, u64, u64, u64)) =
-                std::mem::transmute(fn_ptr);
-            f(a0, a1, a2, a3, a4, a5, a6, a7);
-        }
-        9 => {
-            let f: hcb6_fn_ptr!(fn(u64, u64, u64, u64, u64, u64, u64, u64, u64)) =
-                std::mem::transmute(fn_ptr);
-            f(a0, a1, a2, a3, a4, a5, a6, a7, a8);
-        }
-        10 => {
-            let f: hcb6_fn_ptr!(fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64)) =
-                std::mem::transmute(fn_ptr);
-            f(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
-        }
-        11 => {
-            let f: hcb6_fn_ptr!(fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64)) =
-                std::mem::transmute(fn_ptr);
-            f(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10);
-        }
-        12 => {
-            let f: hcb6_fn_ptr!(fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64)) =
-                std::mem::transmute(fn_ptr);
-            f(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
-        }
-        13 => {
-            let f: hcb6_fn_ptr!(
-                fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64)
-            ) = std::mem::transmute(fn_ptr);
-            f(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12);
-        }
-        14 => {
-            let f: hcb6_fn_ptr!(
-                fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64)
-            ) = std::mem::transmute(fn_ptr);
-            f(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13);
-        }
-        15 => {
-            let f: hcb6_fn_ptr!(
-                fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64)
-            ) = std::mem::transmute(fn_ptr);
-            f(
-                a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14,
-            );
-        }
-        _ => {
-            let f: hcb6_fn_ptr!(
-                fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64)
-            ) = std::mem::transmute(fn_ptr);
-            f(
-                a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15,
-            );
-        }
+        0 => vcomp_fork_arm!(fn_ptr; ;),
+        1 => vcomp_fork_arm!(fn_ptr; a0; u64),
+        2 => vcomp_fork_arm!(fn_ptr; a0, a1; u64, u64),
+        3 => vcomp_fork_arm!(fn_ptr; a0, a1, a2; u64, u64, u64),
+        4 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3; u64, u64, u64, u64),
+        5 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4; u64, u64, u64, u64, u64),
+        6 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5; u64, u64, u64, u64, u64, u64),
+        7 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6; u64, u64, u64, u64, u64, u64, u64),
+        8 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7; u64, u64, u64, u64, u64, u64, u64, u64),
+        9 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8; u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        10 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        11 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        12 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        13 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        14 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        15 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        16 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        17 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        18 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        19 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        20 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        21 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        22 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        23 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        24 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        25 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        26 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        27 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        28 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        29 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        30 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        31 => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        _ => vcomp_fork_arm!(fn_ptr; a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31; u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
     }
 });
 
@@ -1151,6 +1123,22 @@ mod tests {
                 11,
                 22,
                 33,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
                 0,
                 0,
                 0,
