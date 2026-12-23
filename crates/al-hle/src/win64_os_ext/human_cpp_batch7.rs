@@ -50,6 +50,7 @@ const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const RPC_S_OK: i32 = 0;
 const RPC_S_INVALID_ARG: i32 = 87;
+const RPC_S_INVALID_STRING_UUID: i32 = 1705;
 
 const STGM_WRITE: u32 = 0x0000_0001;
 const STGM_READWRITE: u32 = 0x0000_0002;
@@ -623,6 +624,94 @@ hcb7_abi_fn!(pub hle_uuid_to_string_w(
     RPC_S_OK
 });
 
+fn parse_uuid_rfc4122(s: &str) -> Option<Guid> {
+    let b = s.as_bytes();
+    if b.len() != 36 || b[8] != b'-' || b[13] != b'-' || b[18] != b'-' || b[23] != b'-' {
+        return None;
+    }
+    let data1 = u32::from_str_radix(&s[0..8], 16).ok()?;
+    let data2 = u16::from_str_radix(&s[9..13], 16).ok()?;
+    let data3 = u16::from_str_radix(&s[14..18], 16).ok()?;
+    let d4_0 = u8::from_str_radix(&s[19..21], 16).ok()?;
+    let d4_1 = u8::from_str_radix(&s[21..23], 16).ok()?;
+    let mut data4 = [d4_0, d4_1, 0, 0, 0, 0, 0, 0];
+    for i in 0..6 {
+        let start = 24 + i * 2;
+        data4[2 + i] = u8::from_str_radix(&s[start..start + 2], 16).ok()?;
+    }
+    Some(Guid {
+        data1,
+        data2,
+        data3,
+        data4,
+    })
+}
+
+hcb7_abi_fn!(pub hle_uuid_from_string_w(
+    string_uuid: *const u16,
+    uuid: *mut Guid,
+) -> i32 {
+    if !is_valid_mut_ptr(uuid) {
+        return RPC_S_INVALID_ARG;
+    }
+    if string_uuid.is_null() {
+        unsafe { ptr::write_unaligned(uuid, Guid { data1: 0, data2: 0, data3: 0, data4: [0; 8] }) };
+        return RPC_S_OK;
+    }
+    let Some(text) = (unsafe { read_wstr_bounded(string_uuid, 64) }) else {
+        return RPC_S_INVALID_STRING_UUID;
+    };
+    let Some(parsed) = parse_uuid_rfc4122(&text) else {
+        return RPC_S_INVALID_STRING_UUID;
+    };
+    unsafe { ptr::write_unaligned(uuid, parsed) };
+    RPC_S_OK
+});
+
+hcb7_abi_fn!(pub hle_uuid_create_sequential(uuid: *mut Guid) -> i32 {
+    use std::sync::atomic::AtomicU64;
+    static SEQ_COUNTER: AtomicU64 = AtomicU64::new(1);
+    if !is_valid_mut_ptr(uuid) {
+        return RPC_S_INVALID_ARG;
+    }
+    // 100-ns intervals since UUID epoch (1582-10-15) = unix_100ns + 0x01B21DD213814000.
+    let unix_100ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u64, |d| (d.as_nanos() / 100) as u64);
+    let seq = SEQ_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let ts = unix_100ns
+        .wrapping_add(0x01B2_1DD2_1381_4000)
+        .wrapping_add(seq);
+    let time_low = (ts & 0xFFFF_FFFF) as u32;
+    let time_mid = ((ts >> 32) & 0xFFFF) as u16;
+    let time_hi_and_version = (((ts >> 48) & 0x0FFF) as u16) | 0x1000; // RFC 4122 v1
+    let clock_seq = (seq & 0x3FFF) as u16 | 0x8000; // variant 1
+    // Locally-administered unicast node identifier (deterministic per process).
+    let pid = std::process::id();
+    let data4 = [
+        (clock_seq >> 8) as u8,
+        (clock_seq & 0xFF) as u8,
+        0x02,
+        0x41,
+        0x4C,
+        ((pid >> 16) & 0xFF) as u8,
+        ((pid >> 8) & 0xFF) as u8,
+        (pid & 0xFF) as u8,
+    ];
+    unsafe {
+        ptr::write_unaligned(
+            uuid,
+            Guid {
+                data1: time_low,
+                data2: time_mid,
+                data3: time_hi_and_version,
+                data4,
+            },
+        );
+    }
+    RPC_S_OK
+});
+
 hcb7_abi_fn!(pub hle_rpc_string_free_w(string_uuid: *mut *mut u16) -> i32 {
     if !is_valid_mut_ptr(string_uuid) {
         return RPC_S_INVALID_ARG;
@@ -860,6 +949,8 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         },
         RPCRT4_DLL => match sym_name {
             "UuidToStringW" => hle_uuid_to_string_w as *const () as usize,
+            "UuidFromStringW" => hle_uuid_from_string_w as *const () as usize,
+            "UuidCreateSequential" => hle_uuid_create_sequential as *const () as usize,
             "RpcStringFreeW" => hle_rpc_string_free_w as *const () as usize,
             _ => return None,
         },
@@ -1092,11 +1183,49 @@ mod tests {
                 0
             );
             assert_eq!(written, 0);
+
+            // Entry #744: UuidFromStringW round-trip + invalid/null cases + UuidCreateSequential
+            let mut gen_uuid = Guid {
+                data1: 0,
+                data2: 0,
+                data3: 0,
+                data4: [0; 8],
+            };
+            let mut gen_uuid2 = gen_uuid;
+            assert_eq!(hle_uuid_create_sequential(&mut gen_uuid), RPC_S_OK);
+            assert_eq!(hle_uuid_create_sequential(&mut gen_uuid2), RPC_S_OK);
+            assert_eq!(gen_uuid.data3 >> 12, 1); // RFC 4122 v1
+            assert_eq!(gen_uuid.data4[0] >> 6, 2); // variant 1
+            assert_ne!(
+                format_uuid_rfc4122(&gen_uuid),
+                format_uuid_rfc4122(&gen_uuid2)
+            );
+            let mut wide_ptr: *mut u16 = ptr::null_mut();
+            assert_eq!(hle_uuid_to_string_w(&gen_uuid, &mut wide_ptr), RPC_S_OK);
+            let mut parsed = Guid {
+                data1: 0,
+                data2: 0,
+                data3: 0,
+                data4: [0; 8],
+            };
+            assert_eq!(hle_uuid_from_string_w(wide_ptr, &mut parsed), RPC_S_OK);
+            assert_eq!(format_uuid_rfc4122(&parsed), format_uuid_rfc4122(&gen_uuid));
+            assert_eq!(hle_rpc_string_free_w(&mut wide_ptr), RPC_S_OK);
+            assert_eq!(hle_uuid_from_string_w(ptr::null(), &mut parsed), RPC_S_OK);
+            assert_eq!(parsed.data1, 0);
+            assert_eq!(parsed.data4, [0; 8]);
+            let bad: Vec<u16> = "not-a-uuid".encode_utf16().chain(Some(0)).collect();
+            assert_eq!(
+                hle_uuid_from_string_w(bad.as_ptr(), &mut parsed),
+                RPC_S_INVALID_STRING_UUID
+            );
         }
 
         for (dll, sym) in [
             (SHLWAPI_DLL, "SHCreateStreamOnFileA"),
             (RPCRT4_DLL, "UuidToStringW"),
+            (RPCRT4_DLL, "UuidFromStringW"),
+            (RPCRT4_DLL, "UuidCreateSequential"),
             (RPCRT4_DLL, "RpcStringFreeW"),
             (UCRTBASE_DLL, "_ctime64"),
             (UCRTBASE_DLL, "_creat"),

@@ -627,6 +627,25 @@ cli3_abi_fn!(pub hle_get_if_table2(table: *mut *mut c_void) -> u32 {
     ERROR_SUCCESS
 });
 
+cli3_abi_fn!(pub hle_get_if_table2_ex(level: u32, table: *mut *mut c_void) -> u32 {
+    let st = &default_os_ext().cli_batch3_ext;
+    st.record_call(IPHLPAPI_DLL, "GetIfTable2Ex", HleCallDisposition::Handled);
+    // MIB_IF_TABLE_LEVEL: 0 = Normal, 1 = Raw, 2 = NormalWithoutStatistics.
+    if level > 2 || !is_valid_guest_mut_ptr(table) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    // MIB_IF_TABLE2 header (16 bytes: NumEntries = 0, padding = 0).
+    let mut buf = vec![0u64; 2].into_boxed_slice();
+    let ptr_val = buf.as_mut_ptr().cast::<c_void>();
+    st.mib_tables
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(ptr_val as usize, buf);
+    // SAFETY: `table` passed `is_valid_guest_mut_ptr`.
+    unsafe { ptr::write_unaligned(table, ptr_val) };
+    ERROR_SUCCESS
+});
+
 cli3_abi_fn!(pub hle_get_if_entry2(row: *mut c_void) -> u32 {
     let st = &default_os_ext().cli_batch3_ext;
     st.record_call(IPHLPAPI_DLL, "GetIfEntry2", HleCallDisposition::Handled);
@@ -783,6 +802,14 @@ cli3_abi_fn!(pub hle_nt_query_system_information(
         // SystemBasicInformation (64 bytes on Win64)
         0 => {
             const REQ: usize = 64;
+            let live_cpus = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 64))
+                .unwrap_or(4);
+            let active_mask = if live_cpus >= 64 {
+                usize::MAX
+            } else {
+                (1usize << live_cpus) - 1
+            };
             write_ret(REQ as u32);
             if !is_valid_guest_mut_ptr(system_information)
                 || (system_information_length as usize) < REQ
@@ -799,8 +826,8 @@ cli3_abi_fn!(pub hle_nt_query_system_information(
                 ptr::write_unaligned(system_information.add(24).cast::<u32>(), 65536); // AllocationGranularity
                 ptr::write_unaligned(system_information.add(32).cast::<usize>(), 0x10000);
                 ptr::write_unaligned(system_information.add(40).cast::<usize>(), 0x7FFF_FFFE_FFFF);
-                ptr::write_unaligned(system_information.add(48).cast::<usize>(), 0xF);
-                *system_information.add(56) = 4; // NumberOfProcessors
+                ptr::write_unaligned(system_information.add(48).cast::<usize>(), active_mask);
+                *system_information.add(56) = live_cpus as u8; // NumberOfProcessors
             }
             NTSTATUS_SUCCESS
         }
@@ -847,13 +874,17 @@ cli3_abi_fn!(pub hle_nt_query_system_information(
         // SystemProcessorPerformanceInformation (48 bytes per CPU)
         8 => {
             const REQ: usize = 48;
-            write_ret(REQ as u32);
+            let live_cpus = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 64))
+                .unwrap_or(4);
+            let total_needed = (live_cpus * REQ) as u32;
             if !is_valid_guest_mut_ptr(system_information)
                 || (system_information_length as usize) < REQ
             {
+                write_ret(total_needed);
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            let count = ((system_information_length as usize) / REQ).min(4);
+            let count = ((system_information_length as usize) / REQ).min(live_cpus);
             for i in 0..count {
                 let p = unsafe { system_information.add(i * REQ) };
                 unsafe {
@@ -863,6 +894,7 @@ cli3_abi_fn!(pub hle_nt_query_system_information(
                     ptr::write_unaligned(p.add(16).cast::<i64>(), 20_000_000); // UserTime
                 }
             }
+            write_ret((count * REQ) as u32);
             NTSTATUS_SUCCESS
         }
         _ => NTSTATUS_NOT_IMPLEMENTED,
@@ -1828,7 +1860,7 @@ pub(super) fn classify_export(canonical_dll: &str, sym: &str) -> Option<ImportRe
         )
         | (PSAPI_DLL, "GetModuleFileNameExW" | "GetProcessMemoryInfo" | "GetPerformanceInfo")
         | (POWRPROF_DLL, "CallNtPowerInformation")
-        | (IPHLPAPI_DLL, "GetIfTable2" | "GetIfEntry2" | "FreeMibTable")
+        | (IPHLPAPI_DLL, "GetIfTable2" | "GetIfTable2Ex" | "GetIfEntry2" | "FreeMibTable")
         | (SETUPAPI_DLL, "SetupDiEnumDeviceInterfaces" | "SetupDiGetDeviceInterfaceDetailW")
         | (SHLWAPI_DLL, "PathIsNetworkPathW")
         | (OLE32_DLL, "CoInitializeSecurity" | "CoSetProxyBlanket")
@@ -1901,6 +1933,7 @@ pub(super) fn lookup_export(canonical_dll: &str, sym: &str) -> Option<u64> {
         }
 
         (IPHLPAPI_DLL, "GetIfTable2") => hle_get_if_table2 as *const () as usize,
+        (IPHLPAPI_DLL, "GetIfTable2Ex") => hle_get_if_table2_ex as *const () as usize,
         (IPHLPAPI_DLL, "GetIfEntry2") => hle_get_if_entry2 as *const () as usize,
         (IPHLPAPI_DLL, "FreeMibTable") => hle_free_mib_table as *const () as usize,
 
@@ -2015,6 +2048,7 @@ mod tests {
             ("psapi.dll", "GetPerformanceInfo"),
             ("powrprof.dll", "CallNtPowerInformation"),
             ("iphlpapi.dll", "GetIfTable2"),
+            ("iphlpapi.dll", "GetIfTable2Ex"),
             ("iphlpapi.dll", "GetIfEntry2"),
             ("iphlpapi.dll", "FreeMibTable"),
             ("setupapi.dll", "SetupDiEnumDeviceInterfaces"),
@@ -2285,6 +2319,48 @@ mod tests {
             );
             assert!(buf.is_null());
             assert_eq!((read, total, resume), (0, 0, 0));
+
+            // Entry #744: GetIfTable2Ex + FreeMibTable
+            let mut if_table: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_get_if_table2_ex(99, &mut if_table),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(hle_get_if_table2_ex(0, &mut if_table), ERROR_SUCCESS);
+            assert!(!if_table.is_null());
+            assert_eq!(ptr::read_unaligned(if_table.cast::<u64>()), 0);
+            hle_free_mib_table(if_table);
+
+            // Entry #744: NtQuerySystemInformation matches live host CPU count
+            let live_cpus = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 64))
+                .unwrap_or(4);
+            let mut basic = [0u8; 64];
+            let mut ret_len = 0u32;
+            assert_eq!(
+                hle_nt_query_system_information(0, basic.as_mut_ptr(), 64, &mut ret_len),
+                NTSTATUS_SUCCESS
+            );
+            assert_eq!(ret_len, 64);
+            assert_eq!(basic[56] as usize, live_cpus);
+
+            let sppi_bytes = live_cpus * 48;
+            let mut sppi = vec![0u8; sppi_bytes];
+            ret_len = 0;
+            assert_eq!(
+                hle_nt_query_system_information(
+                    8,
+                    sppi.as_mut_ptr(),
+                    sppi_bytes as u32,
+                    &mut ret_len
+                ),
+                NTSTATUS_SUCCESS
+            );
+            assert_eq!(ret_len as usize, sppi_bytes);
+            // Last slot must be populated too (not capped at 4 CPUs).
+            let last_idle =
+                ptr::read_unaligned(sppi.as_ptr().add((live_cpus - 1) * 48).cast::<i64>());
+            assert_eq!(last_idle, 50_000_000);
         }
     }
 }
