@@ -256,6 +256,7 @@ pub(super) const DXOP_LEGACY_DOUBLE_TO_SINT32: u32 = 133;
 pub(super) const DXOP_LEGACY_DOUBLE_TO_UINT32: u32 = 134;
 pub(super) const DXOP_WAVE_ALL_BIT_COUNT: u32 = 135;
 pub(super) const DXOP_WAVE_PREFIX_BIT_COUNT: u32 = 136;
+pub(super) const DXOP_ATTRIBUTE_AT_VERTEX: u32 = 137;
 pub(super) const DXOP_VIEW_ID: u32 = 138;
 pub(super) const DXOP_RAW_BUFFER_LOAD: u32 = 139;
 pub(super) const DXOP_RAW_BUFFER_STORE: u32 = 140;
@@ -296,6 +297,7 @@ pub(super) const DXOP_UNPACK_4X8: u32 = 219;
 pub(super) const DXOP_PACK_4X8: u32 = 220;
 pub(super) const DXOP_IS_HELPER_LANE: u32 = 221;
 pub(super) const DXOP_QUAD_VOTE: u32 = 222;
+pub(super) const DXOP_SAMPLE_CMP_LEVEL: u32 = 224;
 // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DXIL/DxilConstants.h (DXR 1.1 RayQuery)
 pub(super) const DXOP_ALLOCATE_RAY_QUERY: u32 = 178;
 pub(super) const DXOP_RAY_QUERY_TRACE_RAY_INLINE: u32 = 179;
@@ -746,6 +748,7 @@ pub(super) const DEC_OFFSET: u32 = 35;
 pub(super) const DEC_INVARIANT: u32 = 18;
 pub(super) const DEC_VOLATILE: u32 = 21;
 pub(super) const DEC_PER_PRIMITIVE_EXT: u32 = 5271;
+pub(super) const DEC_PER_VERTEX_KHR: u32 = 5285;
 pub(super) const DEC_NON_UNIFORM: u32 = 5300;
 
 pub(super) const BUILTIN_POSITION: u32 = 0;
