@@ -15,6 +15,7 @@ use std::alloc::{dealloc, Layout};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
@@ -484,6 +485,114 @@ b9_abi_fn!(pub hle_wsplitpath_s(
     0
 });
 
+static WMKTEMP_SEQ: AtomicU32 = AtomicU32::new(1);
+
+b9_abi_fn!(pub hle_splitpath_s(
+    path: *const u8,
+    drive: *mut u8,
+    drive_count: usize,
+    dir: *mut u8,
+    dir_count: usize,
+    fname: *mut u8,
+    fname_count: usize,
+    ext: *mut u8,
+    ext_count: usize,
+) -> i32 {
+    if !is_valid_ptr(path) {
+        return EINVAL;
+    }
+    let mut bytes = Vec::new();
+    for i in 0..MAX_SPLIT_LEN {
+        let b = unsafe { ptr::read_unaligned(path.add(i)) };
+        if b == 0 {
+            break;
+        }
+        bytes.push(b);
+    }
+    if bytes.len() == MAX_SPLIT_LEN && unsafe { ptr::read_unaligned(path.add(MAX_SPLIT_LEN)) } != 0
+    {
+        return EINVAL;
+    }
+    let (drv_s, rest) = if bytes.len() >= 2 && bytes[1] == b':' {
+        (&bytes[..2], &bytes[2..])
+    } else {
+        (&bytes[..0], &bytes[..])
+    };
+    let last_sep = rest.iter().rposition(|&b| b == b'\\' || b == b'/');
+    let (dir_s, tail) = match last_sep {
+        Some(idx) => (&rest[..=idx], &rest[idx + 1..]),
+        None => (&rest[..0], rest),
+    };
+    let last_dot = tail.iter().rposition(|&b| b == b'.');
+    let (name_s, ext_s) = match last_dot {
+        Some(idx) => (&tail[..idx], &tail[idx..]),
+        None => (tail, &tail[..0]),
+    };
+
+    let write_opt = |dst: *mut u8, cap: usize, part: &[u8]| -> i32 {
+        if dst.is_null() {
+            return if cap == 0 { 0 } else { EINVAL };
+        }
+        if !is_valid_mut_ptr(dst) || cap == 0 {
+            return EINVAL;
+        }
+        if part.len() + 1 > cap {
+            unsafe { ptr::write_unaligned(dst, 0) };
+            return ERANGE;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(part.as_ptr(), dst, part.len());
+            ptr::write_unaligned(dst.add(part.len()), 0);
+        }
+        0
+    };
+
+    for (dst, cap, part) in [
+        (drive, drive_count, drv_s),
+        (dir, dir_count, dir_s),
+        (fname, fname_count, name_s),
+        (ext, ext_count, ext_s),
+    ] {
+        let rc = write_opt(dst, cap, part);
+        if rc != 0 {
+            return rc;
+        }
+    }
+    0
+});
+
+b9_abi_fn!(pub hle_wmktemp_s(template: *mut u16, size_in_words: usize) -> i32 {
+    if !is_valid_mut_ptr(template) || size_in_words == 0 {
+        return EINVAL;
+    }
+    let cap = size_in_words.min(MAX_SPLIT_LEN);
+    let mut len = None;
+    for i in 0..cap {
+        if unsafe { ptr::read_unaligned(template.add(i)) } == 0 {
+            len = Some(i);
+            break;
+        }
+    }
+    let Some(n) = len else {
+        return EINVAL;
+    };
+    if n < 6 {
+        return EINVAL;
+    }
+    let suffix_start = n - 6;
+    for i in suffix_start..n {
+        if unsafe { ptr::read_unaligned(template.add(i)) } != b'X' as u16 {
+            return EINVAL;
+        }
+    }
+    let seq = WMKTEMP_SEQ.fetch_add(1, Ordering::Relaxed) % 1_000_000;
+    let digits = format!("a{seq:05}");
+    for (i, b) in digits.bytes().enumerate() {
+        unsafe { ptr::write_unaligned(template.add(suffix_start + i), u16::from(b)) };
+    }
+    0
+});
+
 b9_abi_fn!(pub hle_wfreopen_s(
     p_file: *mut *mut c_void,
     _path: *const u16,
@@ -704,6 +813,8 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         ("ucrtbase.dll" | "msvcrt.dll", "_strlwr") => hle_strlwr as *const () as usize,
         ("ucrtbase.dll" | "msvcrt.dll", "_strupr") => hle_strupr as *const () as usize,
         ("ucrtbase.dll" | "msvcrt.dll", "wctype") => hle_wctype as *const () as usize,
+        ("ucrtbase.dll" | "msvcrt.dll", "_splitpath_s") => hle_splitpath_s as *const () as usize,
+        ("ucrtbase.dll" | "msvcrt.dll", "_wmktemp_s") => hle_wmktemp_s as *const () as usize,
         ("ucrtbase.dll" | "msvcrt.dll", "_wsplitpath_s") => hle_wsplitpath_s as *const () as usize,
         ("ucrtbase.dll" | "msvcrt.dll", "_wfreopen_s") => hle_wfreopen_s as *const () as usize,
         ("crypt32.dll", "CertNameToStrW") => hle_cert_name_to_str_w as *const () as usize,
@@ -749,6 +860,10 @@ mod tests {
             ("ucrtbase.dll", "_strupr"),
             ("msvcrt.dll", "_strupr"),
             ("ucrtbase.dll", "wctype"),
+            ("ucrtbase.dll", "_splitpath_s"),
+            ("msvcrt.dll", "_splitpath_s"),
+            ("ucrtbase.dll", "_wmktemp_s"),
+            ("msvcrt.dll", "_wmktemp_s"),
             ("ucrtbase.dll", "_wsplitpath_s"),
             ("msvcrt.dll", "_wsplitpath_s"),
             ("ucrtbase.dll", "_wfreopen_s"),
@@ -830,6 +945,78 @@ mod tests {
                 Some("file.name")
             );
             assert_eq!(read_wstr_bounded(ext.as_ptr(), 16).as_deref(), Some(".txt"));
+
+            // _splitpath_s (narrow)
+            let npath = b"D:/textures/albedo.mip.ktx2\0";
+            let (mut ndrv, mut ndir, mut nname, mut next) =
+                ([0u8; 8], [0u8; 32], [0u8; 32], [0u8; 16]);
+            assert_eq!(
+                hle_splitpath_s(
+                    npath.as_ptr(),
+                    ndrv.as_mut_ptr(),
+                    ndrv.len(),
+                    ndir.as_mut_ptr(),
+                    ndir.len(),
+                    nname.as_mut_ptr(),
+                    nname.len(),
+                    next.as_mut_ptr(),
+                    next.len(),
+                ),
+                0
+            );
+            assert_eq!(
+                std::ffi::CStr::from_bytes_until_nul(&ndrv)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "D:"
+            );
+            assert_eq!(
+                std::ffi::CStr::from_bytes_until_nul(&ndir)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "/textures/"
+            );
+            assert_eq!(
+                std::ffi::CStr::from_bytes_until_nul(&nname)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "albedo.mip"
+            );
+            assert_eq!(
+                std::ffi::CStr::from_bytes_until_nul(&next)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                ".ktx2"
+            );
+            assert_eq!(
+                hle_splitpath_s(
+                    npath.as_ptr(),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    0,
+                    nname.as_mut_ptr(),
+                    4,
+                    ptr::null_mut(),
+                    0,
+                ),
+                ERANGE
+            );
+
+            // _wmktemp_s
+            let mut tmpl: Vec<u16> = "ktx_XXXXXX".encode_utf16().chain([0]).collect();
+            let tmpl_len = tmpl.len();
+            assert_eq!(hle_wmktemp_s(tmpl.as_mut_ptr(), tmpl_len), 0);
+            let out = read_wstr_bounded(tmpl.as_ptr(), tmpl_len).unwrap();
+            assert!(out.starts_with("ktx_a"));
+            assert_eq!(out.len(), 10);
+            let mut bad_tmpl: Vec<u16> = "short".encode_utf16().chain([0]).collect();
+            let bad_len = bad_tmpl.len();
+            assert_eq!(hle_wmktemp_s(bad_tmpl.as_mut_ptr(), bad_len), EINVAL);
 
             // LookupAccountNameW two-pass sizing
             let acct: Vec<u16> = "Everyone".encode_utf16().chain([0]).collect();
