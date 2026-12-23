@@ -1740,10 +1740,229 @@ impl D3d12VkExecutor {
                         }
                         draws_emitted += 1;
                     }
+                    D3d12ExecIndirectArg::Dispatch => {
+                        return Err(AlError::invalid_input(
+                            "rhi::d3d12_vk_exec",
+                            "ExecuteIndirect Dispatch argument is not valid inside a graphics render pass",
+                        ));
+                    }
                 }
             }
         }
         Ok(draws_emitted)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_execute_indirect_compute(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        batch_pool: &mut BatchDescPoolState,
+        pso_id: u64,
+        base_bindings: &[D3d12ExecBoundSlot],
+        args: &[D3d12ExecIndirectArg],
+        arg_buf_id: u64,
+        arg_offset: u64,
+        count_buf_id: Option<u64>,
+        count_offset: u64,
+        max_count: u32,
+        stride: u32,
+        desc_scratch: &mut DescriptorWriteScratch,
+        dset_cache: &mut BatchDsetCache,
+        last_cmp_pipe: &mut VkPipeline,
+        last_cmp_dset: &mut (VkPipelineLayout, VkDescriptorSet),
+    ) -> Result<usize, AlError> {
+        if max_count == 0 || args.is_empty() {
+            return Ok(0);
+        }
+        if (arg_offset & 3) != 0 {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!("ExecuteIndirect arg_offset {arg_offset} is not 4-byte aligned"),
+            ));
+        }
+        let min_stride = args
+            .iter()
+            .try_fold(0u32, |acc, a| acc.checked_add(a.byte_size()))
+            .ok_or_else(|| {
+                AlError::invalid_input(
+                    "rhi::d3d12_vk_exec",
+                    "ExecuteIndirect command signature stride overflow",
+                )
+            })?;
+        if min_stride == 0 {
+            return Ok(0);
+        }
+        let eff_stride = Self::resolve_indirect_stride(stride, min_stride).ok_or_else(|| {
+            AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!("ExecuteIndirect invalid stride {stride} (min={min_stride})"),
+            )
+        })?;
+        let needed_bytes = u64::from(max_count - 1)
+            .checked_mul(u64::from(eff_stride))
+            .and_then(|n| n.checked_add(u64::from(min_stride)))
+            .ok_or_else(|| {
+                AlError::invalid_input(
+                    "rhi::d3d12_vk_exec",
+                    "ExecuteIndirect argument buffer size overflow",
+                )
+            })?;
+
+        let arg_bytes =
+            self.read_host_visible_buffer_bytes(arg_buf_id, arg_offset, needed_bytes as usize)?;
+
+        let effective_count = if let Some(cid) = count_buf_id.filter(|&id| id != 0) {
+            if (count_offset & 3) != 0 {
+                return Err(AlError::invalid_input(
+                    "rhi::d3d12_vk_exec",
+                    format!("ExecuteIndirect count_offset {count_offset} is not 4-byte aligned"),
+                ));
+            }
+            let cb = self.read_host_visible_buffer_bytes(cid, count_offset, 4)?;
+            u32::from_le_bytes([cb[0], cb[1], cb[2], cb[3]]).min(max_count)
+        } else {
+            max_count
+        };
+
+        let (
+            pipe,
+            pipe_layout,
+            set_layout,
+            binding_defs,
+            storage_image_kinds,
+            binding_counts,
+            uses_push_descriptor,
+        ) = {
+            let cp = self.cmp_pipelines.get(&pso_id).ok_or_else(|| {
+                AlError::invalid_input(
+                    "rhi::d3d12_vk_exec",
+                    format!("unknown compute PSO {pso_id}"),
+                )
+            })?;
+            let kinds = if !cp.layout.binding_defs.is_empty()
+                && !cp.layout.storage_image_kinds.is_empty()
+            {
+                Some(std::sync::Arc::clone(&cp.layout.storage_image_kinds))
+            } else {
+                None
+            };
+            let counts =
+                if !cp.layout.binding_defs.is_empty() && !cp.layout.binding_counts.is_empty() {
+                    Some(std::sync::Arc::clone(&cp.layout.binding_counts))
+                } else {
+                    None
+                };
+            (
+                cp.pipeline,
+                cp.layout.pipe_layout,
+                cp.layout.set_layout,
+                cp.layout.binding_defs.clone(),
+                kinds,
+                counts,
+                cp.layout.uses_push_descriptor,
+            )
+        };
+
+        unsafe {
+            if *last_cmp_pipe != pipe {
+                *last_cmp_pipe = pipe;
+                (self.vk_dev.device_fns().cmd_bind_pipeline)(
+                    vk_cmd,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    pipe,
+                );
+            }
+        }
+
+        let mut cur_bindings = base_bindings.to_vec();
+        let mut word_scratch = Vec::<u32>::new();
+        let mut dispatches_emitted = 0usize;
+
+        for cmd_i in 0..effective_count as usize {
+            let mut cursor = cmd_i * eff_stride as usize;
+            for &arg in args {
+                match arg {
+                    D3d12ExecIndirectArg::SetRootConstants {
+                        spirv_binding,
+                        dest_offset_in_32bit_values,
+                        num_32bit_values,
+                    } => {
+                        let byte_len = num_32bit_values as usize * 4;
+                        word_scratch.clear();
+                        word_scratch.reserve(num_32bit_values as usize);
+                        for w in 0..num_32bit_values as usize {
+                            let off = cursor + w * 4;
+                            word_scratch.push(u32::from_le_bytes([
+                                arg_bytes[off],
+                                arg_bytes[off + 1],
+                                arg_bytes[off + 2],
+                                arg_bytes[off + 3],
+                            ]));
+                        }
+                        Self::apply_indirect_root_constants(
+                            &mut cur_bindings,
+                            spirv_binding,
+                            dest_offset_in_32bit_values,
+                            &word_scratch,
+                        );
+                        cursor += byte_len;
+                    }
+                    D3d12ExecIndirectArg::Dispatch => {
+                        let gx = u32::from_le_bytes([
+                            arg_bytes[cursor],
+                            arg_bytes[cursor + 1],
+                            arg_bytes[cursor + 2],
+                            arg_bytes[cursor + 3],
+                        ]);
+                        let gy = u32::from_le_bytes([
+                            arg_bytes[cursor + 4],
+                            arg_bytes[cursor + 5],
+                            arg_bytes[cursor + 6],
+                            arg_bytes[cursor + 7],
+                        ]);
+                        let gz = u32::from_le_bytes([
+                            arg_bytes[cursor + 8],
+                            arg_bytes[cursor + 9],
+                            arg_bytes[cursor + 10],
+                            arg_bytes[cursor + 11],
+                        ]);
+                        cursor += 12;
+
+                        if gx == 0 || gy == 0 || gz == 0 {
+                            continue;
+                        }
+                        let mut local_desc_key = None;
+                        self.bind_or_push_descriptors(
+                            vk_cmd,
+                            VK_PIPELINE_BIND_POINT_COMPUTE,
+                            batch_pool,
+                            pipe_layout,
+                            set_layout,
+                            &binding_defs,
+                            storage_image_kinds.as_deref(),
+                            binding_counts.as_deref(),
+                            uses_push_descriptor,
+                            &cur_bindings,
+                            desc_scratch,
+                            dset_cache,
+                            &mut local_desc_key,
+                            last_cmp_dset,
+                        )?;
+                        unsafe {
+                            (self.fns.cmd_dispatch)(vk_cmd, gx, gy, gz);
+                        }
+                        dispatches_emitted += 1;
+                    }
+                    D3d12ExecIndirectArg::DrawIndexedInstanced => {
+                        return Err(AlError::invalid_input(
+                            "rhi::d3d12_vk_exec",
+                            "ExecuteIndirect DrawIndexedInstanced argument is not valid inside a compute dispatch",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(dispatches_emitted)
     }
 }
 

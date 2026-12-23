@@ -1321,6 +1321,9 @@ pub enum D3d12ExecIndirectArg {
     /// Executes an indexed draw reading 20-byte `D3D12_DRAW_INDEXED_ARGUMENTS`
     /// `(index_count, instance_count, first_index, vertex_offset, first_instance)`.
     DrawIndexedInstanced,
+    /// Executes a compute dispatch reading 12-byte `D3D12_DISPATCH_ARGUMENTS`
+    /// `(thread_group_count_x, thread_group_count_y, thread_group_count_z)`.
+    Dispatch,
 }
 
 impl D3d12ExecIndirectArg {
@@ -1332,6 +1335,7 @@ impl D3d12ExecIndirectArg {
                 num_32bit_values, ..
             } => num_32bit_values.saturating_mul(4),
             Self::DrawIndexedInstanced => 20,
+            Self::Dispatch => 12,
         }
     }
 }
@@ -1538,7 +1542,8 @@ pub enum D3d12ExecCommand {
     },
     /// Multi-argument D3D12 `ExecuteIndirect` executing a sequence of records from `arg_buf_id`
     /// where each record may update inline root constants (`SetRootConstants`) and emit indexed
-    /// draws (`DrawIndexedInstanced`) with explicit `stride` and optional `count_buf_id` clamping.
+    /// draws (`DrawIndexedInstanced`) or compute dispatches (`Dispatch`) with explicit `stride`
+    /// and optional `count_buf_id` clamping.
     ExecuteIndirect {
         pso_id: u64,
         bindings: Vec<D3d12ExecBoundSlot>,

@@ -27,8 +27,8 @@ use super::timestamps::{
     D3D12_QUERY_TYPE_PIPELINE_STATISTICS, D3D12_QUERY_TYPE_TIMESTAMP,
 };
 use super::types::{
-    D3d12ExecBoundSlot, D3d12ExecCommand, D3d12ExecQueueKind, D3d12ExecRenderTarget,
-    D3d12ExecResolveMode,
+    D3d12ExecBoundSlot, D3d12ExecCommand, D3d12ExecIndirectArg, D3d12ExecQueueKind,
+    D3d12ExecRenderTarget, D3d12ExecResolveMode,
 };
 use super::D3d12VkExecutor;
 use crate::enhanced_barriers::{
@@ -751,6 +751,14 @@ impl D3d12VkExecutor {
             }
             self.retire_completed_submissions();
         }
+        // Drivers such as Mesa Lavapipe may signal pSignalSemaphores entries sequentially rather
+        // than atomically, so ensure every submitted user fence has visibly reached its signaled
+        // value before returning.
+        for &(sem, last_submitted) in self.fences.values() {
+            if last_submitted > 0 && self.vk_dev.timeline_semaphore_value(sem)? < last_submitted {
+                self.vk_dev.wait_timeline_semaphore(sem, last_submitted)?;
+            }
+        }
         Ok(())
     }
 
@@ -1020,9 +1028,11 @@ impl D3d12VkExecutor {
                     dedup_sig_len += 1;
                 }
             }
+            // Signal user fences BEFORE the internal completion tracker so drivers that walk
+            // pSignalSemaphores sequentially (e.g. Lavapipe) make user fence values visible before
+            // exec_tracker_sems wakes wait_all_pending_submissions().
             let mut signal_pairs = [(VK_NULL_HANDLE, 0u64); INLINE_FENCES];
-            signal_pairs[0] = (self.exec_tracker_sems[queue_slot], tracker_val);
-            let mut sig_len = 1usize;
+            let mut sig_len = 0usize;
             for &(fid, val) in &dedup_signals[..dedup_sig_len] {
                 let Some(&(sem, last_submitted)) = self.fences.get(&fid) else {
                     cleanup_op(
@@ -1050,6 +1060,8 @@ impl D3d12VkExecutor {
                     inline_sig_fence_len += 1;
                 }
             }
+            signal_pairs[sig_len] = (self.exec_tracker_sems[queue_slot], tracker_val);
+            sig_len += 1;
 
             if let Err(e) = self.vk_dev.submit_queue_timeline(
                 vk_queue,
@@ -1111,7 +1123,8 @@ impl D3d12VkExecutor {
                     .and_modify(|v| *v = (*v).max(val))
                     .or_insert(val);
             }
-            let mut signal_pairs = vec![(self.exec_tracker_sems[queue_slot], tracker_val)];
+            // Signal user fences BEFORE the internal completion tracker (see inline path above).
+            let mut signal_pairs = Vec::with_capacity(dedup_signals.len() + 1);
             for (fid, val) in dedup_signals {
                 let Some(&(sem, last_submitted)) = self.fences.get(&fid) else {
                     cleanup_op(
@@ -1135,6 +1148,7 @@ impl D3d12VkExecutor {
                     heap_sig_fences.push((fid, val));
                 }
             }
+            signal_pairs.push((self.exec_tracker_sems[queue_slot], tracker_val));
 
             if let Err(e) =
                 self.vk_dev
@@ -4795,6 +4809,151 @@ impl D3d12VkExecutor {
                         pr.end_span(self.fns.cmd_write_timestamp, vk_cmd);
                     }
                 }
+                D3d12ExecCommand::ExecuteIndirect {
+                    pso_id,
+                    bindings,
+                    args,
+                    arg_buf_id,
+                    arg_offset,
+                    count_buf_id,
+                    count_offset,
+                    max_count,
+                    stride,
+                } if args
+                    .iter()
+                    .any(|a| matches!(a, D3d12ExecIndirectArg::Dispatch)) =>
+                {
+                    if let Some(prof) = self.profiler.as_mut() {
+                        prof.counters.dispatches += 1;
+                    }
+                    if in_render_pass {
+                        if let Some(prof) = self.profiler.as_mut() {
+                            prof.counters.render_pass_breaks_by_dispatch += 1;
+                        }
+                        self.end_render_pass_and_prof(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                            prof_rec,
+                        );
+                    }
+                    if let Some(pr) = prof_rec.as_mut() {
+                        pr.begin_span(
+                            self.fns.cmd_write_timestamp,
+                            vk_cmd,
+                            ProfSpanKind::Compute { pso_id: *pso_id },
+                        );
+                    }
+                    srv_ids_scratch.clear();
+                    for_each_srv_texture_id(bindings, |id| srv_ids_scratch.push(id));
+                    uav_ids_scratch.clear();
+                    for_each_storage_image_id(bindings, |id| uav_ids_scratch.push(id));
+                    for id in srv_ids_scratch.iter().chain(uav_ids_scratch.iter()) {
+                        self.flush_pending_clears_for_id(
+                            vk_cmd,
+                            queue_kind,
+                            *id,
+                            &mut pending_qfots,
+                            &mut pending_rtv_clears,
+                            &mut pending_dsv_clears,
+                            &mut vk_barriers,
+                            &mut wrote_gpu_work,
+                        );
+                    }
+                    let mut batch = TranslatedBarrierBatch::default();
+                    for &rid in uav_ids_scratch.iter() {
+                        self.queue_image_transition_into_batch(
+                            &mut batch,
+                            &mut pending_qfots,
+                            rid,
+                            super::ffi::VK_IMAGE_LAYOUT_GENERAL,
+                            Some(VkPipelineStageFlags2::COMPUTE_SHADER_BIT),
+                            Some(
+                                VkAccessFlags2::SHADER_READ_BIT | VkAccessFlags2::SHADER_WRITE_BIT,
+                            ),
+                            queue_kind,
+                        );
+                    }
+                    for &rid in srv_ids_scratch.iter() {
+                        if uav_ids_scratch.contains(&rid) {
+                            continue;
+                        }
+                        let Some(is_depth) = self.images.get(&rid).map(|i| i.is_depth) else {
+                            continue;
+                        };
+                        let target_layout = if is_depth {
+                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                        } else {
+                            super::ffi::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                        };
+                        self.queue_image_transition_into_batch(
+                            &mut batch,
+                            &mut pending_qfots,
+                            rid,
+                            target_layout,
+                            Some(VkPipelineStageFlags2::COMPUTE_SHADER_BIT),
+                            Some(VkAccessFlags2::SHADER_READ_BIT),
+                            queue_kind,
+                        );
+                    }
+                    buf_hazards_scratch.clear();
+                    for_each_srv_and_uav_buffer_ids(bindings, |id, is_uav| {
+                        buf_hazards_scratch.push((id, is_uav));
+                    });
+                    for &(id, is_uav) in buf_hazards_scratch.iter() {
+                        let dst_access = if is_uav {
+                            VkAccessFlags2::SHADER_READ_BIT | VkAccessFlags2::SHADER_WRITE_BIT
+                        } else {
+                            VkAccessFlags2::SHADER_READ_BIT | VkAccessFlags2::UNIFORM_READ_BIT
+                        };
+                        self.queue_buffer_hazard_into_batch(
+                            &mut batch,
+                            id,
+                            VkPipelineStageFlags2::COMPUTE_SHADER_BIT,
+                            dst_access,
+                        );
+                    }
+                    if !batch.is_empty() {
+                        self.flush_barrier_batch(vk_cmd, queue_kind, &mut batch, &mut vk_barriers);
+                    }
+                    last_cmp_dset_key = None;
+                    self.flush_deferred_pipeline_stats_for_dispatch(
+                        vk_cmd,
+                        pre_reset_unused,
+                        &mut deferred_occlusion_begins,
+                        &mut active_occlusion_queries,
+                    );
+                    let pred_active =
+                        self.begin_conditional_rendering_if_active(vk_cmd, cur_predication);
+                    let emitted = self.record_execute_indirect_compute(
+                        vk_cmd,
+                        batch_pool,
+                        *pso_id,
+                        bindings,
+                        args,
+                        *arg_buf_id,
+                        *arg_offset,
+                        *count_buf_id,
+                        *count_offset,
+                        *max_count,
+                        *stride,
+                        &mut desc_scratch,
+                        &mut dset_cache,
+                        &mut last_cmp_pipe,
+                        &mut last_cmp_dset,
+                    )?;
+                    if let Some(end_cr) = pred_active {
+                        unsafe { end_cr(vk_cmd) };
+                    }
+                    self.mark_compute_uav_writes(bindings);
+                    if let Some(pr) = prof_rec.as_mut() {
+                        pr.end_span(self.fns.cmd_write_timestamp, vk_cmd);
+                    }
+                    compute_dispatches += emitted;
+                    if emitted > 0 {
+                        wrote_gpu_work = true;
+                    }
+                }
                 D3d12ExecCommand::BuildRaytracingAs {
                     dst_res_id,
                     dst_offset,
@@ -7540,9 +7699,15 @@ impl D3d12VkExecutor {
                 | D3d12ExecCommand::DrawIndexedInstanced { pso_id, .. }
                 | D3d12ExecCommand::DrawIndirect { pso_id, .. }
                 | D3d12ExecCommand::DrawIndexedIndirect { pso_id, .. }
-                | D3d12ExecCommand::ExecuteIndirect { pso_id, .. }
                 | D3d12ExecCommand::DispatchMesh { pso_id, .. }
                 | D3d12ExecCommand::DispatchMeshIndirect { pso_id, .. } => Some(*pso_id),
+                D3d12ExecCommand::ExecuteIndirect { pso_id, args, .. }
+                    if !args
+                        .iter()
+                        .any(|a| matches!(a, D3d12ExecIndirectArg::Dispatch)) =>
+                {
+                    Some(*pso_id)
+                }
                 _ => None,
             };
             if let Some(pid) = draw_pso {
@@ -9817,6 +9982,13 @@ impl D3d12VkExecutor {
                     }
                     out.legacy_cmds.push(j);
                     touched_ids.insert(*resource_id);
+                }
+                D3d12ExecCommand::ExecuteIndirect { args, .. }
+                    if args
+                        .iter()
+                        .any(|a| matches!(a, D3d12ExecIndirectArg::Dispatch)) =>
+                {
+                    break;
                 }
                 D3d12ExecCommand::DrawInstanced { bindings, .. }
                 | D3d12ExecCommand::DrawIndexedInstanced { bindings, .. }

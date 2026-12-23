@@ -1517,16 +1517,25 @@ impl D3d12VkExecutor {
                 D3d12ExecCommand::ExecuteIndirect {
                     pso_id,
                     bindings,
+                    args,
                     max_count,
                     ..
                 } => {
                     let count = (*max_count).max(1) as usize;
-                    if let Some(pso) = self.gfx_pso_data.get(pso_id) {
-                        if !pso.layout.uses_push_descriptor {
+                    let is_compute = args
+                        .iter()
+                        .any(|a| matches!(a, D3d12ExecIndirectArg::Dispatch));
+                    let layout_opt = if is_compute {
+                        self.cmp_pipelines.get(pso_id).map(|cp| &cp.layout)
+                    } else {
+                        self.gfx_pso_data.get(pso_id).map(|gp| &gp.layout)
+                    };
+                    if let Some(layout) = layout_opt {
+                        if !layout.uses_push_descriptor {
                             for _ in 0..count {
                                 budget.add_layout(
-                                    pso.layout.descriptor_counts,
-                                    pso.layout.uses_update_after_bind,
+                                    layout.descriptor_counts,
+                                    layout.uses_update_after_bind,
                                 );
                             }
                         }
