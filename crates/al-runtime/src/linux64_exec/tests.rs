@@ -12607,3 +12607,221 @@ fn backslash_posix_paths_and_sandboxed_subdir_child_targets() {
     let _ = fs::remove_dir_all(&ws_dir);
     let _ = fs::remove_dir_all(&ext_dir);
 }
+
+#[test]
+fn entry684_extended_peb_env_block_preserves_seeded_appdata_and_overrides() {
+    let dir = std::env::temp_dir().join(format!("al_entry684_peb_env_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    let parse_env_block = |ptr_u16: *const u16, byte_len: usize| -> Vec<(String, String)> {
+        assert!(byte_len >= 4 && byte_len % 2 == 0);
+        let units = unsafe { std::slice::from_raw_parts(ptr_u16, byte_len / 2) };
+        assert_eq!(units[units.len() - 1], 0);
+        assert_eq!(units[units.len() - 2], 0);
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < units.len() && units[i] != 0 {
+            let start = i;
+            while i < units.len() && units[i] != 0 {
+                i += 1;
+            }
+            let s = String::from_utf16_lossy(&units[start..i]);
+            let (k, v) = s.split_once('=').expect("KEY=VALUE entry");
+            out.push((k.to_owned(), v.to_owned()));
+            i += 1;
+        }
+        out
+    };
+
+    // Case 1: Empty `env_block_w` still seeds default Windows paths including LOCALAPPDATA/APPDATA.
+    let env_empty = build_unit_test_exec_env(&dir);
+    let peb = GuestPeb::new(0x1_4000_0000, r"T:\zig.exe", "zig.exe", PROCESS_HEAP_HANDLE);
+    let _guard = unsafe { install_extended_peb_params(&peb, &env_empty) };
+    let peb_ptr = peb.address() as usize as *const u8;
+    let params =
+        unsafe { ptr::read_unaligned(peb_ptr.add(0x20).cast::<u64>()) } as usize as *const u8;
+    assert!(!params.is_null());
+    let env_ptr =
+        unsafe { ptr::read_unaligned(params.add(0x80).cast::<u64>()) } as usize as *const u16;
+    let env_bytes = unsafe { ptr::read_unaligned(params.add(0x03F0).cast::<u64>()) } as usize;
+    let entries = parse_env_block(env_ptr, env_bytes);
+    let find = |name: &str| {
+        entries
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(find("LOCALAPPDATA"), Some(DEFAULT_GUEST_LOCALAPPDATA));
+    assert_eq!(find("APPDATA"), Some(DEFAULT_GUEST_APPDATA));
+    // Bare `build_unit_test_exec_env` inherits `sys_services`'s default `C:\Temp`;
+    // `build_extended_peb_env_block` must preserve live `sys_services` values.
+    assert_eq!(
+        find("TEMP"),
+        env_empty
+            .sys_services
+            .peek_sandbox_env_var("TEMP")
+            .as_deref()
+    );
+    assert_eq!(
+        find("TMP"),
+        env_empty
+            .sys_services
+            .peek_sandbox_env_var("TMP")
+            .as_deref()
+    );
+    assert_eq!(find("SystemRoot"), Some(r"C:\Windows"));
+    assert_eq!(find("windir"), Some(r"C:\Windows"));
+
+    // Case 2: Populated `env_block_w` is preserved verbatim, with live `sys_services` overrides
+    // taking precedence without duplicating keys.
+    let mut env_seeded = build_unit_test_exec_env(&dir);
+    let mut block_w = Vec::new();
+    for pair in [
+        ("APPDATA", DEFAULT_GUEST_APPDATA),
+        ("LOCALAPPDATA", DEFAULT_GUEST_LOCALAPPDATA),
+        ("TEMP", DEFAULT_GUEST_TEMP),
+        ("TMP", DEFAULT_GUEST_TEMP),
+        ("NUMBER_OF_PROCESSORS", "8"),
+        ("PROCESSOR_ARCHITECTURE", "AMD64"),
+        ("AL_TEST_SEEDED", "entry684"),
+        ("PATH", r"C:\Windows\System32;C:\Windows;T:\"),
+    ] {
+        block_w.extend(format!("{}={}", pair.0, pair.1).encode_utf16());
+        block_w.push(0);
+    }
+    block_w.push(0);
+    {
+        let env_mut = Arc::get_mut(&mut env_seeded).expect("unique Arc");
+        env_mut.env_block_w = Pin::new(block_w.into_boxed_slice());
+        env_mut
+            .sys_services
+            .set_sandbox_env_var("LOCALAPPDATA", r"D:\custom\local");
+        env_mut
+            .sys_services
+            .set_sandbox_env_var("NUMBER_OF_PROCESSORS", "8");
+        env_mut
+            .sys_services
+            .set_sandbox_env_var("TEMP", DEFAULT_GUEST_TEMP);
+        env_mut
+            .sys_services
+            .set_sandbox_env_var("TMP", DEFAULT_GUEST_TEMP);
+        env_mut
+            .sys_services
+            .set_sandbox_env_var("HOME", DEFAULT_GUEST_USERPROFILE);
+    }
+    let seeded_units = build_extended_peb_env_block(&env_seeded);
+    let seeded_entries = parse_env_block(seeded_units.as_ptr(), seeded_units.len() * 2);
+    let count_key = |name: &str| {
+        seeded_entries
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .count()
+    };
+    let find_seeded = |name: &str| {
+        seeded_entries
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(count_key("LOCALAPPDATA"), 1);
+    assert_eq!(find_seeded("LOCALAPPDATA"), Some(r"D:\custom\local"));
+    assert_eq!(find_seeded("APPDATA"), Some(DEFAULT_GUEST_APPDATA));
+    assert_eq!(find_seeded("TEMP"), Some(DEFAULT_GUEST_TEMP));
+    assert_eq!(find_seeded("TMP"), Some(DEFAULT_GUEST_TEMP));
+    assert_eq!(find_seeded("NUMBER_OF_PROCESSORS"), Some("8"));
+    assert_eq!(find_seeded("PROCESSOR_ARCHITECTURE"), Some("AMD64"));
+    assert_eq!(find_seeded("AL_TEST_SEEDED"), Some("entry684"));
+    assert_eq!(
+        find_seeded("PATH"),
+        Some(r"C:\Windows\System32;C:\Windows;T:\")
+    );
+    assert_eq!(find_seeded("HOME"), Some(DEFAULT_GUEST_USERPROFILE));
+    for (_, val) in &seeded_entries {
+        assert!(!val.starts_with('/'), "PEB env leaked POSIX path: {val}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn entry684_create_process_reads_long_cmdlines_and_fails_closed_on_overflow() {
+    let mut long_cmd = String::from(r#""T:\zig.exe" clang -cc1 "#);
+    for i in 0..160 {
+        long_cmd.push_str(&format!(r"-isystem T:\lib\libc\include\dir_{i:03} "));
+    }
+    assert!(
+        long_cmd.len() > 2048 && long_cmd.len() < MAX_CREATE_PROCESS_STR_LEN,
+        "test cmdline len={} must exceed legacy 2048-unit read_wstr limit",
+        long_cmd.len()
+    );
+
+    let wide_cmd = to_wide_z(&long_cmd);
+    let parsed_w = unsafe { read_wstr_bounded(wide_cmd.as_ptr(), MAX_CREATE_PROCESS_STR_LEN) };
+    assert_eq!(parsed_w.as_deref(), Some(long_cmd.as_str()));
+
+    let mut c_cmd = long_cmd.as_bytes().to_vec();
+    c_cmd.push(0);
+    let parsed_a = unsafe { read_cstr_bounded(c_cmd.as_ptr(), MAX_CREATE_PROCESS_STR_LEN) };
+    assert_eq!(parsed_a.as_deref(), Some(long_cmd.as_str()));
+
+    // Oversized command line (> MAX_CREATE_PROCESS_STR_LEN) fails closed without spawning.
+    let mut over_w = vec![b'a' as u16; MAX_CREATE_PROCESS_STR_LEN + 16];
+    over_w.push(0);
+    assert_eq!(
+        unsafe { read_wstr_bounded(over_w.as_ptr(), MAX_CREATE_PROCESS_STR_LEN) },
+        None
+    );
+
+    let mut proc_info = [0xAAu8; PROCESS_INFORMATION_BYTES];
+    let rc = unsafe {
+        hle_create_process_w(
+            ptr::null(),
+            over_w.as_mut_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            0,
+            0,
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null_mut(),
+            proc_info.as_mut_ptr().cast(),
+        )
+    };
+    assert_eq!(rc, 0);
+    assert_eq!(proc_info, [0u8; PROCESS_INFORMATION_BYTES]);
+    assert_eq!(unsafe { hle_get_last_error() }, ERROR_ACCESS_DENIED);
+}
+
+#[test]
+fn entry684_validate_shared_sandbox_c_root_accepts_temp_child_and_rejects_escapes() {
+    let valid = std::env::temp_dir().join(format!("al_win_c_entry684_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&valid);
+    fs::create_dir_all(&valid).expect("mkdir valid");
+
+    let valid_s = valid.to_string_lossy().into_owned();
+    assert_eq!(
+        validate_shared_sandbox_c_root(&valid_s),
+        Some(fs::canonicalize(&valid).unwrap())
+    );
+
+    let wrong_prefix = std::env::temp_dir().join(format!("other_entry684_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&wrong_prefix);
+    fs::create_dir_all(&wrong_prefix).expect("mkdir wrong_prefix");
+    let wrong_s = wrong_prefix.to_string_lossy().into_owned();
+    assert_eq!(validate_shared_sandbox_c_root(&wrong_s), None);
+
+    assert_eq!(validate_shared_sandbox_c_root(""), None);
+    assert_eq!(
+        validate_shared_sandbox_c_root("relative/al_win_c_1_0"),
+        None
+    );
+    assert_eq!(validate_shared_sandbox_c_root("/etc"), None);
+    assert_eq!(
+        validate_shared_sandbox_c_root(&format!("{valid_s}\0bad")),
+        None
+    );
+
+    let _ = fs::remove_dir_all(&valid);
+    let _ = fs::remove_dir_all(&wrong_prefix);
+}

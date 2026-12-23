@@ -4094,6 +4094,77 @@ struct ExtendedPebGuard {
     _fast_peb_lock: Box<[u8; 48]>,
 }
 
+fn build_extended_peb_env_block(env: &LinuxExecEnv) -> Box<[u16]> {
+    let mut env_pairs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    // Reuse the full sandboxed `env_block_w` seeded from `seeded_env` so guests reading
+    // `PEB->ProcessParameters->Environment` directly (e.g., Zig's `std.process.Environ`)
+    // observe `LOCALAPPDATA`, `APPDATA`, `TEMP`, `TMP`, `PATH`, `NUMBER_OF_PROCESSORS`, etc.
+    let block = &env.env_block_w;
+    let mut i = 0;
+    while i < block.len() && block[i] != 0 {
+        let start = i;
+        while i < block.len() && block[i] != 0 {
+            i += 1;
+        }
+        let entry = String::from_utf16_lossy(&block[start..i]);
+        if let Some((key, _)) = entry.split_once('=') {
+            let upper = key.trim().to_ascii_uppercase();
+            if !upper.is_empty() && seen.insert(upper) {
+                if let Some(live_val) = env.sys_services.peek_sandbox_env_var(key) {
+                    env_pairs.push(format!("{key}={live_val}"));
+                } else {
+                    env_pairs.push(entry);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    for key in [
+        "PATH",
+        "SystemRoot",
+        "windir",
+        "TEMP",
+        "TMP",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "HOME",
+    ] {
+        let upper = key.to_ascii_uppercase();
+        if seen.contains(&upper) {
+            continue;
+        }
+        let val = env
+            .sys_services
+            .peek_sandbox_env_var(key)
+            .or_else(|| match upper.as_str() {
+                "PATH" => Some(r"C:\Windows\System32;C:\Windows;T:\".to_owned()),
+                "SYSTEMROOT" | "WINDIR" => Some(r"C:\Windows".to_owned()),
+                _ => default_guest_env_var(&upper).map(str::to_owned),
+            });
+        if let Some(v) = val {
+            seen.insert(upper);
+            env_pairs.push(format!("{key}={v}"));
+        }
+    }
+
+    let mut env_units = Vec::new();
+    for entry in env_pairs {
+        env_units.extend(entry.encode_utf16());
+        env_units.push(0);
+    }
+    if env_units.is_empty() {
+        env_units.push(0);
+    }
+    env_units.push(0);
+    env_units.into_boxed_slice()
+}
+
 unsafe fn install_extended_peb_params(peb: &GuestPeb, env: &LinuxExecEnv) -> ExtendedPebGuard {
     let peb_ptr = peb.address() as usize as *mut u8;
     let mut params_buf = Box::new([0u8; 1024]);
@@ -4116,28 +4187,7 @@ unsafe fn install_extended_peb_params(peb: &GuestPeb, env: &LinuxExecEnv) -> Ext
         STD_ERROR_SENTINEL,
     );
 
-    let mut env_pairs = vec![
-        "PATH=C:\\Windows\\System32".to_owned(),
-        "SYSTEMROOT=C:\\Windows".to_owned(),
-        "WINDIR=C:\\Windows".to_owned(),
-        "TEMP=C:\\Temp".to_owned(),
-        "TMP=C:\\Temp".to_owned(),
-    ];
-    for key in ["HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"] {
-        if let Some(val) = env
-            .sys_services
-            .get_environment_variable(key, true, &env.recorder)
-        {
-            env_pairs.push(format!("{key}={val}"));
-        }
-    }
-    let mut env_units = Vec::new();
-    for entry in env_pairs {
-        env_units.extend(entry.encode_utf16());
-        env_units.push(0);
-    }
-    env_units.push(0);
-    let env_w = env_units.into_boxed_slice();
+    let env_w = build_extended_peb_env_block(env);
     ptr::write_unaligned(
         params_buf.as_mut_ptr().add(0x80).cast::<u64>(),
         env_w.as_ptr() as usize as u64,
@@ -24896,6 +24946,7 @@ fn bw_hook_spawn_conpty_process(
 }
 
 const CHILD_PROCESS_DEPTH_ENV: &str = "AL_CHILD_DEPTH";
+const SHARED_SANDBOX_C_ROOT_ENV: &str = "AL_SANDBOX_C_ROOT";
 const MAX_CHILD_PROCESS_DEPTH: u32 = 16;
 const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
 const PROCESS_INFORMATION_BYTES: usize = 24;
@@ -24913,6 +24964,26 @@ fn check_child_process_depth(current_depth: u32) -> Result<u32, u32> {
     } else {
         Ok(current_depth + 1)
     }
+}
+
+fn validate_shared_sandbox_c_root(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() || !path.is_dir() {
+        return None;
+    }
+    let canon = fs::canonicalize(path).ok()?;
+    let temp_canon = fs::canonicalize(std::env::temp_dir()).ok()?;
+    if canon.parent() != Some(temp_canon.as_path()) {
+        return None;
+    }
+    let leaf = canon.file_name().and_then(|n| n.to_str())?;
+    if !leaf.starts_with("al_win_c_") {
+        return None;
+    }
+    Some(canon)
 }
 
 fn current_child_process_depth() -> u32 {
@@ -25493,6 +25564,9 @@ unsafe fn spawn_sandboxed_win64_child(
     }
     cmd.current_dir(&child_cwd);
     cmd.env(CHILD_PROCESS_DEPTH_ENV, next_depth.to_string());
+    if let Ok((c_root, _)) = env.vfs.resolve_guest_path("C:\\") {
+        cmd.env(SHARED_SANDBOX_C_ROOT_ENV, c_root);
+    }
     cmd.stdin(stdin_target.to_stdio());
     cmd.stdout(stdout_target.to_stdio());
     cmd.stderr(stderr_target.to_stdio());
@@ -25763,6 +25837,36 @@ unsafe extern "win64" fn hle_connect_named_pipe(
     }
 }
 
+unsafe fn read_cstr_bounded(ptr_val: *const u8, max_bytes: usize) -> Option<String> {
+    if ptr_val.is_null() || (ptr_val as usize) < 0x10000 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    for i in 0..max_bytes {
+        let b = unsafe { *ptr_val.add(i) };
+        if b == 0 {
+            return Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        bytes.push(b);
+    }
+    None
+}
+
+unsafe fn read_wstr_bounded(ptr_val: *const u16, max_units: usize) -> Option<String> {
+    if ptr_val.is_null() || (ptr_val as usize) < 0x10000 {
+        return None;
+    }
+    let mut units = Vec::new();
+    for i in 0..max_units {
+        let u = unsafe { *ptr_val.add(i) };
+        if u == 0 {
+            return Some(String::from_utf16_lossy(&units));
+        }
+        units.push(u);
+    }
+    None
+}
+
 unsafe extern "win64" fn hle_create_process_a(
     lp_application_name: *const u8,
     lp_command_line: *mut u8,
@@ -25775,9 +25879,14 @@ unsafe extern "win64" fn hle_create_process_a(
     lp_startup_info: *mut c_void,
     lp_process_information: *mut c_void,
 ) -> i32 {
-    let app_name = read_cstr(lp_application_name);
-    let cmd_line = read_cstr(lp_command_line.cast_const());
-    let current_dir = read_cstr(lp_current_directory);
+    let app_name = read_cstr_bounded(lp_application_name, MAX_CREATE_PROCESS_STR_LEN);
+    let cmd_line = read_cstr_bounded(lp_command_line.cast_const(), MAX_CREATE_PROCESS_STR_LEN);
+    if !lp_command_line.is_null() && (lp_command_line as usize) >= 0x10000 && cmd_line.is_none() {
+        zero_process_information(lp_process_information);
+        set_last_error(ERROR_ACCESS_DENIED);
+        return 0;
+    }
+    let current_dir = read_cstr_bounded(lp_current_directory, MAX_CREATE_PROCESS_STR_LEN);
     spawn_sandboxed_win64_child(
         "CreateProcessA",
         app_name.as_deref(),
@@ -25828,9 +25937,14 @@ unsafe extern "win64" fn hle_create_process_w(
             lp_process_information,
         );
     }
-    let app_name = read_wstr(lp_application_name);
-    let cmd_line = read_wstr(lp_command_line.cast_const());
-    let current_dir = read_wstr(lp_current_directory);
+    let app_name = read_wstr_bounded(lp_application_name, MAX_CREATE_PROCESS_STR_LEN);
+    let cmd_line = read_wstr_bounded(lp_command_line.cast_const(), MAX_CREATE_PROCESS_STR_LEN);
+    if !lp_command_line.is_null() && (lp_command_line as usize) >= 0x10000 && cmd_line.is_none() {
+        zero_process_information(lp_process_information);
+        set_last_error(ERROR_ACCESS_DENIED);
+        return 0;
+    }
+    let current_dir = read_wstr_bounded(lp_current_directory, MAX_CREATE_PROCESS_STR_LEN);
     spawn_sandboxed_win64_child(
         "CreateProcessW",
         app_name.as_deref(),
@@ -28451,8 +28565,20 @@ pub(super) fn run_native_linux64(
             .unwrap_or_else(|| dir.clone());
         let _ = vfs.mount_root("T:\\", &mount_root);
     }
-    let sandbox_c_root = create_sandbox_c_root().ok();
-    if let Some(ref c_root) = sandbox_c_root {
+    // Reuse parent's sandboxed C:\ root when spawned as a child PE32+ process so temp/cache
+    // files (e.g., `zig cc` writing `.obj` outputs under `%LOCALAPPDATA%\zig\tmp`) are shared
+    // between parent and child; only the root process owns deletion on drop.
+    let (mounted_c_root, sandbox_c_root) = match std::env::var(SHARED_SANDBOX_C_ROOT_ENV)
+        .ok()
+        .and_then(|v| validate_shared_sandbox_c_root(&v))
+    {
+        Some(shared) => (Some(shared), None),
+        None => {
+            let owned = create_sandbox_c_root().ok();
+            (owned.clone(), owned)
+        }
+    };
+    if let Some(ref c_root) = mounted_c_root {
         let _ = vfs.mount_root("C:\\", c_root);
     }
     let host_cwd = std::env::current_dir()
