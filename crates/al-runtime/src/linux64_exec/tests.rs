@@ -9671,6 +9671,306 @@ fn treeview_tvm_getcount_and_deleteitem() {
 }
 
 #[test]
+fn statusbar_multipart_parts_and_text_a_w() {
+    let dir = std::env::temp_dir().join(format!(
+        "al-entry100-sb-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    let env = build_unit_test_exec_env(&dir);
+    let hwnd_val = env
+        .windows
+        .create_window_ex(
+            true,
+            CreateWindowDesc {
+                class_name: "msctls_statusbar32".to_owned(),
+                width: 640,
+                ..CreateWindowDesc::default()
+            },
+            &env.recorder,
+        )
+        .expect("create statusbar");
+    let hwnd = hwnd_val as *mut c_void;
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+    let mut got_rights = [-1i32; 4];
+
+    unsafe {
+        // SB_SETPARTS / SB_GETPARTS
+        let rights = [120i32, 320, -1];
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x0404, 3, rights.as_ptr() as i64, true),
+            1
+        );
+        assert_eq!(
+            dispatch_builtin_control_message(
+                &env,
+                hwnd,
+                0x0406,
+                4,
+                got_rights.as_mut_ptr() as i64,
+                true
+            ),
+            3
+        );
+        assert_eq!(got_rights, [120, 320, -1, -1]);
+
+        // SB_SETTEXTW / SB_GETTEXTW / SB_GETTEXTLENGTHW (including SBT_NOBORDERS)
+        let ready = wide("Ready");
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x040B, 0, ready.as_ptr() as i64, true),
+            1
+        );
+        let items = wide("Items: 3");
+        assert_eq!(
+            dispatch_builtin_control_message(
+                &env,
+                hwnd,
+                0x040B,
+                (0x0100u64 << 16) | 1,
+                items.as_ptr() as i64,
+                true
+            ),
+            1
+        );
+        let mut wbuf = vec![0u16; 32];
+        let ret = dispatch_builtin_control_message(
+            &env,
+            hwnd,
+            0x040D,
+            (32u64 << 16) | 1,
+            wbuf.as_mut_ptr() as i64,
+            true,
+        );
+        assert_eq!(ret & 0xFFFF, 8);
+        assert_eq!(ret >> 16, 0x0100);
+        assert_eq!(String::from_utf16_lossy(&wbuf[..8]), "Items: 3");
+        assert_eq!(wbuf[8], 0);
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x040C, 0, 0, true),
+            5
+        );
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x040C, 1, 0, true),
+            (0x0100 << 16) | 8
+        );
+
+        // SB_SETTEXTA / SB_GETTEXTA / SB_GETTEXTLENGTHA
+        let ansi = b"OK\0";
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x0401, 2, ansi.as_ptr() as i64, false),
+            1
+        );
+        let mut abuf = [0u8; 16];
+        assert_eq!(
+            dispatch_builtin_control_message(
+                &env,
+                hwnd,
+                0x0402,
+                (16u64 << 16) | 2,
+                abuf.as_mut_ptr() as i64,
+                false
+            ),
+            2
+        );
+        assert_eq!(&abuf[..2], b"OK");
+        assert_eq!(abuf[2], 0);
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x0403, 2, 0, false),
+            2
+        );
+
+        // Reducing the part count truncates stale part text.
+        let fewer = [200i32, -1];
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x0404, 2, fewer.as_ptr() as i64, true),
+            1
+        );
+        assert_eq!(
+            dispatch_builtin_control_message(
+                &env,
+                hwnd,
+                0x0406,
+                4,
+                got_rights.as_mut_ptr() as i64,
+                true
+            ),
+            2
+        );
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x040C, 2, 0, true),
+            0
+        );
+
+        // SB_SIMPLE text uses part index 0xFF.
+        let simple = wide("Loading");
+        assert_eq!(
+            dispatch_builtin_control_message(
+                &env,
+                hwnd,
+                0x040B,
+                0xFF,
+                simple.as_ptr() as i64,
+                true
+            ),
+            1
+        );
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x040C, 0xFF, 0, true),
+            7
+        );
+    }
+
+    linux_statusbar_states()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&hwnd_val);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn listview_set_get_subitem_text_delete_and_next_item() {
+    let dir = std::env::temp_dir().join(format!(
+        "al-entry100-lv-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    let env = build_unit_test_exec_env(&dir);
+    let hwnd_val = env
+        .windows
+        .create_window_ex(
+            true,
+            CreateWindowDesc {
+                class_name: "SysListView32".to_owned(),
+                ..CreateWindowDesc::default()
+            },
+            &env.recorder,
+        )
+        .expect("create listview");
+    let hwnd = hwnd_val as *mut c_void;
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+    let lvitem = |item: i32, sub: i32, text_ptr: usize, cch_max: i32| -> [u8; 64] {
+        let mut buf = [0u8; 64];
+        buf[0..4].copy_from_slice(&0x0001u32.to_le_bytes()); // LVIF_TEXT
+        buf[4..8].copy_from_slice(&item.to_le_bytes());
+        buf[8..12].copy_from_slice(&sub.to_le_bytes());
+        buf[24..32].copy_from_slice(&(text_ptr as u64).to_le_bytes());
+        buf[32..36].copy_from_slice(&cch_max.to_le_bytes());
+        buf
+    };
+
+    unsafe {
+        let alpha = wide("Alpha");
+        let beta = wide("Beta");
+        let ins_alpha = lvitem(-1, 0, alpha.as_ptr() as usize, 0);
+        let ins_beta = lvitem(-1, 0, beta.as_ptr() as usize, 0);
+        assert_eq!(
+            dispatch_builtin_control_message(
+                &env,
+                hwnd,
+                0x104D,
+                0,
+                ins_alpha.as_ptr() as i64,
+                true
+            ),
+            0
+        );
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x104D, 0, ins_beta.as_ptr() as i64, true),
+            1
+        );
+
+        // LVM_SETITEMTEXTW / LVM_GETITEMTEXTW on subitem 1
+        let sub_a = wide("SubA");
+        let set_sub = lvitem(0, 1, sub_a.as_ptr() as usize, 0);
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x1074, 0, set_sub.as_ptr() as i64, true),
+            1
+        );
+        let mut wbuf = vec![0u16; 32];
+        let get_sub = lvitem(0, 1, wbuf.as_mut_ptr() as usize, 32);
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x1073, 0, get_sub.as_ptr() as i64, true),
+            1
+        );
+        assert_eq!(String::from_utf16_lossy(&wbuf[..4]), "SubA");
+        assert_eq!(wbuf[4], 0);
+
+        // LVM_GETITEMTEXTA on column 0
+        let mut abuf = [0u8; 16];
+        let get_a = lvitem(0, 0, abuf.as_mut_ptr() as usize, 16);
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x102D, 0, get_a.as_ptr() as i64, false),
+            1
+        );
+        assert_eq!(&abuf[..5], b"Alpha");
+        assert_eq!(abuf[5], 0);
+
+        // LVM_SETITEM (LVIF_STATE) + LVM_GETNEXTITEM (LVNI_SELECTED)
+        let mut set_state = [0u8; 64];
+        set_state[0..4].copy_from_slice(&0x0008u32.to_le_bytes()); // LVIF_STATE
+        set_state[4..8].copy_from_slice(&1i32.to_le_bytes());
+        set_state[12..16].copy_from_slice(&0x0002u32.to_le_bytes()); // LVIS_SELECTED
+        set_state[16..20].copy_from_slice(&0x0002u32.to_le_bytes());
+        assert_eq!(
+            dispatch_builtin_control_message(
+                &env,
+                hwnd,
+                0x104C,
+                0,
+                set_state.as_ptr() as i64,
+                true
+            ),
+            1
+        );
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x100C, u64::MAX, 0x0002, true),
+            1
+        );
+
+        // LVM_DELETEITEM shifts remaining rows and their item state.
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x1008, 0, 0, true),
+            1
+        );
+        let mut wbuf2 = vec![0u16; 32];
+        let get_beta = lvitem(0, 0, wbuf2.as_mut_ptr() as usize, 32);
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x1073, 0, get_beta.as_ptr() as i64, true),
+            1
+        );
+        assert_eq!(String::from_utf16_lossy(&wbuf2[..4]), "Beta");
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x100C, u64::MAX, 0x0002, true),
+            0
+        );
+
+        // LVM_DELETEALLITEMS clears the control.
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x1009, 0, 0, true),
+            1
+        );
+        assert_eq!(
+            dispatch_builtin_control_message(&env, hwnd, 0x100C, u64::MAX, 0, true),
+            -1
+        );
+    }
+
+    linux_listview_states()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&hwnd_val);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn entry601_guest_env_sanitizes_host_posix_pwd_and_defaults_user_dirs() {
     struct ActiveEnvGuard;
     impl Drop for ActiveEnvGuard {

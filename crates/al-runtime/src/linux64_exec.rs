@@ -15680,6 +15680,9 @@ unsafe fn send_message_impl(
     if os_comctl.has_subclass(h) && !os_comctl.in_subclass_dispatch(h) {
         return os_comctl.def_subclass_proc(hwnd, msg, wparam as usize, lparam as isize);
     }
+    if wndproc == builtin_control_wndproc as *const () as usize {
+        return dispatch_builtin_control_message(&env, hwnd, msg, wparam, lparam, wide);
+    }
     if wndproc != 0 {
         let proc_fn: unsafe extern "win64" fn(u64, u32, u64, i64) -> isize =
             std::mem::transmute(wndproc);
@@ -15863,6 +15866,31 @@ unsafe fn write_guest_lv_text(dst: usize, cap: i32, text: &str, is_w: bool) {
         ptr::copy_nonoverlapping(bytes.as_ptr(), out, n);
         ptr::write_unaligned(out.add(n), 0);
     }
+}
+
+fn statusbar_text_for_part(hwnd: u64, part_idx: usize) -> Option<(String, u16)> {
+    let map = linux_statusbar_states()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = map.get(&hwnd)?;
+    if part_idx == 0xFF {
+        Some((entry.simple_text.clone(), entry.simple_flags))
+    } else {
+        let text = entry.parts.get(part_idx)?.clone();
+        let flags = entry.part_flags.get(part_idx).copied().unwrap_or(0);
+        Some((text, flags))
+    }
+}
+
+/// `SB_GETTEXT*` / `SB_GETTEXTLENGTH*` encode text length in the low word and
+/// `SBT_*` drawing-operation flags in the high word.
+fn statusbar_text_result(text: &str, flags: u16, is_w: bool) -> isize {
+    let len = if is_w {
+        text.encode_utf16().count()
+    } else {
+        text.len()
+    };
+    ((flags as isize) << 16) | ((len as isize) & 0xFFFF)
 }
 
 unsafe fn dispatch_builtin_control_message(
@@ -16533,24 +16561,41 @@ unsafe fn dispatch_builtin_control_message(
             if let Some(st) = env.windows.window_state(h) {
                 if st.class_name.to_ascii_lowercase().contains("statusbar") {
                     let part_idx = (wparam & 0xFF) as usize;
+                    let flags = (wparam >> 16) as u16;
                     let text = read_str(lparam as usize, is_w);
                     let mut map = linux_statusbar_states()
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let entry = map.entry(h).or_default();
-                    if part_idx >= entry.parts.len() && part_idx < 32 {
-                        entry.parts.resize(part_idx + 1, String::new());
+                    if part_idx == 0xFF {
+                        // SB_SIMPLE text (part index 0xFF).
+                        entry.simple_text = text.clone();
+                        entry.simple_flags = flags;
+                    } else {
+                        if part_idx >= entry.parts.len() && part_idx < 32 {
+                            entry.parts.resize(part_idx + 1, String::new());
+                        }
+                        if part_idx >= entry.part_flags.len() && part_idx < 32 {
+                            entry.part_flags.resize(part_idx + 1, 0);
+                        }
+                        if part_idx < entry.parts.len() {
+                            entry.parts[part_idx] = text.clone();
+                        }
+                        if part_idx < entry.part_flags.len() {
+                            entry.part_flags[part_idx] = flags;
+                        }
                     }
-                    if part_idx < entry.parts.len() {
-                        entry.parts[part_idx] = text.clone();
-                    }
-                    let combined = entry
-                        .parts
-                        .iter()
-                        .filter(|s| !s.is_empty())
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(" | ");
+                    let combined = if !entry.simple_text.is_empty() {
+                        entry.simple_text.clone()
+                    } else {
+                        entry
+                            .parts
+                            .iter()
+                            .filter(|s| !s.is_empty())
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    };
                     drop(map);
                     if !combined.is_empty() {
                         al_hle::win64_os_ext::default_os_ext()
@@ -16559,6 +16604,24 @@ unsafe fn dispatch_builtin_control_message(
                     }
                     return 1;
                 }
+            }
+        }
+        0x0402 | 0x0403 => {
+            // SB_GETTEXTA (0x0402) / SB_GETTEXTLENGTHA (0x0403)
+            if env
+                .windows
+                .window_state(h)
+                .is_some_and(|st| st.class_name.to_ascii_lowercase().contains("statusbar"))
+            {
+                let part_idx = (wparam & 0xFF) as usize;
+                let Some((text, flags)) = statusbar_text_for_part(h, part_idx) else {
+                    return 0;
+                };
+                if msg == 0x0402 {
+                    let cap = ((wparam >> 16) & 0xFFFF) as i32;
+                    write_guest_lv_text(lparam as usize, cap, &text, false);
+                }
+                return statusbar_text_result(&text, flags, false);
             }
         }
         0x0404 => {
@@ -16579,9 +16642,10 @@ unsafe fn dispatch_builtin_control_message(
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let entry = map.entry(h).or_default();
                     entry.rights = rights;
-                    if entry.parts.len() < count {
-                        entry.parts.resize(count, String::new());
-                    }
+                    entry.parts.resize(count, String::new());
+                    entry.parts.truncate(count);
+                    entry.part_flags.resize(count, 0);
+                    entry.part_flags.truncate(count);
                     return 1;
                 }
                 if cl.contains("rebarwindow") {
@@ -16644,8 +16708,21 @@ unsafe fn dispatch_builtin_control_message(
         }
         0x040C | 0x040D => {
             // RB_GETBANDCOUNT (0x040C) / RB_GETROWCOUNT (0x040D)
+            // SB_GETTEXTLENGTHW (0x040C) / SB_GETTEXTW (0x040D)
             if let Some(st) = env.windows.window_state(h) {
-                if st.class_name.to_ascii_lowercase().contains("rebarwindow") {
+                let cl = st.class_name.to_ascii_lowercase();
+                if cl.contains("statusbar") {
+                    let part_idx = (wparam & 0xFF) as usize;
+                    let Some((text, flags)) = statusbar_text_for_part(h, part_idx) else {
+                        return 0;
+                    };
+                    if msg == 0x040D {
+                        let cap = ((wparam >> 16) & 0xFFFF) as i32;
+                        write_guest_lv_text(lparam as usize, cap, &text, true);
+                    }
+                    return statusbar_text_result(&text, flags, true);
+                }
+                if cl.contains("rebarwindow") {
                     return 1;
                 }
             }
@@ -17197,12 +17274,16 @@ unsafe fn dispatch_builtin_control_message(
         }
         0x1008 => {
             // LVM_DELETEITEM
+            let is_owner_data = env
+                .windows
+                .window_state(h)
+                .is_some_and(|st| (st.style & 0x0000_1000) != 0);
             let mut map = linux_listview_states()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(lv) = map.get_mut(&h) {
                 let idx = wparam as usize;
-                if idx < lv.rows.len() {
+                let removed = if idx < lv.rows.len() {
                     lv.rows.remove(idx);
                     if idx < lv.item_params.len() {
                         lv.item_params.remove(idx);
@@ -17210,7 +17291,27 @@ unsafe fn dispatch_builtin_control_message(
                     if idx < lv.item_cb_flags.len() {
                         lv.item_cb_flags.remove(idx);
                     }
-                    lv.item_states.remove(&idx);
+                    true
+                } else if (is_owner_data || lv.owner_data) && idx < lv.virtual_count {
+                    lv.virtual_count -= 1;
+                    true
+                } else {
+                    false
+                };
+                if removed {
+                    // Keep per-item state aligned with the shifted row indices.
+                    lv.item_states = std::mem::take(&mut lv.item_states)
+                        .into_iter()
+                        .filter_map(|(k, v)| {
+                            if k < idx {
+                                Some((k, v))
+                            } else if k > idx {
+                                Some((k - 1, v))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
                     return 1;
                 }
             }
@@ -17415,6 +17516,80 @@ unsafe fn dispatch_builtin_control_message(
                 .copied()
                 .unwrap_or(0);
             return (cur & (lparam as u32)) as isize;
+        }
+        0x102D | 0x1073 => {
+            // LVM_GETITEMTEXTA (0x102D) / LVM_GETITEMTEXTW (0x1073)
+            let is_w = msg == 0x1073;
+            let raw = lparam as usize;
+            if raw >= 0x10000 && raw != usize::MAX && raw <= 0x0000_7FFF_FFFF_FFFF {
+                let sub = ptr::read_unaligned((raw + 8) as *const i32);
+                let psz_text = ptr::read_unaligned((raw + 24) as *const usize);
+                let cch_max = ptr::read_unaligned((raw + 32) as *const i32);
+                if sub >= 0
+                    && (sub as usize) < 64
+                    && psz_text >= 0x10000
+                    && psz_text != usize::MAX
+                    && psz_text <= 0x0000_7FFF_FFFF_FFFF
+                {
+                    let is_owner_data = env
+                        .windows
+                        .window_state(h)
+                        .is_some_and(|st| (st.style & 0x0000_1000) != 0);
+                    let (stored_text, need_cb, item_lparam, valid) = {
+                        let map = linux_listview_states()
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(lv) = map.get(&h) {
+                            let idx = wparam as usize;
+                            let use_virt = is_owner_data
+                                || lv.owner_data
+                                || (lv.virtual_count > 0 && lv.rows.is_empty());
+                            if use_virt {
+                                (None, true, 0isize, idx < lv.virtual_count)
+                            } else if let Some(row) = lv.rows.get(idx) {
+                                let cell = row.get(sub as usize).cloned().flatten();
+                                let is_cb = cell.is_none()
+                                    && lv.item_cb_flags.get(idx).copied().unwrap_or(false);
+                                (
+                                    cell,
+                                    is_cb,
+                                    lv.item_params.get(idx).copied().unwrap_or(0),
+                                    true,
+                                )
+                            } else {
+                                (None, false, 0, false)
+                            }
+                        } else {
+                            (None, false, 0, false)
+                        }
+                    };
+                    if valid {
+                        let text = if let Some(t) = stored_text {
+                            t
+                        } else if need_cb {
+                            parent_and_id
+                                .and_then(|(parent, id)| {
+                                    query_listview_dispinfo_text(
+                                        env,
+                                        h,
+                                        parent,
+                                        id,
+                                        wparam as i32,
+                                        sub,
+                                        item_lparam,
+                                        is_w,
+                                    )
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        write_guest_lv_text(psz_text, cch_max, &text, is_w);
+                        return 1;
+                    }
+                }
+            }
+            return 0;
         }
         0x102E | 0x1074 => {
             // LVM_SETITEMTEXTA (0x102E) / LVM_SETITEMTEXTW (0x1074)
@@ -18847,6 +19022,9 @@ impl Default for LinuxTreeViewState {
 struct LinuxStatusBarState {
     rights: Vec<i32>,
     parts: Vec<String>,
+    part_flags: Vec<u16>,
+    simple_text: String,
+    simple_flags: u16,
 }
 
 fn linux_listview_states() -> &'static Mutex<std::collections::HashMap<u64, LinuxListViewState>> {
