@@ -5280,6 +5280,7 @@ fn dxil_high_reg_and_nonzero_space_bindings_map_distinctly() {
             start_row: 0,
             start_col: 0,
             interp_mode: 0,
+            stream: 0,
         }],
         prim_outputs: Vec::new(),
         resources: vec![
@@ -5590,6 +5591,7 @@ fn dxil_non2d_textures_sample_grad_load_dims_atomics_and_viewid_validate() {
             start_row: 0,
             start_col: 0,
             interp_mode: 0,
+            stream: 0,
         }],
         prim_outputs: Vec::new(),
         resources: vec![
@@ -5865,6 +5867,7 @@ fn dxil_bool_bitwise_emits_logical_ops() {
             start_row: 0,
             start_col: 0,
             interp_mode: 0,
+            stream: 0,
         }],
         outputs: vec![DxilSigElem {
             sig_id: 0,
@@ -5877,6 +5880,7 @@ fn dxil_bool_bitwise_emits_logical_ops() {
             start_row: 0,
             start_col: 0,
             interp_mode: 0,
+            stream: 0,
         }],
         prim_outputs: Vec::new(),
         resources: Vec::new(),
@@ -6008,6 +6012,7 @@ fn dxil_fmin_fmax_saturate_use_nmin_nmax_nclamp_and_log_zero_neg_inf() {
             start_row: 0,
             start_col: 0,
             interp_mode: 0,
+            stream: 0,
         }],
         outputs: vec![DxilSigElem {
             sig_id: 0,
@@ -6020,6 +6025,7 @@ fn dxil_fmin_fmax_saturate_use_nmin_nmax_nclamp_and_log_zero_neg_inf() {
             start_row: 0,
             start_col: 0,
             interp_mode: 0,
+            stream: 0,
         }],
         prim_outputs: Vec::new(),
         resources: Vec::new(),
@@ -6227,6 +6233,7 @@ fn dxil_depth_sample_and_sample_cmp_share_depth2_image_and_validate() {
             start_row: 0,
             start_col: 0,
             interp_mode: 0,
+            stream: 0,
         }],
         prim_outputs: Vec::new(),
         resources: vec![
@@ -6460,6 +6467,7 @@ fn dxil_sample_cmp_inside_non_uniform_selection_uses_explicit_lod() {
             start_row: 0,
             start_col: 0,
             interp_mode: 0,
+            stream: 0,
         }],
         outputs: vec![DxilSigElem {
             sig_id: 0,
@@ -6472,6 +6480,7 @@ fn dxil_sample_cmp_inside_non_uniform_selection_uses_explicit_lod() {
             start_row: 0,
             start_col: 0,
             interp_mode: 0,
+            stream: 0,
         }],
         prim_outputs: Vec::new(),
         resources: vec![
@@ -6628,6 +6637,7 @@ fn dxil_firstbit_hi_and_shi_invert_msb_to_leading_zero_count() {
             start_row: 0,
             start_col: 0,
             interp_mode: 0,
+            stream: 0,
         }],
         outputs: vec![DxilSigElem {
             sig_id: 0,
@@ -6640,6 +6650,7 @@ fn dxil_firstbit_hi_and_shi_invert_msb_to_leading_zero_count() {
             start_row: 0,
             start_col: 0,
             interp_mode: 0,
+            stream: 0,
         }],
         prim_outputs: Vec::new(),
         resources: Vec::new(),
@@ -6764,6 +6775,7 @@ fn dxil_fragment_is_front_face_lowers_to_builtin_front_facing() {
             start_row: 0,
             start_col: 0,
             interp_mode: 0,
+            stream: 0,
         }],
         outputs: vec![DxilSigElem {
             sig_id: 0,
@@ -6776,6 +6788,7 @@ fn dxil_fragment_is_front_face_lowers_to_builtin_front_facing() {
             start_row: 0,
             start_col: 0,
             interp_mode: 0,
+            stream: 0,
         }],
         prim_outputs: Vec::new(),
         resources: Vec::new(),
@@ -8944,6 +8957,7 @@ fn entry293_dxil_hull_skips_output_shadows_and_never_emits_whole_array_opstore()
             start_row: 0,
             start_col: 0,
             interp_mode: 0,
+            stream: 0,
         }],
         outputs: vec![
             DxilSigElem {
@@ -8957,6 +8971,7 @@ fn entry293_dxil_hull_skips_output_shadows_and_never_emits_whole_array_opstore()
                 start_row: 0,
                 start_col: 0,
                 interp_mode: 0,
+                stream: 0,
             },
             DxilSigElem {
                 sig_id: 1,
@@ -8969,6 +8984,7 @@ fn entry293_dxil_hull_skips_output_shadows_and_never_emits_whole_array_opstore()
                 start_row: 1,
                 start_col: 0,
                 interp_mode: 0,
+                stream: 0,
             },
         ],
         prim_outputs: Vec::new(),
@@ -9096,6 +9112,7 @@ fn entry293_dxil_gs_multistream_instanced_and_primitive_id_validate() {
             start_row: 0,
             start_col: 0,
             interp_mode: 0,
+            stream: 0,
         }],
         prim_outputs: Vec::new(),
         resources: Vec::new(),
@@ -11115,6 +11132,7 @@ fn entry348_dxil_interp_msaa_sv_and_eval_intrinsics() {
         start_row: row,
         start_col: 0,
         interp_mode: interp,
+        stream: 0,
     };
     let mut module = ParsedDxilModule {
         stage: ShaderStage::Fragment,
@@ -11154,6 +11172,7 @@ fn entry348_dxil_interp_msaa_sv_and_eval_intrinsics() {
                 start_row: 0,
                 start_col: 0,
                 interp_mode: 0,
+                stream: 0,
             },
             DxilSigElem {
                 sig_id: 1,
@@ -11166,6 +11185,7 @@ fn entry348_dxil_interp_msaa_sv_and_eval_intrinsics() {
                 start_row: 1,
                 start_col: 0,
                 interp_mode: 0,
+                stream: 0,
             },
             DxilSigElem {
                 sig_id: 2,
@@ -11178,6 +11198,7 @@ fn entry348_dxil_interp_msaa_sv_and_eval_intrinsics() {
                 start_row: 2,
                 start_col: 0,
                 interp_mode: 0,
+                stream: 0,
             },
             DxilSigElem {
                 sig_id: 3,
@@ -11190,6 +11211,7 @@ fn entry348_dxil_interp_msaa_sv_and_eval_intrinsics() {
                 start_row: 3,
                 start_col: 0,
                 interp_mode: 0,
+                stream: 0,
             },
         ],
         prim_outputs: Vec::new(),
@@ -11344,6 +11366,7 @@ fn entry348_dxil_depth_less_equal_emits_depth_less() {
             start_row: 0,
             start_col: 0,
             interp_mode: 0,
+            stream: 0,
         }],
         prim_outputs: Vec::new(),
         resources: Vec::new(),

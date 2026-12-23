@@ -190,6 +190,7 @@ fn entry272_mesh_shader_triangles_lines_points_and_payload_trace() {
                     rows: 1,
                     start_col: 0,
                     interp_mode: 0,
+                    stream: 0,
                     cols: 4,
                 },
                 DxilSigElem {
@@ -202,6 +203,7 @@ fn entry272_mesh_shader_triangles_lines_points_and_payload_trace() {
                     rows: 1,
                     start_col: 0,
                     interp_mode: 0,
+                    stream: 0,
                     cols: 1,
                 },
             ],
@@ -216,6 +218,7 @@ fn entry272_mesh_shader_triangles_lines_points_and_payload_trace() {
                     rows: 1,
                     start_col: 0,
                     interp_mode: 0,
+                    stream: 0,
                     cols: 4,
                 },
                 DxilSigElem {
@@ -228,6 +231,7 @@ fn entry272_mesh_shader_triangles_lines_points_and_payload_trace() {
                     rows: 1,
                     start_col: 0,
                     interp_mode: 0,
+                    stream: 0,
                     cols: 1,
                 },
             ],
@@ -1085,6 +1089,7 @@ fn dxil_hs_6_0_and_ds_6_0_triangle_and_quad_lower_to_valid_tessellation_spirv() 
                     start_row: 0,
                     start_col: 0,
                     interp_mode: 0,
+                    stream: 0,
                 }],
                 outputs: vec![DxilSigElem {
                     sig_id: 0,
@@ -1097,6 +1102,7 @@ fn dxil_hs_6_0_and_ds_6_0_triangle_and_quad_lower_to_valid_tessellation_spirv() 
                     start_row: 0,
                     start_col: 0,
                     interp_mode: 0,
+                    stream: 0,
                 }],
                 prim_outputs: vec![
                     DxilSigElem {
@@ -1110,6 +1116,7 @@ fn dxil_hs_6_0_and_ds_6_0_triangle_and_quad_lower_to_valid_tessellation_spirv() 
                         start_row: 0,
                         start_col: 0,
                     interp_mode: 0,
+                    stream: 0,
                     },
                     DxilSigElem {
                         sig_id: 1,
@@ -1122,6 +1129,7 @@ fn dxil_hs_6_0_and_ds_6_0_triangle_and_quad_lower_to_valid_tessellation_spirv() 
                         start_row: 1,
                         start_col: 0,
                     interp_mode: 0,
+                    stream: 0,
                     },
                 ],
                 resources: Vec::new(),
@@ -1256,6 +1264,7 @@ fn dxil_hs_6_0_and_ds_6_0_triangle_and_quad_lower_to_valid_tessellation_spirv() 
                     start_row: 0,
                     start_col: 0,
                     interp_mode: 0,
+                    stream: 0,
                 }],
                 outputs: vec![DxilSigElem {
                     sig_id: 0,
@@ -1268,6 +1277,7 @@ fn dxil_hs_6_0_and_ds_6_0_triangle_and_quad_lower_to_valid_tessellation_spirv() 
                     start_row: 0,
                     start_col: 0,
                     interp_mode: 0,
+                    stream: 0,
                 }],
                 prim_outputs: vec![DxilSigElem {
                     sig_id: 0,
@@ -1280,6 +1290,7 @@ fn dxil_hs_6_0_and_ds_6_0_triangle_and_quad_lower_to_valid_tessellation_spirv() 
                     start_row: 0,
                     start_col: 0,
                     interp_mode: 0,
+                    stream: 0,
                 }],
                 resources: Vec::new(),
                 patch_constant_function: None,
@@ -1635,6 +1646,7 @@ fn dxil_hs_6_0_and_ds_6_0_triangle_and_quad_lower_to_valid_tessellation_spirv() 
                 start_row: 0,
                 start_col: 0,
                     interp_mode: 0,
+                    stream: 0,
             }],
             prim_outputs: vec![DxilSigElem {
                 sig_id: 0,
@@ -1647,6 +1659,7 @@ fn dxil_hs_6_0_and_ds_6_0_triangle_and_quad_lower_to_valid_tessellation_spirv() 
                 start_row: 0,
                 start_col: 0,
                     interp_mode: 0,
+                    stream: 0,
             }],
             resources: Vec::new(),
             patch_constant_function: None,

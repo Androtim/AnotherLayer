@@ -141,12 +141,12 @@ const FUNC_CODE_INST_CMP2: u32 = 28;
 const FUNC_CODE_INST_VSELECT: u32 = 29;
 const FUNC_CODE_INST_INBOUNDS_GEP_OLD: u32 = 30;
 const FUNC_CODE_INST_CALL: u32 = 34;
-const FUNC_CODE_INST_FENCE: u32 = 35;
-const FUNC_CODE_INST_CMPXCHG_OLD: u32 = 36;
-const FUNC_CODE_INST_CMPXCHG: u32 = 37;
+const FUNC_CODE_INST_FENCE: u32 = 36;
+const FUNC_CODE_INST_CMPXCHG_OLD: u32 = 37;
 const FUNC_CODE_INST_ATOMICRMW: u32 = 38;
 const FUNC_CODE_INST_GEP: u32 = 43;
 const FUNC_CODE_INST_STORE: u32 = 44;
+const FUNC_CODE_INST_CMPXCHG: u32 = 46;
 
 // ---- DXIL `dx.op.*` Opcode Numbers (`DxilConstants.h`) ----
 // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DXIL/DxilConstants.h
@@ -242,6 +242,7 @@ const DXOP_EVAL_SAMPLE_INDEX: u32 = 88;
 const DXOP_EVAL_CENTROID: u32 = 89;
 const DXOP_SAMPLE_INDEX: u32 = 90;
 const DXOP_COVERAGE: u32 = 91;
+const DXOP_INNER_COVERAGE: u32 = 92;
 const DXOP_THREAD_ID: u32 = 93;
 const DXOP_GROUP_ID: u32 = 94;
 const DXOP_THREAD_ID_IN_GROUP: u32 = 95;
@@ -689,6 +690,7 @@ const CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5309;
 const CAP_SAMPLE_RATE_SHADING: u32 = 35;
 const CAP_INTERPOLATION_FUNCTION: u32 = 52;
 const CAP_STENCIL_EXPORT_EXT: u32 = 5013;
+const CAP_FRAGMENT_FULLY_COVERED_EXT: u32 = 5265;
 const CAP_FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
 const CAP_DEMOTE_TO_HELPER_INVOCATION: u32 = 5379;
 const EXEC_MODEL_VERTEX: u32 = 0;
@@ -761,6 +763,7 @@ const DEC_PATCH: u32 = 15;
 const DEC_CENTROID: u32 = 16;
 const DEC_SAMPLE: u32 = 17;
 const DEC_LOCATION: u32 = 30;
+const DEC_STREAM: u32 = 29;
 const DEC_INDEX: u32 = 32;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
@@ -786,6 +789,7 @@ const BUILTIN_SAMPLE_MASK: u32 = 20;
 const BUILTIN_FRAG_DEPTH: u32 = 22;
 const BUILTIN_VIEW_INDEX: u32 = 4440;
 const BUILTIN_FRAG_STENCIL_REF_EXT: u32 = 5014;
+const BUILTIN_FULLY_COVERED_EXT: u32 = 5264;
 const BUILTIN_BARY_COORD_KHR: u32 = 5286;
 const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
@@ -817,6 +821,7 @@ const BUILTIN_RAY_GEOMETRY_INDEX_KHR: u32 = 5352;
 const SCOPE_DEVICE: u32 = 1;
 const SCOPE_WORKGROUP: u32 = 2;
 const SCOPE_SUBGROUP: u32 = 3;
+const SCOPE_INVOCATION: u32 = 4;
 const GROUP_OP_REDUCE: u32 = 0;
 const GROUP_OP_EXCLUSIVE_SCAN: u32 = 2;
 const SEMANTICS_ACQUIRE_RELEASE: u32 = 0x0008;
@@ -1089,6 +1094,8 @@ struct DxilSigElem {
     /// DXIL InterpolationMode (metadata field 5): 1=const, 2=linear, 3=centroid,
     /// 4=nopersp, 5=nopersp centroid, 6=sample, 7=nopersp sample.
     interp_mode: u32,
+    /// DXIL output stream index (metadata field 10 tag 0) for multi-stream GS.
+    stream: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1997,6 +2004,7 @@ fn extract_dxil_metadata(
                 start_row: s.register,
                 start_col: 0,
                 interp_mode: 0,
+                stream: 0,
             });
         }
     }
@@ -2013,6 +2021,7 @@ fn extract_dxil_metadata(
                 start_row: s.register,
                 start_col: 0,
                 interp_mode: 0,
+                stream: 0,
             });
         }
     }
@@ -2108,6 +2117,16 @@ fn parse_dxil_sig_elem(
         .unwrap_or(sig_id as i64) as u32;
     let start_col =
         md_as_int(metadata, values, fields.get(9).copied().flatten()).unwrap_or(0) as u32;
+    let mut stream = 0u32;
+    if let Some(tags) = md_as_node(metadata, fields.get(10).copied().flatten()) {
+        let mut ti = 0usize;
+        while ti + 1 < tags.len() {
+            if md_as_int(metadata, values, tags[ti]) == Some(0) {
+                stream = md_as_int(metadata, values, tags[ti + 1]).unwrap_or(0) as u32;
+            }
+            ti += 2;
+        }
+    }
     Some(DxilSigElem {
         sig_id,
         semantic_name,
@@ -2119,6 +2138,7 @@ fn parse_dxil_sig_elem(
         start_row,
         start_col,
         interp_mode,
+        stream,
     })
 }
 
@@ -2767,14 +2787,25 @@ fn parse_function_block(
                             Some(LlvmType::Pointer { pointee, .. }) => *pointee,
                             _ => 0,
                         };
-                        let cmp = read_plain_val(
-                            &rec.ops,
-                            &mut c,
-                            cur_val_id,
-                            use_relative,
-                            elem_ty,
-                            &mut values,
-                        )?;
+                        let cmp = if rec.code == FUNC_CODE_INST_CMPXCHG {
+                            read_val_type_pair(
+                                &rec.ops,
+                                &mut c,
+                                cur_val_id,
+                                use_relative,
+                                &mut values,
+                            )?
+                            .0
+                        } else {
+                            read_plain_val(
+                                &rec.ops,
+                                &mut c,
+                                cur_val_id,
+                                use_relative,
+                                elem_ty,
+                                &mut values,
+                            )?
+                        };
                         let val = read_plain_val(
                             &rec.ops,
                             &mut c,
@@ -5139,6 +5170,7 @@ struct DxilSpirvCtx<'a> {
     in_pos_var: Option<u32>,
     in_front_facing: Option<u32>,
     in_sample_id: Option<u32>,
+    in_fully_covered: Option<u32>,
     in_barycentrics: Option<u32>,
     in_layer_var: Option<u32>,
     in_viewport_index_var: Option<u32>,
@@ -5146,6 +5178,7 @@ struct DxilSpirvCtx<'a> {
     out_stencil_ref: Option<u32>,
     out_layer_var: Option<u32>,
     out_viewport_index_var: Option<u32>,
+    out_gs_prim_id_var: Option<u32>,
     out_prim_layer_var: Option<u32>,
     out_prim_viewport_index_var: Option<u32>,
     depth_out_mode: u8, // 0=none, 1=replace, 2=greater, 3=less
@@ -5389,6 +5422,7 @@ impl<'a> DxilSpirvCtx<'a> {
             in_pos_var: None,
             in_front_facing: None,
             in_sample_id: None,
+            in_fully_covered: None,
             in_barycentrics: None,
             in_layer_var: None,
             in_viewport_index_var: None,
@@ -5396,6 +5430,7 @@ impl<'a> DxilSpirvCtx<'a> {
             out_stencil_ref: None,
             out_layer_var: None,
             out_viewport_index_var: None,
+            out_gs_prim_id_var: None,
             out_prim_layer_var: None,
             out_prim_viewport_index_var: None,
             depth_out_mode: 0,
@@ -6611,6 +6646,7 @@ impl<'a> DxilSpirvCtx<'a> {
         let mut uses_wave_lane_idx = false;
         let mut uses_wave_lane_count = false;
         let mut uses_sample_mask = false;
+        let mut uses_inner_coverage = false;
         let mut uses_sample_id = false;
         let mut uses_eval_ops = false;
         let mut uses_sample_rate_shading = false;
@@ -6627,6 +6663,11 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
                 if inp.sys_val_kind == 66 || inp.semantic_name.eq_ignore_ascii_case("SV_COVERAGE") {
                     uses_sample_mask = true;
+                }
+                if inp.sys_val_kind == 70
+                    || inp.semantic_name.eq_ignore_ascii_case("SV_INNERCOVERAGE")
+                {
+                    uses_inner_coverage = true;
                 }
                 if inp.sys_val_kind == 23
                     || inp.semantic_name.eq_ignore_ascii_case("SV_BARYCENTRICS")
@@ -6837,6 +6878,8 @@ impl<'a> DxilSpirvCtx<'a> {
                         uses_wave_lane_count = true;
                     } else if op_scan == DXOP_COVERAGE {
                         uses_sample_mask = true;
+                    } else if op_scan == DXOP_INNER_COVERAGE {
+                        uses_inner_coverage = true;
                     } else if op_scan == DXOP_SAMPLE_INDEX {
                         uses_sample_id = true;
                         uses_sample_rate_shading = true;
@@ -7873,7 +7916,22 @@ impl<'a> DxilSpirvCtx<'a> {
                 &[ptr_in_u32, v, SC_INPUT],
             );
             self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_SAMPLE_ID]);
+            self.spv.dec(v, DEC_FLAT, &[]);
             self.in_sample_id = Some(v);
+            iface_vars.push(v);
+        }
+        if uses_inner_coverage && self.module.stage == ShaderStage::Fragment {
+            self.spv.cap(CAP_FRAGMENT_FULLY_COVERED_EXT);
+            self.spv.ext("SPV_EXT_fragment_fully_covered");
+            let ptr_in_bool = self.ptr_type(SC_INPUT, self.t_bool);
+            let v = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.types_globals,
+                OP_VARIABLE,
+                &[ptr_in_bool, v, SC_INPUT],
+            );
+            self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_FULLY_COVERED_EXT]);
+            self.in_fully_covered = Some(v);
             iface_vars.push(v);
         }
         if uses_out_sample_mask && self.module.stage == ShaderStage::Fragment {
@@ -8179,6 +8237,7 @@ impl<'a> DxilSpirvCtx<'a> {
                     &[ptr_in_u32, v_pid, SC_INPUT],
                 );
                 self.spv.dec(v_pid, DEC_BUILTIN, &[BUILTIN_PRIMITIVE_ID]);
+                self.spv.dec(v_pid, DEC_FLAT, &[]);
                 self.in_primitive_id = Some(v_pid);
                 iface_vars.push(v_pid);
             }
@@ -8347,6 +8406,9 @@ impl<'a> DxilSpirvCtx<'a> {
                     self.in_pos_var = Some(v);
                     iface_vars.push(v);
                 }
+            } else if inp.start_row == u32::MAX {
+                // Special system-value inputs (SV_PrimitiveID, SV_GSInstanceID, SV_InnerCoverage,
+                // etc.) use sentinel start_row = -1 and are lowered via dedicated BuiltIn globals.
             } else {
                 let row_count = inp.rows.max(1);
                 for row_off in 0..row_count {
@@ -8646,6 +8708,8 @@ impl<'a> DxilSpirvCtx<'a> {
                     || outp
                         .semantic_name
                         .eq_ignore_ascii_case("SV_VIEWPORTARRAYINDEX");
+                let is_prim_id_out = outp.sys_val_kind == 7
+                    || outp.semantic_name.eq_ignore_ascii_case("SV_PRIMITIVEID");
                 if is_hs && is_pos {
                     if self.hs_out_pos_arr_var.is_none() {
                         let t_per_vtx = self.spv.alloc();
@@ -8768,31 +8832,54 @@ impl<'a> DxilSpirvCtx<'a> {
                         self.out_viewport_index_var = Some(v);
                         iface_vars.push(v);
                     }
-                } else if created_out_locs.insert(outp.start_row) {
-                    let v = self.spv.alloc();
-                    SpvEmitter::inst(
-                        &mut self.spv.types_globals,
-                        OP_VARIABLE,
-                        &[ptr_out_v4f32, v, SC_OUTPUT],
-                    );
-                    if self.module.stage == ShaderStage::Fragment
-                        && self.lower_options.dual_source_blending
-                    {
-                        let has_row0 = self.module.outputs.iter().any(|o| o.start_row == 0);
-                        if outp.start_row == 0 {
-                            self.spv.dec(v, DEC_LOCATION, &[0]);
-                            self.spv.dec(v, DEC_INDEX, &[0]);
-                        } else if outp.start_row == 1 && has_row0 {
-                            self.spv.dec(v, DEC_LOCATION, &[0]);
-                            self.spv.dec(v, DEC_INDEX, &[1]);
+                } else if self.module.stage == ShaderStage::Geometry && is_prim_id_out {
+                    if self.out_gs_prim_id_var.is_none() {
+                        let ptr_out_i32 = self.ptr_type(SC_OUTPUT, self.t_i32);
+                        let v = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.types_globals,
+                            OP_VARIABLE,
+                            &[ptr_out_i32, v, SC_OUTPUT],
+                        );
+                        self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_PRIMITIVE_ID]);
+                        self.out_gs_prim_id_var = Some(v);
+                        iface_vars.push(v);
+                    }
+                } else {
+                    let loc_key = if self.gs_use_streams && outp.stream > 0 {
+                        (outp.stream << 16) | (outp.start_row & 0xFFFF)
+                    } else {
+                        outp.start_row
+                    };
+                    if created_out_locs.insert(loc_key) {
+                        let v = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.types_globals,
+                            OP_VARIABLE,
+                            &[ptr_out_v4f32, v, SC_OUTPUT],
+                        );
+                        if self.module.stage == ShaderStage::Fragment
+                            && self.lower_options.dual_source_blending
+                        {
+                            let has_row0 = self.module.outputs.iter().any(|o| o.start_row == 0);
+                            if outp.start_row == 0 {
+                                self.spv.dec(v, DEC_LOCATION, &[0]);
+                                self.spv.dec(v, DEC_INDEX, &[0]);
+                            } else if outp.start_row == 1 && has_row0 {
+                                self.spv.dec(v, DEC_LOCATION, &[0]);
+                                self.spv.dec(v, DEC_INDEX, &[1]);
+                            } else {
+                                self.spv.dec(v, DEC_LOCATION, &[outp.start_row]);
+                            }
                         } else {
                             self.spv.dec(v, DEC_LOCATION, &[outp.start_row]);
                         }
-                    } else {
-                        self.spv.dec(v, DEC_LOCATION, &[outp.start_row]);
+                        if self.gs_use_streams && outp.stream > 0 {
+                            self.spv.dec(v, DEC_STREAM, &[outp.stream]);
+                        }
+                        self.out_loc_vars.insert(loc_key, v);
+                        iface_vars.push(v);
                     }
-                    self.out_loc_vars.insert(outp.start_row, v);
-                    iface_vars.push(v);
                 }
             }
 
@@ -9412,9 +9499,14 @@ impl<'a> DxilSpirvCtx<'a> {
             if let Some(pcf) = self.module.patch_constant_function.clone() {
                 if self.spv.body.last().copied() == Some((1 << 16) | u32::from(OP_RETURN)) {
                     self.spv.body.pop();
-                    let scope = self.const_u32(SCOPE_WORKGROUP);
-                    let sem = self.const_u32(SEMANTICS_ACQUIRE_RELEASE_WORKGROUP);
-                    SpvEmitter::inst(&mut self.spv.body, OP_CONTROL_BARRIER, &[scope, scope, sem]);
+                    let exec_scope = self.const_u32(SCOPE_WORKGROUP);
+                    let mem_scope = self.const_u32(SCOPE_INVOCATION);
+                    let sem = self.const_u32(0);
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        OP_CONTROL_BARRIER,
+                        &[exec_scope, mem_scope, sem],
+                    );
                     let v_inv = self.in_invocation_id.expect("HS invocation id");
                     let inv = self.spv.alloc();
                     SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_u32, inv, v_inv]);
@@ -10156,6 +10248,21 @@ impl<'a> DxilSpirvCtx<'a> {
             );
             let i0 = self.bitcast_to(self.t_i32, s0, self.t_f32);
             SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[vp_var, i0]);
+        }
+        if let (Some(pid_var), Some(&shadow)) = (
+            self.out_gs_prim_id_var,
+            self.out_shadows.get(&(u32::MAX - 3)),
+        ) {
+            let v = self.spv.alloc();
+            SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_v4f32, v, shadow]);
+            let s0 = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_COMPOSITE_EXTRACT,
+                &[self.t_f32, s0, v, 0],
+            );
+            let i0 = self.bitcast_to(self.t_i32, s0, self.t_f32);
+            SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[pid_var, i0]);
         }
         let pairs: Vec<(u32, u32)> = self.out_loc_vars.iter().map(|(&k, &v)| (k, v)).collect();
         for (loc, out_var) in pairs {
@@ -11864,7 +11971,13 @@ impl<'a> DxilSpirvCtx<'a> {
                     let base_row = sig.map_or(sig_id, |s| s.start_row);
                     let row_count = sig.map_or(1, |s| s.rows.max(1));
                     let loc = base_row.saturating_add(row_const.unwrap_or(0));
-                    let col_eff = sig.map_or(col, |s| (s.start_col + col).min(3));
+                    let col_eff = sig.map_or(col, |s| {
+                        if s.start_col < 4 {
+                            (s.start_col + col).min(3)
+                        } else {
+                            col.min(3)
+                        }
+                    });
 
                     let val = if self.module.stage == ShaderStage::Vertex && is_vid {
                         if let Some(var_id) = self.in_vertex_id {
@@ -12194,10 +12307,25 @@ impl<'a> DxilSpirvCtx<'a> {
                         || s.semantic_name
                             .eq_ignore_ascii_case("SV_VIEWPORTARRAYINDEX")
                 });
+                let is_prim_id_out = sig.is_some_and(|s| {
+                    s.sys_val_kind == 7 || s.semantic_name.eq_ignore_ascii_case("SV_PRIMITIVEID")
+                });
+                let out_stream = sig.map_or(0, |s| s.stream);
                 let base_row = sig.map_or(sig_id, |s| s.start_row);
                 let row_count = sig.map_or(1, |s| s.rows.max(1));
-                let loc = base_row.saturating_add(row_const.unwrap_or(0));
-                let col_eff = sig.map_or(col, |s| (s.start_col + col).min(3));
+                let raw_loc = base_row.saturating_add(row_const.unwrap_or(0));
+                let loc = if self.gs_use_streams && out_stream > 0 {
+                    (out_stream << 16) | (raw_loc & 0xFFFF)
+                } else {
+                    raw_loc
+                };
+                let col_eff = sig.map_or(col, |s| {
+                    if s.start_col < 4 {
+                        (s.start_col + col).min(3)
+                    } else {
+                        col.min(3)
+                    }
+                });
 
                 let (v_f, _) = self.resolve_val_scalar(val_arg, func_values, Some(self.t_f32));
                 if self.module.stage == ShaderStage::Fragment && is_depth {
@@ -12302,30 +12430,32 @@ impl<'a> DxilSpirvCtx<'a> {
                         SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[elem_ptr, v_f]);
                     }
                 } else {
-                    let key = if matches!(
+                    let (key, shadow_col) = if matches!(
                         self.module.stage,
                         ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Domain
                     ) && is_pos
                     {
-                        u32::MAX
+                        (u32::MAX, col_eff)
                     } else if matches!(
                         self.module.stage,
                         ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Domain
                     ) && is_layer_out
                     {
-                        u32::MAX - 1
+                        (u32::MAX - 1, 0)
                     } else if matches!(
                         self.module.stage,
                         ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Domain
                     ) && is_vp_out
                     {
-                        u32::MAX - 2
+                        (u32::MAX - 2, 0)
+                    } else if self.module.stage == ShaderStage::Geometry && is_prim_id_out {
+                        (u32::MAX - 3, 0)
                     } else {
-                        loc
+                        (loc, col_eff)
                     };
                     let shadow = self.get_or_alloc_out_shadow(key);
                     let ptr_fn_f32 = self.ptr_type(SC_FUNCTION, self.t_f32);
-                    let col_c = self.const_u32(col_eff);
+                    let col_c = self.const_u32(shadow_col);
                     let elem_ptr = self.spv.alloc();
                     SpvEmitter::inst(
                         &mut self.spv.body,
@@ -15179,6 +15309,39 @@ impl<'a> DxilSpirvCtx<'a> {
                         self.const_u32(1)
                     };
                     let out = self.bitcast_to(spv_ty, mask_u32, self.t_u32);
+                    self.body_ops += 1;
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
+            DXOP_INNER_COVERAGE => {
+                if let Some(rid) = res_id {
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
+                    let cov_u32 = if let Some(var_id) = self.in_fully_covered {
+                        let loaded = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_LOAD,
+                            &[self.t_bool, loaded, var_id],
+                        );
+                        let c1 = self.const_u32(1);
+                        let c0 = self.const_u32(0);
+                        let sel = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_SELECT,
+                            &[self.t_u32, sel, loaded, c1, c0],
+                        );
+                        sel
+                    } else {
+                        self.const_u32(0)
+                    };
+                    let out = self.bitcast_to(spv_ty, cov_u32, self.t_u32);
                     self.body_ops += 1;
                     self.val_map.insert(
                         rid,
@@ -19853,6 +20016,8 @@ fn infer_dxop_from_name(name: &str) -> u32 {
         DXOP_TEXTURE_GATHER
     } else if name.starts_with("dx.op.coverage") {
         DXOP_COVERAGE
+    } else if name.starts_with("dx.op.innerCoverage") {
+        DXOP_INNER_COVERAGE
     } else if name.starts_with("dx.op.isNaN") {
         DXOP_ISNAN
     } else if name.starts_with("dx.op.isInf") {
