@@ -227,14 +227,18 @@ impl<'a> AacBitReader<'a> {
         if self.byte_pos >= self.data.len() {
             0
         } else {
-            (self.data.len() - self.byte_pos) * 8 - (self.bit_pos as usize)
+            (self.data.len() - self.byte_pos)
+                .saturating_mul(8)
+                .saturating_sub(self.bit_pos as usize)
         }
     }
 
     /// Total bits consumed so far.
     #[must_use]
     pub const fn bits_read(&self) -> usize {
-        self.byte_pos * 8 + (self.bit_pos as usize)
+        self.byte_pos
+            .saturating_mul(8)
+            .saturating_add(self.bit_pos as usize)
     }
 
     /// Reads a single bit (MSB-first), returning an error on truncation.
@@ -285,7 +289,7 @@ impl<'a> AacBitReader<'a> {
         if self.bits_remaining() < n {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
-        let total = usize::from(self.bit_pos) + n;
+        let total = usize::from(self.bit_pos).saturating_add(n);
         self.byte_pos += total / 8;
         self.bit_pos = (total % 8) as u8;
         Ok(())
@@ -473,17 +477,18 @@ pub fn parse_aac_user_data(blob: &[u8]) -> Result<(u16, AudioSpecificConfig), i3
 #[must_use]
 pub fn extract_mp4_aac_configs(mp4_bytes: &[u8]) -> Vec<Option<Vec<u8>>> {
     fn read_u32_be(s: &[u8], off: usize) -> Option<u32> {
-        let b = s.get(off..off + 4)?;
+        let end = off.checked_add(4)?;
+        let b = s.get(off..end)?;
         Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
     fn iter_boxes(data: &[u8]) -> Vec<([u8; 4], &[u8])> {
         let mut out = Vec::new();
         let mut pos = 0usize;
-        while pos + 8 <= data.len() {
+        while pos.saturating_add(8) <= data.len() {
             let sz32 = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
             let tag = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]];
             let (hdr, total) = if sz32 == 1 {
-                if pos + 16 > data.len() {
+                if pos.saturating_add(16) > data.len() {
                     break;
                 }
                 let sz64 = u64::from_be_bytes(data[pos + 8..pos + 16].try_into().unwrap_or([0; 8]));
@@ -496,11 +501,14 @@ pub fn extract_mp4_aac_configs(mp4_bytes: &[u8]) -> Vec<Option<Vec<u8>>> {
             } else {
                 (8usize, sz32 as usize)
             };
-            if total < hdr || pos.saturating_add(total) > data.len() {
+            let Some(end) = pos.checked_add(total) else {
+                break;
+            };
+            if total < hdr || end > data.len() {
                 break;
             }
-            out.push((tag, &data[pos + hdr..pos + total]));
-            pos += total;
+            out.push((tag, &data[pos + hdr..end]));
+            pos = end;
         }
         out
     }
@@ -528,17 +536,17 @@ pub fn extract_mp4_aac_configs(mp4_bytes: &[u8]) -> Vec<Option<Vec<u8>>> {
         let es_end = pos.checked_add(es_len)?.min(payload.len());
         let es_slice = payload.get(..es_end)?;
         // ES_ID (2 bytes) + flags (1 byte)
-        let flags = *es_slice.get(pos + 2)?;
-        pos += 3;
+        let flags = *es_slice.get(pos.checked_add(2)?)?;
+        pos = pos.checked_add(3)?;
         if (flags & 0x80) != 0 {
-            pos += 2;
+            pos = pos.checked_add(2)?;
         }
         if (flags & 0x40) != 0 {
             let url_len = usize::from(*es_slice.get(pos)?);
-            pos += 1 + url_len;
+            pos = pos.checked_add(1)?.checked_add(url_len)?;
         }
         if (flags & 0x20) != 0 {
-            pos += 2;
+            pos = pos.checked_add(2)?;
         }
         while pos < es_end {
             let sub_tag = *es_slice.get(pos)?;
@@ -714,7 +722,10 @@ impl AdtsFrameHeader {
 
 fn skip_id3v2_prefix(bytes: &[u8]) -> usize {
     let mut pos = 0usize;
-    while pos + 10 <= bytes.len() && &bytes[pos..pos + 3] == b"ID3" {
+    while pos.saturating_add(10) <= bytes.len() && &bytes[pos..pos + 3] == b"ID3" {
+        if bytes[pos + 3] == 0xFF || bytes[pos + 4] == 0xFF {
+            break;
+        }
         let s0 = bytes[pos + 6];
         let s1 = bytes[pos + 7];
         let s2 = bytes[pos + 8];
@@ -727,7 +738,13 @@ fn skip_id3v2_prefix(bytes: &[u8]) -> usize {
             | (usize::from(s2) << 7)
             | usize::from(s3);
         let footer = if (bytes[pos + 5] & 0x10) != 0 { 10 } else { 0 };
-        let next = pos + 10 + tag_size + footer;
+        let Some(next) = pos
+            .checked_add(10)
+            .and_then(|v| v.checked_add(tag_size))
+            .and_then(|v| v.checked_add(footer))
+        else {
+            break;
+        };
         if next > bytes.len() {
             break;
         }
@@ -800,13 +817,13 @@ impl ParsedAdtsAac {
     /// Returns the frame index corresponding to `pos_100ns`.
     #[must_use]
     pub fn seek_frame(&self, pos_100ns: i64) -> usize {
+        if pos_100ns <= 0 {
+            return 0;
+        }
         if self.frames.is_empty()
             || (self.duration_100ns > 0 && (pos_100ns as u64) >= self.duration_100ns)
         {
             return self.frames.len();
-        }
-        if pos_100ns <= 0 {
-            return 0;
         }
         let mut lo = 0usize;
         let mut hi = self.frames.len();
@@ -858,10 +875,10 @@ pub fn parse_adts_aac(bytes: &[u8]) -> Result<ParsedAdtsAac, i32> {
                             .map_or(hdr.sample_rate, |c| c.sample_rate);
                         let samples_in_frame =
                             1024usize.saturating_mul(usize::from(hdr.num_raw_data_blocks) + 1);
-                        let ts =
-                            ((u128::from(cum_samples) * 10_000_000u128) / u128::from(rate)) as i64;
-                        let dur =
-                            ((samples_in_frame as u128 * 10_000_000u128) / u128::from(rate)) as i64;
+                        let ts = ((u128::from(cum_samples) * 10_000_000u128) / u128::from(rate))
+                            .min(i64::MAX as u128) as i64;
+                        let dur = ((samples_in_frame as u128 * 10_000_000u128) / u128::from(rate))
+                            .min(i64::MAX as u128) as i64;
                         let raw_offset = pos + hdr.header_bytes;
                         let raw_size = frame_end - raw_offset;
                         frames.push(AdtsFrameIndex {
@@ -1036,7 +1053,11 @@ impl AacHuffmanTable {
         let mut cur = 0usize;
         loop {
             let bit = br.read_bit()? as usize;
-            let next = self.nodes[cur].child[bit];
+            let node = self
+                .nodes
+                .get(cur)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+            let next = node.child[bit];
             if next < 0 {
                 return Ok((-next - 1) as usize);
             }
@@ -2508,9 +2529,12 @@ fn decode_spectral_tuple(
     books: &AacCodebooks,
     out: &mut [i32; 4],
 ) -> Result<usize, i32> {
+    if cb == 0 || cb > 11 {
+        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+    }
     let table = books
         .hcb
-        .get(usize::from(cb.saturating_sub(1)))
+        .get(usize::from(cb - 1))
         .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     let idx = table.decode(br)?;
     match cb {
@@ -2797,8 +2821,20 @@ impl TnsData {
                 if filt.order == 0 || top <= bottom {
                     continue;
                 }
-                let start_bin = usize::from(ics.swb_offsets[bottom]).min(win_stride);
-                let end_bin = usize::from(ics.swb_offsets[top]).min(win_stride);
+                let start_bin = usize::from(
+                    ics.swb_offsets
+                        .get(bottom)
+                        .copied()
+                        .unwrap_or(win_stride as u16),
+                )
+                .min(win_stride);
+                let end_bin = usize::from(
+                    ics.swb_offsets
+                        .get(top)
+                        .copied()
+                        .unwrap_or(win_stride as u16),
+                )
+                .min(win_stride);
                 if end_bin <= start_bin {
                     continue;
                 }
@@ -2813,6 +2849,10 @@ impl TnsData {
                     let mut y = win_slice[idx];
                     for (j, &s) in state.iter().enumerate().take(filt.order) {
                         y -= filt.lpc[j + 1] * s;
+                    }
+                    if !y.is_finite() {
+                        y = 0.0;
+                        state = [0.0; 12];
                     }
                     win_slice[idx] = y;
                     for j in (1..filt.order).rev() {
@@ -2867,7 +2907,9 @@ impl ChannelStream {
                         break;
                     }
                 }
-                if k + sect_len > ics.max_sfb {
+                if k.checked_add(sect_len)
+                    .map_or(true, |end| end > ics.max_sfb)
+                {
                     return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
                 }
                 for cb_slot in &mut g_row[k..k + sect_len] {
@@ -3000,14 +3042,17 @@ impl ChannelStream {
                     continue;
                 }
                 let gain = 2.0_f64.powf(0.25 * f64::from(scale_factors[g][sfb] - 100));
-                let start_bin = usize::from(ics.swb_offsets[sfb]);
-                let end_bin = usize::from(ics.swb_offsets[sfb + 1]);
+                let start_bin = usize::from(ics.swb_offsets[sfb]).min(win_stride);
+                let end_bin = usize::from(ics.swb_offsets[sfb + 1]).min(win_stride);
                 for w_in_grp in 0..grp_len {
                     let w_off = (win_base + w_in_grp) * win_stride;
                     for bin in start_bin..end_bin {
+                        if w_off + bin >= 1024 {
+                            break;
+                        }
                         let q = quant_spec[w_off + bin];
                         if q != 0 {
-                            let mag = f64::from(q.abs()).powf(4.0 / 3.0) * gain;
+                            let mag = f64::from(q.unsigned_abs()).powf(4.0 / 3.0) * gain;
                             spec[w_off + bin] = if q < 0 { -mag } else { mag };
                         }
                     }
@@ -3050,9 +3095,10 @@ fn apply_pns_single(ch: &mut ChannelStream, prng: &mut u32) {
             if ch.sfb_cb[g][sfb] != NOISE_HCB {
                 continue;
             }
-            let start_bin = usize::from(ch.ics.swb_offsets[sfb]);
-            let end_bin = usize::from(ch.ics.swb_offsets[sfb + 1]);
-            let target_amp = 2.0_f64.powf(0.25 * f64::from(ch.scale_factors[g][sfb]));
+            let start_bin = usize::from(ch.ics.swb_offsets[sfb]).min(win_stride);
+            let end_bin = usize::from(ch.ics.swb_offsets[sfb + 1]).min(win_stride);
+            let target_amp =
+                2.0_f64.powf((0.25 * f64::from(ch.scale_factors[g][sfb])).clamp(-120.0, 120.0));
             for w_in_grp in 0..grp_len {
                 let w_off = (win_base + w_in_grp) * win_stride;
                 let mut energy = 0.0f64;
@@ -3102,8 +3148,10 @@ fn apply_cpe_stereo_and_pns(
 
             // PNS for left / right (correlated noise vector if both are NOISE_HCB and M/S is set).
             if cb_l == NOISE_HCB && cb_r == NOISE_HCB && use_ms {
-                let amp_l = 2.0_f64.powf(0.25 * f64::from(left.scale_factors[g][sfb]));
-                let amp_r = 2.0_f64.powf(0.25 * f64::from(right.scale_factors[g][sfb]));
+                let amp_l = 2.0_f64
+                    .powf((0.25 * f64::from(left.scale_factors[g][sfb])).clamp(-120.0, 120.0));
+                let amp_r = 2.0_f64
+                    .powf((0.25 * f64::from(right.scale_factors[g][sfb])).clamp(-120.0, 120.0));
                 for w_in_grp in 0..grp_len {
                     let w_off = (win_base + w_in_grp) * win_stride;
                     let mut energy = 0.0f64;
@@ -3127,7 +3175,8 @@ fn apply_cpe_stereo_and_pns(
             }
 
             if cb_l == NOISE_HCB {
-                let amp_l = 2.0_f64.powf(0.25 * f64::from(left.scale_factors[g][sfb]));
+                let amp_l = 2.0_f64
+                    .powf((0.25 * f64::from(left.scale_factors[g][sfb])).clamp(-120.0, 120.0));
                 for w_in_grp in 0..grp_len {
                     let w_off = (win_base + w_in_grp) * win_stride;
                     let mut energy = 0.0f64;
@@ -3145,7 +3194,8 @@ fn apply_cpe_stereo_and_pns(
                 }
             }
             if cb_r == NOISE_HCB {
-                let amp_r = 2.0_f64.powf(0.25 * f64::from(right.scale_factors[g][sfb]));
+                let amp_r = 2.0_f64
+                    .powf((0.25 * f64::from(right.scale_factors[g][sfb])).clamp(-120.0, 120.0));
                 for w_in_grp in 0..grp_len {
                     let w_off = (win_base + w_in_grp) * win_stride;
                     let mut energy = 0.0f64;
@@ -3169,7 +3219,9 @@ fn apply_cpe_stereo_and_pns(
                 if ms_mask_present == 1 && ms_used[g][sfb] {
                     sign = -sign;
                 }
-                let scale = sign * 0.5_f64.powf(0.25 * f64::from(right.scale_factors[g][sfb]));
+                let scale = sign
+                    * 0.5_f64
+                        .powf((0.25 * f64::from(right.scale_factors[g][sfb])).clamp(-120.0, 120.0));
                 for w_in_grp in 0..grp_len {
                     let w_off = (win_base + w_in_grp) * win_stride;
                     for bin in start_bin..end_bin {
@@ -3512,7 +3564,7 @@ impl AacDecoder {
                     let align = br.read_bit()? != 0;
                     let mut count = br.read_bits(8)? as usize;
                     if count == 255 {
-                        count += br.read_bits(8)? as usize;
+                        count = count.saturating_add(br.read_bits(8)? as usize);
                     }
                     if count > MAX_DSE_FIL_BYTES {
                         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
@@ -3526,7 +3578,7 @@ impl AacDecoder {
                     let mut count = br.read_bits(4)? as usize;
                     if count == 15 {
                         let esc = br.read_bits(8)? as usize;
-                        count = 15 + esc - 1;
+                        count = 15usize.saturating_add(esc).saturating_sub(1);
                     }
                     if count > MAX_DSE_FIL_BYTES {
                         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
@@ -3553,7 +3605,8 @@ impl AacDecoder {
         for n in 0..1024 {
             for (c, ch_pcm) in decoded_channels.iter().enumerate() {
                 // ISO/IEC 14496-3 spectral values are nominally scaled to 16-bit PCM [-32768, 32767].
-                interleaved[n * target_channels + c] = ch_pcm[n] / 32_768.0;
+                let v = ch_pcm[n] / 32_768.0;
+                interleaved[n * target_channels + c] = if v.is_finite() { v } else { 0.0 };
             }
         }
         Ok(interleaved)
@@ -3661,7 +3714,15 @@ pub fn decode_adts_aac_frame(
 ) -> Result<Vec<u8>, i32> {
     let frame = parsed.frames.get(cursor).ok_or(MF_E_END_OF_STREAM)?;
     if out_fmt == AacOutputFormat::NativeAac {
-        return Ok(parsed.data[frame.offset..frame.offset + frame.size].to_vec());
+        let end = frame
+            .offset
+            .checked_add(frame.size)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+        let slice = parsed
+            .data
+            .get(frame.offset..end)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+        return Ok(slice.to_vec());
     }
 
     let need_init = decoder_cache
@@ -3672,15 +3733,28 @@ pub fn decode_adts_aac_frame(
         let pre_start = cursor.saturating_sub(PREROLL_FRAMES_ON_SEEK);
         for idx in pre_start..cursor {
             let pre = parsed.frames[idx];
-            let _ = dec.decode_raw_data_block_f64(
-                &parsed.data[pre.raw_offset..pre.raw_offset + pre.raw_size],
-            )?;
+            let pre_end = pre
+                .raw_offset
+                .checked_add(pre.raw_size)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+            let pre_raw = parsed
+                .data
+                .get(pre.raw_offset..pre_end)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+            let _ = dec.decode_raw_data_block_f64(pre_raw)?;
         }
         *decoder_cache = Some((cursor, dec));
     }
 
     let (expected, dec) = decoder_cache.as_mut().expect("initialized above");
-    let raw = &parsed.data[frame.raw_offset..frame.raw_offset + frame.raw_size];
+    let raw_end = frame
+        .raw_offset
+        .checked_add(frame.raw_size)
+        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+    let raw = parsed
+        .data
+        .get(frame.raw_offset..raw_end)
+        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     let bytes = dec.decode_raw_data_block_bytes(raw, out_fmt)?;
     *expected = cursor + 1;
     Ok(bytes)
@@ -3697,7 +3771,14 @@ pub fn decode_mp4_aac_sample(
 ) -> Result<Vec<u8>, i32> {
     let smp = samples.get(cursor).ok_or(MF_E_END_OF_STREAM)?;
     if out_fmt == AacOutputFormat::NativeAac {
-        return Ok(mp4_data[smp.offset..smp.offset + smp.size].to_vec());
+        let end = smp
+            .offset
+            .checked_add(smp.size)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+        let slice = mp4_data
+            .get(smp.offset..end)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+        return Ok(slice.to_vec());
     }
 
     let need_init = decoder_cache
@@ -3707,14 +3788,27 @@ pub fn decode_mp4_aac_sample(
         let mut dec = AacDecoder::new(config.clone());
         let pre_start = cursor.saturating_sub(PREROLL_FRAMES_ON_SEEK);
         for pre in samples.iter().take(cursor).skip(pre_start) {
-            let _ = dec.decode_raw_data_block_f64(&mp4_data[pre.offset..pre.offset + pre.size])?;
+            let pre_end = pre
+                .offset
+                .checked_add(pre.size)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+            let pre_slice = mp4_data
+                .get(pre.offset..pre_end)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+            let _ = dec.decode_raw_data_block_f64(pre_slice)?;
         }
         *decoder_cache = Some((cursor, dec));
     }
 
     let (expected, dec) = decoder_cache.as_mut().expect("initialized above");
-    let bytes =
-        dec.decode_raw_data_block_bytes(&mp4_data[smp.offset..smp.offset + smp.size], out_fmt)?;
+    let end = smp
+        .offset
+        .checked_add(smp.size)
+        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+    let slice = mp4_data
+        .get(smp.offset..end)
+        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+    let bytes = dec.decode_raw_data_block_bytes(slice, out_fmt)?;
     *expected = cursor + 1;
     Ok(bytes)
 }
@@ -4511,5 +4605,121 @@ pub(crate) mod tests {
         ));
         let bad_moov = mp4_box(b"moov", &mp4_box(b"trak", &mp4_box(b"mdia", &bad_mdia)));
         assert_eq!(extract_mp4_aac_configs(&bad_moov), vec![None]);
+    }
+
+    #[test]
+    fn aac_seek_and_header_overflow_guards() {
+        let block = build_synthetic_aac_raw_block(false, false, 160, 4, 10, false);
+        let frame = encode_adts_frame(4, 1, true, &block);
+        let parsed = parse_adts_aac(&frame).expect("valid single adts frame");
+        assert_eq!(parsed.seek_frame(-1), 0);
+        assert_eq!(parsed.seek_frame(i64::MIN), 0);
+        assert_eq!(parsed.seek_frame(0), 0);
+        assert_eq!(parsed.seek_frame(i64::MAX), parsed.frames.len());
+
+        // Non-synchsafe ID3v2 and invalid version bytes stop safely at offset 0.
+        assert_eq!(skip_id3v2_prefix(b"ID3\xFF\x00\x00\x00\x00\x00\x01x"), 0);
+        assert_eq!(skip_id3v2_prefix(b"ID3\x03\x00\x00\x80\x00\x00\x01x"), 0);
+
+        // ADTS header with frame_length < header_bytes (CRC absent => 7, frame_length = 4).
+        let mut short_adts = frame[..7].to_vec();
+        short_adts[3] &= 0xFC;
+        short_adts[4] = 0;
+        short_adts[5] = (short_adts[5] & 0x1F) | (4 << 5);
+        assert!(AdtsFrameHeader::parse(&short_adts).is_err());
+
+        // Invalid codebook 0 rejected cleanly.
+        let books = aac_codebooks();
+        let mut br = AacBitReader::new(&[0u8; 4]);
+        let mut out = [0i32; 4];
+        assert!(decode_spectral_tuple(0, &mut br, books, &mut out).is_err());
+        assert!(decode_spectral_tuple(12, &mut br, books, &mut out).is_err());
+
+        // Out-of-bounds frame index in decode_adts_aac_frame / decode_mp4_aac_sample fails cleanly.
+        let mut bad_parsed = parsed.clone();
+        bad_parsed.frames[0].raw_offset = usize::MAX - 4;
+        bad_parsed.frames[0].raw_size = 16;
+        let mut cache = None;
+        assert!(decode_adts_aac_frame(&bad_parsed, 0, AacOutputFormat::Pcm16, &mut cache).is_err());
+
+        let bad_smp = [DemuxedSample {
+            offset: usize::MAX - 4,
+            size: 16,
+            timestamp_100ns: 0,
+            duration_100ns: 0,
+            is_keyframe: true,
+        }];
+        let mut mp4_cache = None;
+        assert!(decode_mp4_aac_sample(
+            &[0u8; 8],
+            &bad_smp,
+            0,
+            &parsed.config,
+            AacOutputFormat::Pcm16,
+            &mut mp4_cache
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn aac_malformed_fuzz_1000_iterations_no_panic() {
+        let mut state = 0xAAC0_0705_1234_5678u64;
+        let mut next_u64 = || {
+            let mut x = state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            state = x;
+            x
+        };
+
+        let seed_mono = build_synthetic_aac_raw_block(false, false, 160, 6, 8, false);
+        let seed_stereo = build_synthetic_aac_raw_block(true, false, 160, 6, 8, false);
+        let seed_adts = encode_adts_frame(4, 1, true, &seed_mono);
+        let asc_mono = AudioSpecificConfig::from_params(48_000, 1).unwrap();
+        let asc_stereo = AudioSpecificConfig::from_params(48_000, 2).unwrap();
+
+        for i in 0..1000usize {
+            let mut buf = match i % 4 {
+                0 => seed_mono.clone(),
+                1 => seed_stereo.clone(),
+                2 => seed_adts.clone(),
+                _ => {
+                    let len = (next_u64() as usize) % 96;
+                    let mut v = vec![0u8; len];
+                    for b in &mut v {
+                        *b = (next_u64() & 0xFF) as u8;
+                    }
+                    v
+                }
+            };
+            if !buf.is_empty() {
+                let flips = 1 + ((next_u64() as usize) % 6);
+                for _ in 0..flips {
+                    let idx = (next_u64() as usize) % buf.len();
+                    buf[idx] ^= (next_u64() & 0xFF) as u8;
+                }
+                if (next_u64() & 3) == 0 {
+                    let new_len = (next_u64() as usize) % buf.len();
+                    buf.truncate(new_len);
+                }
+            }
+
+            let _ = AudioSpecificConfig::parse(&buf);
+            let _ = parse_aac_user_data(&buf);
+            let _ = AdtsFrameHeader::parse(&buf);
+            let _ = is_adts_aac_bytes(&buf);
+            let _ = parse_adts_aac(&buf);
+            let _ = extract_mp4_aac_configs(&buf);
+
+            let mut dec = AacDecoder::new(if i % 2 == 0 {
+                asc_mono.clone()
+            } else {
+                asc_stereo.clone()
+            });
+            if let Ok(samples) = dec.decode_raw_data_block_f64(&buf) {
+                assert!(samples.iter().all(|s| s.is_finite()));
+            }
+        }
     }
 }

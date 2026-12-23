@@ -217,7 +217,13 @@ pub fn decode_ms_adpcm_block(
     let max_nibbles = payload.len().saturating_mul(2);
     let max_frames = 2usize.saturating_add(max_nibbles / ch);
     let target_frames = samples_per_block.min(max_frames);
-    out.reserve(target_frames * ch);
+    let total_samples = target_frames
+        .checked_mul(ch)
+        .ok_or(crate::d3d12_com::E_OUTOFMEMORY)?;
+    if total_samples.saturating_mul(2) > MF_MAX_BUFFER_BYTES {
+        return Err(crate::d3d12_com::E_OUTOFMEMORY);
+    }
+    out.reserve(total_samples);
 
     // Frame 0 = iSamp2, Frame 1 = iSamp1.
     out.extend_from_slice(&samp2[..ch]);
@@ -241,8 +247,9 @@ pub fn decode_ms_adpcm_block(
             .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
         samp2[c] = samp1[c];
         samp1[c] = next;
-        let next_delta = (MS_ADPCM_ADAPTATION_TABLE[usize::from(nibble)] * delta[c]) >> 8;
-        delta[c] = next_delta.max(16);
+        let next_delta =
+            (i64::from(MS_ADPCM_ADAPTATION_TABLE[usize::from(nibble)]) * i64::from(delta[c])) >> 8;
+        delta[c] = next_delta.clamp(16, i64::from(i32::MAX)) as i32;
         next
     };
 
@@ -352,7 +359,13 @@ pub fn decode_ima_adpcm_block(
     let complete_chunks = payload.len() / chunk_stride;
     let max_frames = 1usize.saturating_add(complete_chunks.saturating_mul(8));
     let target_frames = samples_per_block.min(max_frames);
-    out.reserve(target_frames * ch);
+    let total_samples = target_frames
+        .checked_mul(ch)
+        .ok_or(crate::d3d12_com::E_OUTOFMEMORY)?;
+    if total_samples.saturating_mul(2) > MF_MAX_BUFFER_BYTES {
+        return Err(crate::d3d12_com::E_OUTOFMEMORY);
+    }
+    out.reserve(total_samples);
 
     // Frame 0 comes directly from the block header initial predictors.
     for &p in &predictor[..ch] {
@@ -601,7 +614,10 @@ impl ParsedCompressedWav {
                     return Err(MF_E_INVALIDMEDIATYPE);
                 }
                 let coef_bytes = num_coef.saturating_mul(4);
-                if fmt.len() < 22 + coef_bytes {
+                let required_len = 22usize
+                    .checked_add(coef_bytes)
+                    .ok_or(MF_E_INVALIDMEDIATYPE)?;
+                if fmt.len() < required_len {
                     return Err(MF_E_INVALIDMEDIATYPE);
                 }
                 let mut coefs = Vec::with_capacity(num_coef);
@@ -814,8 +830,8 @@ impl ParsedCompressedWav {
         if pos_100ns <= 0 {
             return 0;
         }
-        let target_frame =
-            ((pos_100ns as u128 * u128::from(self.sample_rate)) / 10_000_000u128) as usize;
+        let target_frame = ((pos_100ns as u128 * u128::from(self.sample_rate)) / 10_000_000u128)
+            .min(usize::MAX as u128) as usize;
         if target_frame >= self.total_frames {
             return self.num_blocks;
         }
@@ -872,9 +888,19 @@ impl ParsedCompressedWav {
                     return Ok(None);
                 }
                 let take_frames = remaining.min(chunk_frames.max(1));
-                let byte_start = cursor * align;
-                let byte_end = byte_start + take_frames * align;
-                let slice = &self.data[byte_start..byte_end];
+                let byte_start = cursor
+                    .checked_mul(align)
+                    .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+                let byte_len = take_frames
+                    .checked_mul(align)
+                    .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+                let byte_end = byte_start
+                    .checked_add(byte_len)
+                    .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+                let slice = self
+                    .data
+                    .get(byte_start..byte_end)
+                    .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
                 let mut pcm = Vec::with_capacity(slice.len());
                 if matches!(self.codec, CompressedWavCodec::Alaw) {
                     for &b in slice {
@@ -904,9 +930,14 @@ impl ParsedCompressedWav {
                 if remaining_frames == 0 {
                     return Ok(None);
                 }
-                let block_start = cursor * align;
-                let block_end = (block_start + align).min(self.data.len());
-                let block_slice = &self.data[block_start..block_end];
+                let block_start = cursor
+                    .checked_mul(align)
+                    .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+                let block_end = block_start.saturating_add(align).min(self.data.len());
+                let block_slice = self
+                    .data
+                    .get(block_start..block_end)
+                    .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
                 let target_frames = (*samples_per_block).min(remaining_frames);
                 let mut pcm = Vec::new();
                 decode_ms_adpcm_block(block_slice, self.channels, target_frames, coefs, &mut pcm)?;
@@ -928,9 +959,14 @@ impl ParsedCompressedWav {
                 if remaining_frames == 0 {
                     return Ok(None);
                 }
-                let block_start = cursor * align;
-                let block_end = (block_start + align).min(self.data.len());
-                let block_slice = &self.data[block_start..block_end];
+                let block_start = cursor
+                    .checked_mul(align)
+                    .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+                let block_end = block_start.saturating_add(align).min(self.data.len());
+                let block_slice = self
+                    .data
+                    .get(block_start..block_end)
+                    .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
                 let target_frames = (*samples_per_block).min(remaining_frames);
                 let mut pcm = Vec::new();
                 decode_ima_adpcm_block(block_slice, self.channels, target_frames, &mut pcm)?;
@@ -1531,6 +1567,149 @@ mod tests {
             assert_eq!(flags, MF_SOURCE_READERF_ENDOFSTREAM);
             assert!(smp.is_null());
             assert_eq!(rel(sr), 0);
+        }
+    }
+
+    #[test]
+    fn adpcm_edge_cases_and_delta_overflow_guards() {
+        // 1. MS-ADPCM with 32 consecutive 0x8 nibbles (max adaptation factor 768/256 = 3x per nibble).
+        // Previously overflowed i32 in debug mode when multiplying 768 * delta.
+        let mut grow_block = vec![
+            0xFFu8, // out-of-range predictor index -> clamped to coefs[0]
+            0xFF, 0x7F, // delta = 32767
+            0x00, 0x00, // samp1 = 0
+            0x00, 0x00, // samp2 = 0
+        ];
+        grow_block.extend_from_slice(&[0x88u8; 16]);
+        let mut out = Vec::new();
+        decode_ms_adpcm_block(&grow_block, 1, 34, &MS_ADPCM_STANDARD_COEFS, &mut out)
+            .expect("delta overflow guarded");
+        assert_eq!(out.len(), 34);
+
+        // 2. Reject invalid channels, zero samples_per_block, empty coefs, and short block headers.
+        assert!(
+            decode_ms_adpcm_block(&grow_block, 0, 4, &MS_ADPCM_STANDARD_COEFS, &mut out).is_err()
+        );
+        assert!(
+            decode_ms_adpcm_block(&grow_block, 3, 4, &MS_ADPCM_STANDARD_COEFS, &mut out).is_err()
+        );
+        assert!(
+            decode_ms_adpcm_block(&grow_block, 1, 1, &MS_ADPCM_STANDARD_COEFS, &mut out).is_err()
+        );
+        assert!(decode_ms_adpcm_block(&grow_block, 1, 4, &[], &mut out).is_err());
+        assert!(
+            decode_ms_adpcm_block(&[0u8; 6], 1, 4, &MS_ADPCM_STANDARD_COEFS, &mut out).is_err()
+        );
+
+        // 3. IMA-ADPCM step_index = 255 clamped to 88 and partial trailing chunk handled safely.
+        let ima_block = [0x00u8, 0x00, 255, 0x00, 0x12, 0x34]; // partial chunk (< 4 bytes)
+        let mut ima_out = Vec::new();
+        decode_ima_adpcm_block(&ima_block, 1, 9, &mut ima_out).expect("clamped ima block");
+        assert_eq!(ima_out, vec![0]);
+        assert!(decode_ima_adpcm_block(&[0u8; 3], 1, 4, &mut ima_out).is_err());
+        assert!(decode_ima_adpcm_block(&ima_block, 2, 4, &mut ima_out).is_err());
+
+        // 4. Reject block_align == 0, num_coef == 0, and num_coef > MAX_MS_ADPCM_COEFS.
+        let mut fmt_zero_align = [0u8; 16];
+        fmt_zero_align[0..2].copy_from_slice(&WAVE_FORMAT_ALAW.to_le_bytes());
+        fmt_zero_align[2..4].copy_from_slice(&1u16.to_le_bytes());
+        fmt_zero_align[4..8].copy_from_slice(&8_000u32.to_le_bytes());
+        fmt_zero_align[14..16].copy_from_slice(&8u16.to_le_bytes());
+        assert!(ParsedCompressedWav::parse_chunks(
+            WAVE_FORMAT_ALAW,
+            &fmt_zero_align,
+            &[0; 8],
+            None
+        )
+        .is_err());
+
+        let mut fmt_huge_coef = vec![0u8; 22];
+        fmt_huge_coef[0..2].copy_from_slice(&WAVE_FORMAT_MS_ADPCM.to_le_bytes());
+        fmt_huge_coef[2..4].copy_from_slice(&1u16.to_le_bytes());
+        fmt_huge_coef[4..8].copy_from_slice(&8_000u32.to_le_bytes());
+        fmt_huge_coef[12..14].copy_from_slice(&16u16.to_le_bytes());
+        fmt_huge_coef[14..16].copy_from_slice(&4u16.to_le_bytes());
+        fmt_huge_coef[18..20].copy_from_slice(&10u16.to_le_bytes());
+        fmt_huge_coef[20..22].copy_from_slice(&257u16.to_le_bytes());
+        assert!(ParsedCompressedWav::parse_chunks(
+            WAVE_FORMAT_MS_ADPCM,
+            &fmt_huge_coef,
+            &[0; 16],
+            None
+        )
+        .is_err());
+
+        fmt_huge_coef[20..22].copy_from_slice(&0u16.to_le_bytes());
+        assert!(ParsedCompressedWav::parse_chunks(
+            WAVE_FORMAT_MS_ADPCM,
+            &fmt_huge_coef,
+            &[0; 16],
+            None
+        )
+        .is_err());
+
+        // 5. G.711 A-law / mu-law mismatched block_align rejected.
+        let mut fmt_bad_alaw = fmt_zero_align;
+        fmt_bad_alaw[12..14].copy_from_slice(&2u16.to_le_bytes());
+        assert!(
+            ParsedCompressedWav::parse_chunks(WAVE_FORMAT_ALAW, &fmt_bad_alaw, &[0; 8], None)
+                .is_err()
+        );
+        assert!(
+            ParsedCompressedWav::parse_chunks(WAVE_FORMAT_MULAW, &fmt_bad_alaw, &[0; 8], None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn adpcm_malformed_fuzz_1000_iterations_no_panic() {
+        let mut state = 0xAD00_0705_CAFE_BABEu64;
+        let mut next_u64 = || {
+            let mut x = state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            state = x;
+            x
+        };
+        let tags = [
+            WAVE_FORMAT_MS_ADPCM,
+            WAVE_FORMAT_ALAW,
+            WAVE_FORMAT_MULAW,
+            WAVE_FORMAT_IMA_ADPCM,
+        ];
+
+        for i in 0..1000usize {
+            let fmt_len = (next_u64() as usize) % 64;
+            let data_len = (next_u64() as usize) % 128;
+            let mut fmt = vec![0u8; fmt_len];
+            let mut data = vec![0u8; data_len];
+            for b in &mut fmt {
+                *b = (next_u64() & 0xFF) as u8;
+            }
+            for b in &mut data {
+                *b = (next_u64() & 0xFF) as u8;
+            }
+
+            let tag = tags[i % tags.len()];
+            let fact = if (i & 3) == 0 {
+                Some((next_u64() & 0xFFFF_FFFF) as u32)
+            } else {
+                None
+            };
+            if let Ok(wav) = ParsedCompressedWav::parse_chunks(tag, &fmt, &data, fact) {
+                let _ = wav.seek_cursor(-100);
+                let _ = wav.seek_cursor(i64::MAX);
+                let _ = wav.sample_timestamp_100ns(0);
+                let _ = wav.read_decoded_chunk(0, 64, CompressedWavOutputFormat::Float32);
+            }
+
+            let ch = if (i & 1) == 0 { 1u16 } else { 2u16 };
+            let spb = ((next_u64() as usize) % 256).saturating_add(1);
+            let mut out = Vec::new();
+            let _ = decode_ms_adpcm_block(&data, ch, spb, &MS_ADPCM_STANDARD_COEFS, &mut out);
+            out.clear();
+            let _ = decode_ima_adpcm_block(&data, ch, spb, &mut out);
         }
     }
 }

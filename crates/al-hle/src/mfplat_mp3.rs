@@ -440,13 +440,13 @@ impl ParsedMp3 {
     /// Returns the frame index corresponding to `pos_100ns`.
     #[must_use]
     pub fn seek_frame(&self, pos_100ns: i64) -> usize {
+        if pos_100ns <= 0 {
+            return 0;
+        }
         if self.frames.is_empty()
             || (self.duration_100ns > 0 && (pos_100ns as u64) >= self.duration_100ns)
         {
             return self.frames.len();
-        }
-        if pos_100ns <= 0 {
-            return 0;
         }
         let mut lo = 0usize;
         let mut hi = self.frames.len();
@@ -502,9 +502,11 @@ pub fn parse_mp3(bytes: &[u8]) -> Result<ParsedMp3, i32> {
                         }
                     }
                     let ts = ((u128::from(cum_samples) * 10_000_000u128)
-                        / u128::from(hdr.sample_rate)) as i64;
+                        / u128::from(hdr.sample_rate))
+                    .min(i64::MAX as u128) as i64;
                     let dur = ((hdr.samples_per_frame as u128 * 10_000_000u128)
-                        / u128::from(hdr.sample_rate)) as i64;
+                        / u128::from(hdr.sample_rate))
+                    .min(i64::MAX as u128) as i64;
                     cum_samples = cum_samples.saturating_add(hdr.samples_per_frame as u64);
                     frames.push(Mp3FrameIndex {
                         offset: pos,
@@ -769,7 +771,7 @@ impl HuffTrie {
         let mut cur = 0usize;
         loop {
             let b = reader.read_bit_bounded(end_bit)? as usize;
-            let next = self.nodes[cur].child[b];
+            let next = self.nodes.get(cur)?.child[b];
             if next == i16::MIN {
                 return None;
             }
@@ -1637,7 +1639,12 @@ fn process_stereo(
         let is_pos = sf_right.long[band];
         if i >= rzero_right && !g_left.window_switching_flag && is_pos < illegal_is_pos {
             let ratio = ((f64::from(is_pos) * PI) / 12.0).tan();
-            let k = ratio / (1.0 + ratio);
+            let denom = 1.0 + ratio;
+            let k = if ratio.is_finite() && denom.abs() > 1e-12 {
+                (ratio / denom).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
             let m = xr_left[i];
             xr_left[i] = m * k;
             xr_right[i] = m * (1.0 - k);
@@ -1938,7 +1945,9 @@ impl Mp3Decoder {
 
                     let gran_base = gr * 576 * ch_count;
                     for s in 0..576usize {
-                        out_interleaved[gran_base + s * ch_count + ch] = ch_pcm[s];
+                        let v = ch_pcm[s];
+                        out_interleaved[gran_base + s * ch_count + ch] =
+                            if v.is_finite() { v } else { 0.0 };
                     }
                 }
             }
@@ -2013,20 +2022,34 @@ pub fn decode_parsed_mp3_frame(
         let start_preroll = cursor.saturating_sub(PREROLL_FRAMES_ON_SEEK);
         for pre in start_preroll..cursor {
             let idx = &mp3.frames[pre];
-            let _ = dec.decode_frame_f64(&mp3.data[idx.offset..idx.offset + idx.size]);
+            if let Some(end) = idx.offset.checked_add(idx.size) {
+                if let Some(slice) = mp3.data.get(idx.offset..end) {
+                    let _ = dec.decode_frame_f64(slice);
+                }
+            }
         }
-        let (_, pcm) = dec.decode_frame_bytes(
-            &mp3.data[frame_idx.offset..frame_idx.offset + frame_idx.size],
-            out_fmt,
-        )?;
+        let end = frame_idx
+            .offset
+            .checked_add(frame_idx.size)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+        let slice = mp3
+            .data
+            .get(frame_idx.offset..end)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+        let (_, pcm) = dec.decode_frame_bytes(slice, out_fmt)?;
         *decoder_cache = Some((cursor + 1, dec));
         Ok(pcm)
     } else {
         let (expected, dec) = decoder_cache.as_mut().expect("checked above");
-        let (_, pcm) = dec.decode_frame_bytes(
-            &mp3.data[frame_idx.offset..frame_idx.offset + frame_idx.size],
-            out_fmt,
-        )?;
+        let end = frame_idx
+            .offset
+            .checked_add(frame_idx.size)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+        let slice = mp3
+            .data
+            .get(frame_idx.offset..end)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+        let (_, pcm) = dec.decode_frame_bytes(slice, out_fmt)?;
         *expected = cursor + 1;
         Ok(pcm)
     }
@@ -2522,5 +2545,111 @@ mod tests {
         // Truncated ID3 tag + garbage must error cleanly, not panic.
         assert!(parse_mp3(b"ID3\x03\x00\x00\x00\x00\x00\x05hello").is_err());
         assert!(parse_mp3(b"\xFF\xFB\x90\x00\x00\x00").is_err());
+    }
+
+    #[test]
+    fn mp3_seek_id3_vbr_and_is_stereo_guards() {
+        let frame = make_synthetic_tone_mp3_frame(3, 0, 210, &[], &[], 0);
+        let parsed = parse_mp3(&frame).expect("valid single mp3 frame");
+        assert_eq!(parsed.seek_frame(-1), 0);
+        assert_eq!(parsed.seek_frame(i64::MIN), 0);
+        assert_eq!(parsed.seek_frame(0), 0);
+        assert_eq!(parsed.seek_frame(i64::MAX), parsed.frames.len());
+
+        // Non-synchsafe ID3v2 and invalid version stop safely.
+        assert_eq!(skip_id3v2_tags(b"ID3\xFF\x00\x00\x00\x00\x00\x01x"), 0);
+        assert_eq!(skip_id3v2_tags(b"ID3\x03\x00\x00\x80\x00\x00\x01x"), 0);
+
+        // Truncated Xing / VBRI headers return None safely.
+        let hdr = Mp3FrameHeader::parse(&frame[..4]).unwrap();
+        let mut trunc_xing = vec![0u8; 4 + hdr.side_info_bytes + 6];
+        trunc_xing[4 + hdr.side_info_bytes..4 + hdr.side_info_bytes + 4].copy_from_slice(b"Xing");
+        assert!(parse_vbr_header(&trunc_xing, &hdr).is_none());
+
+        // Intensity stereo with extreme LSF is_pos values produces finite outputs.
+        let lsf_hdr = Mp3FrameHeader {
+            version: MpegVersion::Mpeg2,
+            bitrate_kbps: 64,
+            sample_rate: 22_050,
+            padding: false,
+            channel_mode: 1,
+            mode_ext: 1, // intensity stereo
+            crc_protected: false,
+            channels: 2,
+            side_info_bytes: 17,
+            samples_per_frame: 576,
+            frame_bytes: 209,
+        };
+        let mut sf_right = ChannelScalefactors::default();
+        sf_right.long[0] = 6;
+        sf_right.long[1] = 18;
+        let g_left = GranuleSideInfo::default();
+        let mut xrs = [[100.0f64; 576], [0.0f64; 576]];
+        process_stereo(&lsf_hdr, 3, &g_left, &sf_right, [576, 0], &mut xrs);
+        assert!(xrs[0].iter().all(|v| v.is_finite()));
+        assert!(xrs[1].iter().all(|v| v.is_finite()));
+
+        // Out-of-bounds frame index in decode_parsed_mp3_frame returns clean error.
+        let mut bad_parsed = parsed;
+        bad_parsed.frames[0].offset = usize::MAX - 8;
+        bad_parsed.frames[0].size = 417;
+        let mut cache = None;
+        assert!(
+            decode_parsed_mp3_frame(&bad_parsed, 0, Mp3OutputFormat::Pcm16, &mut cache).is_err()
+        );
+    }
+
+    #[test]
+    fn mp3_malformed_fuzz_1000_iterations_no_panic() {
+        let mut state = 0x1117_2030_0705_9ABCu64;
+        let mut next_u64 = || {
+            let mut x = state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            state = x;
+            x
+        };
+
+        let seed_mono = make_synthetic_tone_mp3_frame(3, 0, 210, &[(1, 1), (0, 2)], &[], 2);
+        let seed_stereo = make_synthetic_tone_mp3_frame(1, 3, 220, &[(0, 4)], &[(2, 0)], 16);
+
+        for i in 0..1000usize {
+            let mut buf = match i % 3 {
+                0 => seed_mono.clone(),
+                1 => seed_stereo.clone(),
+                _ => {
+                    let len = (next_u64() as usize) % 512;
+                    let mut v = vec![0u8; len];
+                    for b in &mut v {
+                        *b = (next_u64() & 0xFF) as u8;
+                    }
+                    v
+                }
+            };
+            if !buf.is_empty() {
+                let flips = 1 + ((next_u64() as usize) % 8);
+                for _ in 0..flips {
+                    let idx = (next_u64() as usize) % buf.len();
+                    buf[idx] ^= (next_u64() & 0xFF) as u8;
+                }
+                if (next_u64() & 3) == 0 {
+                    let new_len = (next_u64() as usize) % buf.len();
+                    buf.truncate(new_len);
+                }
+            }
+
+            let _ = skip_id3v2_tags(&buf);
+            if let Some(hdr) = Mp3FrameHeader::parse(&buf) {
+                let _ = parse_vbr_header(&buf, &hdr);
+            }
+            let _ = is_mp3_bytes(&buf);
+            let _ = parse_mp3(&buf);
+
+            let mut dec = Mp3Decoder::new();
+            if let Ok((_, samples)) = dec.decode_frame_f64(&buf) {
+                assert!(samples.iter().all(|s| s.is_finite()));
+            }
+        }
     }
 }
