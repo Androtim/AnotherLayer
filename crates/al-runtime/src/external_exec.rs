@@ -961,9 +961,11 @@ fn is_known_crt_data_export(canonical_dll: &str, sym_name: &str) -> bool {
     ) {
         return false;
     }
+    // Keep in sync with `linux64_exec::symbol_table::hle_crt_data_addr_for`.
     matches!(
         sym_name,
         "__initenv"
+            | "__winitenv"
             | "_commode"
             | "_fmode"
             | "_acmdln"
@@ -9381,5 +9383,59 @@ mod tests {
         ]);
         assert_eq!(slot_a, orig_a);
         assert_eq!(slot_b, orig_b);
+    }
+
+    #[test]
+    fn known_crt_data_exports_match_linux_symbol_table() {
+        const MAPPED_CRT_DATA_EXPORTS: &[&str] = &[
+            "_commode",
+            "_fmode",
+            "_acmdln",
+            "_wcmdln",
+            "__argc",
+            "__argv",
+            "__wargv",
+            "_pgmptr",
+            "_wpgmptr",
+            "_environ",
+            "__initenv",
+            "_wenviron",
+            "__winitenv",
+            "_iob",
+            "_daylight",
+            "_dstbias",
+            "_timezone",
+            "_tzname",
+            "__mb_cur_max",
+        ];
+
+        for dll in ["msvcrt.dll", "ucrtbase.dll", "vcruntime140.dll"] {
+            for sym in MAPPED_CRT_DATA_EXPORTS {
+                assert!(
+                    is_known_crt_data_export(dll, sym),
+                    "{dll}!{sym} must be recognized by is_known_crt_data_export"
+                );
+            }
+            for non_data_sym in [
+                "malloc",
+                "free",
+                "printf",
+                "exit",
+                "__set_app_type",
+                "ExitProcess",
+                "__unknown_crt_data",
+            ] {
+                assert!(
+                    !is_known_crt_data_export(dll, non_data_sym),
+                    "{dll}!{non_data_sym} must not be classified as a CRT data export"
+                );
+            }
+        }
+
+        for non_crt_dll in ["kernel32.dll", "user32.dll", "advapi32.dll", "qpdf30.dll"] {
+            assert!(!is_known_crt_data_export(non_crt_dll, "__winitenv"));
+            assert!(!is_known_crt_data_export(non_crt_dll, "__initenv"));
+            assert!(!is_known_crt_data_export(non_crt_dll, "_commode"));
+        }
     }
 }
