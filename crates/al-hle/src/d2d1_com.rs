@@ -1253,6 +1253,9 @@ fn flatten_arc(p0: D2d1Point2F, arc: &D2d1ArcSegment, out: &mut Vec<D2d1Point2F>
     }
     const STEPS: usize = 24;
     for i in 1..=STEPS {
+        if out.len() >= D2D1_MAX_PATH_POINTS {
+            break;
+        }
         let t = i as f32 / STEPS as f32;
         let ang = theta1 + dtheta * t;
         let (sa, ca) = ang.sin_cos();
@@ -1860,6 +1863,16 @@ impl GradientStopCollectionState {
         if self.stops.is_empty() {
             return D2d1ColorF::default();
         }
+        if !t.is_finite() {
+            if t.is_sign_positive()
+                && t.is_infinite()
+                && self.extend_mode != D2D1_EXTEND_MODE_WRAP
+                && self.extend_mode != D2D1_EXTEND_MODE_MIRROR
+            {
+                return self.stops[self.stops.len() - 1].color;
+            }
+            return self.stops[0].color;
+        }
         t = match self.extend_mode {
             D2D1_EXTEND_MODE_WRAP => t.rem_euclid(1.0),
             D2D1_EXTEND_MODE_MIRROR => {
@@ -2125,7 +2138,12 @@ fn snapshot_brush(ptr: *mut c_void) -> Option<BrushSnapshot> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut c = g.color;
-            c.a = (c.a * g.opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let op = if g.opacity.is_finite() {
+                g.opacity.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            c.a = (c.a * op).clamp(0.0, 1.0);
             Some(BrushSnapshot::Solid { color: c })
         }
         D2d1Payload::LinearGradientBrush { state, .. } => {
@@ -2136,10 +2154,15 @@ fn snapshot_brush(ptr: *mut c_void) -> Option<BrushSnapshot> {
                 .transform
                 .invert()
                 .unwrap_or_else(D2d1Matrix3x2F::identity);
+            let op = if g.opacity.is_finite() {
+                g.opacity.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
             Some(BrushSnapshot::Linear {
                 start: g.start,
                 end: g.end,
-                opacity: g.opacity.clamp(0.0, 1.0),
+                opacity: op,
                 inv_transform: inv,
                 stops: Arc::clone(&g.stops),
             })
@@ -2152,12 +2175,17 @@ fn snapshot_brush(ptr: *mut c_void) -> Option<BrushSnapshot> {
                 .transform
                 .invert()
                 .unwrap_or_else(D2d1Matrix3x2F::identity);
+            let op = if g.opacity.is_finite() {
+                g.opacity.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
             Some(BrushSnapshot::Radial {
                 center: g.center,
                 origin_offset: g.origin_offset,
                 radius_x: g.radius_x,
                 radius_y: g.radius_y,
-                opacity: g.opacity.clamp(0.0, 1.0),
+                opacity: op,
                 inv_transform: inv,
                 stops: Arc::clone(&g.stops),
             })
@@ -5191,9 +5219,10 @@ fn sink_path(ptr: *mut c_void) -> Option<Arc<Mutex<PathGeometryState>>> {
 
 unsafe fn sink_set_fill_mode_impl(this: *mut c_void, fill_mode: u32) {
     if let Some(p) = sink_path(this) {
-        p.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .fill_mode = fill_mode;
+        let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.sink_open {
+            g.fill_mode = fill_mode;
+        }
     }
 }
 
@@ -5202,6 +5231,9 @@ unsafe fn sink_set_segment_flags_impl(_this: *mut c_void, _flags: u32) {}
 unsafe fn sink_begin_figure_impl(this: *mut c_void, start: D2d1Point2F, figure_begin: u32) {
     if let Some(p) = sink_path(this) {
         let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !g.sink_open {
+            return;
+        }
         g.active_figure = Some(PathFigure {
             points: vec![start],
             closed: false,
@@ -5216,6 +5248,9 @@ unsafe fn sink_add_lines_impl(this: *mut c_void, points: *const D2d1Point2F, cou
     }
     if let Some(p) = sink_path(this) {
         let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !g.sink_open {
+            return;
+        }
         if let Some(fig) = g.active_figure.as_mut() {
             let max_add = D2D1_MAX_PATH_POINTS.saturating_sub(fig.points.len());
             let take = (count as usize).min(max_add);
@@ -5234,6 +5269,9 @@ unsafe fn sink_add_beziers_impl(this: *mut c_void, beziers: *const D2d1BezierSeg
     }
     if let Some(p) = sink_path(this) {
         let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !g.sink_open {
+            return;
+        }
         if let Some(fig) = g.active_figure.as_mut() {
             let mut added = 0u32;
             for i in 0..count as usize {
@@ -5253,6 +5291,9 @@ unsafe fn sink_add_beziers_impl(this: *mut c_void, beziers: *const D2d1BezierSeg
 unsafe fn sink_end_figure_impl(this: *mut c_void, figure_end: u32) {
     if let Some(p) = sink_path(this) {
         let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !g.sink_open {
+            return;
+        }
         if let Some(mut fig) = g.active_figure.take() {
             fig.closed = figure_end == D2D1_FIGURE_END_CLOSED;
             if g.figures.len() < D2D1_MAX_GEOMETRY_FIGURES {
@@ -5267,8 +5308,13 @@ unsafe fn sink_close_impl(this: *mut c_void) -> i32 {
         return E_INVALIDARG;
     };
     let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !g.sink_open {
+        return S_OK;
+    }
     if let Some(fig) = g.active_figure.take() {
-        g.figures.push(fig);
+        if g.figures.len() < D2D1_MAX_GEOMETRY_FIGURES {
+            g.figures.push(fig);
+        }
     }
     g.sink_open = false;
     S_OK
@@ -5277,6 +5323,9 @@ unsafe fn sink_close_impl(this: *mut c_void) -> i32 {
 unsafe fn sink_add_line_impl(this: *mut c_void, point: D2d1Point2F) {
     if let Some(p) = sink_path(this) {
         let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !g.sink_open {
+            return;
+        }
         if let Some(fig) = g.active_figure.as_mut() {
             if fig.points.len() < D2D1_MAX_PATH_POINTS {
                 fig.points.push(point);
@@ -5310,6 +5359,9 @@ unsafe fn sink_add_qbeziers_impl(
     }
     if let Some(p) = sink_path(this) {
         let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !g.sink_open {
+            return;
+        }
         if let Some(fig) = g.active_figure.as_mut() {
             let mut added = 0u32;
             for i in 0..count as usize {
@@ -5333,10 +5385,15 @@ unsafe fn sink_add_arc_impl(this: *mut c_void, arc: *const D2d1ArcSegment) {
     let seg = unsafe { ptr::read_unaligned(arc) };
     if let Some(p) = sink_path(this) {
         let mut g = p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !g.sink_open {
+            return;
+        }
         if let Some(fig) = g.active_figure.as_mut() {
-            let p0 = fig.points.last().copied().unwrap_or_default();
-            flatten_arc(p0, &seg, &mut fig.points);
-            g.segment_count = g.segment_count.saturating_add(1);
+            if fig.points.len() < D2D1_MAX_PATH_POINTS {
+                let p0 = fig.points.last().copied().unwrap_or_default();
+                flatten_arc(p0, &seg, &mut fig.points);
+                g.segment_count = g.segment_count.saturating_add(1);
+            }
         }
     }
 }
@@ -5791,6 +5848,9 @@ unsafe fn rt_draw_line_impl(
     let Some(brush) = snapshot_brush(brush_ptr) else {
         return;
     };
+    if !stroke_width.is_finite() || stroke_width < 0.0 {
+        return;
+    }
     let hw = (stroke_width.abs().max(0.5)) * 0.5;
     let style = snapshot_stroke_style(stroke_style);
     let g = state
@@ -5870,6 +5930,9 @@ unsafe fn rt_draw_rect_impl(
         return;
     };
     let r = unsafe { ptr::read_unaligned(rect_ptr) };
+    if !stroke_width.is_finite() || stroke_width < 0.0 {
+        return;
+    }
     let hw = (stroke_width.abs().max(0.5)) * 0.5;
     let style = snapshot_stroke_style(stroke_style);
     let g = state
@@ -5989,6 +6052,9 @@ unsafe fn rt_draw_rrect_impl(
         return;
     };
     let rr = unsafe { ptr::read_unaligned(rr_ptr) };
+    if !stroke_width.is_finite() || stroke_width < 0.0 {
+        return;
+    }
     let hw = (stroke_width.abs().max(0.5)) * 0.5;
     let style = snapshot_stroke_style(stroke_style);
     let pad = hw * 2.0 + 2.0;
@@ -6124,6 +6190,9 @@ unsafe fn rt_draw_ellipse_impl(
         return;
     };
     let e = unsafe { ptr::read_unaligned(e_ptr) };
+    if !stroke_width.is_finite() || stroke_width < 0.0 {
+        return;
+    }
     let hw = (stroke_width.abs().max(0.5)) * 0.5;
     let style = snapshot_stroke_style(stroke_style);
     let pad = hw * 2.0 + 2.0;
@@ -6258,6 +6327,9 @@ unsafe fn rt_draw_geometry_impl(
     let Some(brush) = snapshot_brush(brush_ptr) else {
         return;
     };
+    if !stroke_width.is_finite() || stroke_width < 0.0 {
+        return;
+    }
     let hw = (stroke_width.abs().max(0.5)) * 0.5;
     let style = snapshot_stroke_style(stroke_style);
     let (_, world_figs) = flatten_geometry(&geo, &D2d1Matrix3x2F::identity());
@@ -6640,11 +6712,17 @@ fn composite_extracted_glyph_runs(
     let inv = w2d.invert();
     let (mut cx0, mut cy0, mut cx1, mut cy1) = g.active_clip();
     if let Some(lr) = clip_rect {
-        let cb = g.transformed_clip_bounds(&lr);
-        cx0 = cx0.max(cb.0);
-        cy0 = cy0.max(cb.1);
-        cx1 = cx1.min(cb.2);
-        cy1 = cy1.min(cb.3);
+        if lr.left.is_finite()
+            && lr.top.is_finite()
+            && lr.right.is_finite()
+            && lr.bottom.is_finite()
+        {
+            let cb = g.transformed_clip_bounds(&lr);
+            cx0 = cx0.max(cb.0);
+            cy0 = cy0.max(cb.1);
+            cx1 = cx1.min(cb.2);
+            cy1 = cy1.min(cb.3);
+        }
     }
     if cx0 >= cx1 || cy0 >= cy1 {
         return;
@@ -6925,11 +7003,19 @@ unsafe fn rt_draw_text_layout_impl(
             let get_max_h: FnGetF32 = unsafe { std::mem::transmute_copy(&*vtbl.add(43)) };
             let mw = unsafe { get_max_w(text_layout) };
             let mh = unsafe { get_max_h(text_layout) };
-            (mw.is_finite() && mh.is_finite()).then_some(D2d1RectF {
+            (mw.is_finite() || mh.is_finite()).then_some(D2d1RectF {
                 left: origin.x,
                 top: origin.y,
-                right: origin.x + mw.max(0.0),
-                bottom: origin.y + mh.max(0.0),
+                right: if mw.is_finite() {
+                    origin.x + mw.max(0.0)
+                } else {
+                    f32::INFINITY
+                },
+                bottom: if mh.is_finite() {
+                    origin.y + mh.max(0.0)
+                } else {
+                    f32::INFINITY
+                },
             })
         } else {
             None
@@ -12866,6 +12952,532 @@ mod tests {
         for bad in [ptr::null_mut(), low, high_non_canon, kernel_hi] {
             assert!(!is_valid_ptr(bad.cast_const()));
             assert!(!is_valid_mut_ptr(bad));
+        }
+    }
+
+    #[test]
+    fn entry658_nested_clips_multistop_gradients_path_bezier_arc_and_text_clip() {
+        let _global_lock = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let (w, h) = (120u32, 120u32);
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                hle_d2d1_create_factory(
+                    D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                    &IID_ID2D1_FACTORY,
+                    ptr::null(),
+                    &mut fac,
+                )
+            },
+            S_OK
+        );
+        let create_path: abi!(fn(*mut c_void, *mut *mut c_void) -> i32) = unsafe { vslot(fac, 10) };
+        let create_hwnd: abi!(
+            fn(
+                *mut c_void,
+                *const D2d1RenderTargetProperties,
+                *const D2d1HwndRenderTargetProperties,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(fac, 14) };
+        let mut rt: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_hwnd(
+                    fac,
+                    &D2d1RenderTargetProperties::default(),
+                    &D2d1HwndRenderTargetProperties {
+                        hwnd: ptr::null_mut(),
+                        pixel_size: D2d1SizeU {
+                            width: w,
+                            height: h,
+                        },
+                        present_options: 0,
+                    },
+                    &mut rt,
+                )
+            },
+            S_OK
+        );
+
+        let create_solid: abi!(
+            fn(*mut c_void, *const D2d1ColorF, *const D2d1BrushProperties, *mut *mut c_void) -> i32
+        ) = unsafe { vslot(rt, 8) };
+        let create_gsc: abi!(
+            fn(*mut c_void, *const D2d1GradientStop, u32, u32, u32, *mut *mut c_void) -> i32
+        ) = unsafe { vslot(rt, 9) };
+        let create_lgb: abi!(
+            fn(
+                *mut c_void,
+                *const D2d1LinearGradientBrushProperties,
+                *const D2d1BrushProperties,
+                *mut c_void,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(rt, 10) };
+        let create_rgb: abi!(
+            fn(
+                *mut c_void,
+                *const D2d1RadialGradientBrushProperties,
+                *const D2d1BrushProperties,
+                *mut c_void,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(rt, 11) };
+        let draw_line: abi!(
+            fn(*mut c_void, D2d1Point2F, D2d1Point2F, *mut c_void, f32, *mut c_void)
+        ) = unsafe { vslot(rt, 15) };
+        let fill_rect: abi!(fn(*mut c_void, *const D2d1RectF, *mut c_void)) =
+            unsafe { vslot(rt, 17) };
+        let draw_geo: abi!(fn(*mut c_void, *mut c_void, *mut c_void, f32, *mut c_void)) =
+            unsafe { vslot(rt, 22) };
+        let fill_geo: abi!(fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void)) =
+            unsafe { vslot(rt, 23) };
+        let draw_tl: abi!(fn(*mut c_void, D2d1Point2F, *mut c_void, *mut c_void, u32)) =
+            unsafe { vslot(rt, 28) };
+        let push_clip: abi!(fn(*mut c_void, *const D2d1RectF, u32)) = unsafe { vslot(rt, 45) };
+        let pop_clip: abi!(fn(*mut c_void)) = unsafe { vslot(rt, 46) };
+        let clear: abi!(fn(*mut c_void, *const D2d1ColorF)) = unsafe { vslot(rt, 47) };
+        let begin_draw: abi!(fn(*mut c_void)) = unsafe { vslot(rt, 48) };
+        let end_draw: abi!(fn(*mut c_void, *mut u64, *mut u64) -> i32) = unsafe { vslot(rt, 49) };
+        let release: abi!(fn(*mut c_void) -> u32) = unsafe { vslot(fac, 2) };
+
+        let read_rgba = |x: u32, y: u32| -> [u8; 4] {
+            let (_, state) = rt_parts(rt).unwrap();
+            let g = state.lock().unwrap();
+            let s = g.surface.lock().unwrap();
+            let is_bgra = s.format.format != DXGI_FORMAT_R8G8B8A8_UNORM;
+            let off = ((y * s.width + x) * 4) as usize;
+            if is_bgra {
+                [
+                    s.pixels[off + 2],
+                    s.pixels[off + 1],
+                    s.pixels[off],
+                    s.pixels[off + 3],
+                ]
+            } else {
+                [
+                    s.pixels[off],
+                    s.pixels[off + 1],
+                    s.pixels[off + 2],
+                    s.pixels[off + 3],
+                ]
+            }
+        };
+
+        let black = D2d1ColorF {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let white = D2d1ColorF {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        let red = D2d1ColorF {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let mut white_br: *mut c_void = ptr::null_mut();
+        let mut red_br: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { create_solid(rt, &white, ptr::null(), &mut white_br) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { create_solid(rt, &red, ptr::null(), &mut red_br) },
+            S_OK
+        );
+
+        let full = D2d1RectF {
+            left: 0.0,
+            top: 0.0,
+            right: w as f32,
+            bottom: h as f32,
+        };
+
+        // 1. Nested 3-level PushAxisAlignedClip clips fill + stroke + disjoint inner clip.
+        unsafe {
+            begin_draw(rt);
+            clear(rt, &black);
+            push_clip(
+                rt,
+                &D2d1RectF {
+                    left: 10.0,
+                    top: 10.0,
+                    right: 90.0,
+                    bottom: 90.0,
+                },
+                0,
+            );
+            push_clip(
+                rt,
+                &D2d1RectF {
+                    left: 20.0,
+                    top: 30.0,
+                    right: 70.0,
+                    bottom: 80.0,
+                },
+                0,
+            );
+            push_clip(
+                rt,
+                &D2d1RectF {
+                    left: 40.0,
+                    top: 20.0,
+                    right: 60.0,
+                    bottom: 60.0,
+                },
+                0,
+            );
+            // Effective intersection: [40..60, 30..60].
+            fill_rect(rt, &full, white_br);
+            draw_line(
+                rt,
+                D2d1Point2F { x: 0.0, y: 45.0 },
+                D2d1Point2F { x: 119.0, y: 45.0 },
+                red_br,
+                4.0,
+                ptr::null_mut(),
+            );
+            // Disjoint inner clip: nothing drawn.
+            push_clip(
+                rt,
+                &D2d1RectF {
+                    left: 80.0,
+                    top: 80.0,
+                    right: 110.0,
+                    bottom: 110.0,
+                },
+                0,
+            );
+            fill_rect(rt, &full, red_br);
+            pop_clip(rt);
+            pop_clip(rt);
+            pop_clip(rt);
+            pop_clip(rt);
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        assert_eq!(read_rgba(50, 45)[0], 255); // inside intersection, red line
+        assert_eq!(read_rgba(50, 45)[1], 0);
+        assert_eq!(read_rgba(50, 35), [255, 255, 255, 255]); // inside intersection, white fill
+        assert_eq!(read_rgba(35, 45), [0, 0, 0, 255]); // outside innermost clip
+        assert_eq!(read_rgba(50, 25), [0, 0, 0, 255]); // outside middle clip
+        assert_eq!(read_rgba(95, 95), [0, 0, 0, 255]); // disjoint clip stayed black
+
+        // 2. Multi-stop linear & radial gradients (red @ 0.0 -> green @ 0.5 -> blue @ 1.0).
+        let stops = [
+            D2d1GradientStop {
+                position: 0.0,
+                color: D2d1ColorF {
+                    r: 1.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+            },
+            D2d1GradientStop {
+                position: 0.5,
+                color: D2d1ColorF {
+                    r: 0.0,
+                    g: 1.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+            },
+            D2d1GradientStop {
+                position: 1.0,
+                color: D2d1ColorF {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+            },
+        ];
+        let mut gsc: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_gsc(
+                    rt,
+                    stops.as_ptr(),
+                    3,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                    &mut gsc,
+                )
+            },
+            S_OK
+        );
+        let mut lgb: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_lgb(
+                    rt,
+                    &D2d1LinearGradientBrushProperties {
+                        start_point: D2d1Point2F { x: 0.0, y: 0.0 },
+                        end_point: D2d1Point2F { x: 100.0, y: 0.0 },
+                    },
+                    &D2d1BrushProperties {
+                        opacity: f32::NAN,
+                        transform: D2d1Matrix3x2F::identity(),
+                    },
+                    gsc,
+                    &mut lgb,
+                )
+            },
+            S_OK
+        );
+        unsafe {
+            begin_draw(rt);
+            clear(rt, &black);
+            fill_rect(rt, &full, lgb);
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        let lin_mid = read_rgba(50, 10);
+        let lin_q1 = read_rgba(25, 10);
+        let lin_q3 = read_rgba(75, 10);
+        assert!(
+            lin_mid[1] > 230 && lin_mid[0] < 20 && lin_mid[2] < 20,
+            "expected green mid, got {lin_mid:?}"
+        );
+        assert!(
+            lin_q1[0] > 100 && lin_q1[1] > 100 && lin_q1[2] < 20,
+            "expected red-green blend, got {lin_q1:?}"
+        );
+        assert!(
+            lin_q3[1] > 100 && lin_q3[2] > 100 && lin_q3[0] < 20,
+            "expected green-blue blend, got {lin_q3:?}"
+        );
+
+        let mut rgb: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_rgb(
+                    rt,
+                    &D2d1RadialGradientBrushProperties {
+                        center: D2d1Point2F { x: 60.0, y: 60.0 },
+                        gradient_origin_offset: D2d1Point2F { x: 0.0, y: 0.0 },
+                        radius_x: 40.0,
+                        radius_y: 40.0,
+                    },
+                    ptr::null(),
+                    gsc,
+                    &mut rgb,
+                )
+            },
+            S_OK
+        );
+        unsafe {
+            begin_draw(rt);
+            clear(rt, &black);
+            fill_rect(rt, &full, rgb);
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        let rad_center = read_rgba(60, 60);
+        let rad_mid = read_rgba(80, 60);
+        let rad_outer = read_rgba(105, 60);
+        assert!(
+            rad_center[0] > 230 && rad_center[2] < 20,
+            "radial center red: {rad_center:?}"
+        );
+        assert!(
+            rad_mid[1] > 220 && rad_mid[0] < 30 && rad_mid[2] < 30,
+            "radial mid green: {rad_mid:?}"
+        );
+        assert!(
+            rad_outer[2] > 230 && rad_outer[0] < 20,
+            "radial outer blue: {rad_outer:?}"
+        );
+
+        // 3. PathGeometry with AddLine + AddBezier + AddArc + post-Close immutability.
+        let mut path: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { create_path(fac, &mut path) }, S_OK);
+        let path_open: abi!(fn(*mut c_void, *mut *mut c_void) -> i32) = unsafe { vslot(path, 17) };
+        let path_seg_count: abi!(fn(*mut c_void, *mut u32) -> i32) = unsafe { vslot(path, 19) };
+        let mut sink: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { path_open(path, &mut sink) }, S_OK);
+        let begin_fig: abi!(fn(*mut c_void, D2d1Point2F, u32)) = unsafe { vslot(sink, 5) };
+        let end_fig: abi!(fn(*mut c_void, u32)) = unsafe { vslot(sink, 8) };
+        let close_sink: abi!(fn(*mut c_void) -> i32) = unsafe { vslot(sink, 9) };
+        let add_line: abi!(fn(*mut c_void, D2d1Point2F)) = unsafe { vslot(sink, 10) };
+        let add_bezier: abi!(fn(*mut c_void, *const D2d1BezierSegment)) =
+            unsafe { vslot(sink, 11) };
+        let add_arc: abi!(fn(*mut c_void, *const D2d1ArcSegment)) = unsafe { vslot(sink, 14) };
+        unsafe {
+            begin_fig(
+                sink,
+                D2d1Point2F { x: 20.0, y: 60.0 },
+                D2D1_FIGURE_BEGIN_FILLED,
+            );
+            add_bezier(
+                sink,
+                &D2d1BezierSegment {
+                    point1: D2d1Point2F { x: 20.0, y: 20.0 },
+                    point2: D2d1Point2F { x: 80.0, y: 20.0 },
+                    point3: D2d1Point2F { x: 80.0, y: 60.0 },
+                },
+            );
+            add_arc(
+                sink,
+                &D2d1ArcSegment {
+                    point: D2d1Point2F { x: 20.0, y: 60.0 },
+                    size: D2d1SizeF {
+                        width: 30.0,
+                        height: 30.0,
+                    },
+                    rotation_angle: 0.0,
+                    sweep_direction: 1, // D2D1_SWEEP_DIRECTION_CLOCKWISE
+                    arc_size: 0,        // D2D1_ARC_SIZE_SMALL
+                },
+            );
+            add_line(sink, D2d1Point2F { x: 20.0, y: 60.0 });
+            end_fig(sink, D2D1_FIGURE_END_CLOSED);
+            assert_eq!(close_sink(sink), S_OK);
+            let mut segs_before = 0u32;
+            assert_eq!(path_seg_count(path, &mut segs_before), S_OK);
+            // Post-Close calls must be ignored.
+            add_line(sink, D2d1Point2F { x: 0.0, y: 0.0 });
+            let mut segs_after = 0u32;
+            assert_eq!(path_seg_count(path, &mut segs_after), S_OK);
+            assert_eq!(segs_before, segs_after);
+        }
+        unsafe {
+            begin_draw(rt);
+            clear(rt, &black);
+            fill_geo(rt, path, white_br, ptr::null_mut());
+            // NaN stroke width must be ignored safely without panicking.
+            draw_geo(rt, path, red_br, f32::NAN, ptr::null_mut());
+            draw_geo(rt, path, red_br, 3.0, ptr::null_mut());
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        assert_eq!(read_rgba(50, 50), [255, 255, 255, 255]); // inside Bezier+arc shape
+        assert_eq!(read_rgba(50, 80), [255, 255, 255, 255]); // inside lower arc lobe
+        assert_eq!(read_rgba(5, 5), [0, 0, 0, 255]); // outside
+
+        // 4. DrawTextLayout clipped by both active PushAxisAlignedClip and CLIP option.
+        let mut dw_fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                crate::dwrite_com::hle_dwrite_create_factory(
+                    crate::dwrite_com::DWRITE_FACTORY_TYPE_SHARED,
+                    &crate::dwrite_com::IID_IDWRITE_FACTORY,
+                    &mut dw_fac,
+                )
+            },
+            S_OK
+        );
+        let dw_create_tf: abi!(
+            fn(
+                *mut c_void,
+                *const u16,
+                *mut c_void,
+                u32,
+                u32,
+                u32,
+                f32,
+                *const u16,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(dw_fac, 15) };
+        let dw_create_tl: abi!(
+            fn(*mut c_void, *const u16, u32, *mut c_void, f32, f32, *mut *mut c_void) -> i32
+        ) = unsafe { vslot(dw_fac, 18) };
+        let fam: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+        let loc: Vec<u16> = "en-us\0".encode_utf16().collect();
+        let txt: Vec<u16> = "MMMMMM".encode_utf16().collect();
+        let mut tf: *mut c_void = ptr::null_mut();
+        let mut tl: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                dw_create_tf(
+                    dw_fac,
+                    fam.as_ptr(),
+                    ptr::null_mut(),
+                    400,
+                    0,
+                    5,
+                    28.0,
+                    loc.as_ptr(),
+                    &mut tf,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(
+            unsafe {
+                dw_create_tl(
+                    dw_fac,
+                    txt.as_ptr(),
+                    txt.len() as u32,
+                    tf,
+                    50.0,
+                    f32::INFINITY,
+                    &mut tl,
+                )
+            },
+            S_OK
+        );
+        unsafe {
+            begin_draw(rt);
+            clear(rt, &black);
+            push_clip(
+                rt,
+                &D2d1RectF {
+                    left: 10.0,
+                    top: 10.0,
+                    right: 80.0,
+                    bottom: 80.0,
+                },
+                0,
+            );
+            draw_tl(
+                rt,
+                D2d1Point2F { x: 10.0, y: 12.0 },
+                tl,
+                white_br,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+            pop_clip(rt);
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        // Any drawn pixel must stay within [10..60, 10..80] (intersection of push_clip & max_width=50).
+        let mut saw_ink = false;
+        for y in 0..h {
+            for x in 0..w {
+                let p = read_rgba(x, y);
+                if p[0] > 0 || p[1] > 0 || p[2] > 0 {
+                    saw_ink = true;
+                    assert!(
+                        (10..60).contains(&x) && (10..80).contains(&y),
+                        "glyph pixel escaped clip intersection at ({x}, {y}): {p:?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            saw_ink,
+            "expected clipped text pixels inside [10..60, 10..80]"
+        );
+
+        unsafe {
+            release(tl);
+            release(tf);
+            release(dw_fac);
+            release(sink);
+            release(path);
+            release(rgb);
+            release(lgb);
+            release(gsc);
+            release(red_br);
+            release(white_br);
+            release(rt);
+            release(fac);
         }
     }
 }

@@ -11660,11 +11660,13 @@ unsafe fn dw_tl_hit_test_point_impl(
         }
         let c = &slice[chosen_idx];
         let trailing = point_x >= c.left + c.width * 0.5;
+        let abs_idx = line.cluster_start + chosen_idx;
+        let on_ellipsis_or_past =
+            line.is_trimmed && vis_end < non_nl_end && point_x >= line.trimming_sign_x;
         let is_trimmed_hit = line.is_trimmed
-            && (line.cluster_start + chosen_idx) >= line.visible_cluster_end
-            && line
-                .trimmed_suffix_start
-                .map_or(true, |s| (line.cluster_start + chosen_idx) < s);
+            && (on_ellipsis_or_past
+                || (abs_idx >= line.visible_cluster_end
+                    && line.trimmed_suffix_start.map_or(true, |s| abs_idx < s)));
         unsafe {
             ptr::write_unaligned(is_trailing_hit, i32::from(trailing));
             ptr::write_unaligned(
@@ -11678,7 +11680,7 @@ unsafe fn dw_tl_hit_test_point_impl(
                     height: line.height,
                     bidi_level: 0,
                     is_text: i32::from(c.inline_object.is_none()),
-                    is_trimmed: i32::from(is_trimmed_hit || line.is_trimmed),
+                    is_trimmed: i32::from(is_trimmed_hit),
                 },
             );
         }
@@ -11704,27 +11706,31 @@ unsafe fn dw_tl_hit_test_text_pos_impl(
     with_layout(this, |tl| {
         let text_len = tl.text_utf16.len() as u32;
         let computed = tl.ensure_computed();
-        if computed.clusters.is_empty() || text_position >= text_len {
-            let last_line = computed.lines.last().expect("at least one line");
-            let x = last_line.left + last_line.full_width;
+        let write_end_fallback = |is_trimmed_val: i32, clamped_pos: u32| {
+            let (x, y, h) = computed.lines.last().map_or((0.0, 0.0, 0.0), |ll| {
+                (ll.left + ll.full_width, ll.top, ll.height)
+            });
             unsafe {
                 ptr::write_unaligned(point_x, x);
-                ptr::write_unaligned(point_y, last_line.top);
+                ptr::write_unaligned(point_y, y);
                 ptr::write_unaligned(
                     hit_metrics,
                     DwriteHitTestMetrics {
-                        text_position: text_len,
+                        text_position: clamped_pos,
                         length: 0,
                         left: x,
-                        top: last_line.top,
+                        top: y,
                         width: 0.0,
-                        height: last_line.height,
+                        height: h,
                         bidi_level: 0,
                         is_text: 1,
-                        is_trimmed: 0,
+                        is_trimmed: is_trimmed_val,
                     },
                 );
             }
+        };
+        if computed.clusters.is_empty() || text_position >= text_len {
+            write_end_fallback(0, text_len);
             return S_OK;
         }
 
@@ -11766,6 +11772,9 @@ unsafe fn dw_tl_hit_test_text_pos_impl(
                 }
             }
         }
+        // Position fell into a line removed by vertical trimming (or unmatched cluster).
+        let last_trimmed = computed.lines.last().map_or(0, |l| i32::from(l.is_trimmed));
+        write_end_fallback(last_trimmed, text_position.min(text_len));
         S_OK
     })
     .unwrap_or(E_INVALIDARG)
@@ -11785,6 +11794,9 @@ unsafe fn dw_tl_hit_test_text_range_impl(
     if !is_valid_guest_mut_ptr(actual_count) {
         return E_POINTER;
     }
+    if !origin_x.is_finite() || !origin_y.is_finite() {
+        return E_INVALIDARG;
+    }
     with_layout(this, |tl| {
         let computed = tl.ensure_computed();
         let range_start = text_position;
@@ -11802,24 +11814,55 @@ unsafe fn dw_tl_hit_test_text_range_impl(
             if ov_start >= ov_end && !empty_caret_here {
                 continue;
             }
+            let mut has_text = true;
+            let mut has_trimmed = false;
             let (left, width) = if empty_caret_here {
-                let caret_x = computed.clusters[line.cluster_start..line.cluster_end]
+                let caret_hit = computed.clusters[line.cluster_start..line.cluster_end]
                     .iter()
-                    .find(|c| {
+                    .enumerate()
+                    .find(|(_, c)| {
                         let c_end = c.utf16_start + u32::from(c.utf16_len);
                         range_start >= c.utf16_start && range_start < c_end
-                    })
-                    .map_or(line.left + line.full_width, |c| c.left);
-                (caret_x, 0.0)
+                    });
+                if let Some((rel_i, c)) = caret_hit {
+                    let abs_i = line.cluster_start + rel_i;
+                    has_text = c.inline_object.is_none();
+                    has_trimmed = line.is_trimmed
+                        && abs_i >= line.visible_cluster_end
+                        && line.trimmed_suffix_start.map_or(true, |s| abs_i < s);
+                    (c.left, 0.0)
+                } else {
+                    (line.left + line.full_width, 0.0)
+                }
             } else {
                 let mut min_x = f32::INFINITY;
                 let mut max_x = f32::NEG_INFINITY;
-                for c in &computed.clusters[line.cluster_start..line.cluster_end] {
+                let mut any_text = false;
+                let mut any_inline = false;
+                for (rel_i, c) in computed.clusters[line.cluster_start..line.cluster_end]
+                    .iter()
+                    .enumerate()
+                {
                     let c_end = c.utf16_start + u32::from(c.utf16_len);
                     if c_end > ov_start && c.utf16_start < ov_end {
                         min_x = min_x.min(c.left);
                         max_x = max_x.max(c.left + c.width);
+                        if c.inline_object.is_some() {
+                            any_inline = true;
+                        } else {
+                            any_text = true;
+                        }
+                        let abs_i = line.cluster_start + rel_i;
+                        if line.is_trimmed
+                            && abs_i >= line.visible_cluster_end
+                            && line.trimmed_suffix_start.map_or(true, |s| abs_i < s)
+                        {
+                            has_trimmed = true;
+                        }
                     }
+                }
+                if any_inline && !any_text {
+                    has_text = false;
                 }
                 if min_x.is_finite() {
                     (min_x, (max_x - min_x).max(0.0))
@@ -11843,8 +11886,8 @@ unsafe fn dw_tl_hit_test_text_range_impl(
                 width,
                 height: line.height,
                 bidi_level: 0,
-                is_text: 1,
-                is_trimmed: 0,
+                is_text: i32::from(has_text),
+                is_trimmed: i32::from(has_trimmed),
             });
         }
 
@@ -19820,6 +19863,366 @@ mod tests {
                 assert_eq!(dw270_release(p), 0);
             }
             assert_none_tracked(&[tl, tf, coll_ptr, fac]);
+        }
+    }
+
+    #[test]
+    fn entry658_layout_metrics_hittest_roundtrips_trimming_and_collection() {
+        let _os_ext_guard = lock_global_os_ext_for_test();
+        let _tracker_guard = lock_dwrite_tracker_for_test();
+        let _ = active_dwrite_object_count();
+
+        #[cfg(target_arch = "x86_64")]
+        macro_rules! abi {
+            ($($tt:tt)*) => { unsafe extern "win64" $($tt)* };
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        macro_rules! abi {
+            ($($tt:tt)*) => { unsafe extern "system" $($tt)* };
+        }
+
+        let reg = parse_sfnt_font(
+            Arc::new(build_synthetic_ttf("Entry658Sans", "Regular", 400, false)),
+            0,
+        )
+        .expect("reg");
+        let coll_ptr = alloc_dwrite_com(DWritePayload::FontCollection(
+            FontCollectionData::from_fonts(vec![Arc::new(reg)]),
+        ))
+        .cast::<c_void>();
+
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                hle_dwrite_create_factory(
+                    DWRITE_FACTORY_TYPE_ISOLATED,
+                    &IID_IDWRITE_FACTORY,
+                    &mut fac,
+                )
+            },
+            S_OK
+        );
+
+        unsafe {
+            let rel: abi!(fn(*mut c_void) -> u32) = vslot(fac, 2);
+            let create_tf: abi!(
+                fn(
+                    *mut c_void,
+                    *const u16,
+                    *mut c_void,
+                    u32,
+                    u32,
+                    u32,
+                    f32,
+                    *const u16,
+                    *mut *mut c_void,
+                ) -> i32
+            ) = vslot(fac, 15);
+            let create_tl: abi!(
+                fn(*mut c_void, *const u16, u32, *mut c_void, f32, f32, *mut *mut c_void) -> i32
+            ) = vslot(fac, 18);
+            let create_ellipsis: abi!(fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32) =
+                vslot(fac, 20);
+
+            // 1. FontCollection queries and fallback font family metrics.
+            let get_fam_count: abi!(fn(*mut c_void) -> u32) = vslot(coll_ptr, 3);
+            let get_fam: abi!(fn(*mut c_void, u32, *mut *mut c_void) -> i32) = vslot(coll_ptr, 4);
+            let find_fam: abi!(fn(*mut c_void, *const u16, *mut u32, *mut i32) -> i32) =
+                vslot(coll_ptr, 5);
+            assert_eq!(get_fam_count(coll_ptr), 1);
+
+            let mut idx = 99u32;
+            let mut exists = 0i32;
+            let q_hit = wide_z("entry658sans");
+            assert_eq!(
+                find_fam(coll_ptr, q_hit.as_ptr(), &mut idx, &mut exists),
+                S_OK
+            );
+            assert_eq!(exists, 1);
+            assert_eq!(idx, 0);
+
+            let q_miss = wide_z("NoSuchFamily_658");
+            assert_eq!(
+                find_fam(coll_ptr, q_miss.as_ptr(), &mut idx, &mut exists),
+                S_OK
+            );
+            assert_eq!(exists, 0);
+            assert_eq!(idx, u32::MAX);
+            assert_eq!(
+                find_fam(coll_ptr, q_hit.as_ptr(), ptr::null_mut(), &mut exists),
+                E_POINTER
+            );
+
+            let mut fam_obj: *mut c_void = ptr::null_mut();
+            assert_eq!(get_fam(coll_ptr, 0, &mut fam_obj), S_OK);
+            let get_font: abi!(fn(*mut c_void, u32, *mut *mut c_void) -> i32) = vslot(fam_obj, 5);
+            let mut font_obj: *mut c_void = ptr::null_mut();
+            assert_eq!(get_font(fam_obj, 0, &mut font_obj), S_OK);
+            let get_font_metrics: abi!(fn(*mut c_void, *mut DwriteFontMetrics)) =
+                vslot(font_obj, 11);
+            let mut fm = DwriteFontMetrics::default();
+            get_font_metrics(font_obj, &mut fm);
+            assert!(fm.design_units_per_em > 0);
+            assert!(fm.ascent > 0);
+            assert!(fm.descent > 0);
+            assert!(fm.cap_height > 0);
+            assert!(fm.x_height > 0);
+            assert_eq!(rel(font_obj), 0);
+            assert_eq!(rel(fam_obj), 0);
+
+            // Built-in fallback font metrics sanity.
+            let fb = fallback_font();
+            assert!(fb.metrics.design_units_per_em > 0);
+            assert!(fb.metrics.ascent > 0);
+            assert!(fb.metrics.descent > 0);
+
+            // 2. Multi-line word wrapping metrics & cluster flags.
+            // Synthetic widths at size 100.0: A=70, B=60, space=40, W=90.
+            let fam_name = wide_z("Entry658Sans");
+            let loc = wide_z("en-us");
+            let mut tf: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_tf(
+                    fac,
+                    fam_name.as_ptr(),
+                    coll_ptr,
+                    400,
+                    0,
+                    5,
+                    100.0,
+                    loc.as_ptr(),
+                    &mut tf
+                ),
+                S_OK
+            );
+
+            let text_str = "AB AB\nWAB";
+            let txt: Vec<u16> = text_str.encode_utf16().collect();
+            let mut tl: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_tl(
+                    fac,
+                    txt.as_ptr(),
+                    txt.len() as u32,
+                    tf,
+                    200.0,
+                    600.0,
+                    &mut tl
+                ),
+                S_OK
+            );
+            let set_trim: abi!(fn(*mut c_void, *const DwriteTrimming, *mut c_void) -> i32) =
+                vslot(tl, 9);
+            let set_max_h: abi!(fn(*mut c_void, f32) -> i32) = vslot(tl, 29);
+            let get_line_metrics: abi!(
+                fn(*mut c_void, *mut DwriteLineMetrics, u32, *mut u32) -> i32
+            ) = vslot(tl, 59);
+            let get_metrics: abi!(fn(*mut c_void, *mut DwriteTextMetrics) -> i32) = vslot(tl, 60);
+            let get_clusters: abi!(
+                fn(*mut c_void, *mut DwriteClusterMetrics, u32, *mut u32) -> i32
+            ) = vslot(tl, 62);
+            let hit_pt: abi!(
+                fn(*mut c_void, f32, f32, *mut i32, *mut i32, *mut DwriteHitTestMetrics) -> i32
+            ) = vslot(tl, 64);
+            let hit_pos: abi!(
+                fn(*mut c_void, u32, i32, *mut f32, *mut f32, *mut DwriteHitTestMetrics) -> i32
+            ) = vslot(tl, 65);
+            let hit_range: abi!(
+                fn(
+                    *mut c_void,
+                    u32,
+                    u32,
+                    f32,
+                    f32,
+                    *mut DwriteHitTestMetrics,
+                    u32,
+                    *mut u32,
+                ) -> i32
+            ) = vslot(tl, 66);
+
+            // Expect lines: "AB " (len 3, trailing ws 1), "AB\n" (len 3, nl 1), "WA" (len 2), "B" (len 1).
+            let mut tm = DwriteTextMetrics::default();
+            assert_eq!(get_metrics(tl, &mut tm), S_OK);
+            assert_eq!(tm.line_count, 4);
+
+            let mut actual_lines = 0u32;
+            assert_eq!(
+                get_line_metrics(tl, ptr::null_mut(), 0, &mut actual_lines),
+                E_NOT_SUFFICIENT_BUFFER
+            );
+            assert_eq!(actual_lines, 4);
+            let mut lm = vec![DwriteLineMetrics::default(); 4];
+            assert_eq!(
+                get_line_metrics(tl, lm.as_mut_ptr(), 4, &mut actual_lines),
+                S_OK
+            );
+            let sum_len: u32 = lm.iter().map(|l| l.length).sum();
+            assert_eq!(sum_len, txt.len() as u32);
+            assert_eq!(lm[0].trailing_whitespace_length, 1);
+            assert_eq!(lm[1].newline_length, 1);
+            assert!(lm[0].height > 0.0 && lm[0].baseline > 0.0);
+
+            let mut actual_clusters = 0u32;
+            assert_eq!(
+                get_clusters(tl, ptr::null_mut(), 0, &mut actual_clusters),
+                E_NOT_SUFFICIENT_BUFFER
+            );
+            assert_eq!(actual_clusters, txt.len() as u32);
+            let mut cm = vec![DwriteClusterMetrics::default(); actual_clusters as usize];
+            assert_eq!(
+                get_clusters(tl, cm.as_mut_ptr(), actual_clusters, &mut actual_clusters),
+                S_OK
+            );
+            assert_ne!(cm[2].flags & 0x03, 0); // space: canWrapAfter | isWhitespace
+            assert_ne!(cm[5].flags & 0x04, 0); // '\n': isNewline
+
+            // 3. HitTestTextPosition <-> HitTestPoint round-trips across all visible chars.
+            for pos in [0u32, 1, 3, 4, 6, 7, 8] {
+                for trailing in [0i32, 1] {
+                    let mut x = -1.0f32;
+                    let mut y = -1.0f32;
+                    let mut hm = DwriteHitTestMetrics::default();
+                    assert_eq!(hit_pos(tl, pos, trailing, &mut x, &mut y, &mut hm), S_OK);
+                    assert_eq!(hm.text_position, pos);
+                    let probe_x = if trailing == 0 {
+                        x + hm.width * 0.25
+                    } else {
+                        x - hm.width * 0.25
+                    };
+                    let probe_y = y + hm.height * 0.5;
+                    let mut got_trailing = -1i32;
+                    let mut got_inside = -1i32;
+                    let mut hpm = DwriteHitTestMetrics::default();
+                    assert_eq!(
+                        hit_pt(
+                            tl,
+                            probe_x,
+                            probe_y,
+                            &mut got_trailing,
+                            &mut got_inside,
+                            &mut hpm
+                        ),
+                        S_OK
+                    );
+                    assert_eq!(got_inside, 1);
+                    assert_eq!(hpm.text_position, pos);
+                    assert_eq!(got_trailing, trailing);
+                }
+            }
+
+            // Out-of-bounds clamping & non-finite guard.
+            let mut clamp_x = -1.0f32;
+            let mut clamp_y = -1.0f32;
+            let mut clamp_m = DwriteHitTestMetrics::default();
+            assert_eq!(
+                hit_pos(tl, 9999, 0, &mut clamp_x, &mut clamp_y, &mut clamp_m),
+                S_OK
+            );
+            assert_eq!(clamp_m.text_position, txt.len() as u32);
+            let mut dummy_t = 0i32;
+            let mut dummy_i = 0i32;
+            assert_eq!(
+                hit_pt(tl, f32::NAN, 0.0, &mut dummy_t, &mut dummy_i, &mut clamp_m),
+                E_INVALIDARG
+            );
+            let mut range_cnt = 0u32;
+            assert_eq!(
+                hit_range(
+                    tl,
+                    0,
+                    2,
+                    f32::INFINITY,
+                    0.0,
+                    ptr::null_mut(),
+                    0,
+                    &mut range_cnt
+                ),
+                E_INVALIDARG
+            );
+
+            // HitTestTextRange multi-line + buffer probe.
+            assert_eq!(
+                hit_range(tl, 1, 7, 10.0, 20.0, ptr::null_mut(), 0, &mut range_cnt),
+                E_NOT_SUFFICIENT_BUFFER
+            );
+            assert_eq!(range_cnt, 3);
+            let mut rboxes = vec![DwriteHitTestMetrics::default(); 3];
+            assert_eq!(
+                hit_range(tl, 1, 7, 10.0, 20.0, rboxes.as_mut_ptr(), 3, &mut range_cnt),
+                S_OK
+            );
+            assert_eq!(range_cnt, 3);
+            assert!(rboxes[0].top >= 20.0 && rboxes[1].top > rboxes[0].top);
+            assert!(rboxes[2].top > rboxes[1].top);
+
+            // 4. Vertical trimming + HitTestTextPosition writes initialized trimmed metrics.
+            let mut ellipsis: *mut c_void = ptr::null_mut();
+            assert_eq!(create_ellipsis(fac, tf, &mut ellipsis), S_OK);
+            let trim = DwriteTrimming {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiter_count: 0,
+            };
+            assert_eq!(set_trim(tl, &trim, ellipsis), S_OK);
+            assert_eq!(set_max_h(tl, lm[0].height * 1.1), S_OK);
+            let mut trimmed_x = -999.0f32;
+            let mut trimmed_y = -999.0f32;
+            let mut trimmed_hm = DwriteHitTestMetrics {
+                is_trimmed: -1,
+                ..DwriteHitTestMetrics::default()
+            };
+            assert_eq!(
+                hit_pos(tl, 8, 0, &mut trimmed_x, &mut trimmed_y, &mut trimmed_hm),
+                S_OK
+            );
+            assert!(trimmed_x >= 0.0 && trimmed_y >= 0.0);
+            assert_eq!(trimmed_hm.is_trimmed, 1);
+
+            // 5. Horizontal trimming: hitting visible prefix reports is_trimmed = 0, past ellipsis = 1.
+            let h_txt: Vec<u16> = "AAAAAAA".encode_utf16().collect();
+            let mut tl_h: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_tl(
+                    fac,
+                    h_txt.as_ptr(),
+                    h_txt.len() as u32,
+                    tf,
+                    220.0,
+                    200.0,
+                    &mut tl_h
+                ),
+                S_OK
+            );
+            let set_wrap: abi!(fn(*mut c_void, u32) -> i32) = vslot(tl_h, 5);
+            assert_eq!(set_wrap(tl_h, DWRITE_WORD_WRAPPING_NO_WRAP), S_OK);
+            assert_eq!(set_trim(tl_h, &trim, ellipsis), S_OK);
+            let mut h_lm = [DwriteLineMetrics::default(); 2];
+            let mut h_lc = 0u32;
+            assert_eq!(
+                get_line_metrics(tl_h, h_lm.as_mut_ptr(), 2, &mut h_lc),
+                S_OK
+            );
+            assert_eq!(h_lc, 1);
+            assert_eq!(h_lm[0].is_trimmed, 1);
+            let mut h_tr = -1i32;
+            let mut h_in = -1i32;
+            let mut h_hm = DwriteHitTestMetrics::default();
+            assert_eq!(
+                hit_pt(tl_h, 10.0, 20.0, &mut h_tr, &mut h_in, &mut h_hm),
+                S_OK
+            );
+            assert_eq!(h_hm.text_position, 0);
+            assert_eq!(h_hm.is_trimmed, 0);
+            assert_eq!(
+                hit_pt(tl_h, 215.0, 20.0, &mut h_tr, &mut h_in, &mut h_hm),
+                S_OK
+            );
+            assert_eq!(h_hm.is_trimmed, 1);
+
+            for p in [tl_h, tl, ellipsis, tf, coll_ptr, fac] {
+                assert_eq!(rel(p), 0);
+            }
+            assert_none_tracked(&[tl_h, tl, ellipsis, tf, coll_ptr, fac]);
         }
     }
 }
