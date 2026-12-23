@@ -2470,7 +2470,7 @@ fn resolve_import_address_for_linux_staged(
         }
     }
     if let Some(target) = resolve_linux_hle_target(env, &canonical, sym_name) {
-        if is_direct_unwind_intrinsic(sym_name) {
+        if is_direct_unwind_intrinsic(sym_name) || sym_name == "_CxxThrowException" {
             return Ok((target, false));
         }
         let ctr = env.alloc_counter(
@@ -14061,29 +14061,16 @@ fn is_continuable_debug_exception(code: u32, flags: u32) -> bool {
         )
 }
 
-unsafe extern "win64" fn hle_raise_exception_inner(
+/// Shared Win64 exception dispatch helper used by both `kernel32!RaiseException`
+/// and `vcruntime140!_CxxThrowException`. Returns `true` if a VEH or SEH handler
+/// requested `ExceptionContinueExecution` (or transferred control without returning).
+unsafe fn dispatch_win64_exception_with_regs(
     code: u32,
     flags: u32,
-    num_args: u32,
-    args: *const usize,
+    params: &[u64],
     regs: *const CapturedRegisters,
-) {
-    // Continuable thread-naming / debug-print exceptions (for example SDL3
-    // SetThreadName raising MS_VC_EXCEPTION inside __try/__except) return
-    // normally when no debugger is attached instead of terminating the thread.
-    if is_continuable_debug_exception(code, flags) {
-        if let Some(env) = LinuxExecEnv::get_env() {
-            env.recorder.record_hle_call(
-                "kernel32.dll",
-                "RaiseException",
-                HleCallDisposition::Handled,
-            );
-        }
-        return;
-    }
-
-    // Build the EXCEPTION_RECORD once so both VEH (first pass) and .pdata SEH see it.
-    let clamped = (num_args as usize).min(15);
+) -> bool {
+    let clamped = params.len().min(15);
     let mut exc_rec = Win64ExceptionRecord {
         exception_code: code,
         exception_flags: flags,
@@ -14091,16 +14078,8 @@ unsafe extern "win64" fn hle_raise_exception_inner(
         number_parameters: clamped as u32,
         ..Default::default()
     };
-    if clamped > 0 && (args as usize) >= 0x10000 {
-        for (i, slot) in exc_rec
-            .exception_information
-            .iter_mut()
-            .enumerate()
-            .take(clamped)
-        {
-            *slot = ptr::read_unaligned(args.add(i)) as u64;
-        }
-    }
+    exc_rec.exception_information[..clamped].copy_from_slice(&params[..clamped]);
+
     let mut exc_bytes = exc_rec.to_bytes();
     let mut ctx_bytes = [0u8; WIN64_CONTEXT_SIZE];
     let seh_disp = if !regs.is_null() {
@@ -14116,25 +14095,20 @@ unsafe extern "win64" fn hle_raise_exception_inner(
 
     // Windows always runs Vectored Exception Handlers (VEH) before frame-based SEH.
     if dispatch_guest_veh_pointers(exc_bytes.as_mut_ptr(), ctx_bytes.as_mut_ptr()) {
-        if let Some(env) = LinuxExecEnv::get_env() {
-            env.recorder.record_hle_call(
-                "kernel32.dll",
-                "RaiseException",
-                HleCallDisposition::Handled,
-            );
-        }
-        return;
+        return true;
     }
 
     // Attempt Win64 `.pdata` SEH first-pass dispatch (used by LuaJIT `0xE24C4A02`,
-    // MSVC `__try`/`__except`, and Win64 structured exception handlers).
+    // MSVC `__try`/`__except`, MSVC C++ `__CxxFrameHandler3`, and Win64 SEH).
     if !regs.is_null() {
         if let Some(disp) = seh_disp {
             let mem = LinuxExecMem::new();
             let mut walk_ctx_bytes = ctx_bytes;
             let mut history_table = [0u8; 256];
+            let mut bridged_catch_depth =
+                cxx_eh::TLS_CXX_EH.with(|st| st.borrow().active_catches.len());
 
-            for _ in 0..64 {
+            for _ in 0..256 {
                 let rip = u64::from_le_bytes([
                     walk_ctx_bytes[0xF8],
                     walk_ctx_bytes[0xF9],
@@ -14153,6 +14127,23 @@ unsafe extern "win64" fn hle_raise_exception_inner(
                     disp.rtl_lookup_function_entry(&mem, rip, &raw mut image_base as usize as u64);
                 let rf_addr = rf_ptr as usize as u64;
                 if rf_addr == 0 {
+                    // If we unwound out of a C++ catch funclet back into our host Rust
+                    // consolidation callback, seamlessly bridge to the catching function's
+                    // caller CONTEXT so Pass 1 can find outer catch handlers without
+                    // re-entering the same try block.
+                    if bridged_catch_depth > 0 && resolve_guest_image_base_for_addr(rip) == 0 {
+                        let bridged = cxx_eh::TLS_CXX_EH.with(|st| {
+                            let b = st.borrow();
+                            b.active_catches
+                                .get(bridged_catch_depth - 1)
+                                .map(|f| f.parent_caller_context)
+                        });
+                        if let Some(caller_ctx) = bridged {
+                            bridged_catch_depth -= 1;
+                            walk_ctx_bytes = caller_ctx;
+                            continue;
+                        }
+                    }
                     // Leaf frame: pop return address from RSP.
                     let rsp = u64::from_le_bytes([
                         walk_ctx_bytes[0x98],
@@ -14219,11 +14210,53 @@ unsafe extern "win64" fn hle_raise_exception_inner(
                         *c.borrow_mut() = prev_ctx;
                     });
                     if disp_res == ExceptionDisposition::ExceptionContinueExecution as i32 {
-                        return;
+                        return true;
                     }
                 }
             }
         }
+    }
+    false
+}
+
+unsafe extern "win64" fn hle_raise_exception_inner(
+    code: u32,
+    flags: u32,
+    num_args: u32,
+    args: *const usize,
+    regs: *const CapturedRegisters,
+) {
+    // Continuable thread-naming / debug-print exceptions (for example SDL3
+    // SetThreadName raising MS_VC_EXCEPTION inside __try/__except) return
+    // normally when no debugger is attached instead of terminating the thread.
+    if is_continuable_debug_exception(code, flags) {
+        if let Some(env) = LinuxExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernel32.dll",
+                "RaiseException",
+                HleCallDisposition::Handled,
+            );
+        }
+        return;
+    }
+
+    let clamped = (num_args as usize).min(15);
+    let mut params = [0u64; 15];
+    if clamped > 0 && (args as usize) >= 0x10000 {
+        for (i, slot) in params.iter_mut().enumerate().take(clamped) {
+            *slot = ptr::read_unaligned(args.add(i)) as u64;
+        }
+    }
+
+    if dispatch_win64_exception_with_regs(code, flags, &params[..clamped], regs) {
+        if let Some(env) = LinuxExecEnv::get_env() {
+            env.recorder.record_hle_call(
+                "kernel32.dll",
+                "RaiseException",
+                HleCallDisposition::Handled,
+            );
+        }
+        return;
     }
 
     if let Some(env) = LinuxExecEnv::get_env() {
@@ -21786,30 +21819,501 @@ unsafe extern "win64" fn hle_vcrt_current_exception_context() -> *mut *mut c_voi
     TLS_CXX_EXCEPTION_STATE.with(|cell| cell.get().cast::<*mut c_void>().add(1))
 }
 
-unsafe extern "win64" fn hle_vcrt_cxx_frame_handler(
-    _exc_record: *mut c_void,
-    _establisher_frame: u64,
-    _ctx_record: *mut c_void,
-    _dispatcher_ctx: *mut c_void,
-) -> i32 {
-    1 // ExceptionContinueSearch
+fn resolve_guest_image_base_for_addr(addr: u64) -> u64 {
+    if addr == 0 {
+        return 0;
+    }
+    if let Some(env) = LinuxExecEnv::get_env() {
+        let mods = env
+            .loaded_guest_modules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(m) = mods
+            .values()
+            .find(|m| addr >= m.base_addr && addr < m.base_addr.saturating_add(m.image_size))
+        {
+            return m.base_addr;
+        }
+    }
+    if let Some(disp) = active_seh_dispatcher() {
+        if let Some((base, _)) = disp.registry().lookup(addr) {
+            return base;
+        }
+    }
+    0
 }
 
-unsafe extern "win64" fn hle_vcrt_cxx_throw_exception(
+unsafe extern "win64" fn hle_vcrt_uncaught_exceptions() -> i32 {
+    cxx_eh::current_uncaught_exceptions()
+}
+
+unsafe extern "win64" fn hle_msvcp_uncaught_exception() -> u8 {
+    u8::from(cxx_eh::current_uncaught_exceptions() > 0)
+}
+
+unsafe extern "win64" fn cxx_consolidate_catch_callback(_exc_record: *mut u8) -> u64 {
+    let Some(pending) = cxx_eh::TLS_CXX_EH.with(|st| st.borrow_mut().pending_consolidations.pop())
+    else {
+        return 0;
+    };
+
+    let mem = LinuxExecMem::new();
+    let mut parent_context = [0u8; WIN64_CONTEXT_SIZE];
+    if pending.unwind_ctx_ptr != 0 {
+        let _ = mem.read_bytes(pending.unwind_ctx_ptr, &mut parent_context);
+    }
+    // `RtlUnwindEx` overwrites `CONTEXT::Rip` with `target_ip` (`0` for consolidation) before
+    // invoking this callback. Restore the real `parent_control_pc` so Pass 2 unwinds from
+    // `parent_context` cleanly, and virtually unwind one frame to obtain `parent_caller_context`
+    // for Pass 1 search if the catch funclet rethrows or throws a nested exception.
+    parent_context[0xF8..0x100].copy_from_slice(&pending.parent_control_pc.to_le_bytes());
+    let mut parent_caller_context = parent_context;
+    if pending.parent_control_pc != 0 {
+        if let Some(disp) = active_seh_dispatcher() {
+            let mut img_base = 0u64;
+            let rf_ptr = disp.rtl_lookup_function_entry(
+                &mem,
+                pending.parent_control_pc,
+                &raw mut img_base as usize as u64,
+            );
+            let rf_addr = rf_ptr as usize as u64;
+            if rf_addr != 0 {
+                let _ = disp.rtl_virtual_unwind(
+                    &mem,
+                    0,
+                    img_base,
+                    pending.parent_control_pc,
+                    rf_addr,
+                    parent_caller_context.as_mut_ptr() as usize as u64,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+
+    let _ = cxx_eh::build_catch_object(
+        &mem,
+        pending.target_frame,
+        &pending.handler,
+        pending.catchable.as_ref(),
+        pending.exc_object,
+        pending.throw_image_base,
+        |copy_ctor_va, dst_addr, src_addr, has_vbase| {
+            if !mem.is_executable(copy_ctor_va) {
+                return false;
+            }
+            if has_vbase {
+                let ctor: unsafe extern "win64" fn(u64, u64, i32) =
+                    std::mem::transmute(copy_ctor_va as usize);
+                ctor(dst_addr, src_addr, 1);
+            } else {
+                let ctor: unsafe extern "win64" fn(u64, u64) =
+                    std::mem::transmute(copy_ctor_va as usize);
+                ctor(dst_addr, src_addr);
+            }
+            true
+        },
+    );
+
+    let prev_current_exc = *hle_vcrt_current_exception() as usize;
+    let prev_current_ctx = *hle_vcrt_current_exception_context() as usize;
+    *hle_vcrt_current_exception() = pending.exc_object as usize as *mut c_void;
+    *hle_vcrt_current_exception_context() = pending.unwind_ctx_ptr as usize as *mut c_void;
+
+    cxx_eh::TLS_CXX_EH.with(|st| {
+        let mut s = st.borrow_mut();
+        s.uncaught_exceptions = s.uncaught_exceptions.saturating_sub(1).max(0);
+        s.active_catches.push(cxx_eh::ActiveCatchFrame {
+            exc_object: pending.exc_object,
+            throw_info_addr: pending.throw_info_addr,
+            throw_image_base: pending.throw_image_base,
+            was_rethrown: false,
+            prev_current_exc,
+            prev_current_ctx,
+            parent_establisher_frame: pending.target_frame,
+            parent_context,
+            parent_caller_context,
+        });
+    });
+
+    // Clear in-flight outer unwind TLS so nested throws/catches inside the catch funclet
+    // start from their own fresh guest context.
+    ACTIVE_RAISE_EXCEPTION_CONTEXT.with(|c| {
+        *c.borrow_mut() = None;
+    });
+    ACTIVE_UNWIND_START_CONTEXT.with(|c| {
+        *c.borrow_mut() = None;
+    });
+
+    let handler_va = pending
+        .handler_image_base
+        .wrapping_add(u64::from(pending.handler.disp_of_handler));
+    let cont_ip = if handler_va != 0 && mem.is_executable(handler_va) {
+        let catch_fn: unsafe extern "win64" fn(u64, u64) -> u64 =
+            std::mem::transmute(handler_va as usize);
+        catch_fn(handler_va, pending.target_frame)
+    } else {
+        0
+    };
+
+    let popped = cxx_eh::TLS_CXX_EH.with(|st| st.borrow_mut().active_catches.pop());
+    if let Some(frame) = popped {
+        *hle_vcrt_current_exception() = frame.prev_current_exc as *mut c_void;
+        *hle_vcrt_current_exception_context() = frame.prev_current_ctx as *mut c_void;
+        if !frame.was_rethrown && pending.throw_info.pmfn_unwind != 0 && pending.exc_object != 0 {
+            let dtor_va = pending
+                .throw_image_base
+                .wrapping_add(u64::from(pending.throw_info.pmfn_unwind));
+            if mem.is_executable(dtor_va) {
+                let dtor: unsafe extern "win64" fn(u64) = std::mem::transmute(dtor_va as usize);
+                dtor(pending.exc_object);
+            }
+        }
+    }
+
+    cont_ip
+}
+
+unsafe extern "win64" fn hle_vcrt_cxx_frame_handler(
+    exc_record: *mut c_void,
+    establisher_frame: u64,
+    _ctx_record: *mut c_void,
+    dispatcher_ctx: *mut c_void,
+) -> i32 {
+    let continue_search = ExceptionDisposition::ExceptionContinueSearch as i32;
+    let exc_addr = exc_record as usize as u64;
+    let dc_addr = dispatcher_ctx as usize as u64;
+    if exc_addr == 0 || dc_addr == 0 {
+        return continue_search;
+    }
+
+    let mem = LinuxExecMem::new();
+    let Some(exc) = Win64ExceptionRecord::read_from_guest(&mem, exc_addr) else {
+        return continue_search;
+    };
+    let mut dc_raw = [0u8; WIN64_DISPATCHER_CONTEXT_SIZE];
+    if !mem.read_bytes(dc_addr, &mut dc_raw) {
+        return continue_search;
+    }
+    let dc = Win64DispatcherContext::from_bytes(&dc_raw);
+
+    let Some(fi) = cxx_eh::parse_func_info(&mem, dc.image_base, dc.handler_data) else {
+        return continue_search;
+    };
+    let Some(cur_state) = cxx_eh::state_from_control_pc(&mem, dc.image_base, &fi, dc.control_pc)
+    else {
+        return continue_search;
+    };
+    let real_frame = cxx_eh::resolve_parent_establisher_frame(
+        &mem,
+        dc.image_base,
+        &fi,
+        cur_state,
+        establisher_frame,
+    );
+
+    if (exc.exception_flags & crate::seh_unwind_ex::EXCEPTION_UNWIND) != 0 {
+        let mut start_state = cur_state;
+        if fi.disp_unwind_help != 0 {
+            let help_addr = real_frame.wrapping_add(i64::from(fi.disp_unwind_help) as u64);
+            let mut help_raw = [0u8; 4];
+            if mem.read_bytes(help_addr, &mut help_raw) {
+                let help_state = i32::from_le_bytes(help_raw);
+                if help_state != cxx_eh::UNWIND_HELP_INIT
+                    && help_state >= cxx_eh::EH_EMPTY_STATE
+                    && help_state < fi.max_state
+                {
+                    start_state = help_state;
+                }
+            }
+        }
+
+        let target_state = if (exc.exception_flags & crate::seh_unwind_ex::EXCEPTION_TARGET_UNWIND)
+            != 0
+            && exc.exception_code == cxx_eh::STATUS_UNWIND_CONSOLIDATE
+        {
+            cxx_eh::TLS_CXX_EH
+                .with(|st| {
+                    st.borrow()
+                        .pending_consolidations
+                        .last()
+                        .filter(|p| p.target_frame == real_frame)
+                        .map(|p| p.target_unwind_state)
+                })
+                .unwrap_or(cxx_eh::EH_EMPTY_STATE)
+        } else {
+            cxx_eh::EH_EMPTY_STATE
+        };
+
+        let steps =
+            cxx_eh::plan_unwind_actions(&mem, dc.image_base, &fi, start_state, target_state);
+        for step in steps {
+            if fi.disp_unwind_help != 0 {
+                let help_addr = real_frame.wrapping_add(i64::from(fi.disp_unwind_help) as u64);
+                let _ = mem.write_bytes(help_addr, &step.to_state.to_le_bytes());
+            }
+            if step.action_rva != 0 {
+                let action_va = dc.image_base.wrapping_add(u64::from(step.action_rva));
+                if mem.is_executable(action_va) {
+                    let action_fn: unsafe extern "win64" fn(u64, u64) =
+                        std::mem::transmute(action_va as usize);
+                    action_fn(action_va, real_frame);
+                }
+            }
+        }
+        return continue_search;
+    }
+
+    // Pass 1 (search): only match MSVC C++ exceptions (`0xE06D7363`).
+    if exc.exception_code != cxx_eh::EH_EXCEPTION_NUMBER || exc.number_parameters < 3 {
+        return continue_search;
+    }
+    let exc_object = exc.exception_information[1];
+    let throw_info_addr = exc.exception_information[2];
+    let throw_image_base = if exc.number_parameters >= 4 && exc.exception_information[3] != 0 {
+        exc.exception_information[3]
+    } else {
+        resolve_guest_image_base_for_addr(throw_info_addr)
+    };
+    let Some(throw_info) = cxx_eh::parse_throw_info(&mem, throw_info_addr) else {
+        return continue_search;
+    };
+
+    let Some(matched) = cxx_eh::find_matching_handler(
+        &mem,
+        dc.image_base,
+        &fi,
+        cur_state,
+        throw_image_base,
+        &throw_info,
+    ) else {
+        return continue_search;
+    };
+
+    // If this catch handler belongs to an outer frame above one or more active catch funclets
+    // (for example a rethrow or nested throw inside a catch block), unwind the active catch
+    // stack entries and hand `RtlUnwindEx` the outer parent guest CONTEXT so frame walking
+    // stays purely in guest PE `.pdata` frames.
+    let mut bridged_start_ctx: Option<[u8; WIN64_CONTEXT_SIZE]> = None;
+    cxx_eh::TLS_CXX_EH.with(|st| {
+        let mut s = st.borrow_mut();
+        while let Some(top) = s.active_catches.last() {
+            if top.parent_establisher_frame < real_frame {
+                let popped = s.active_catches.pop();
+                if let Some(frame) = popped {
+                    *hle_vcrt_current_exception() = frame.prev_current_exc as *mut c_void;
+                    *hle_vcrt_current_exception_context() = frame.prev_current_ctx as *mut c_void;
+                    bridged_start_ctx = Some(frame.parent_context);
+                }
+            } else {
+                break;
+            }
+        }
+    });
+    if let Some(parent_ctx) = bridged_start_ctx {
+        ACTIVE_RAISE_EXCEPTION_CONTEXT.with(|c| {
+            *c.borrow_mut() = Some(parent_ctx);
+        });
+    }
+
+    let mut unwind_ctx = [0u8; WIN64_CONTEXT_SIZE];
+    let mut history_table = [0u8; WIN64_UNWIND_HISTORY_TABLE_SIZE];
+    let pending = cxx_eh::PendingCxxConsolidation {
+        target_frame: real_frame,
+        target_unwind_state: matched.try_block.try_low.saturating_sub(1),
+        parent_control_pc: dc.control_pc,
+        handler_image_base: dc.image_base,
+        handler: matched.handler,
+        catchable: matched.catchable,
+        exc_object,
+        throw_info_addr,
+        throw_info,
+        throw_image_base,
+        unwind_ctx_ptr: unwind_ctx.as_mut_ptr() as usize as u64,
+    };
+    cxx_eh::TLS_CXX_EH.with(|st| {
+        st.borrow_mut().pending_consolidations.push(pending);
+    });
+
+    let mut consolidate_exc = Win64ExceptionRecord {
+        exception_code: cxx_eh::STATUS_UNWIND_CONSOLIDATE,
+        exception_flags: crate::seh_unwind_ex::EXCEPTION_NONCONTINUABLE,
+        number_parameters: 1,
+        ..Default::default()
+    };
+    consolidate_exc.exception_information[0] =
+        cxx_consolidate_catch_callback as *const () as usize as u64;
+    let mut consolidate_exc_bytes = consolidate_exc.to_bytes();
+
+    hle_rtl_unwind_ex(
+        real_frame,
+        0,
+        consolidate_exc_bytes.as_mut_ptr(),
+        0,
+        unwind_ctx.as_mut_ptr(),
+        history_table.as_mut_ptr(),
+    );
+
+    // Defensive cleanup if `RtlUnwindEx` returned without transferring control.
+    cxx_eh::TLS_CXX_EH.with(|st| {
+        let mut s = st.borrow_mut();
+        if s.pending_consolidations
+            .last()
+            .is_some_and(|p| p.target_frame == real_frame)
+        {
+            s.pending_consolidations.pop();
+        }
+    });
+    continue_search
+}
+
+unsafe extern "win64" fn hle_vcrt_cxx_throw_exception_inner(
     exc_object: *mut c_void,
-    _throw_info: *const c_void,
+    throw_info: *const c_void,
+    regs: *const CapturedRegisters,
 ) -> ! {
-    const CXX_EXCEPTION_CODE: u32 = 0xE06D_7363; // 'msc'
-    *hle_vcrt_current_exception() = exc_object;
     if let Some(env) = LinuxExecEnv::get_env() {
         env.recorder.record_hle_call(
             "vcruntime140.dll",
             "_CxxThrowException",
             HleCallDisposition::Handled,
         );
-        LinuxExecEnv::record_exit_and_clean_env(env, CXX_EXCEPTION_CODE, "CxxThrowException");
     }
-    exit_current_guest_thread(CXX_EXCEPTION_CODE)
+
+    let (eff_obj, eff_ti_addr, eff_img_base) = if exc_object.is_null() && throw_info.is_null() {
+        // C++ `throw;` rethrow: reuse the innermost active caught exception on this thread.
+        cxx_eh::TLS_CXX_EH.with(|st| {
+            let mut s = st.borrow_mut();
+            if let Some(top) = s.active_catches.last_mut() {
+                top.was_rethrown = true;
+                (top.exc_object, top.throw_info_addr, top.throw_image_base)
+            } else {
+                (0, 0, 0)
+            }
+        })
+    } else {
+        let ti_addr = throw_info as usize as u64;
+        (
+            exc_object as usize as u64,
+            ti_addr,
+            resolve_guest_image_base_for_addr(ti_addr),
+        )
+    };
+
+    if eff_ti_addr != 0 && !regs.is_null() {
+        *hle_vcrt_current_exception() = eff_obj as usize as *mut c_void;
+        cxx_eh::TLS_CXX_EH.with(|st| {
+            let mut s = st.borrow_mut();
+            s.uncaught_exceptions = s.uncaught_exceptions.saturating_add(1);
+        });
+
+        let params = [
+            u64::from(cxx_eh::EH_MAGIC_NUMBER1),
+            eff_obj,
+            eff_ti_addr,
+            eff_img_base,
+        ];
+        let _ = dispatch_win64_exception_with_regs(
+            cxx_eh::EH_EXCEPTION_NUMBER,
+            crate::seh_unwind_ex::EXCEPTION_NONCONTINUABLE,
+            &params,
+            regs,
+        );
+
+        cxx_eh::TLS_CXX_EH.with(|st| {
+            let mut s = st.borrow_mut();
+            s.uncaught_exceptions = s.uncaught_exceptions.saturating_sub(1).max(0);
+        });
+    } else {
+        *hle_vcrt_current_exception() = eff_obj as usize as *mut c_void;
+    }
+
+    let mem = LinuxExecMem::new();
+    let type_name = cxx_eh::parse_throw_info(&mem, eff_ti_addr)
+        .and_then(|ti| cxx_eh::primary_thrown_type_name(&mem, eff_img_base, &ti))
+        .unwrap_or_else(|| "<unknown>".to_owned());
+    if let Some(env) = LinuxExecEnv::get_env() {
+        let label = format!("CxxThrowException({type_name})");
+        LinuxExecEnv::record_exit_and_clean_env(env, cxx_eh::EH_EXCEPTION_NUMBER, &label);
+    }
+    exit_current_guest_thread(cxx_eh::EH_EXCEPTION_NUMBER)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "win64" fn hle_vcrt_cxx_throw_exception(
+    _exc_object: *mut c_void,
+    _throw_info: *const c_void,
+) -> ! {
+    core::arch::naked_asm!(
+        "pushfq",
+        "sub rsp, 0x1D0",
+        "mov [rsp + 0x20], rax",
+        "mov [rsp + 0x28], rcx",
+        "mov [rsp + 0x30], rdx",
+        "mov [rsp + 0x38], rbx",
+        "lea rax, [rsp + 0x1E0]",
+        "mov [rsp + 0x40], rax",
+        "mov [rsp + 0x48], rbp",
+        "mov [rsp + 0x50], rsi",
+        "mov [rsp + 0x58], rdi",
+        "mov [rsp + 0x60], r8",
+        "mov [rsp + 0x68], r9",
+        "mov [rsp + 0x70], r10",
+        "mov [rsp + 0x78], r11",
+        "mov [rsp + 0x80], r12",
+        "mov [rsp + 0x88], r13",
+        "mov [rsp + 0x90], r14",
+        "mov [rsp + 0x98], r15",
+        "mov rax, [rsp + 0x1D8]",
+        "mov [rsp + 0xA0], rax",
+        "mov eax, dword ptr [rsp + 0x1D0]",
+        "mov dword ptr [rsp + 0xA8], eax",
+        "stmxcsr dword ptr [rsp + 0xAC]",
+        "mov eax, cs",
+        "mov word ptr [rsp + 0xB0], ax",
+        "mov eax, ds",
+        "mov word ptr [rsp + 0xB2], ax",
+        "mov eax, es",
+        "mov word ptr [rsp + 0xB4], ax",
+        "mov eax, fs",
+        "mov word ptr [rsp + 0xB6], ax",
+        "mov eax, gs",
+        "mov word ptr [rsp + 0xB8], ax",
+        "mov eax, ss",
+        "mov word ptr [rsp + 0xBA], ax",
+        "mov dword ptr [rsp + 0xBC], 0",
+        "movdqu [rsp + 0xC0], xmm0",
+        "movdqu [rsp + 0xD0], xmm1",
+        "movdqu [rsp + 0xE0], xmm2",
+        "movdqu [rsp + 0xF0], xmm3",
+        "movdqu [rsp + 0x100], xmm4",
+        "movdqu [rsp + 0x110], xmm5",
+        "movdqu [rsp + 0x120], xmm6",
+        "movdqu [rsp + 0x130], xmm7",
+        "movdqu [rsp + 0x140], xmm8",
+        "movdqu [rsp + 0x150], xmm9",
+        "movdqu [rsp + 0x160], xmm10",
+        "movdqu [rsp + 0x170], xmm11",
+        "movdqu [rsp + 0x180], xmm12",
+        "movdqu [rsp + 0x190], xmm13",
+        "movdqu [rsp + 0x1A0], xmm14",
+        "movdqu [rsp + 0x1B0], xmm15",
+        "lea r8, [rsp + 0x20]",
+        "cld",
+        "call {inner}",
+        "ud2",
+        inner = sym hle_vcrt_cxx_throw_exception_inner,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe extern "win64" fn hle_vcrt_cxx_throw_exception(
+    exc_object: *mut c_void,
+    throw_info: *const c_void,
+) -> ! {
+    hle_vcrt_cxx_throw_exception_inner(exc_object, throw_info, ptr::null())
 }
 
 /// Maps an MSVC `std::ios_base::openmode` bitmask to a C `fopen` mode string
@@ -22161,6 +22665,443 @@ unsafe extern "win64" fn hle_msvcp_istream_seekg_fpos(
     let fpos = ptr::read_unaligned(pos);
     let abs_off = fpos[0].saturating_add(fpos[1]).max(0);
     hle_msvcp_istream_seekg_off(this, abs_off, 0)
+}
+
+unsafe fn streambuf_live_file(env: &LinuxExecEnv, sb: *mut u8) -> Option<*mut c_void> {
+    if sb.is_null() || (sb as usize as u64) < MIN_VALID_GUEST_ADDR {
+        return None;
+    }
+    let file_ptr = ptr::read_unaligned(sb.add(0x80).cast::<*mut c_void>());
+    if file_ptr.is_null() {
+        return None;
+    }
+    let is_live = env
+        .crt_streams
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&(file_ptr as usize));
+    is_live.then_some(file_ptr)
+}
+
+unsafe fn streambuf_peek_byte(env: &LinuxExecEnv, sb: *mut u8) -> i32 {
+    if sb.is_null() || (sb as usize as u64) < MIN_VALID_GUEST_ADDR {
+        return -1;
+    }
+    let ig_next = ptr::read_unaligned(sb.add(0x38).cast::<*mut *mut u8>());
+    let ig_count = ptr::read_unaligned(sb.add(0x50).cast::<*mut i32>());
+    if !ig_next.is_null() && !ig_count.is_null() {
+        let avail = ptr::read_unaligned(ig_count);
+        let src = ptr::read_unaligned(ig_next);
+        if avail > 0 && !src.is_null() && (src as usize as u64) >= MIN_VALID_GUEST_ADDR {
+            return i32::from(ptr::read_unaligned(src));
+        }
+    }
+    let Some(file_ptr) = streambuf_live_file(env, sb) else {
+        return -1;
+    };
+    let mut b = [0u8; 1];
+    if read_crt_stream(env, file_ptr, &mut b) == 1 {
+        let mut streams = env
+            .crt_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(st) = streams.get_mut(&(file_ptr as usize)) {
+            st.unget_buf.push(b[0]);
+            st.eof = false;
+        }
+        i32::from(b[0])
+    } else {
+        -1
+    }
+}
+
+unsafe fn streambuf_bump_byte(env: &LinuxExecEnv, sb: *mut u8) -> i32 {
+    if sb.is_null() || (sb as usize as u64) < MIN_VALID_GUEST_ADDR {
+        return -1;
+    }
+    let mut b = [0u8; 1];
+    if read_from_streambuf_get_area(sb, &mut b) == 1 {
+        return i32::from(b[0]);
+    }
+    let Some(file_ptr) = streambuf_live_file(env, sb) else {
+        return -1;
+    };
+    if read_crt_stream(env, file_ptr, &mut b) == 1 {
+        i32::from(b[0])
+    } else {
+        -1
+    }
+}
+
+unsafe extern "win64" fn hle_msvcp_streambuf_sgetc(this: *mut c_void) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return -1;
+    };
+    env.recorder.record_hle_call(
+        "msvcp140.dll",
+        "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+        HleCallDisposition::Handled,
+    );
+    streambuf_peek_byte(&env, this.cast::<u8>())
+}
+
+unsafe extern "win64" fn hle_msvcp_streambuf_sbumpc(this: *mut c_void) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return -1;
+    };
+    env.recorder.record_hle_call(
+        "msvcp140.dll",
+        "?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+        HleCallDisposition::Handled,
+    );
+    streambuf_bump_byte(&env, this.cast::<u8>())
+}
+
+unsafe extern "win64" fn hle_msvcp_streambuf_snextc(this: *mut c_void) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return -1;
+    };
+    env.recorder.record_hle_call(
+        "msvcp140.dll",
+        "?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+        HleCallDisposition::Handled,
+    );
+    let sb = this.cast::<u8>();
+    if streambuf_bump_byte(&env, sb) < 0 {
+        return -1;
+    }
+    streambuf_peek_byte(&env, sb)
+}
+
+unsafe extern "win64" fn hle_msvcp_istream_peek_inner(
+    this: *mut c_void,
+    regs: *const CapturedRegisters,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return -1;
+    };
+    env.recorder.record_hle_call(
+        "msvcp140.dll",
+        "?peek@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+        HleCallDisposition::Handled,
+    );
+    let this_u8 = this.cast::<u8>();
+    let Some((ios, sb, _)) = istream_ios_and_file(&env, this_u8) else {
+        return -1;
+    };
+    ptr::write_unaligned(this_u8.add(0x08).cast::<i64>(), 0);
+    let state_ptr = ios.add(0x10).cast::<i32>();
+    if ptr::read_unaligned(state_ptr) != 0 {
+        return -1;
+    }
+    let ch = streambuf_peek_byte(&env, sb);
+    if ch < 0 {
+        let new_state = ptr::read_unaligned(state_ptr) | 0x01;
+        ptr::write_unaligned(state_ptr, new_state);
+        // MSVC x64 `ios_base::_Except` sits at offset +0x14.
+        let except_mask = ptr::read_unaligned(ios.add(0x14).cast::<i32>());
+        if (new_state & except_mask) != 0 && !regs.is_null() {
+            let meta = cxx_eh::synthetic_ios_failure_metadata();
+            *hle_vcrt_current_exception() = meta.exc_object_addr as usize as *mut c_void;
+            cxx_eh::TLS_CXX_EH.with(|st| {
+                let mut s = st.borrow_mut();
+                s.uncaught_exceptions = s.uncaught_exceptions.saturating_add(1);
+            });
+            let params = [
+                u64::from(cxx_eh::EH_MAGIC_NUMBER1),
+                meta.exc_object_addr,
+                meta.throw_info_addr,
+                meta.image_base,
+            ];
+            let _ = dispatch_win64_exception_with_regs(
+                cxx_eh::EH_EXCEPTION_NUMBER,
+                crate::seh_unwind_ex::EXCEPTION_NONCONTINUABLE,
+                &params,
+                regs,
+            );
+            cxx_eh::TLS_CXX_EH.with(|st| {
+                let mut s = st.borrow_mut();
+                s.uncaught_exceptions = s.uncaught_exceptions.saturating_sub(1).max(0);
+            });
+        }
+    }
+    ch
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "win64" fn hle_msvcp_istream_peek(_this: *mut c_void) -> i32 {
+    core::arch::naked_asm!(
+        "pushfq",
+        "sub rsp, 0x1D0",
+        "mov [rsp + 0x20], rax",
+        "mov [rsp + 0x28], rcx",
+        "mov [rsp + 0x30], rdx",
+        "mov [rsp + 0x38], rbx",
+        "lea rax, [rsp + 0x1E0]",
+        "mov [rsp + 0x40], rax",
+        "mov [rsp + 0x48], rbp",
+        "mov [rsp + 0x50], rsi",
+        "mov [rsp + 0x58], rdi",
+        "mov [rsp + 0x60], r8",
+        "mov [rsp + 0x68], r9",
+        "mov [rsp + 0x70], r10",
+        "mov [rsp + 0x78], r11",
+        "mov [rsp + 0x80], r12",
+        "mov [rsp + 0x88], r13",
+        "mov [rsp + 0x90], r14",
+        "mov [rsp + 0x98], r15",
+        "mov rax, [rsp + 0x1D8]",
+        "mov [rsp + 0xA0], rax",
+        "mov eax, dword ptr [rsp + 0x1D0]",
+        "mov dword ptr [rsp + 0xA8], eax",
+        "stmxcsr dword ptr [rsp + 0xAC]",
+        "mov eax, cs",
+        "mov word ptr [rsp + 0xB0], ax",
+        "mov eax, ds",
+        "mov word ptr [rsp + 0xB2], ax",
+        "mov eax, es",
+        "mov word ptr [rsp + 0xB4], ax",
+        "mov eax, fs",
+        "mov word ptr [rsp + 0xB6], ax",
+        "mov eax, gs",
+        "mov word ptr [rsp + 0xB8], ax",
+        "mov eax, ss",
+        "mov word ptr [rsp + 0xBA], ax",
+        "mov dword ptr [rsp + 0xBC], 0",
+        "movdqu [rsp + 0xC0], xmm0",
+        "movdqu [rsp + 0xD0], xmm1",
+        "movdqu [rsp + 0xE0], xmm2",
+        "movdqu [rsp + 0xF0], xmm3",
+        "movdqu [rsp + 0x100], xmm4",
+        "movdqu [rsp + 0x110], xmm5",
+        "movdqu [rsp + 0x120], xmm6",
+        "movdqu [rsp + 0x130], xmm7",
+        "movdqu [rsp + 0x140], xmm8",
+        "movdqu [rsp + 0x150], xmm9",
+        "movdqu [rsp + 0x160], xmm10",
+        "movdqu [rsp + 0x170], xmm11",
+        "movdqu [rsp + 0x180], xmm12",
+        "movdqu [rsp + 0x190], xmm13",
+        "movdqu [rsp + 0x1A0], xmm14",
+        "movdqu [rsp + 0x1B0], xmm15",
+        "lea rdx, [rsp + 0x20]",
+        "cld",
+        "call {inner}",
+        "add rsp, 0x1D0",
+        "popfq",
+        "ret",
+        inner = sym hle_msvcp_istream_peek_inner,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe extern "win64" fn hle_msvcp_istream_peek(this: *mut c_void) -> i32 {
+    hle_msvcp_istream_peek_inner(this, ptr::null())
+}
+
+unsafe extern "win64" fn hle_msvcp_istream_ipfx(this: *mut c_void, noskip: u8) -> u8 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    env.recorder.record_hle_call(
+        "msvcp140.dll",
+        "?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z",
+        HleCallDisposition::Handled,
+    );
+    let this_u8 = this.cast::<u8>();
+    let Some((ios, sb, _)) = istream_ios_and_file(&env, this_u8) else {
+        return 0;
+    };
+    let state_ptr = ios.add(0x10).cast::<i32>();
+    let state = ptr::read_unaligned(state_ptr);
+    if state != 0 {
+        ptr::write_unaligned(state_ptr, state | 0x02);
+        return 0;
+    }
+    if noskip == 0 {
+        loop {
+            let ch = streambuf_peek_byte(&env, sb);
+            if ch < 0 {
+                ptr::write_unaligned(state_ptr, ptr::read_unaligned(state_ptr) | 0x03);
+                return 0;
+            }
+            if matches!(ch as u8, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) {
+                let _ = streambuf_bump_byte(&env, sb);
+            } else {
+                break;
+            }
+        }
+    }
+    u8::from(ptr::read_unaligned(state_ptr) == 0)
+}
+
+unsafe extern "win64" fn hle_msvcp_istream_extract_u32(
+    this: *mut c_void,
+    out: *mut u32,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return this;
+    };
+    env.recorder.record_hle_call(
+        "msvcp140.dll",
+        "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAI@Z",
+        HleCallDisposition::Handled,
+    );
+    if hle_msvcp_istream_ipfx(this, 0) == 0 {
+        return this;
+    }
+    let this_u8 = this.cast::<u8>();
+    let Some((ios, sb, _)) = istream_ios_and_file(&env, this_u8) else {
+        return this;
+    };
+    let state_ptr = ios.add(0x10).cast::<i32>();
+    let mut val: u64 = 0;
+    let mut any_digit = false;
+    let mut overflow = false;
+    let first = streambuf_peek_byte(&env, sb);
+    if first == i32::from(b'+') {
+        let _ = streambuf_bump_byte(&env, sb);
+    }
+    loop {
+        let ch = streambuf_peek_byte(&env, sb);
+        if ch < 0 {
+            ptr::write_unaligned(state_ptr, ptr::read_unaligned(state_ptr) | 0x01);
+            break;
+        }
+        let b = ch as u8;
+        if b.is_ascii_digit() {
+            let _ = streambuf_bump_byte(&env, sb);
+            any_digit = true;
+            val = val.saturating_mul(10).saturating_add(u64::from(b - b'0'));
+            if val > u64::from(u32::MAX) {
+                overflow = true;
+            }
+        } else {
+            break;
+        }
+    }
+    if !any_digit || overflow {
+        ptr::write_unaligned(state_ptr, ptr::read_unaligned(state_ptr) | 0x02);
+        if !out.is_null() {
+            ptr::write_unaligned(out, if overflow { u32::MAX } else { 0 });
+        }
+    } else if !out.is_null() {
+        ptr::write_unaligned(out, val as u32);
+    }
+    this
+}
+
+unsafe extern "win64" fn hle_msvcp_istream_swap(this: *mut c_void, other: *mut c_void) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        env.recorder.record_hle_call(
+            "msvcp140.dll",
+            "?swap@?$basic_istream@DU?$char_traits@D@std@@@std@@IEAAXAEAV12@@Z",
+            HleCallDisposition::Handled,
+        );
+    }
+    if this.is_null()
+        || other.is_null()
+        || this == other
+        || (this as usize as u64) < MIN_VALID_GUEST_ADDR
+        || (other as usize as u64) < MIN_VALID_GUEST_ADDR
+    {
+        return;
+    }
+    let a = this.cast::<u8>();
+    let b = other.cast::<u8>();
+    // Swap `basic_istream::_Chcount` at offset +0x08.
+    let ch_a = ptr::read_unaligned(a.add(0x08).cast::<i64>());
+    let ch_b = ptr::read_unaligned(b.add(0x08).cast::<i64>());
+    ptr::write_unaligned(a.add(0x08).cast::<i64>(), ch_b);
+    ptr::write_unaligned(b.add(0x08).cast::<i64>(), ch_a);
+
+    // Per C++ [basic.ios.members], `basic_ios::swap` swaps `ios_base` state/flags/locale
+    // (`0x10..0x48`), `tie` (`0x50..0x58`), and `fill` (`0x58`), while explicitly preserving
+    // each stream's own `rdbuf()` pointer (`_Mystrbuf` at `0x48..0x50`).
+    let vt_a = ptr::read_unaligned(a.cast::<*const i32>());
+    let vt_b = ptr::read_unaligned(b.cast::<*const i32>());
+    if !vt_a.is_null()
+        && !vt_b.is_null()
+        && (vt_a as usize as u64) >= MIN_VALID_GUEST_ADDR
+        && (vt_b as usize as u64) >= MIN_VALID_GUEST_ADDR
+    {
+        let off_a = ptr::read_unaligned(vt_a.add(1));
+        let off_b = ptr::read_unaligned(vt_b.add(1));
+        if (0..=4096).contains(&off_a) && (0..=4096).contains(&off_b) {
+            let ios_a = a.add(off_a as usize);
+            let ios_b = b.add(off_b as usize);
+            for off in (0x10..0x48usize).chain(0x50..0x59usize) {
+                let va = ptr::read_unaligned(ios_a.add(off));
+                let vb = ptr::read_unaligned(ios_b.add(off));
+                ptr::write_unaligned(ios_a.add(off), vb);
+                ptr::write_unaligned(ios_b.add(off), va);
+            }
+        }
+    }
+}
+
+unsafe extern "win64" fn hle_msvcp_streambuf_pubseekoff(
+    this: *mut c_void,
+    ret_fpos: *mut [i64; 3],
+    off: i64,
+    way: i32,
+    _mode: i32,
+) -> *mut [i64; 3] {
+    if ret_fpos.is_null() {
+        return ret_fpos;
+    }
+    *ret_fpos = [0, -1, 0];
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ret_fpos;
+    };
+    env.recorder.record_hle_call(
+        "msvcp140.dll",
+        "?pubseekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@_JHH@Z",
+        HleCallDisposition::Handled,
+    );
+    let sb = this.cast::<u8>();
+    if let Some(file_ptr) = streambuf_live_file(&env, sb) {
+        let fd = {
+            let mut streams = env
+                .crt_streams
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            streams.get_mut(&(file_ptr as usize)).map(|st| {
+                st.unget_buf.clear();
+                st.eof = false;
+                st.fd
+            })
+        };
+        if let Some(fd) = fd {
+            let file_arc = env
+                .crt_fds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&fd)
+                .map(|e| Arc::clone(&e.file));
+            if let Some(file_arc) = file_arc {
+                let mut g = file_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let seek_from = match way {
+                    0 => SeekFrom::Start(off.max(0) as u64),
+                    1 => SeekFrom::Current(off),
+                    2 => SeekFrom::End(off),
+                    _ => SeekFrom::Current(0),
+                };
+                if let Ok(new_pos) = g.file.seek(seek_from) {
+                    g.cursor = new_pos;
+                    let ig_count = ptr::read_unaligned(sb.add(0x50).cast::<*mut i32>());
+                    if !ig_count.is_null() {
+                        ptr::write_unaligned(ig_count, 0);
+                    }
+                    *ret_fpos = [new_pos as i64, 0, 0];
+                }
+            }
+        }
+    }
+    ret_fpos
 }
 
 fn is_range_in_guest_ranges(ranges: &[(u64, u64)], addr: u64, len: u64) -> bool {
@@ -24781,6 +25722,8 @@ unsafe extern "win64" fn hle_shell_command_line_to_argv_w(
 
 // ---- Symbol Table Dispatch ----
 
+#[path = "linux64_exec/cxx_eh.rs"]
+mod cxx_eh;
 #[path = "linux64_exec/symbol_table.rs"]
 mod symbol_table;
 #[cfg(test)]

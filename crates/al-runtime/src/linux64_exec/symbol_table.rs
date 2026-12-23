@@ -1931,6 +1931,13 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("msvcrt.dll" | "vcruntime140.dll" | "vcruntime140_1.dll", "_CxxThrowException") => {
             hle_vcrt_cxx_throw_exception as *const () as usize
         }
+        ("vcruntime140.dll" | "vcruntime140_1.dll", "__uncaught_exceptions")
+        | ("msvcp140.dll", "?uncaught_exceptions@std@@YAHXZ") => {
+            hle_vcrt_uncaught_exceptions as *const () as usize
+        }
+        ("msvcp140.dll", "?uncaught_exception@std@@YA_NXZ") => {
+            hle_msvcp_uncaught_exception as *const () as usize
+        }
         ("msvcrt.dll" | "vcruntime140.dll" | "vcruntime140_1.dll", "__RTDynamicCast") => {
             hle_rt_dynamic_cast as *const () as usize
         }
@@ -1960,6 +1967,39 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
             "msvcp140.dll",
             "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z",
         ) => hle_msvcp_istream_seekg_fpos as *const () as usize,
+        (
+            "msvcp140.dll",
+            "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+        ) => hle_msvcp_streambuf_sgetc as *const () as usize,
+        (
+            "msvcp140.dll",
+            "?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ"
+            | "?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
+        ) => hle_msvcp_streambuf_sbumpc as *const () as usize,
+        (
+            "msvcp140.dll",
+            "?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+        ) => hle_msvcp_streambuf_snextc as *const () as usize,
+        (
+            "msvcp140.dll",
+            "?peek@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+        ) => hle_msvcp_istream_peek as *const () as usize,
+        (
+            "msvcp140.dll",
+            "?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z",
+        ) => hle_msvcp_istream_ipfx as *const () as usize,
+        (
+            "msvcp140.dll",
+            "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAI@Z",
+        ) => hle_msvcp_istream_extract_u32 as *const () as usize,
+        (
+            "msvcp140.dll",
+            "?swap@?$basic_istream@DU?$char_traits@D@std@@@std@@IEAAXAEAV12@@Z",
+        ) => hle_msvcp_istream_swap as *const () as usize,
+        (
+            "msvcp140.dll",
+            "?pubseekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@_JHH@Z",
+        ) => hle_msvcp_streambuf_pubseekoff as *const () as usize,
         (
             "msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll" | "vcruntime140_1.dll",
             "__C_specific_handler",

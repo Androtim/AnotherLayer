@@ -13166,3 +13166,435 @@ fn entry698_msvc_openmode_mapping_and_rtti_dynamic_cast() {
         );
     }
 }
+
+#[test]
+fn entry704_cxx_eh_funcinfo_tryblock_catchable_matching_and_catch_object() {
+    use crate::seh_dispatch::SafeGuestMemory;
+    use crate::seh_unwind::GuestMemoryMap;
+
+    let img_base: u64 = 0x0000_0001_4000_0000;
+    let stack_base: u64 = 0x0000_0000_0020_0000;
+    let mut img = vec![0u8; 0x2000];
+    let stack = vec![0u8; 0x1000];
+
+    let put_u32 = |buf: &mut [u8], off: usize, v: u32| {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let put_i32 = |buf: &mut [u8], off: usize, v: i32| {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let put_td = |buf: &mut [u8], off: usize, name: &[u8]| {
+        buf[off + 16..off + 16 + name.len()].copy_from_slice(name);
+    };
+
+    // HandlerData slot at RVA 0x0100 -> FuncInfo at RVA 0x0200.
+    put_u32(&mut img, 0x0100, 0x0200);
+
+    // FuncInfo at RVA 0x0200 (magic 0x19930522, maxState=4, 2 try blocks, 4 IP2State entries).
+    put_u32(&mut img, 0x0200, cxx_eh::EH_MAGIC_NUMBER3);
+    put_i32(&mut img, 0x0204, 4); // max_state
+    put_u32(&mut img, 0x0208, 0x0300); // disp_unwind_map
+    put_u32(&mut img, 0x020C, 2); // n_try_blocks
+    put_u32(&mut img, 0x0210, 0x0340); // disp_try_block_map
+    put_u32(&mut img, 0x0214, 4); // n_ip_map_entries
+    put_u32(&mut img, 0x0218, 0x0380); // disp_ip_to_state_map
+    put_i32(&mut img, 0x021C, 0x48); // disp_unwind_help
+    put_u32(&mut img, 0x0220, 0); // disp_es_type_list
+    put_i32(&mut img, 0x0224, 1); // eh_flags
+
+    // UnwindMap[0..4] at RVA 0x0300: 3 -> 2 -> 0 -> -1, 1 -> 0.
+    put_i32(&mut img, 0x0300, -1);
+    put_u32(&mut img, 0x0304, 0x1010);
+    put_i32(&mut img, 0x0308, 0);
+    put_u32(&mut img, 0x030C, 0x1020);
+    put_i32(&mut img, 0x0310, 0);
+    put_u32(&mut img, 0x0314, 0x1030);
+    put_i32(&mut img, 0x0318, 2);
+    put_u32(&mut img, 0x031C, 0x1040);
+
+    // TryBlockMap[0] (inner: tryLow=2, tryHigh=3, catchHigh=3, 2 catches at 0x0400)
+    put_i32(&mut img, 0x0340, 2);
+    put_i32(&mut img, 0x0344, 3);
+    put_i32(&mut img, 0x0348, 3);
+    put_i32(&mut img, 0x034C, 2);
+    put_u32(&mut img, 0x0350, 0x0400);
+
+    // TryBlockMap[1] (outer: tryLow=0, tryHigh=3, catchHigh=3, 1 catch-all at 0x0440)
+    put_i32(&mut img, 0x0354, 0);
+    put_i32(&mut img, 0x0358, 3);
+    put_i32(&mut img, 0x035C, 3);
+    put_i32(&mut img, 0x0360, 1);
+    put_u32(&mut img, 0x0364, 0x0440);
+
+    // IPtoStateMap[0..4] at RVA 0x0380
+    put_u32(&mut img, 0x0380, 0x0500);
+    put_i32(&mut img, 0x0384, -1);
+    put_u32(&mut img, 0x0388, 0x0520);
+    put_i32(&mut img, 0x038C, 0);
+    put_u32(&mut img, 0x0390, 0x0540);
+    put_i32(&mut img, 0x0394, 2);
+    put_u32(&mut img, 0x0398, 0x0560);
+    put_i32(&mut img, 0x039C, 3);
+
+    // Inner Handler[0]: catch (const different_format& e) -> dispCatchObj = 0x80
+    put_u32(
+        &mut img,
+        0x0400,
+        cxx_eh::HT_IS_CONST | cxx_eh::HT_IS_REFERENCE,
+    );
+    put_u32(&mut img, 0x0404, 0x0600); // TD different_format
+    put_i32(&mut img, 0x0408, 0x80); // disp_catch_obj
+    put_u32(&mut img, 0x040C, 0x1100); // disp_of_handler
+    put_u32(&mut img, 0x0410, 0x60); // disp_frame
+
+    // Inner Handler[1]: catch (const std::exception& e) -> dispCatchObj = 0x88
+    put_u32(
+        &mut img,
+        0x0414,
+        cxx_eh::HT_IS_CONST | cxx_eh::HT_IS_REFERENCE,
+    );
+    put_u32(&mut img, 0x0418, 0x0660); // TD std::exception
+    put_i32(&mut img, 0x041C, 0x88);
+    put_u32(&mut img, 0x0420, 0x1140);
+    put_u32(&mut img, 0x0424, 0x60);
+
+    // Outer Handler[0]: catch (...)
+    put_u32(&mut img, 0x0440, cxx_eh::HT_IS_STD_DOT_DOT);
+    put_u32(&mut img, 0x0444, 0);
+    put_i32(&mut img, 0x0448, 0);
+    put_u32(&mut img, 0x044C, 0x1180);
+    put_u32(&mut img, 0x0450, 0x60);
+
+    // TypeDescriptors at 0x0600, 0x0660, 0x06C0
+    put_td(&mut img, 0x0600, b".?AVdifferent_format@ImageInput@@\0");
+    put_td(&mut img, 0x0660, b".?AVexception@std@@\0");
+    put_td(&mut img, 0x06C0, b".?AVunrelated_error@@\0");
+
+    // ThrowInfo #1 (0x0700): different_format deriving from std::exception (mdisp=0x10)
+    put_u32(&mut img, 0x0700, 0); // attributes
+    put_u32(&mut img, 0x0704, 0x1200); // pmfn_unwind
+    put_u32(&mut img, 0x0708, 0);
+    put_u32(&mut img, 0x070C, 0x0720); // CatchableTypeArray
+
+    // CatchableTypeArray #1 at 0x0720: [0x0740, 0x0760]
+    put_i32(&mut img, 0x0720, 2);
+    put_u32(&mut img, 0x0724, 0x0740);
+    put_u32(&mut img, 0x0728, 0x0760);
+
+    // CatchableType[0] at 0x0740: different_format (mdisp=0, pdisp=-1)
+    put_u32(&mut img, 0x0740, 0);
+    put_u32(&mut img, 0x0744, 0x0600);
+    put_i32(&mut img, 0x0748, 0);
+    put_i32(&mut img, 0x074C, -1);
+    put_i32(&mut img, 0x0750, 0);
+    put_i32(&mut img, 0x0754, 0x20);
+    put_u32(&mut img, 0x0758, 0x1300); // copy ctor
+
+    // CatchableType[1] at 0x0760: std::exception (mdisp=0x10, pdisp=-1)
+    put_u32(&mut img, 0x0760, 0);
+    put_u32(&mut img, 0x0764, 0x0660);
+    put_i32(&mut img, 0x0768, 0x10);
+    put_i32(&mut img, 0x076C, -1);
+    put_i32(&mut img, 0x0770, 0);
+    put_i32(&mut img, 0x0774, 0x18);
+    put_u32(&mut img, 0x0778, 0);
+
+    // ThrowInfo #2 (0x0800): only std::exception (tests base-class handler match)
+    put_u32(&mut img, 0x0800, 0);
+    put_u32(&mut img, 0x0804, 0);
+    put_u32(&mut img, 0x0808, 0);
+    put_u32(&mut img, 0x080C, 0x0820);
+    put_i32(&mut img, 0x0820, 1);
+    put_u32(&mut img, 0x0824, 0x0760);
+
+    // ThrowInfo #3 (0x0840): unrelated_error (falls through inner try to outer catch(...))
+    put_u32(&mut img, 0x0840, 0);
+    put_u32(&mut img, 0x0844, 0);
+    put_u32(&mut img, 0x0848, 0);
+    put_u32(&mut img, 0x084C, 0x0860);
+    put_i32(&mut img, 0x0860, 1);
+    put_u32(&mut img, 0x0864, 0x0880);
+    put_u32(&mut img, 0x0880, 0);
+    put_u32(&mut img, 0x0884, 0x06C0);
+    put_i32(&mut img, 0x0888, 0);
+    put_i32(&mut img, 0x088C, -1);
+    put_i32(&mut img, 0x0890, 0);
+    put_i32(&mut img, 0x0894, 0x08);
+    put_u32(&mut img, 0x0898, 0);
+
+    let mut map = GuestMemoryMap::new();
+    map.map_region(img_base, img.len());
+    assert!(map.write_bytes(img_base, &img));
+    map.map_region(stack_base, stack.len());
+    assert!(map.write_bytes(stack_base, &stack));
+    let mem = SafeGuestMemory::new(map);
+
+    let fi = cxx_eh::parse_func_info(&mem, img_base, img_base + 0x0100).expect("valid FuncInfo");
+    assert_eq!(fi.magic_number, cxx_eh::EH_MAGIC_NUMBER3);
+    assert_eq!(fi.max_state, 4);
+    assert_eq!(fi.n_try_blocks, 2);
+
+    // IP -> state lookup
+    assert_eq!(
+        cxx_eh::state_from_control_pc(&mem, img_base, &fi, img_base + 0x0510),
+        Some(-1)
+    );
+    assert_eq!(
+        cxx_eh::state_from_control_pc(&mem, img_base, &fi, img_base + 0x0550),
+        Some(2)
+    );
+    assert_eq!(
+        cxx_eh::state_from_control_pc(&mem, img_base, &fi, img_base + 0x0570),
+        Some(3)
+    );
+
+    // Unwind action planning from state 3 down to tryLow-1 (= 1) stops at state 0 without unwinding state 0.
+    let steps = cxx_eh::plan_unwind_actions(&mem, img_base, &fi, 3, 1);
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0].from_state, 3);
+    assert_eq!(steps[0].to_state, 2);
+    assert_eq!(steps[0].action_rva, 0x1040);
+    assert_eq!(steps[1].from_state, 2);
+    assert_eq!(steps[1].to_state, 0);
+    assert_eq!(steps[1].action_rva, 0x1030);
+
+    // Exact match: different_format hits inner Handler[0].
+    let ti1 = cxx_eh::parse_throw_info(&mem, img_base + 0x0700).expect("ti1");
+    let m1 = cxx_eh::find_matching_handler(&mem, img_base, &fi, 3, img_base, &ti1).expect("match1");
+    assert_eq!(m1.handler.disp_of_handler, 0x1100);
+    assert_eq!(
+        cxx_eh::primary_thrown_type_name(&mem, img_base, &ti1).as_deref(),
+        Some(".?AVdifferent_format@ImageInput@@")
+    );
+
+    // Base-class match: std::exception hits inner Handler[1] with mdisp=0x10 pointer adjustment.
+    let ti2 = cxx_eh::parse_throw_info(&mem, img_base + 0x0800).expect("ti2");
+    let m2 = cxx_eh::find_matching_handler(&mem, img_base, &fi, 3, img_base, &ti2).expect("match2");
+    assert_eq!(m2.handler.disp_of_handler, 0x1140);
+    let exc_obj = stack_base + 0x200;
+    let establisher = stack_base + 0x400;
+    assert!(cxx_eh::build_catch_object(
+        &mem,
+        establisher,
+        &m2.handler,
+        m2.catchable.as_ref(),
+        exc_obj,
+        img_base,
+        |_, _, _, _| unreachable!("catch by ref does not invoke copy ctor"),
+    ));
+    let mut ref_bytes = [0u8; 8];
+    assert!(mem.read_bytes(establisher + 0x88, &mut ref_bytes));
+    assert_eq!(u64::from_le_bytes(ref_bytes), exc_obj + 0x10);
+
+    // Catch-all match: unrelated_error misses inner try and hits outer catch(...).
+    let ti3 = cxx_eh::parse_throw_info(&mem, img_base + 0x0840).expect("ti3");
+    let m3 = cxx_eh::find_matching_handler(&mem, img_base, &fi, 3, img_base, &ti3).expect("match3");
+    assert_eq!(m3.handler.disp_of_handler, 0x1180);
+    assert!(m3.catchable.is_none());
+
+    // State 0 is outside inner try (2..=3) and inside outer try (0..=3) -> hits catch(...).
+    let m_outer =
+        cxx_eh::find_matching_handler(&mem, img_base, &fi, 0, img_base, &ti1).expect("outer");
+    assert_eq!(m_outer.handler.disp_of_handler, 0x1180);
+
+    // Copy-constructor invocation path for catch-by-value.
+    let mut copy_ctor_called = None;
+    let val_handler = cxx_eh::HandlerType {
+        adjectives: 0,
+        disp_type: 0x0600,
+        disp_catch_obj: 0x90,
+        disp_of_handler: 0x1100,
+        disp_frame: 0,
+    };
+    assert!(cxx_eh::build_catch_object(
+        &mem,
+        establisher,
+        &val_handler,
+        m1.catchable.as_ref(),
+        exc_obj,
+        img_base,
+        |ctor_va, dst, src, has_vbase| {
+            copy_ctor_called = Some((ctor_va, dst, src, has_vbase));
+            true
+        },
+    ));
+    assert_eq!(
+        copy_ctor_called,
+        Some((img_base + 0x1300, establisher + 0x90, exc_obj, false))
+    );
+}
+
+#[test]
+fn entry704_cxx_eh_rejects_malformed_metadata_and_cycles() {
+    use crate::seh_dispatch::SafeGuestMemory;
+    use crate::seh_unwind::GuestMemoryMap;
+
+    let img_base: u64 = 0x0000_0001_4000_0000;
+    let mut img = vec![0u8; 0x1000];
+    let put_u32 = |buf: &mut [u8], off: usize, v: u32| {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let put_i32 = |buf: &mut [u8], off: usize, v: i32| {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    };
+
+    // Bad magic FuncInfo at 0x0200.
+    put_u32(&mut img, 0x0100, 0x0200);
+    put_u32(&mut img, 0x0200, 0xDEAD_BEEF);
+
+    // Excessive max_state FuncInfo at 0x0240.
+    put_u32(&mut img, 0x0104, 0x0240);
+    put_u32(&mut img, 0x0240, cxx_eh::EH_MAGIC_NUMBER3);
+    put_i32(&mut img, 0x0244, cxx_eh::MAX_FUNC_STATES + 1);
+
+    // Cyclic UnwindMap FuncInfo at 0x0280 (state 1 -> state 1 self-cycle).
+    put_u32(&mut img, 0x0108, 0x0280);
+    put_u32(&mut img, 0x0280, cxx_eh::EH_MAGIC_NUMBER3);
+    put_i32(&mut img, 0x0284, 2);
+    put_u32(&mut img, 0x0288, 0x0300);
+    put_i32(&mut img, 0x0308, 1); // UnwindMap[1].to_state = 1 (cycle!)
+    put_u32(&mut img, 0x030C, 0x1000);
+
+    // Unterminated TypeDescriptor at 0x0400 (all non-zero bytes until end of region).
+    for b in &mut img[0x0410..] {
+        *b = b'A';
+    }
+
+    let mut map = GuestMemoryMap::new();
+    map.map_region(img_base, img.len());
+    assert!(map.write_bytes(img_base, &img));
+    let mem = SafeGuestMemory::new(map);
+
+    assert!(cxx_eh::parse_func_info(&mem, img_base, img_base + 0x0100).is_none());
+    assert!(cxx_eh::parse_func_info(&mem, img_base, img_base + 0x0104).is_none());
+    assert!(cxx_eh::parse_func_info(&mem, img_base, img_base + 0xF000).is_none());
+    assert!(cxx_eh::read_type_descriptor_name(&mem, img_base, 0x0400).is_none());
+
+    let fi_cycle = cxx_eh::parse_func_info(&mem, img_base, img_base + 0x0108).expect("valid hdr");
+    assert!(cxx_eh::plan_unwind_actions(&mem, img_base, &fi_cycle, 1, -1).is_empty());
+
+    // Qualifier and CT_BY_REFERENCE_ONLY mismatch checks.
+    let handler_val_nonconst = cxx_eh::HandlerType {
+        adjectives: 0,
+        disp_type: 0x0500,
+        disp_catch_obj: 0,
+        disp_of_handler: 0x1000,
+        disp_frame: 0,
+    };
+    let ti_const = cxx_eh::ThrowInfo {
+        attributes: cxx_eh::TI_IS_CONST,
+        pmfn_unwind: 0,
+        p_forward_compat: 0,
+        p_catchable_type_array: 0,
+    };
+    let ct_ref_only = cxx_eh::CatchableType {
+        properties: cxx_eh::CT_BY_REFERENCE_ONLY,
+        p_type: 0x0500,
+        this_displacement: cxx_eh::Pmd {
+            mdisp: 0,
+            pdisp: -1,
+            vdisp: 0,
+        },
+        size_or_offset: 8,
+        copy_function: 0,
+    };
+    assert!(!cxx_eh::type_matches(
+        &mem,
+        img_base,
+        &handler_val_nonconst,
+        img_base,
+        &ti_const,
+        &ct_ref_only
+    ));
+}
+
+#[test]
+fn entry704_pdata_xdata_virtual_unwind_covers_alloc_push_save_fpreg_and_chain() {
+    use crate::seh_unwind::{
+        virtual_unwind_step, GuestMemoryMap, UnwindContext, UNW_FLAG_CHAININFO, UWOP_ALLOC_LARGE,
+        UWOP_ALLOC_SMALL, UWOP_PUSH_NONVOL, UWOP_SAVE_NONVOL, UWOP_SET_FPREG,
+    };
+    use al_loader::RuntimeFunction;
+
+    let img_base: u64 = 0x0000_0001_4000_0000;
+    let stack_base: u64 = 0x0000_0000_0030_0000;
+    let mut img = vec![0u8; 0x2000];
+    let mut stack = vec![0u8; 0x2000];
+
+    // Parent UNWIND_INFO at RVA 0x0400: 4 code slots:
+    //   SAVE_NONVOL RSI (reg 6) at offset 2*8=0x10 (2 slots),
+    //   ALLOC_SMALL (4+1)*8=0x28 (1 slot),
+    //   PUSH_NONVOL RBX (reg 3) (1 slot).
+    let parent_info: [u8; 12] = [
+        1,                           // version=1, flags=0
+        12,                          // size_of_prolog
+        4,                           // count_of_codes
+        0,                           // frame_register=0, frame_offset=0
+        10,                          // code_offset
+        UWOP_SAVE_NONVOL | (6 << 4), // RSI
+        2,                           // slot offset lo = 2 (0x10)
+        0,                           // slot offset hi
+        6,                           // code_offset
+        UWOP_ALLOC_SMALL | (4 << 4), // 0x28 bytes
+        2,                           // code_offset
+        UWOP_PUSH_NONVOL | (3 << 4), // RBX
+    ];
+    img[0x0400..0x0400 + parent_info.len()].copy_from_slice(&parent_info);
+
+    // Chained child UNWIND_INFO at RVA 0x0500: 3 code slots (padded to 4):
+    //   SET_FPREG (RBP=5, frame_offset=1 -> RBP=RSP+0x10) (1 slot),
+    //   ALLOC_LARGE 0x20*8=0x100 (2 slots),
+    //   + 1 padding slot,
+    //   + chained RUNTIME_FUNCTION (0x1000..0x1100, unwind 0x0400).
+    let mut child_info = vec![
+        1 | (UNW_FLAG_CHAININFO << 3), // version=1, flags=CHAININFO
+        16,                            // size_of_prolog
+        3,                             // count_of_codes
+        5 | (1 << 4),                  // frame_register=RBP(5), frame_offset=1
+        14,                            // code_offset
+        UWOP_SET_FPREG,                // op=SET_FPREG, info=0
+        8,                             // code_offset
+        UWOP_ALLOC_LARGE,              // op=ALLOC_LARGE, info=0 (scaled by 8)
+        0x20,                          // size/8 lo = 0x20 (0x100 bytes)
+        0x00,                          // size/8 hi
+        0x00,                          // padding slot to even count
+        0x00,
+    ];
+    child_info.extend_from_slice(&0x1000u32.to_le_bytes());
+    child_info.extend_from_slice(&0x1100u32.to_le_bytes());
+    child_info.extend_from_slice(&0x0400u32.to_le_bytes());
+    img[0x0500..0x0500 + child_info.len()].copy_from_slice(&child_info);
+
+    let put_u64 = |buf: &mut [u8], off: usize, v: u64| {
+        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    };
+    // UWOP_SAVE_NONVOL reads relative to the frame's current RSP / establisher base (`stack_base + 0x200`
+    // in parent after child unwind? No, `seh_unwind` resolves SAVE_NONVOL relative to `frame_base` = `0x100`).
+    put_u64(&mut stack, 0x110, 0xDEAD_1111_0000_0001);
+    put_u64(&mut stack, 0x228, 0xBEEF_2222_0000_0002);
+    put_u64(&mut stack, 0x230, img_base + 0x1900);
+
+    let mut map = GuestMemoryMap::new();
+    map.map_region(img_base, img.len());
+    assert!(map.write_bytes(img_base, &img));
+    map.map_region(stack_base, stack.len());
+    assert!(map.write_bytes(stack_base, &stack));
+
+    let mut ctx = UnwindContext {
+        rip: img_base + 0x1240,
+        rsp: stack_base + 0x0E0, // intentionally lower than RBP - 0x10 to test SET_FPREG recovery
+        rbp: stack_base + 0x110,
+        ..Default::default()
+    };
+    let rf = RuntimeFunction {
+        begin_rva: 0x1200,
+        end_rva: 0x1280,
+        unwind_info_rva: 0x0500,
+    };
+    let step = virtual_unwind_step(&map, img_base, rf, &mut ctx).expect("chained unwind step");
+    assert_eq!(step.establisher_frame, stack_base + 0x100);
+    assert_eq!(ctx.rsi, 0xDEAD_1111_0000_0001);
+    assert_eq!(ctx.rbx, 0xBEEF_2222_0000_0002);
+    assert_eq!(ctx.rip, img_base + 0x1900);
+    assert_eq!(ctx.rsp, stack_base + 0x238);
+}
