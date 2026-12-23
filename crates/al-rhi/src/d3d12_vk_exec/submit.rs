@@ -9044,14 +9044,25 @@ impl D3d12VkExecutor {
         } else {
             1
         };
+        let src_bc = super::ffi::vk_format_is_bc(src_meta.8);
+        let dst_bc = super::ffi::vk_format_is_bc(dst_meta.8);
+        let (max_dw_in_src, max_dh_in_src) = match (src_bc, dst_bc) {
+            (false, true) => (max_dw.div_ceil(4), max_dh.div_ceil(4)),
+            (true, false) => (max_dw.saturating_mul(4), max_dh.saturating_mul(4)),
+            _ => (max_dw, max_dh),
+        };
         let (rw, rh, rd) = if let Some(ext) = extent {
             (
-                ext[0].min(max_sw).min(max_dw),
-                ext[1].min(max_sh).min(max_dh),
+                ext[0].min(max_sw).min(max_dw_in_src),
+                ext[1].min(max_sh).min(max_dh_in_src),
                 ext[2].max(1).min(max_sd).min(max_dd),
             )
         } else {
-            (max_sw.min(max_dw), max_sh.min(max_dh), max_sd.min(max_dd))
+            (
+                max_sw.min(max_dw_in_src),
+                max_sh.min(max_dh_in_src),
+                max_sd.min(max_dd),
+            )
         };
         if rw == 0 || rh == 0 || rd == 0 {
             return;

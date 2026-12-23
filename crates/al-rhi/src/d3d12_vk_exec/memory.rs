@@ -10,10 +10,10 @@ use super::ffi::{
     VkSparseImageOpaqueMemoryBindInfo, VkSparseMemoryBind, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT,
     VK_IMAGE_ASPECT_STENCIL_BIT, VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT,
-    VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
-    VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, VK_IMAGE_VIEW_TYPE_1D, VK_IMAGE_VIEW_TYPE_1D_ARRAY,
-    VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_2D_VAL, VK_IMAGE_VIEW_TYPE_3D,
-    VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+    VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+    VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, VK_IMAGE_VIEW_TYPE_1D,
+    VK_IMAGE_VIEW_TYPE_1D_ARRAY, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_2D_VAL,
+    VK_IMAGE_VIEW_TYPE_3D, VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
     VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2,
 };
 #[cfg(test)]
@@ -492,6 +492,9 @@ pub(super) fn compute_image_create_spec(
             is_mutable = true;
             if is_typeless || has_storage_usage {
                 eff_create_flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+            }
+            if is_typeless && bc_block_bytes(params.dxgi_format).is_some() {
+                eff_create_flags |= VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
             }
             if !is_typeless && !matches!(params.dxgi_format, 17 | 18) {
                 format_list = paired_formats;
@@ -4129,7 +4132,7 @@ impl D3d12VkExecutor {
         })?;
         let base = most_detailed_mip.min(img.mip_levels.saturating_sub(1));
         let max_avail = img.mip_levels.saturating_sub(base).max(1);
-        let levels = if mip_levels == 0 || mip_levels == u32::MAX {
+        let mut levels = if mip_levels == 0 || mip_levels == u32::MAX {
             max_avail
         } else {
             mip_levels.min(max_avail)
@@ -4139,6 +4142,7 @@ impl D3d12VkExecutor {
         } else {
             srv_dxgi_format
         };
+        let mut is_block_texel_cast = false;
         let (vk_format, aspect_mask) = if img.is_depth {
             let aspect = if matches!(eff_dxgi, 22 | 47) && matches!(img.vk_format, 129 | 130) {
                 VK_IMAGE_ASPECT_STENCIL_BIT
@@ -4147,7 +4151,12 @@ impl D3d12VkExecutor {
             };
             (img.vk_format, aspect)
         } else {
+            let block_texel_compat = is_dxgi_typeless(img.dxgi_format)
+                && bc_block_bytes(eff_dxgi).is_none()
+                && bc_block_bytes(img.dxgi_format)
+                    .is_some_and(|bb| dxgi_format_byte_size(eff_dxgi) == bb);
             let same_class = eff_dxgi == img.dxgi_format
+                || block_texel_compat
                 || (bc_block_bytes(eff_dxgi) == bc_block_bytes(img.dxgi_format)
                     && (bc_block_bytes(eff_dxgi).is_some()
                         || dxgi_format_byte_size(eff_dxgi)
@@ -4165,6 +4174,10 @@ impl D3d12VkExecutor {
                         img.vk_format
                     }
                 } else {
+                    if block_texel_compat {
+                        is_block_texel_cast = true;
+                        levels = 1;
+                    }
                     candidate
                 }
             } else {
@@ -4181,6 +4194,9 @@ impl D3d12VkExecutor {
         );
         let (base_layer, layer_count) = if img.image_type == VK_IMAGE_TYPE_3D {
             (0, 1)
+        } else if is_block_texel_cast {
+            let max_layers = img.array_layers.max(1);
+            (first_array_slice.min(max_layers - 1), 1)
         } else {
             let max_layers = img.array_layers.max(1);
             let bl = first_array_slice.min(max_layers - 1);
@@ -5000,6 +5016,23 @@ mod tests {
         );
         assert!(typeless_spec.is_mutable);
         assert_eq!(typeless_spec.format_list, None);
+
+        let bc3_typeless_params = base_params(76); // BC3_TYPELESS
+        let bc3_typeless_spec =
+            compute_image_create_spec(bc3_typeless_params, 0, 137, true, 1, false);
+        assert_ne!(
+            bc3_typeless_spec.create_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+            0
+        );
+        assert_ne!(
+            bc3_typeless_spec.create_flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT,
+            0
+        );
+        assert_ne!(
+            bc3_typeless_spec.create_flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
+            0
+        );
+        assert!(bc3_typeless_spec.is_mutable);
 
         // With ownership transfers enabled, only ALLOW_SIMULTANEOUS_ACCESS uses CONCURRENT.
         let non_sim =

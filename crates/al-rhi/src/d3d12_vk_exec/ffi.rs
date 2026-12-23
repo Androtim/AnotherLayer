@@ -134,6 +134,7 @@ pub(super) const VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT: VkFlags = 0x0000_000
 pub(super) const VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT: VkFlags = 0x0000_0008;
 pub(super) const VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT: VkFlags = 0x0000_0010;
 pub(super) const VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT: VkFlags = 0x0000_0020;
+pub(super) const VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT: VkFlags = 0x0000_0080;
 pub(super) const VK_IMAGE_CREATE_EXTENDED_USAGE_BIT: VkFlags = 0x0000_0100;
 pub(super) const VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO: u32 = 1_000_147_000;
 pub(super) const VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT: VkFlags = 0x0000_0002;
@@ -929,6 +930,11 @@ pub(super) fn bc_block_bytes(dxgi_format: u32) -> Option<u32> {
         73..=78 | 82..=84 | 94..=99 => Some(16),
         _ => None,
     }
+}
+
+/// Returns `true` when `vk_format` is a 4x4 block-compressed BC1..BC7 format (`131..=146`).
+pub(super) const fn vk_format_is_bc(vk_format: u32) -> bool {
+    matches!(vk_format, 131..=146)
 }
 
 pub(super) const fn vk_format_texel_bytes(vk_format: u32) -> u64 {
