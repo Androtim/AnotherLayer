@@ -11392,3 +11392,154 @@ fn entry631_named_pipe_overlapped_connect_iocp_and_broken_pipe() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn entry641_parse_proc_maps_mbi_reports_contiguous_free_regions() {
+    let maps = "\
+00400000-00410000 r-xp 00000000 08:00 1 /app
+7fff40000000-7fff40010000 ---p 00000000 00:00 0
+7fff80000000-7fff80100000 rw-p 00000000 00:00 0
+ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0 [vsyscall]
+";
+    // Free gap between 0x0041_0000 and 0x7fff_4000_0000 reports the full span, not one page.
+    let mbi_gap = parse_proc_maps_mbi(maps, 0x0041_0000, GUEST_MAX_USER_ADDR).unwrap();
+    assert_eq!(mbi_gap.base_address, 0x0041_0000);
+    assert_eq!(mbi_gap.state, MEM_FREE);
+    assert_eq!(mbi_gap.protect, PAGE_NOACCESS);
+    assert_eq!(mbi_gap.allocation_base, 0);
+    assert_eq!(
+        mbi_gap.region_size,
+        (0x7fff_4000_0000u64 - 0x0041_0000u64) as usize
+    );
+
+    // Free gap before a higher mapping starts at page_addr and ends at the mapping start.
+    let mbi_mid = parse_proc_maps_mbi(maps, 0x7fff_5000_0000, GUEST_MAX_USER_ADDR).unwrap();
+    assert_eq!(mbi_mid.state, MEM_FREE);
+    assert_eq!(
+        mbi_mid.region_size,
+        (0x7fff_8000_0000u64 - 0x7fff_5000_0000u64) as usize
+    );
+
+    // Free gap above the last user mapping is capped at GUEST_MAX_USER_ADDR (ignores [vsyscall]).
+    let mbi_tail = parse_proc_maps_mbi(maps, 0x7fff_9000_0000, GUEST_MAX_USER_ADDR).unwrap();
+    assert_eq!(mbi_tail.state, MEM_FREE);
+    assert_eq!(
+        mbi_tail.region_size,
+        (GUEST_MAX_USER_ADDR - 0x7fff_9000_0000) as usize
+    );
+
+    // Reserved (---p) and committed (rw-p) regions remain accurately reported.
+    let mbi_res = parse_proc_maps_mbi(maps, 0x7fff_4000_2000, GUEST_MAX_USER_ADDR).unwrap();
+    assert_eq!(mbi_res.state, MEM_RESERVE);
+    assert_eq!(mbi_res.allocation_base, 0x7fff_4000_0000);
+    assert_eq!(mbi_res.region_size, 0xE000);
+
+    let mbi_rw = parse_proc_maps_mbi(maps, 0x7fff_8001_0000, GUEST_MAX_USER_ADDR).unwrap();
+    assert_eq!(mbi_rw.state, MEM_COMMIT);
+    assert_eq!(mbi_rw.protect, PAGE_READWRITE);
+    assert_eq!(mbi_rw.region_size, 0xF_0000);
+
+    // Addresses at or above max_user_addr return None.
+    assert!(parse_proc_maps_mbi(maps, GUEST_MAX_USER_ADDR, GUEST_MAX_USER_ADDR).is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn entry641_move_file_with_progress_w_routed_and_replaces_in_place() {
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _teb = GuestTeb::install().expect("install GuestTeb");
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    let dir =
+        std::env::temp_dir().join(format!("al_entry641_move_progress_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let env = build_unit_test_exec_env(&dir);
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+
+    for dll in ["kernel32.dll", "kernelbase.dll"] {
+        let target = resolve_linux_hle_target(&env, dll, "MoveFileWithProgressW");
+        assert_eq!(
+            target,
+            Some(hle_move_file_with_progress_w as *const () as usize as u64)
+        );
+    }
+
+    let tmp_path = dir.join("bundle.7z.tmp");
+    let dst_path = dir.join("bundle.7z");
+    fs::write(&tmp_path, b"new-archive-bytes").unwrap();
+    fs::write(&dst_path, b"old-archive-bytes").unwrap();
+
+    let src_rel = tmp_path.to_string_lossy().into_owned();
+    let dst_rel = dst_path.to_string_lossy().into_owned();
+    let src_w: Vec<u16> = src_rel.encode_utf16().chain(std::iter::once(0)).collect();
+    let dst_w: Vec<u16> = dst_rel.encode_utf16().chain(std::iter::once(0)).collect();
+
+    // Without MOVEFILE_REPLACE_EXISTING (0x1), colliding destination fails with ERROR_ALREADY_EXISTS.
+    assert_eq!(
+        unsafe {
+            hle_move_file_with_progress_w(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                0,
+            )
+        },
+        0
+    );
+    assert_eq!(get_last_error(), ERROR_ALREADY_EXISTS);
+    assert_eq!(fs::read(&dst_path).unwrap(), b"old-archive-bytes");
+
+    // With MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED (0x3), rename replaces in place.
+    assert_eq!(
+        unsafe {
+            hle_move_file_with_progress_w(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                MOVEFILE_REPLACE_EXISTING_FLAG | MOVEFILE_COPY_ALLOWED_FLAG,
+            )
+        },
+        1
+    );
+    assert_eq!(get_last_error(), 0);
+    assert!(!tmp_path.exists());
+    assert_eq!(fs::read(&dst_path).unwrap(), b"new-archive-bytes");
+
+    // Move onto a deleted destination with flags=0 also succeeds (7z DeleteFileW + MoveFileWithProgressW path).
+    fs::write(&tmp_path, b"updated-archive-bytes").unwrap();
+    fs::remove_file(&dst_path).unwrap();
+    assert_eq!(
+        unsafe {
+            hle_move_file_with_progress_w(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                0,
+            )
+        },
+        1
+    );
+    assert_eq!(get_last_error(), 0);
+    assert!(!tmp_path.exists());
+    assert_eq!(fs::read(&dst_path).unwrap(), b"updated-archive-bytes");
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -4552,16 +4552,50 @@ unsafe extern "win64" fn hle_virtual_query(
     mbi_sz
 }
 
-fn query_proc_self_maps_mbi(page_addr: u64) -> Option<MemoryBasicInformation> {
-    let maps = fs::read_to_string("/proc/self/maps").ok()?;
+const GUEST_MAX_USER_ADDR: u64 = 0x0000_7FFF_FFFF_0000;
+
+fn parse_proc_maps_mbi(
+    maps: &str,
+    page_addr: u64,
+    max_user_addr: u64,
+) -> Option<MemoryBasicInformation> {
     for line in maps.lines() {
         let mut parts = line.split_whitespace();
-        let range = parts.next()?;
-        let perms = parts.next()?;
-        let (start_s, end_s) = range.split_once('-')?;
-        let start = u64::from_str_radix(start_s, 16).ok()?;
-        let end = u64::from_str_radix(end_s, 16).ok()?;
-        if page_addr >= start && page_addr < end {
+        let Some(range) = parts.next() else {
+            continue;
+        };
+        let Some(perms) = parts.next() else {
+            continue;
+        };
+        let Some((start_s, end_s)) = range.split_once('-') else {
+            continue;
+        };
+        let Ok(start) = u64::from_str_radix(start_s, 16) else {
+            continue;
+        };
+        let Ok(end) = u64::from_str_radix(end_s, 16) else {
+            continue;
+        };
+        if page_addr < start {
+            if page_addr >= max_user_addr {
+                return None;
+            }
+            let free_end = start.min(max_user_addr);
+            if free_end > page_addr {
+                return Some(MemoryBasicInformation {
+                    base_address: page_addr,
+                    allocation_base: 0,
+                    allocation_protect: 0,
+                    partition_id: 0,
+                    region_size: (free_end - page_addr) as usize,
+                    state: MEM_FREE,
+                    protect: PAGE_NOACCESS,
+                    type_: 0,
+                });
+            }
+            return None;
+        }
+        if page_addr < end {
             let r = perms.as_bytes().first() == Some(&b'r');
             let w = perms.as_bytes().get(1) == Some(&b'w');
             let x = perms.as_bytes().get(2) == Some(&b'x');
@@ -4595,7 +4629,24 @@ fn query_proc_self_maps_mbi(page_addr: u64) -> Option<MemoryBasicInformation> {
             });
         }
     }
+    if page_addr < max_user_addr {
+        return Some(MemoryBasicInformation {
+            base_address: page_addr,
+            allocation_base: 0,
+            allocation_protect: 0,
+            partition_id: 0,
+            region_size: (max_user_addr - page_addr) as usize,
+            state: MEM_FREE,
+            protect: PAGE_NOACCESS,
+            type_: 0,
+        });
+    }
     None
+}
+
+fn query_proc_self_maps_mbi(page_addr: u64) -> Option<MemoryBasicInformation> {
+    let maps = fs::read_to_string("/proc/self/maps").ok()?;
+    parse_proc_maps_mbi(&maps, page_addr, GUEST_MAX_USER_ADDR)
 }
 
 unsafe extern "win64" fn hle_create_file_mapping2(
@@ -10875,6 +10926,26 @@ unsafe extern "win64" fn hle_move_file_ex_a(src: *const u8, dst: *const u8, flag
     )
 }
 
+unsafe extern "win64" fn hle_move_file_with_progress_w(
+    src: *const u16,
+    dst: *const u16,
+    _progress_routine: *const c_void,
+    _data: *mut c_void,
+    flags: u32,
+) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    move_file_impl(
+        &env,
+        "MoveFileWithProgressW",
+        read_wstr(src),
+        dst.is_null(),
+        if dst.is_null() { None } else { read_wstr(dst) },
+        flags,
+    )
+}
+
 unsafe extern "win64" fn hle_replace_file_w(
     replaced: *const u16,
     replacement: *const u16,
@@ -11625,6 +11696,9 @@ fn resolve_linux_hle_target(
             "CreateProcessA" => return Some(hle_create_process_a as *const () as usize as u64),
             "CreateProcessW" => return Some(hle_create_process_w as *const () as usize as u64),
             "ConnectNamedPipe" => return Some(hle_connect_named_pipe as *const () as usize as u64),
+            "MoveFileWithProgressW" => {
+                return Some(hle_move_file_with_progress_w as *const () as usize as u64);
+            }
             _ => {}
         }
     }
