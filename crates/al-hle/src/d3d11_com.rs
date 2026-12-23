@@ -6149,6 +6149,196 @@ unsafe fn ctx_clear_rtv_impl(
     s.record_call("ID3D11DeviceContext::ClearRenderTargetView");
 }
 
+unsafe fn ctx_clear_uav_bits_impl(
+    this: *mut D3d11ComObject,
+    p_uav: *mut D3d11ComObject,
+    vals: [u32; 4],
+    api_name: &'static str,
+) {
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    let Some(uav_obj) = valid_obj(p_uav) else {
+        return;
+    };
+    let s = obj.payload.state();
+    let mut inner_guard = s
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let inner = &mut *inner_guard;
+    let Some(view) = inner.views.get(&uav_obj.payload.object_id()).cloned() else {
+        return;
+    };
+    let D3d11ViewKind::Uav(uav_desc) = view.kind else {
+        return;
+    };
+    let Some(res_meta) = inner
+        .resources
+        .get(&view.resource_id)
+        .map(|r| r.meta.clone())
+    else {
+        return;
+    };
+    let mut deferred_guard = match &obj.payload {
+        D3d11Payload::DeferredDeviceContext { deferred, .. } => Some(
+            deferred
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ),
+        D3d11Payload::DeviceContext(_) => None,
+        _ => return,
+    };
+    let (pending, dirty_gpu) = match deferred_guard.as_deref_mut() {
+        Some(d) => {
+            if ctx_should_skip_for_predication(inner, &d.ctx, s.bridge.vk_device_available()) {
+                return;
+            }
+            (&mut d.pending, Some(&mut d.dirty_gpu_res_ids))
+        }
+        None => {
+            if ctx_should_skip_for_predication(inner, &inner.ctx, s.bridge.vk_device_available()) {
+                return;
+            }
+            (&mut inner.pending, None)
+        }
+    };
+    pending.referenced_res_ids.insert(view.resource_id);
+    mark_res_gpu_dirty(&mut inner.resources, dirty_gpu, view.resource_id);
+    match res_meta {
+        D3d11ResourceMeta::Buffer { desc } => {
+            let (offset, size) =
+                buffer_view_byte_range(inner.resources.get(&view.resource_id), &view.kind);
+            if size > 0 {
+                let is_raw = uav_desc.view_dimension == 1 && (uav_desc.data[2] & 1) != 0;
+                let elem_stride = if is_raw {
+                    4u32
+                } else if desc.structure_byte_stride > 0 {
+                    desc.structure_byte_stride
+                } else {
+                    dxgi_format_byte_size(uav_desc.format).max(4)
+                };
+                let pattern = if (vals[0] == vals[1] && vals[1] == vals[2] && vals[2] == vals[3])
+                    || elem_stride <= 4
+                {
+                    vals[0].to_le_bytes().to_vec()
+                } else {
+                    vals.iter().flat_map(|w| w.to_le_bytes()).collect()
+                };
+                pending.commands.push(D3d12ExecCommand::FillBuffer {
+                    dst_id: view.resource_id,
+                    dst_offset: offset,
+                    num_bytes: size,
+                    pattern,
+                });
+            }
+        }
+        D3d11ResourceMeta::Texture2D { desc } => {
+            let max_mip = desc.mip_levels.max(1).saturating_sub(1);
+            let mip_slice = uav_desc.data[0].min(max_mip);
+            let total_arr = desc.array_size.max(1);
+            let (first_slice, slice_count) =
+                if uav_desc.view_dimension == 3 || uav_desc.view_dimension == 5 {
+                    let first = uav_desc.data[1].min(total_arr.saturating_sub(1));
+                    let rem = total_arr.saturating_sub(first);
+                    let cnt = if uav_desc.data[2] == 0 || uav_desc.data[2] == u32::MAX {
+                        rem
+                    } else {
+                        uav_desc.data[2].min(rem)
+                    };
+                    (first, cnt.max(1))
+                } else {
+                    (0, 1)
+                };
+            for slice in first_slice..first_slice.saturating_add(slice_count) {
+                pending.commands.push(D3d12ExecCommand::ClearTextureRegion {
+                    dst_id: view.resource_id,
+                    mip_slice,
+                    array_slice: slice,
+                    color_bits: vals,
+                    dst_box: None,
+                });
+            }
+        }
+        D3d11ResourceMeta::Texture3D { desc } => {
+            let max_mip = desc.mip_levels.max(1).saturating_sub(1);
+            let mip_slice = uav_desc.data[0].min(max_mip);
+            let mw = mip_dim(desc.width, mip_slice);
+            let mh = mip_dim(desc.height, mip_slice);
+            let md = mip_dim(desc.depth, mip_slice);
+            let dst_box = if uav_desc.view_dimension == 8 {
+                let first_w = uav_desc.data[1];
+                let w_size = uav_desc.data[2];
+                if first_w == 0 && (w_size == 0 || w_size == u32::MAX || w_size >= md) {
+                    None
+                } else {
+                    let cf = first_w.min(md);
+                    let rem = md.saturating_sub(cf);
+                    let cs = if w_size == u32::MAX {
+                        rem
+                    } else {
+                        w_size.min(rem)
+                    };
+                    Some([0, 0, cf, mw, mh, cs])
+                }
+            } else {
+                None
+            };
+            pending.commands.push(D3d12ExecCommand::ClearTextureRegion {
+                dst_id: view.resource_id,
+                mip_slice,
+                array_slice: 0,
+                color_bits: vals,
+                dst_box,
+            });
+        }
+    }
+    drop(deferred_guard);
+    drop(inner_guard);
+    s.record_call(api_name);
+}
+
+unsafe fn ctx_clear_uav_uint_impl(
+    this: *mut D3d11ComObject,
+    p_uav: *mut D3d11ComObject,
+    values: *const u32,
+) {
+    if !is_valid_slice_range(values, 4) {
+        return;
+    }
+    let vals = ptr::read_unaligned(values.cast::<[u32; 4]>());
+    ctx_clear_uav_bits_impl(
+        this,
+        p_uav,
+        vals,
+        "ID3D11DeviceContext::ClearUnorderedAccessViewUint",
+    );
+}
+
+unsafe fn ctx_clear_uav_float_impl(
+    this: *mut D3d11ComObject,
+    p_uav: *mut D3d11ComObject,
+    values: *const f32,
+) {
+    if !is_valid_slice_range(values, 4) {
+        return;
+    }
+    let floats = ptr::read_unaligned(values.cast::<[f32; 4]>());
+    let vals = [
+        floats[0].to_bits(),
+        floats[1].to_bits(),
+        floats[2].to_bits(),
+        floats[3].to_bits(),
+    ];
+    ctx_clear_uav_bits_impl(
+        this,
+        p_uav,
+        vals,
+        "ID3D11DeviceContext::ClearUnorderedAccessViewFloat",
+    );
+}
+
 unsafe fn ctx_clear_dsv_impl(
     this: *mut D3d11ComObject,
     p_dsv: *mut D3d11ComObject,
@@ -8851,6 +9041,10 @@ fn clone_and_remap_command(cmd: &D3d12ExecCommand, map: &BTreeMap<u64, u64>) -> 
             *src_id = remap_scratch_id(*src_id, map);
             *dst_id = remap_scratch_id(*dst_id, map);
         }
+        D3d12ExecCommand::ClearTextureRegion { dst_id, .. }
+        | D3d12ExecCommand::FillBuffer { dst_id, .. } => {
+            *dst_id = remap_scratch_id(*dst_id, map);
+        }
         D3d12ExecCommand::SetRenderTargets { rtvs, dsv } => {
             for rt in rtvs {
                 rt.resource_id = remap_scratch_id(rt.resource_id, map);
@@ -9677,6 +9871,8 @@ d11p_abi_fn!(cx_copy_sub(t: *mut D3d11ComObject, d: *mut D3d11ComObject, ds: u32
 d11p_abi_fn!(cx_copy_res(t: *mut D3d11ComObject, d: *mut D3d11ComObject, s: *mut D3d11ComObject) => ctx_copy_resource_impl);
 d11p_abi_fn!(cx_upd(t: *mut D3d11ComObject, d: *mut D3d11ComObject, ds: u32, b: *const D3d11Box, p: *const c_void, rp: u32, dp: u32) => ctx_update_subresource_impl);
 d11p_abi_fn!(cx_clr_rtv(t: *mut D3d11ComObject, rtv: *mut D3d11ComObject, c: *const f32) => ctx_clear_rtv_impl);
+d11p_abi_fn!(cx_clr_uav_u(t: *mut D3d11ComObject, uav: *mut D3d11ComObject, v: *const u32) => ctx_clear_uav_uint_impl);
+d11p_abi_fn!(cx_clr_uav_f(t: *mut D3d11ComObject, uav: *mut D3d11ComObject, v: *const f32) => ctx_clear_uav_float_impl);
 d11p_abi_fn!(cx_resolve(t: *mut D3d11ComObject, d: *mut D3d11ComObject, ds: u32, s: *mut D3d11ComObject, ss: u32, fmt: u32) => ctx_resolve_subresource_impl);
 d11p_abi_fn!(cx_clr_dsv(t: *mut D3d11ComObject, dsv: *mut D3d11ComObject, f: u32, d: f32, st: u8) => ctx_clear_dsv_impl);
 d11p_abi_fn!(cx_cs_srv(t: *mut D3d11ComObject, s: u32, n: u32, pp: *const *mut D3d11ComObject) => ctx_cs_set_srvs_impl);
@@ -10149,6 +10345,8 @@ static VTBL_DEVICE_CONTEXT1: VTable<134> = {
     t[47] = cx_copy_res as *const () as *const c_void;
     t[48] = cx_upd as *const () as *const c_void;
     t[50] = cx_clr_rtv as *const () as *const c_void;
+    t[51] = cx_clr_uav_u as *const () as *const c_void;
+    t[52] = cx_clr_uav_f as *const () as *const c_void;
     t[53] = cx_clr_dsv as *const () as *const c_void;
     t[54] = cx_gen_mips as *const () as *const c_void;
     t[57] = cx_resolve as *const () as *const c_void;
@@ -14684,6 +14882,185 @@ mod dual_src_blend_tests {
             for p in objs {
                 release_impl(p);
             }
+            release_impl(ctx_raw);
+            release_impl(dev_raw);
+        }
+    }
+
+    #[test]
+    fn entry728_clear_uav_float_and_uint_emit_clear_texture_region_and_fill_buffer() {
+        let bridge = make_entry723_bridge();
+        let (dev_raw, ctx_raw) =
+            create_d3d11_device_with_bridge(&bridge, 1, D3D_FEATURE_LEVEL_11_0, 0, 1);
+        unsafe {
+            // Verify vtable slots 51 (ClearUnorderedAccessViewUint) and 52
+            // (ClearUnorderedAccessViewFloat) are wired to real handlers, not the no-op stub.
+            assert_ne!(VTBL_DEVICE_CONTEXT1.0[51], s_vd());
+            assert_ne!(VTBL_DEVICE_CONTEXT1.0[52], s_vd());
+
+            // 1. Texture2D (array_size=2, mip_levels=2, RGBA8_UNORM, SRV|UAV) cleared via slot 52.
+            let tex_desc = D3d11Texture2dDesc {
+                width: 64,
+                height: 64,
+                mip_levels: 2,
+                array_size: 2,
+                format: 28, // DXGI_FORMAT_R8G8B8A8_UNORM
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                usage: D3D11_USAGE_DEFAULT,
+                bind_flags: D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+            };
+            let mut tex_ptr: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_texture2d_impl(dev_raw, &tex_desc, ptr::null(), &mut tex_ptr),
+                S_OK
+            );
+            let tex_obj = tex_ptr.cast::<D3d11ComObject>();
+            let tex_id = (*tex_obj).payload.resource_id().unwrap();
+
+            // Single-slice Texture2D UAV on mip 0 -> ClearUnorderedAccessViewFloat([0, 0, 0, 0]).
+            let uav2d_desc = D3d11UnorderedAccessViewDesc {
+                format: 28,
+                view_dimension: 4, // TEXTURE2D
+                data: [0, 0, 0],
+            };
+            let mut uav2d_ptr: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_uav_impl(dev_raw, tex_obj, &uav2d_desc, &mut uav2d_ptr),
+                S_OK
+            );
+            let uav2d_obj = uav2d_ptr.cast::<D3d11ComObject>();
+            let zero_f = [0.0f32, 0.0, 0.0, 0.0];
+            ctx_clear_uav_float_impl(ctx_raw, uav2d_obj, zero_f.as_ptr());
+
+            // Texture2DArray UAV covering mip 1, slices 0..2 -> non-zero float clear.
+            let uav_arr_desc = D3d11UnorderedAccessViewDesc {
+                format: 28,
+                view_dimension: 5, // TEXTURE2DARRAY
+                data: [1, 0, 2],
+            };
+            let mut uav_arr_ptr: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_uav_impl(dev_raw, tex_obj, &uav_arr_desc, &mut uav_arr_ptr),
+                S_OK
+            );
+            let uav_arr_obj = uav_arr_ptr.cast::<D3d11ComObject>();
+            let color_f = [0.25f32, 0.5, 0.75, 1.0];
+            ctx_clear_uav_float_impl(ctx_raw, uav_arr_obj, color_f.as_ptr());
+
+            // 2. Buffer UAV cleared via ClearUnorderedAccessViewUint.
+            let buf_desc = D3d11BufferDesc {
+                byte_width: 64,
+                usage: D3D11_USAGE_DEFAULT,
+                bind_flags: D3D11_BIND_UNORDERED_ACCESS,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+                structure_byte_stride: 4,
+            };
+            let mut buf_ptr: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_buffer_impl(dev_raw, &buf_desc, ptr::null(), &mut buf_ptr),
+                S_OK
+            );
+            let buf_obj = buf_ptr.cast::<D3d11ComObject>();
+            let buf_id = (*buf_obj).payload.resource_id().unwrap();
+            let uav_buf_desc = D3d11UnorderedAccessViewDesc {
+                format: 42,        // DXGI_FORMAT_R32_UINT
+                view_dimension: 1, // BUFFER
+                data: [2, 8, 0],   // FirstElement=2, NumElements=8 => offset=8, size=32
+            };
+            let mut uav_buf_ptr: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_uav_impl(dev_raw, buf_obj, &uav_buf_desc, &mut uav_buf_ptr),
+                S_OK
+            );
+            let uav_buf_obj = uav_buf_ptr.cast::<D3d11ComObject>();
+            let val_u = [0xDEAD_BEEFu32; 4];
+            ctx_clear_uav_uint_impl(ctx_raw, uav_buf_obj, val_u.as_ptr());
+
+            // Null/invalid pointers must be safely ignored.
+            ctx_clear_uav_float_impl(ctx_raw, ptr::null_mut(), zero_f.as_ptr());
+            ctx_clear_uav_float_impl(ctx_raw, uav2d_obj, ptr::null());
+            ctx_clear_uav_uint_impl(ctx_raw, ptr::null_mut(), val_u.as_ptr());
+            ctx_clear_uav_uint_impl(ctx_raw, uav_buf_obj, ptr::null());
+
+            let state = (*ctx_raw).payload.state();
+            let inner = state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(inner.resources.get(&tex_id).unwrap().gpu_dirty);
+            assert!(inner.resources.get(&buf_id).unwrap().gpu_dirty);
+            assert_eq!(inner.pending.commands.len(), 4);
+            match &inner.pending.commands[0] {
+                D3d12ExecCommand::ClearTextureRegion {
+                    dst_id,
+                    mip_slice,
+                    array_slice,
+                    color_bits,
+                    dst_box,
+                } => {
+                    assert_eq!(*dst_id, tex_id);
+                    assert_eq!(*mip_slice, 0);
+                    assert_eq!(*array_slice, 0);
+                    assert_eq!(*color_bits, [0u32; 4]);
+                    assert_eq!(*dst_box, None);
+                }
+                other => panic!("expected ClearTextureRegion for 2D UAV clear, got {other:?}"),
+            }
+            for (idx, expected_slice) in [(1usize, 0u32), (2usize, 1u32)] {
+                match &inner.pending.commands[idx] {
+                    D3d12ExecCommand::ClearTextureRegion {
+                        dst_id,
+                        mip_slice,
+                        array_slice,
+                        color_bits,
+                        dst_box,
+                    } => {
+                        assert_eq!(*dst_id, tex_id);
+                        assert_eq!(*mip_slice, 1);
+                        assert_eq!(*array_slice, expected_slice);
+                        assert_eq!(
+                            *color_bits,
+                            [
+                                0.25f32.to_bits(),
+                                0.5f32.to_bits(),
+                                0.75f32.to_bits(),
+                                1.0f32.to_bits()
+                            ]
+                        );
+                        assert_eq!(*dst_box, None);
+                    }
+                    other => {
+                        panic!("expected ClearTextureRegion for 2DArray slice, got {other:?}")
+                    }
+                }
+            }
+            match &inner.pending.commands[3] {
+                D3d12ExecCommand::FillBuffer {
+                    dst_id,
+                    dst_offset,
+                    num_bytes,
+                    pattern,
+                } => {
+                    assert_eq!(*dst_id, buf_id);
+                    assert_eq!(*dst_offset, 8);
+                    assert_eq!(*num_bytes, 32);
+                    assert_eq!(pattern.as_slice(), &0xDEAD_BEEFu32.to_le_bytes());
+                }
+                other => panic!("expected FillBuffer for Buffer UAV clear, got {other:?}"),
+            }
+            drop(inner);
+
+            release_impl(uav_buf_obj);
+            release_impl(buf_obj);
+            release_impl(uav_arr_obj);
+            release_impl(uav2d_obj);
+            release_impl(tex_obj);
             release_impl(ctx_raw);
             release_impl(dev_raw);
         }
