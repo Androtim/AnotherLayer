@@ -8270,15 +8270,19 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 format!("OpImageSparseTexelsResident result type %{res_ty} must be OpTypeBool"),
             ));
         }
-        if let Some(&code_ty) = id_types.get(&code_id) {
-            if int_types.get(&code_ty).copied() != Some(32) {
-                return Err(AlError::parse(
-                    "shader::spirv",
-                    format!(
-                        "OpImageSparseTexelsResident resident code %{code_id} must be a 32-bit integer"
-                    ),
-                ));
-            }
+        let Some(&code_ty) = id_types.get(&code_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpImageSparseTexelsResident resident code %{code_id} is undefined"),
+            ));
+        };
+        if int_types.get(&code_ty).copied() != Some(32) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpImageSparseTexelsResident resident code %{code_id} must be a 32-bit integer"
+                ),
+            ));
         }
     }
     if uses_demote_ops {

@@ -571,18 +571,16 @@ fn resolve_branch_target(
     word_to_idx: &BTreeMap<usize, usize>,
     start_idx_to_block: &BTreeMap<usize, BlockId>,
 ) -> Result<BlockId, AlError> {
-    let next_word = insn.word_offset + insn.word_len;
-    let target_word_signed = (next_word as isize) + isize::from(simm16);
-    if target_word_signed < 0 {
+    let next_word = insn.word_offset.saturating_add(insn.word_len);
+    let Some(target_word) = next_word.checked_add_signed(isize::from(simm16)) else {
         return Err(AlError::parse(
             "shader::ir",
             format!(
-                "negative RDNA2 branch target from word {}",
+                "out-of-range RDNA2 branch target from word {}",
                 insn.word_offset
             ),
         ));
-    }
-    let target_word = target_word_signed as usize;
+    };
     let target_idx = word_to_idx.get(&target_word).copied().ok_or_else(|| {
         AlError::parse(
             "shader::ir",
@@ -674,17 +672,21 @@ pub fn lift_rdna2_to_ir_with_inputs(
                 | ScalarCtrlOp::SCbranchScc1
                 | ScalarCtrlOp::SCbranchVccz
                 | ScalarCtrlOp::SCbranchVccnz => {
-                    let target_word = ((insn.word_offset + insn.word_len) as isize
-                        + isize::from(simm16)) as usize;
-                    if let Some(&target_idx) = word_to_idx.get(&target_word) {
-                        entry_is_target |= target_idx == 0;
-                        if target_idx <= idx && op != ScalarCtrlOp::SBranch {
-                            bottom_latches
-                                .entry(target_idx)
-                                .or_default()
-                                .push(insn.word_offset);
+                    if let Some(target_word) = insn
+                        .word_offset
+                        .saturating_add(insn.word_len)
+                        .checked_add_signed(isize::from(simm16))
+                    {
+                        if let Some(&target_idx) = word_to_idx.get(&target_word) {
+                            entry_is_target |= target_idx == 0;
+                            if target_idx <= idx && op != ScalarCtrlOp::SBranch {
+                                bottom_latches
+                                    .entry(target_idx)
+                                    .or_default()
+                                    .push(insn.word_offset);
+                            }
+                            leaders.insert(target_idx);
                         }
-                        leaders.insert(target_idx);
                     }
                     if idx + 1 < insns.len() {
                         leaders.insert(idx + 1);
@@ -859,12 +861,14 @@ pub fn lift_rdna2_to_ir_with_inputs(
                 let (exits, mut outside): (Vec<_>, Vec<_>) = blk_preds
                     .into_iter()
                     .partition(|&p| p >= header && p < cur_blk);
-                outside.push(join_forward_edges(
-                    &mut module,
-                    cur_blk,
-                    &exits,
-                    &mut exit_states,
-                )?);
+                if !exits.is_empty() {
+                    outside.push(join_forward_edges(
+                        &mut module,
+                        cur_blk,
+                        &exits,
+                        &mut exit_states,
+                    )?);
+                }
                 blk_preds = outside;
                 join_guards = true;
             }
@@ -1413,18 +1417,13 @@ pub fn lift_rdna2_to_ir_with_inputs(
                             }
                         }
                         MemOp::BufferAtomicAdd => {
-                            let idx_val = state
-                                .vgpr_val
-                                .get(addr_reg)
-                                .map(|(v, _)| *v)
-                                .unwrap_or_else(|| {
-                                    module.push_op(
-                                        cur_blk,
-                                        IrType::U32,
-                                        IrOp::ConstU32(0),
-                                        StageTag::Shared,
-                                    )
-                                });
+                            let idx_val = resolve_operand_u32(
+                                &mut module,
+                                cur_blk,
+                                Rdna2Operand::Vgpr(*addr_reg),
+                                &state.vgpr_val,
+                                &state.sgpr_val,
+                            );
                             let val = resolve_operand_u32(
                                 &mut module,
                                 cur_blk,
@@ -1448,18 +1447,13 @@ pub fn lift_rdna2_to_ir_with_inputs(
                         | MemOp::GlobalLoadDword
                         | MemOp::BufferStoreDword
                         | MemOp::GlobalStoreDword => {
-                            let idx_val = state
-                                .vgpr_val
-                                .get(addr_reg)
-                                .map(|(v, _)| *v)
-                                .unwrap_or_else(|| {
-                                    module.push_op(
-                                        cur_blk,
-                                        IrType::U32,
-                                        IrOp::ConstU32(0),
-                                        StageTag::Shared,
-                                    )
-                                });
+                            let idx_val = resolve_operand_u32(
+                                &mut module,
+                                cur_blk,
+                                Rdna2Operand::Vgpr(*addr_reg),
+                                &state.vgpr_val,
+                                &state.sgpr_val,
+                            );
                             let is_u32_buf = module
                                 .bindings
                                 .iter()
@@ -1779,18 +1773,13 @@ pub fn lift_rdna2_to_ir_with_inputs(
                             .find(|b| b.binding == image_binding)
                             .is_some_and(|b| matches!(b.kind, BindingKind::SampledImage2dArray));
                         let texel = if is_bindless {
-                            let image_index = state
-                                .sgpr_val
-                                .get(&desc.srsrc_sgpr)
-                                .map(|(id, _)| *id)
-                                .unwrap_or_else(|| {
-                                    module.push_op(
-                                        cur_blk,
-                                        IrType::U32,
-                                        IrOp::ConstU32(0),
-                                        StageTag::Shared,
-                                    )
-                                });
+                            let image_index = resolve_operand_u32(
+                                &mut module,
+                                cur_blk,
+                                Rdna2Operand::Sgpr(desc.srsrc_sgpr),
+                                &state.vgpr_val,
+                                &state.sgpr_val,
+                            );
                             module.telemetry.bindless_image_samples += 1;
                             module.push_op(
                                 cur_blk,
@@ -1916,6 +1905,15 @@ pub fn lift_rdna2_to_ir_with_inputs(
                     }
                     ScalarCtrlOp::SCbranchVccz | ScalarCtrlOp::SCbranchVccnz => {
                         let target = target_block(insn, *simm16)?;
+                        if b_idx + 1 >= ranges.len() {
+                            return Err(AlError::parse(
+                                "shader::ir",
+                                format!(
+                                    "conditional branch at word {} has no fallthrough block",
+                                    insn.word_offset
+                                ),
+                            ));
+                        }
                         let fall = BlockId((b_idx + 1) as u32);
                         let cond = state.vcc_cond.unwrap_or_else(|| {
                             module.push_op(
@@ -1941,6 +1939,15 @@ pub fn lift_rdna2_to_ir_with_inputs(
                     }
                     ScalarCtrlOp::SCbranchScc0 | ScalarCtrlOp::SCbranchScc1 => {
                         let target = target_block(insn, *simm16)?;
+                        if b_idx + 1 >= ranges.len() {
+                            return Err(AlError::parse(
+                                "shader::ir",
+                                format!(
+                                    "conditional branch at word {} has no fallthrough block",
+                                    insn.word_offset
+                                ),
+                            ));
+                        }
                         let fall = BlockId((b_idx + 1) as u32);
                         let cond = state.scc_cond.unwrap_or_else(|| {
                             module.push_op(
@@ -2065,6 +2072,9 @@ pub fn lift_rdna2_to_ir_with_inputs(
         let Some(hdr_idx) = module.blocks.iter().position(|b| b.id == hdr_blk) else {
             continue;
         };
+        if hdr_idx > latch_idx {
+            continue;
+        }
         for inst in &mut module.blocks[hdr_idx].ops {
             if let IrOp::Phi { incoming } = &mut inst.op {
                 for (pred, _) in incoming.iter_mut() {
@@ -2935,8 +2945,7 @@ fn resolve_operand_f32(
                 IrOp::BitcastU32ToF32(id),
                 StageTag::Shared,
             ),
-            Some((id, _)) => id,
-            None => module.push_op(entry, IrType::F32, IrOp::ConstF32(0.0), StageTag::Shared),
+            _ => module.push_op(entry, IrType::F32, IrOp::ConstF32(0.0), StageTag::Shared),
         },
         Rdna2Operand::Sgpr(s) => match sgpr_val.get(&s).copied() {
             Some((id, IrType::F32)) => id,
@@ -2946,8 +2955,7 @@ fn resolve_operand_f32(
                 IrOp::BitcastU32ToF32(id),
                 StageTag::Shared,
             ),
-            Some((id, _)) => id,
-            None => module.push_op(entry, IrType::F32, IrOp::ConstF32(0.0), StageTag::Shared),
+            _ => module.push_op(entry, IrType::F32, IrOp::ConstF32(0.0), StageTag::Shared),
         },
         Rdna2Operand::InlineFloatBits(bits) | Rdna2Operand::Literal32(bits) => module.push_op(
             entry,
@@ -3098,8 +3106,7 @@ fn resolve_operand_u32(
                 IrOp::BitcastF32ToU32(id),
                 StageTag::Shared,
             ),
-            Some((id, _)) => id,
-            None => module.push_op(entry, IrType::U32, IrOp::ConstU32(0), StageTag::Shared),
+            _ => module.push_op(entry, IrType::U32, IrOp::ConstU32(0), StageTag::Shared),
         },
         Rdna2Operand::Sgpr(s) => match sgpr_val.get(&s).copied() {
             Some((id, IrType::U32)) => id,
@@ -3109,8 +3116,7 @@ fn resolve_operand_u32(
                 IrOp::BitcastF32ToU32(id),
                 StageTag::Shared,
             ),
-            Some((id, _)) => id,
-            None => module.push_op(entry, IrType::U32, IrOp::ConstU32(0), StageTag::Shared),
+            _ => module.push_op(entry, IrType::U32, IrOp::ConstU32(0), StageTag::Shared),
         },
         Rdna2Operand::InlineInt(i) => module.push_op(
             entry,

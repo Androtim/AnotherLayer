@@ -792,23 +792,24 @@ impl SpvInst {
     /// Returns `false` if the instruction has an unrecognized layout so callers can bail safely.
     fn visit_used_ids_mut<F: FnMut(&mut u32)>(&mut self, mut f: F) -> bool {
         match self.op {
+            OP_TYPE_VOID
+            | OP_TYPE_BOOL
+            | OP_TYPE_SAMPLER
+            | OP_TYPE_RAY_QUERY_KHR
+            | OP_TYPE_ACCELERATION_STRUCTURE_KHR
+            | OP_LABEL => !self.ops.is_empty(),
+            OP_TYPE_INT => self.ops.len() >= 3,
+            OP_TYPE_FLOAT => self.ops.len() >= 2,
             OP_CAPABILITY
             | OP_EXTENSION
             | OP_EXT_INST_IMPORT
             | OP_MEMORY_MODEL
             | OP_EXECUTION_MODE
-            | OP_TYPE_VOID
-            | OP_TYPE_BOOL
-            | OP_TYPE_INT
-            | OP_TYPE_FLOAT
-            | OP_TYPE_RAY_QUERY_KHR
-            | OP_TYPE_ACCELERATION_STRUCTURE_KHR
             | OP_CONSTANT_TRUE
             | OP_CONSTANT_FALSE
             | OP_CONSTANT
             | OP_CONSTANT_NULL
             | OP_UNDEF
-            | OP_LABEL
             | OP_RETURN
             | OP_KILL
             | OP_IGNORE_INTERSECTION_KHR
@@ -819,6 +820,16 @@ impl SpvInst {
             | OP_EMIT_VERTEX
             | OP_END_PRIMITIVE
             | OP_FUNCTION_END => {
+                if self.op == OP_CONSTANT && self.ops.len() < 3 {
+                    return false;
+                }
+                if matches!(
+                    self.op,
+                    OP_CONSTANT_TRUE | OP_CONSTANT_FALSE | OP_CONSTANT_NULL | OP_UNDEF
+                ) && self.ops.len() < 2
+                {
+                    return false;
+                }
                 if matches!(
                     self.op,
                     OP_CONSTANT_TRUE
@@ -885,44 +896,54 @@ impl SpvInst {
                 true
             }
             OP_TYPE_VECTOR | OP_TYPE_MATRIX => {
-                if let Some(c) = self.ops.get_mut(1) {
-                    f(c);
+                if self.ops.len() < 3 {
+                    return false;
                 }
+                f(&mut self.ops[1]);
                 true
             }
             OP_TYPE_IMAGE => {
-                if let Some(s) = self.ops.get_mut(1) {
-                    f(s);
+                if self.ops.len() < 2 {
+                    return false;
                 }
+                f(&mut self.ops[1]);
                 true
             }
-            OP_TYPE_SAMPLER => true,
             OP_TYPE_SAMPLED_IMAGE | OP_TYPE_RUNTIME_ARRAY => {
-                if let Some(e) = self.ops.get_mut(1) {
-                    f(e);
+                if self.ops.len() < 2 {
+                    return false;
                 }
+                f(&mut self.ops[1]);
                 true
             }
             OP_TYPE_ARRAY => {
-                if self.ops.len() >= 3 {
-                    f(&mut self.ops[1]);
-                    f(&mut self.ops[2]);
+                if self.ops.len() < 3 {
+                    return false;
                 }
+                f(&mut self.ops[1]);
+                f(&mut self.ops[2]);
                 true
             }
             OP_TYPE_STRUCT | OP_TYPE_FUNCTION => {
+                if self.ops.is_empty() {
+                    return false;
+                }
                 for a in self.ops.iter_mut().skip(1) {
                     f(a);
                 }
                 true
             }
             OP_TYPE_POINTER => {
-                if let Some(p) = self.ops.get_mut(2) {
-                    f(p);
+                if self.ops.len() < 3 {
+                    return false;
                 }
+                f(&mut self.ops[2]);
                 true
             }
             OP_CONSTANT_COMPOSITE => {
+                if self.ops.len() < 2 {
+                    return false;
+                }
                 f(&mut self.ops[0]);
                 for a in self.ops.iter_mut().skip(2) {
                     f(a);
@@ -930,19 +951,24 @@ impl SpvInst {
                 true
             }
             OP_FUNCTION => {
-                if self.ops.len() >= 4 {
-                    f(&mut self.ops[0]);
-                    f(&mut self.ops[3]);
+                if self.ops.len() < 4 {
+                    return false;
                 }
+                f(&mut self.ops[0]);
+                f(&mut self.ops[3]);
                 true
             }
             OP_FUNCTION_PARAMETER => {
-                if let Some(ty) = self.ops.get_mut(0) {
-                    f(ty);
+                if self.ops.len() < 2 {
+                    return false;
                 }
+                f(&mut self.ops[0]);
                 true
             }
             OP_VARIABLE => {
+                if self.ops.len() < 3 {
+                    return false;
+                }
                 f(&mut self.ops[0]);
                 if let Some(init) = self.ops.get_mut(3) {
                     f(init);
@@ -950,26 +976,50 @@ impl SpvInst {
                 true
             }
             OP_LOAD => {
+                if self.ops.len() < 3 {
+                    return false;
+                }
                 f(&mut self.ops[0]);
                 f(&mut self.ops[2]);
-                for a in self.ops.iter_mut().skip(4) {
+                // Memory operands start at ops[3]; if Aligned (0x02) is set, ops[4] is a literal alignment, not an ID.
+                let skip_start = if self.ops.get(3).is_some_and(|&mask| (mask & 0x02) != 0) {
+                    5
+                } else {
+                    4
+                };
+                for a in self.ops.iter_mut().skip(skip_start) {
                     f(a);
                 }
                 true
             }
             OP_STORE => {
+                if self.ops.len() < 2 {
+                    return false;
+                }
                 f(&mut self.ops[0]);
                 f(&mut self.ops[1]);
-                for a in self.ops.iter_mut().skip(3) {
+                // Memory operands start at ops[2]; if Aligned (0x02) is set, ops[3] is a literal alignment, not an ID.
+                let skip_start = if self.ops.get(2).is_some_and(|&mask| (mask & 0x02) != 0) {
+                    4
+                } else {
+                    3
+                };
+                for a in self.ops.iter_mut().skip(skip_start) {
                     f(a);
                 }
                 true
             }
             OP_INTERNAL_SLOT_LOAD => {
+                if self.ops.len() < 3 {
+                    return false;
+                }
                 f(&mut self.ops[0]);
                 true
             }
             OP_INTERNAL_SLOT_STORE => {
+                if self.ops.len() < 2 {
+                    return false;
+                }
                 f(&mut self.ops[1]);
                 true
             }
@@ -1075,28 +1125,31 @@ impl SpvInst {
                 true
             }
             OP_BRANCH => {
-                if let Some(t) = self.ops.get_mut(0) {
-                    f(t);
+                if self.ops.is_empty() {
+                    return false;
                 }
+                f(&mut self.ops[0]);
                 true
             }
             OP_BRANCH_CONDITIONAL => {
-                if self.ops.len() >= 3 {
-                    f(&mut self.ops[0]);
-                    f(&mut self.ops[1]);
-                    f(&mut self.ops[2]);
+                if self.ops.len() < 3 {
+                    return false;
                 }
+                f(&mut self.ops[0]);
+                f(&mut self.ops[1]);
+                f(&mut self.ops[2]);
                 true
             }
             OP_SWITCH => {
-                if self.ops.len() >= 2 {
-                    f(&mut self.ops[0]);
-                    f(&mut self.ops[1]);
-                    let mut i = 3usize;
-                    while i < self.ops.len() {
-                        f(&mut self.ops[i]);
-                        i += 2;
-                    }
+                if self.ops.len() < 2 {
+                    return false;
+                }
+                f(&mut self.ops[0]);
+                f(&mut self.ops[1]);
+                let mut i = 3usize;
+                while i < self.ops.len() {
+                    f(&mut self.ops[i]);
+                    i += 2;
                 }
                 true
             }
@@ -1139,6 +1192,9 @@ impl SpvInst {
                 true
             }
             OP_PHI => {
+                if self.ops.len() < 2 || (self.ops.len() % 2) != 0 {
+                    return false;
+                }
                 f(&mut self.ops[0]);
                 for a in self.ops.iter_mut().skip(2) {
                     f(a);
@@ -1583,10 +1639,19 @@ struct SpvBlock {
 impl SpvBlock {
     fn successors(&self) -> Vec<u32> {
         match self.term.op {
-            OP_BRANCH => vec![self.term.ops[0]],
-            OP_BRANCH_CONDITIONAL => vec![self.term.ops[1], self.term.ops[2]],
+            OP_BRANCH => self.term.ops.first().copied().into_iter().collect(),
+            OP_BRANCH_CONDITIONAL => {
+                if self.term.ops.len() >= 3 {
+                    vec![self.term.ops[1], self.term.ops[2]]
+                } else {
+                    Vec::new()
+                }
+            }
             OP_SWITCH => {
-                let mut out = vec![self.term.ops[1]];
+                let Some(&default_lbl) = self.term.ops.get(1) else {
+                    return Vec::new();
+                };
+                let mut out = vec![default_lbl];
                 let mut i = 3usize;
                 while i < self.term.ops.len() {
                     out.push(self.term.ops[i]);
@@ -1628,13 +1693,14 @@ impl SpvModule {
         }
         let version = words[1];
         let generator = words[2];
-        let next_id = words[3];
-        if words[4] != 0 {
+        let mut next_id = words[3];
+        if words[4] != 0 || next_id == 0 || next_id >= 0xFFFF_0000 {
             return None;
         }
 
         let mut insts = Vec::new();
         let mut idx = 5usize;
+        let mut max_seen_id = 0u32;
         while idx < words.len() {
             let head = words[idx];
             let wc = (head >> 16) as usize;
@@ -1644,12 +1710,21 @@ impl SpvModule {
             }
             let ops = words[idx + 1..idx + wc].to_vec();
             let inst = SpvInst::new(op, ops);
-            if !inst.visit_used_ids(|_| {}) {
+            if !inst.visit_used_ids(|id| {
+                max_seen_id = max_seen_id.max(id);
+            }) {
                 return None;
+            }
+            if let Some(rid) = inst.result_id() {
+                max_seen_id = max_seen_id.max(rid);
             }
             insts.push(inst);
             idx += wc;
         }
+        if max_seen_id >= 0xFFFF_0000 {
+            return None;
+        }
+        next_id = next_id.max(max_seen_id.saturating_add(1));
 
         let mut caps = Vec::new();
         let mut exts = Vec::new();
@@ -1699,11 +1774,15 @@ impl SpvModule {
                 cur += 1;
             }
             let mut blocks = Vec::new();
+            let mut seen_labels = BTreeSet::new();
             while cur < insts.len() && insts[cur].op != OP_FUNCTION_END {
                 if insts[cur].op != OP_LABEL || insts[cur].ops.is_empty() {
                     return None;
                 }
                 let label_id = insts[cur].ops[0];
+                if !seen_labels.insert(label_id) {
+                    return None;
+                }
                 cur += 1;
                 let mut phis = Vec::new();
                 while cur < insts.len() && insts[cur].op == OP_PHI {
@@ -1718,6 +1797,9 @@ impl SpvModule {
                 let mut body = Vec::new();
                 let mut merge = None;
                 while cur < insts.len() && !insts[cur].is_terminator() {
+                    if matches!(insts[cur].op, OP_LABEL | OP_FUNCTION | OP_FUNCTION_END) {
+                        return None;
+                    }
                     if insts[cur].op == OP_SELECTION_MERGE || insts[cur].op == OP_LOOP_MERGE {
                         merge = Some(insts[cur].clone());
                     } else {
@@ -1769,7 +1851,7 @@ impl SpvModule {
 
     fn alloc(&mut self) -> u32 {
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         id
     }
 
@@ -1963,7 +2045,7 @@ impl ModuleTables {
 
         for inst in &m.types_globals {
             match inst.op {
-                OP_TYPE_BOOL => {
+                OP_TYPE_BOOL if !inst.ops.is_empty() => {
                     let id = inst.ops[0];
                     t_bool.get_or_insert(id);
                     types.insert(
@@ -2140,12 +2222,15 @@ impl ModuleTables {
                     ) || (OP_ATOMIC_LOAD..=OP_ATOMIC_XOR).contains(&inst.op)
                     {
                         if inst.op == OP_STORE {
-                            let ptr = inst.ops[0];
-                            // Only Function-scope stores can't alias SSBOs; anything else might.
-                            let is_fn_var = f.blocks.first().is_some_and(|eb| {
-                                eb.vars.iter().any(|v| v.result_id() == Some(ptr))
-                            });
-                            if !is_fn_var {
+                            if let Some(&ptr) = inst.ops.first() {
+                                // Only Function-scope stores can't alias SSBOs; anything else might.
+                                let is_fn_var = f.blocks.first().is_some_and(|eb| {
+                                    eb.vars.iter().any(|v| v.result_id() == Some(ptr))
+                                });
+                                if !is_fn_var {
+                                    has_ssbo_write = true;
+                                }
+                            } else {
                                 has_ssbo_write = true;
                             }
                         } else {
@@ -2312,6 +2397,16 @@ struct CfgInfo {
 impl CfgInfo {
     fn compute(blocks: &[SpvBlock]) -> Self {
         let n = blocks.len();
+        if n == 0 {
+            return Self {
+                succs: Vec::new(),
+                rpo_order: Vec::new(),
+                rpo_num: Vec::new(),
+                idom: Vec::new(),
+                dom_children: Vec::new(),
+                dom_frontier: Vec::new(),
+            };
+        }
         let label_to_idx: HashMap<u32, usize> = blocks
             .iter()
             .enumerate()
@@ -2361,12 +2456,24 @@ impl CfgInfo {
         let mut idom = vec![usize::MAX; n];
         idom[0] = 0;
         let intersect = |mut b1: usize, mut b2: usize, idom: &[usize]| -> usize {
+            let mut steps = 0usize;
             while b1 != b2 {
+                if b1 == usize::MAX || b2 == usize::MAX || steps > n {
+                    return 0;
+                }
                 while rpo_num[b1] > rpo_num[b2] {
                     b1 = idom[b1];
+                    steps += 1;
+                    if b1 == usize::MAX || steps > n {
+                        return 0;
+                    }
                 }
                 while rpo_num[b2] > rpo_num[b1] {
                     b2 = idom[b2];
+                    steps += 1;
+                    if b2 == usize::MAX || steps > n {
+                        return 0;
+                    }
                 }
             }
             b1
@@ -2435,12 +2542,14 @@ impl CfgInfo {
         if self.rpo_num[a] == usize::MAX || self.rpo_num[b] == usize::MAX {
             return false;
         }
+        let mut steps = 0usize;
         while b != a {
             let next = self.idom[b];
-            if next == usize::MAX || next == b {
+            if next == usize::MAX || next == b || steps >= self.idom.len() {
                 return false;
             }
             b = next;
+            steps += 1;
         }
         true
     }
@@ -2452,20 +2561,24 @@ impl CfgInfo {
         if self.rpo_num[a] == usize::MAX || self.rpo_num[b] == usize::MAX {
             return None;
         }
+        let max_steps = self.idom.len();
+        let mut steps = 0usize;
         while a != b {
             while self.rpo_num[a] > self.rpo_num[b] {
                 let next = self.idom[a];
-                if next == usize::MAX || next == a {
+                if next == usize::MAX || next == a || steps >= max_steps {
                     return None;
                 }
                 a = next;
+                steps += 1;
             }
             while self.rpo_num[b] > self.rpo_num[a] {
                 let next = self.idom[b];
-                if next == usize::MAX || next == b {
+                if next == usize::MAX || next == b || steps >= max_steps {
                     return None;
                 }
                 b = next;
+                steps += 1;
             }
         }
         Some(a)
@@ -2574,14 +2687,7 @@ fn replace_ids_in_function(f: &mut SpvFunction, map: &HashMap<u32, u32>) {
         return;
     }
     let resolve = |id: &mut u32| {
-        let mut cur = *id;
-        while let Some(&next) = map.get(&cur) {
-            if next == cur {
-                break;
-            }
-            cur = next;
-        }
-        *id = cur;
+        *id = resolve_id_chain(map, *id);
     };
     for b in &mut f.blocks {
         for phi in &mut b.phis {
@@ -3057,13 +3163,7 @@ fn promote_function_vars_mem2reg(m: &mut SpvModule, tbl: &mut ModuleTables, f_id
                 let slot = inst.ops[0] as usize;
                 let val = inst.ops[1];
                 // Resolve chained load-store values immediately if val was a slot load.
-                let mut resolved = val;
-                while let Some(&next) = rctx.rename_remap.get(&resolved) {
-                    if next == resolved {
-                        break;
-                    }
-                    resolved = next;
-                }
+                let resolved = resolve_id_chain(&rctx.rename_remap, val);
                 rctx.stacks[slot].push(resolved);
                 pushed_slots.push(slot);
             } else {
@@ -3156,7 +3256,13 @@ fn simplify_phis_and_typed_bitcasts(
     let mut changed = false;
 
     // 1. Trivial OpPhi elimination.
-    loop {
+    let max_phi_rounds = m.functions[f_idx]
+        .blocks
+        .iter()
+        .map(|b| b.phis.len())
+        .sum::<usize>()
+        .saturating_add(1);
+    for _ in 0..max_phi_rounds {
         let f = &mut m.functions[f_idx];
         let mut remap = HashMap::new();
         for b in &mut f.blocks {
@@ -3181,8 +3287,10 @@ fn simplify_phis_and_typed_bitcasts(
                 }
                 if trivial {
                     if let Some(u) = unique {
-                        remap.insert(phi_id, u);
-                        return false;
+                        if resolve_id_chain(&remap, u) != phi_id {
+                            remap.insert(phi_id, u);
+                            return false;
+                        }
                     }
                 }
                 true
@@ -3821,16 +3929,7 @@ fn peephole_and_gvn_pass(
         stats: &mut SpvOptStats,
     ) {
         let mut gvn_undo: Vec<GvnKey> = Vec::new();
-        let resolve = |id: u32, remap: &HashMap<u32, u32>| -> u32 {
-            let mut cur = id;
-            while let Some(&n) = remap.get(&cur) {
-                if n == cur {
-                    break;
-                }
-                cur = n;
-            }
-            cur
-        };
+        let resolve = |id: u32, remap: &HashMap<u32, u32>| -> u32 { resolve_id_chain(remap, id) };
 
         // Deduplicate identical OpPhis in the same block.
         {
@@ -5511,11 +5610,14 @@ fn is_local_memory_barrier_or_call(op: u16) -> bool {
 }
 
 fn resolve_id_chain(map: &HashMap<u32, u32>, mut id: u32) -> u32 {
+    let max_steps = map.len();
+    let mut steps = 0usize;
     while let Some(&next) = map.get(&id) {
-        if next == id {
+        if next == id || steps >= max_steps {
             break;
         }
         id = next;
+        steps += 1;
     }
     id
 }
@@ -6272,6 +6374,12 @@ fn compact_module(m: &mut SpvModule) -> usize {
                 }
             }
         }
+    }
+
+    // If the input module references any undefined ID (malformed SPIR-V), skip ID renumbering
+    // so newly compacted IDs never collide with unmapped undefined IDs.
+    if used_ids.iter().any(|id| !remap.contains_key(id)) {
+        return removed_tc;
     }
 
     let rw = |id: &mut u32| {
