@@ -418,6 +418,10 @@ pub unsafe fn parse_wave_format_ex(ptr: *const c_void) -> Result<ParsedWaveForma
         bytes.add(6).read_unaligned(),
         bytes.add(7).read_unaligned(),
     ]);
+    let raw_block_align = u16::from_le_bytes([
+        bytes.add(12).read_unaligned(),
+        bytes.add(13).read_unaligned(),
+    ]);
     let bits_per_sample = u16::from_le_bytes([
         bytes.add(14).read_unaligned(),
         bytes.add(15).read_unaligned(),
@@ -431,27 +435,48 @@ pub unsafe fn parse_wave_format_ex(ptr: *const c_void) -> Result<ParsedWaveForma
         if cb_size < 22 {
             return Err("WAVEFORMATEXTENSIBLE cbSize < 22".to_owned());
         }
-        // SubFormat GUID starts at offset 24 (18 bytes WAVEFORMATEX + 2 validBits + 4 channelMask).
-        let sub_data1 = u32::from_le_bytes([
-            bytes.add(24).read_unaligned(),
-            bytes.add(25).read_unaligned(),
-            bytes.add(26).read_unaligned(),
-            bytes.add(27).read_unaligned(),
+        let valid_bits = u16::from_le_bytes([
+            bytes.add(18).read_unaligned(),
+            bytes.add(19).read_unaligned(),
         ]);
-        match sub_data1 {
-            0x0000_0001 => WAVE_FORMAT_PCM_TAG,
-            0x0000_0003 => WAVE_FORMAT_IEEE_FLOAT_TAG,
-            other => {
-                return Err(format!(
-                    "unsupported WAVEFORMATEXTENSIBLE subtype 0x{other:08x}"
-                ));
-            }
+        if valid_bits > bits_per_sample {
+            return Err(format!(
+                "WAVEFORMATEXTENSIBLE validBits {valid_bits} > bitsPerSample {bits_per_sample}"
+            ));
+        }
+        // Full 16-byte SubFormat GUID starts at offset 24 (18 bytes WAVEFORMATEX + 2 validBits + 4 channelMask).
+        let mut sub_guid = [0u8; 16];
+        for (i, slot) in sub_guid.iter_mut().enumerate() {
+            *slot = bytes.add(24 + i).read_unaligned();
+        }
+        const KSDATAFORMAT_SUBTYPE_PCM_BYTES: [u8; 16] = [
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ];
+        const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_BYTES: [u8; 16] = [
+            0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ];
+        if sub_guid == KSDATAFORMAT_SUBTYPE_PCM_BYTES {
+            WAVE_FORMAT_PCM_TAG
+        } else if sub_guid == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_BYTES {
+            WAVE_FORMAT_IEEE_FLOAT_TAG
+        } else {
+            return Err("unsupported WAVEFORMATEXTENSIBLE SubFormat GUID".to_owned());
         }
     } else {
         raw_tag
     };
 
-    ParsedWaveFormat::from_raw(resolved_tag, channels, sample_rate_hz, bits_per_sample)
+    let parsed =
+        ParsedWaveFormat::from_raw(resolved_tag, channels, sample_rate_hz, bits_per_sample)?;
+    if raw_block_align != 0 && raw_block_align != parsed.block_align {
+        return Err(format!(
+            "mismatched nBlockAlign {raw_block_align} (expected {})",
+            parsed.block_align
+        ));
+    }
+    Ok(parsed)
 }
 
 /// Decodes raw PCM or IEEE float sample bytes into normalized `f32` samples in `[-1.0, 1.0]`.
@@ -1065,7 +1090,7 @@ pub mod guest_wasapi {
     use std::collections::VecDeque;
     use std::ffi::c_void;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::thread::JoinHandle;
     use std::time::Duration;
@@ -1080,6 +1105,8 @@ pub mod guest_wasapi {
     const AUDCLNT_E_BUFFER_OPERATION_PENDING: i32 = 0x8889_000Bu32 as i32;
     const AUDCLNT_E_UNSUPPORTED_FORMAT: i32 = 0x8889_0008u32 as i32;
     const AUDCLNT_E_NO_SINGLE_PROCESS: i32 = 0x8889_0000u32 as i32;
+    const S_FALSE: i32 = 1;
+    const AUDIOCLOCK_CHARACTERISTIC_FIXED_FREQ: u32 = 0x0000_0001;
 
     const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
     const AUDCLNT_SHAREMODE_EXCLUSIVE: u32 = 1;
@@ -1140,6 +1167,24 @@ pub mod guest_wasapi {
         0x4483,
         [0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2],
     );
+    pub const IID_IAUDIO_CLOCK: Guid = Guid::new(
+        0xCD63_314F,
+        0x3FBA,
+        0x4A1B,
+        [0x81, 0x2C, 0xEF, 0x96, 0x35, 0x87, 0x28, 0xE7],
+    );
+    pub const IID_ISIMPLE_AUDIO_VOLUME: Guid = Guid::new(
+        0x87CE_5498,
+        0x68D6,
+        0x44E5,
+        [0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8],
+    );
+    pub const IID_ICHANNEL_AUDIO_VOLUME: Guid = Guid::new(
+        0x1C15_8861,
+        0xB533,
+        0x4B30,
+        [0xB1, 0xCF, 0xE8, 0x53, 0xE5, 0x1C, 0x59, 0xB8],
+    );
     pub const IID_IPROPERTY_STORE: Guid = Guid::new(
         0x886D_8EEB,
         0x8CF2,
@@ -1174,6 +1219,9 @@ pub mod guest_wasapi {
         PropertyStore,
         AudioClient,
         RenderClient,
+        AudioClock,
+        SimpleAudioVolume,
+        ChannelAudioVolume,
     }
 
     struct PumpQueue {
@@ -1219,6 +1267,10 @@ pub mod guest_wasapi {
         injected_sink: Mutex<Option<Box<dyn AudioSink>>>,
         pump_thread: Mutex<Option<JoinHandle<()>>>,
         event_handle: Arc<AtomicUsize>,
+        master_volume: Mutex<f32>,
+        muted: AtomicBool,
+        channel_volumes: Mutex<Vec<f32>>,
+        last_clock_pos: AtomicU64,
     }
 
     impl AudioClientCore {
@@ -1241,6 +1293,10 @@ pub mod guest_wasapi {
                 injected_sink: Mutex::new(sink),
                 pump_thread: Mutex::new(None),
                 event_handle: Arc::new(AtomicUsize::new(0)),
+                master_volume: Mutex::new(1.0),
+                muted: AtomicBool::new(false),
+                channel_volumes: Mutex::new(vec![1.0; WASAPI_CHANNELS]),
+                last_clock_pos: AtomicU64::new(0),
             })
         }
 
@@ -1489,6 +1545,9 @@ pub mod guest_wasapi {
             WasapiObjKind::PropertyStore => *iid == IID_IPROPERTY_STORE,
             WasapiObjKind::AudioClient => *iid == IID_IAUDIO_CLIENT,
             WasapiObjKind::RenderClient => *iid == IID_IAUDIO_RENDER_CLIENT,
+            WasapiObjKind::AudioClock => *iid == IID_IAUDIO_CLOCK,
+            WasapiObjKind::SimpleAudioVolume => *iid == IID_ISIMPLE_AUDIO_VOLUME,
+            WasapiObjKind::ChannelAudioVolume => *iid == IID_ICHANNEL_AUDIO_VOLUME,
         }
     }
 
@@ -1964,9 +2023,10 @@ pub mod guest_wasapi {
         } else {
             DEFAULT_BUFFER_HNS
         };
-        let raw_frames = ((duration as i128) * i128::from(fmt.sample_rate_hz)
-            / i128::from(HNS_PER_SECOND)) as usize;
-        let buffer_frames = raw_frames.clamp(MIN_BUFFER_FRAMES, MAX_BUFFER_FRAMES);
+        let raw_frames_i128 =
+            (duration as i128) * i128::from(fmt.sample_rate_hz) / i128::from(HNS_PER_SECOND);
+        let buffer_frames =
+            raw_frames_i128.clamp(MIN_BUFFER_FRAMES as i128, MAX_BUFFER_FRAMES as i128) as usize;
         let cap_48k = ((buffer_frames as u64 * u64::from(WASAPI_SAMPLE_RATE_HZ)
             / u64::from(fmt.sample_rate_hz.max(1))) as usize)
             .clamp(MIN_BUFFER_FRAMES, MAX_BUFFER_FRAMES);
@@ -1975,6 +2035,17 @@ pub mod guest_wasapi {
             .format
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = fmt;
+        *core
+            .master_volume
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = 1.0;
+        core.muted.store(false, Ordering::Release);
+        *core
+            .channel_volumes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            vec![1.0; usize::from(fmt.channels)];
+        core.last_clock_pos.store(0, Ordering::Release);
         core.buffer_frames_native
             .store(buffer_frames as u32, Ordering::Release);
         core.staging_buf
@@ -2052,16 +2123,31 @@ pub mod guest_wasapi {
 
     extern "win64" fn ac_is_format_supported(
         _this: *mut c_void,
-        _share_mode: u32,
+        share_mode: u32,
         p_format: *const c_void,
         pp_closest_match: *mut *mut c_void,
     ) -> i32 {
         if valid_mut_ptr(pp_closest_match) {
             unsafe { *pp_closest_match = ptr::null_mut() };
         }
+        if share_mode != AUDCLNT_SHAREMODE_SHARED && share_mode != AUDCLNT_SHAREMODE_EXCLUSIVE {
+            return E_INVALIDARG;
+        }
+        if !valid_ptr(p_format) {
+            return E_POINTER;
+        }
         match unsafe { parse_wave_format_ex(p_format) } {
             Ok(_) => S_OK,
-            Err(_) => AUDCLNT_E_UNSUPPORTED_FORMAT,
+            Err(_) => {
+                if share_mode == AUDCLNT_SHAREMODE_SHARED && valid_mut_ptr(pp_closest_match) {
+                    let closest = alloc_default_mix_format();
+                    if !closest.is_null() {
+                        unsafe { *pp_closest_match = closest };
+                        return S_FALSE;
+                    }
+                }
+                AUDCLNT_E_UNSUPPORTED_FORMAT
+            }
         }
     }
 
@@ -2190,6 +2276,30 @@ pub mod guest_wasapi {
             );
             unsafe { *ppv = rc.cast() };
             S_OK
+        } else if iid == IID_IAUDIO_CLOCK {
+            let clk = WasapiComObj::alloc(
+                AUDIO_CLOCK_VTBL.as_ptr(),
+                WasapiObjKind::AudioClock,
+                Some(Arc::clone(core)),
+            );
+            unsafe { *ppv = clk.cast() };
+            S_OK
+        } else if iid == IID_ISIMPLE_AUDIO_VOLUME {
+            let vol = WasapiComObj::alloc(
+                SIMPLE_AUDIO_VOLUME_VTBL.as_ptr(),
+                WasapiObjKind::SimpleAudioVolume,
+                Some(Arc::clone(core)),
+            );
+            unsafe { *ppv = vol.cast() };
+            S_OK
+        } else if iid == IID_ICHANNEL_AUDIO_VOLUME {
+            let cvol = WasapiComObj::alloc(
+                CHANNEL_AUDIO_VOLUME_VTBL.as_ptr(),
+                WasapiObjKind::ChannelAudioVolume,
+                Some(Arc::clone(core)),
+            );
+            unsafe { *ppv = cvol.cast() };
+            S_OK
         } else {
             let _ = AUDCLNT_E_NO_SINGLE_PROCESS;
             E_NOINTERFACE
@@ -2274,6 +2384,9 @@ pub mod guest_wasapi {
         let Some(core) = obj.client.as_ref() else {
             return E_INVALIDARG;
         };
+        if !core.initialized.load(Ordering::Acquire) {
+            return AUDCLNT_E_NOT_INITIALIZED;
+        }
         let outstanding = core.outstanding_frames.load(Ordering::Acquire);
         if num_frames_written > outstanding {
             return E_INVALIDARG;
@@ -2313,6 +2426,38 @@ pub mod guest_wasapi {
                     fmt.sample_rate_hz,
                     &mut stereo_48k,
                 );
+                let muted = core.muted.load(Ordering::Acquire);
+                let master_vol = *core
+                    .master_volume
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let ch_vols = core
+                    .channel_volumes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let gain_l = if muted {
+                    0.0
+                } else {
+                    master_vol * ch_vols.first().copied().unwrap_or(1.0)
+                };
+                let gain_r = if muted {
+                    0.0
+                } else {
+                    master_vol
+                        * ch_vols
+                            .get(1)
+                            .copied()
+                            .unwrap_or_else(|| ch_vols.first().copied().unwrap_or(1.0))
+                };
+                if muted
+                    || (gain_l - 1.0).abs() > f32::EPSILON
+                    || (gain_r - 1.0).abs() > f32::EPSILON
+                {
+                    for pair in stereo_48k.chunks_exact_mut(WASAPI_CHANNELS) {
+                        pair[0] *= gain_l;
+                        pair[1] *= gain_r;
+                    }
+                }
             }
         }
         core.outstanding_frames.store(0, Ordering::Release);
@@ -2341,6 +2486,321 @@ pub mod guest_wasapi {
         com_release as *const () as *const c_void,
         rc_get_buffer as *const () as *const c_void,
         rc_release_buffer as *const () as *const c_void,
+    ]);
+
+    // ---- IAudioClock vtable (6 slots) ----
+    extern "win64" fn clk_get_frequency(this: *mut c_void, pu64_freq: *mut u64) -> i32 {
+        if !valid_mut_ptr(pu64_freq) {
+            return E_POINTER;
+        }
+        let Some(obj) = (unsafe { WasapiComObj::from_ptr(this) }) else {
+            return E_INVALIDARG;
+        };
+        let Some(core) = obj.client.as_ref() else {
+            return E_INVALIDARG;
+        };
+        if !core.initialized.load(Ordering::Acquire) {
+            return AUDCLNT_E_NOT_INITIALIZED;
+        }
+        let fmt = *core
+            .format
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        unsafe { *pu64_freq = u64::from(fmt.sample_rate_hz) * u64::from(fmt.block_align) };
+        S_OK
+    }
+
+    extern "win64" fn clk_get_position(
+        this: *mut c_void,
+        pu64_pos: *mut u64,
+        pu64_qpc_pos: *mut u64,
+    ) -> i32 {
+        if !valid_mut_ptr(pu64_pos) {
+            return E_POINTER;
+        }
+        let Some(obj) = (unsafe { WasapiComObj::from_ptr(this) }) else {
+            return E_INVALIDARG;
+        };
+        let Some(core) = obj.client.as_ref() else {
+            return E_INVALIDARG;
+        };
+        if !core.initialized.load(Ordering::Acquire) {
+            return AUDCLNT_E_NOT_INITIALIZED;
+        }
+        let fmt = *core
+            .format
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let frames_48k = core
+            .queue
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .frames_rendered_48k;
+        let native_frames = (frames_48k.saturating_mul(u64::from(fmt.sample_rate_hz)))
+            / u64::from(WASAPI_SAMPLE_RATE_HZ);
+        let computed = native_frames.saturating_mul(u64::from(fmt.block_align));
+        let prev = core.last_clock_pos.load(Ordering::Acquire);
+        let mono = computed.max(prev);
+        core.last_clock_pos.store(mono, Ordering::Release);
+        unsafe { *pu64_pos = mono };
+        if valid_mut_ptr(pu64_qpc_pos) {
+            let qpc_hns = (frames_48k.saturating_mul(HNS_PER_SECOND as u64))
+                / u64::from(WASAPI_SAMPLE_RATE_HZ);
+            unsafe { *pu64_qpc_pos = qpc_hns };
+        }
+        S_OK
+    }
+
+    extern "win64" fn clk_get_characteristics(
+        this: *mut c_void,
+        pdw_characteristics: *mut u32,
+    ) -> i32 {
+        if !valid_mut_ptr(pdw_characteristics) {
+            return E_POINTER;
+        }
+        let Some(obj) = (unsafe { WasapiComObj::from_ptr(this) }) else {
+            return E_INVALIDARG;
+        };
+        let Some(core) = obj.client.as_ref() else {
+            return E_INVALIDARG;
+        };
+        if !core.initialized.load(Ordering::Acquire) {
+            return AUDCLNT_E_NOT_INITIALIZED;
+        }
+        unsafe { *pdw_characteristics = AUDIOCLOCK_CHARACTERISTIC_FIXED_FREQ };
+        S_OK
+    }
+
+    static AUDIO_CLOCK_VTBL: SyncVtbl<6> = SyncVtbl([
+        com_query_interface as *const () as *const c_void,
+        com_add_ref as *const () as *const c_void,
+        com_release as *const () as *const c_void,
+        clk_get_frequency as *const () as *const c_void,
+        clk_get_position as *const () as *const c_void,
+        clk_get_characteristics as *const () as *const c_void,
+    ]);
+
+    // ---- ISimpleAudioVolume vtable (7 slots) ----
+    extern "win64" fn sav_set_master_volume(
+        this: *mut c_void,
+        level: f32,
+        _event_context: *const Guid,
+    ) -> i32 {
+        let Some(obj) = (unsafe { WasapiComObj::from_ptr(this) }) else {
+            return E_INVALIDARG;
+        };
+        let Some(core) = obj.client.as_ref() else {
+            return E_INVALIDARG;
+        };
+        if !level.is_finite() || !(0.0..=1.0).contains(&level) {
+            return E_INVALIDARG;
+        }
+        *core
+            .master_volume
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = level;
+        S_OK
+    }
+
+    extern "win64" fn sav_get_master_volume(this: *mut c_void, p_level: *mut f32) -> i32 {
+        if !valid_mut_ptr(p_level) {
+            return E_POINTER;
+        }
+        let Some(obj) = (unsafe { WasapiComObj::from_ptr(this) }) else {
+            return E_INVALIDARG;
+        };
+        let Some(core) = obj.client.as_ref() else {
+            return E_INVALIDARG;
+        };
+        let level = *core
+            .master_volume
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        unsafe { *p_level = level };
+        S_OK
+    }
+
+    extern "win64" fn sav_set_mute(
+        this: *mut c_void,
+        mute: i32,
+        _event_context: *const Guid,
+    ) -> i32 {
+        let Some(obj) = (unsafe { WasapiComObj::from_ptr(this) }) else {
+            return E_INVALIDARG;
+        };
+        let Some(core) = obj.client.as_ref() else {
+            return E_INVALIDARG;
+        };
+        core.muted.store(mute != 0, Ordering::Release);
+        S_OK
+    }
+
+    extern "win64" fn sav_get_mute(this: *mut c_void, p_mute: *mut i32) -> i32 {
+        if !valid_mut_ptr(p_mute) {
+            return E_POINTER;
+        }
+        let Some(obj) = (unsafe { WasapiComObj::from_ptr(this) }) else {
+            return E_INVALIDARG;
+        };
+        let Some(core) = obj.client.as_ref() else {
+            return E_INVALIDARG;
+        };
+        unsafe { *p_mute = i32::from(core.muted.load(Ordering::Acquire)) };
+        S_OK
+    }
+
+    static SIMPLE_AUDIO_VOLUME_VTBL: SyncVtbl<7> = SyncVtbl([
+        com_query_interface as *const () as *const c_void,
+        com_add_ref as *const () as *const c_void,
+        com_release as *const () as *const c_void,
+        sav_set_master_volume as *const () as *const c_void,
+        sav_get_master_volume as *const () as *const c_void,
+        sav_set_mute as *const () as *const c_void,
+        sav_get_mute as *const () as *const c_void,
+    ]);
+
+    // ---- IChannelAudioVolume vtable (8 slots) ----
+    extern "win64" fn cav_get_channel_count(this: *mut c_void, p_count: *mut u32) -> i32 {
+        if !valid_mut_ptr(p_count) {
+            return E_POINTER;
+        }
+        let Some(obj) = (unsafe { WasapiComObj::from_ptr(this) }) else {
+            return E_INVALIDARG;
+        };
+        let Some(core) = obj.client.as_ref() else {
+            return E_INVALIDARG;
+        };
+        let len = core
+            .channel_volumes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        unsafe { *p_count = len as u32 };
+        S_OK
+    }
+
+    extern "win64" fn cav_set_channel_volume(
+        this: *mut c_void,
+        index: u32,
+        level: f32,
+        _event_context: *const Guid,
+    ) -> i32 {
+        let Some(obj) = (unsafe { WasapiComObj::from_ptr(this) }) else {
+            return E_INVALIDARG;
+        };
+        let Some(core) = obj.client.as_ref() else {
+            return E_INVALIDARG;
+        };
+        if !level.is_finite() || !(0.0..=1.0).contains(&level) {
+            return E_INVALIDARG;
+        }
+        let mut vols = core
+            .channel_volumes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(slot) = vols.get_mut(index as usize) else {
+            return E_INVALIDARG;
+        };
+        *slot = level;
+        S_OK
+    }
+
+    extern "win64" fn cav_get_channel_volume(
+        this: *mut c_void,
+        index: u32,
+        p_level: *mut f32,
+    ) -> i32 {
+        if !valid_mut_ptr(p_level) {
+            return E_POINTER;
+        }
+        let Some(obj) = (unsafe { WasapiComObj::from_ptr(this) }) else {
+            return E_INVALIDARG;
+        };
+        let Some(core) = obj.client.as_ref() else {
+            return E_INVALIDARG;
+        };
+        let vols = core
+            .channel_volumes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(&val) = vols.get(index as usize) else {
+            return E_INVALIDARG;
+        };
+        unsafe { *p_level = val };
+        S_OK
+    }
+
+    extern "win64" fn cav_set_all_volumes(
+        this: *mut c_void,
+        count: u32,
+        p_levels: *const f32,
+        _event_context: *const Guid,
+    ) -> i32 {
+        if !valid_ptr(p_levels) {
+            return E_POINTER;
+        }
+        let Some(obj) = (unsafe { WasapiComObj::from_ptr(this) }) else {
+            return E_INVALIDARG;
+        };
+        let Some(core) = obj.client.as_ref() else {
+            return E_INVALIDARG;
+        };
+        let mut vols = core
+            .channel_volumes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if count as usize != vols.len() {
+            return E_INVALIDARG;
+        }
+        let mut next = Vec::with_capacity(vols.len());
+        for i in 0..vols.len() {
+            let v = unsafe { ptr::read_unaligned(p_levels.add(i)) };
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return E_INVALIDARG;
+            }
+            next.push(v);
+        }
+        *vols = next;
+        S_OK
+    }
+
+    extern "win64" fn cav_get_all_volumes(
+        this: *mut c_void,
+        count: u32,
+        p_levels: *mut f32,
+    ) -> i32 {
+        if !valid_mut_ptr(p_levels) {
+            return E_POINTER;
+        }
+        let Some(obj) = (unsafe { WasapiComObj::from_ptr(this) }) else {
+            return E_INVALIDARG;
+        };
+        let Some(core) = obj.client.as_ref() else {
+            return E_INVALIDARG;
+        };
+        let vols = core
+            .channel_volumes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if count as usize != vols.len() {
+            return E_INVALIDARG;
+        }
+        for (i, &val) in vols.iter().enumerate() {
+            unsafe { ptr::write_unaligned(p_levels.add(i), val) };
+        }
+        S_OK
+    }
+
+    static CHANNEL_AUDIO_VOLUME_VTBL: SyncVtbl<8> = SyncVtbl([
+        com_query_interface as *const () as *const c_void,
+        com_add_ref as *const () as *const c_void,
+        com_release as *const () as *const c_void,
+        cav_get_channel_count as *const () as *const c_void,
+        cav_set_channel_volume as *const () as *const c_void,
+        cav_get_channel_volume as *const () as *const c_void,
+        cav_set_all_volumes as *const () as *const c_void,
+        cav_get_all_volumes as *const () as *const c_void,
     ]);
 
     /// Hook called by `ole32.dll!CoCreateInstance` to instantiate `CLSID_MMDeviceEnumerator`.
@@ -3660,5 +4120,513 @@ mod tests {
             },
             winmm_waveout::MMSYSERR_BADDEVICEID
         );
+    }
+
+    #[test]
+    fn wasapi_is_format_supported_shared_closest_match_and_extensible() {
+        use crate::d3d12_com::{E_INVALIDARG, E_POINTER, S_OK};
+        const S_FALSE: i32 = 1;
+        const AUDCLNT_E_UNSUPPORTED_FORMAT: i32 = 0x8889_0008u32 as i32;
+
+        type FnIsFormatSupported =
+            unsafe extern "win64" fn(*mut c_void, u32, *const c_void, *mut *mut c_void) -> i32;
+        type FnRelease = unsafe extern "win64" fn(*mut c_void) -> u32;
+
+        let make_wfext = |channels: u16, sr: u32, bits: u16, valid_bits: u16, guid: [u8; 16]| {
+            let mut b = [0u8; 40];
+            let align = channels.saturating_mul(bits / 8);
+            b[0..2].copy_from_slice(&0xFFFEu16.to_le_bytes());
+            b[2..4].copy_from_slice(&channels.to_le_bytes());
+            b[4..8].copy_from_slice(&sr.to_le_bytes());
+            b[8..12].copy_from_slice(&(sr.saturating_mul(u32::from(align))).to_le_bytes());
+            b[12..14].copy_from_slice(&align.to_le_bytes());
+            b[14..16].copy_from_slice(&bits.to_le_bytes());
+            b[16..18].copy_from_slice(&22u16.to_le_bytes());
+            b[18..20].copy_from_slice(&valid_bits.to_le_bytes());
+            b[20..24].copy_from_slice(&3u32.to_le_bytes());
+            b[24..40].copy_from_slice(&guid);
+            b
+        };
+
+        let pcm_guid = [
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ];
+        let float_guid = [
+            0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ];
+        let bogus_guid = [
+            0x03, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ];
+
+        let client = create_audio_client_with_sink(Box::new(SharedCaptureSink::new(1024)));
+        unsafe {
+            let is_fmt: FnIsFormatSupported = vtbl_entry(client, 7);
+            let mut closest: *mut c_void = std::ptr::null_mut();
+
+            // Invalid share mode and null format pointer.
+            let f32_48k = make_wfext(2, 48_000, 32, 32, float_guid);
+            assert_eq!(
+                is_fmt(client, 99, f32_48k.as_ptr().cast(), &mut closest),
+                E_INVALIDARG
+            );
+            assert_eq!(is_fmt(client, 0, std::ptr::null(), &mut closest), E_POINTER);
+
+            // Supported extensible float32, PCM16, PCM24.
+            assert_eq!(
+                is_fmt(client, 0, f32_48k.as_ptr().cast(), &mut closest),
+                S_OK
+            );
+            assert!(closest.is_null());
+            let pcm16_44k = make_wfext(2, 44_100, 16, 16, pcm_guid);
+            assert_eq!(
+                is_fmt(client, 0, pcm16_44k.as_ptr().cast(), &mut closest),
+                S_OK
+            );
+            let pcm24_48k = make_wfext(2, 48_000, 24, 24, pcm_guid);
+            assert_eq!(
+                is_fmt(client, 0, pcm24_48k.as_ptr().cast(), &mut closest),
+                S_OK
+            );
+
+            // Corrupt SubFormat GUID (Data1 matches float, Data2 differs) rejected.
+            let bad_guid_fmt = make_wfext(2, 48_000, 32, 32, bogus_guid);
+            assert_eq!(
+                is_fmt(client, 1, bad_guid_fmt.as_ptr().cast(), &mut closest),
+                AUDCLNT_E_UNSUPPORTED_FORMAT
+            );
+            assert!(closest.is_null());
+
+            // In shared mode with non-null ppClosestMatch, unsupported channel/rate returns S_FALSE
+            // and allocates a valid 48 kHz stereo float32 WAVEFORMATEXTENSIBLE closest match.
+            let bad_ch_rate = make_wfext(99, 1_000_000, 32, 32, float_guid);
+            assert_eq!(
+                is_fmt(client, 0, bad_ch_rate.as_ptr().cast(), &mut closest),
+                S_FALSE
+            );
+            assert!(!closest.is_null());
+            let parsed = parse_wave_format_ex(closest).expect("closest match must parse");
+            assert_eq!(parsed.channels, 2);
+            assert_eq!(parsed.sample_rate_hz, 48_000);
+            assert_eq!(parsed.bits_per_sample, 32);
+            assert_eq!(parsed.format_tag, WAVE_FORMAT_IEEE_FLOAT_TAG);
+            crate::win64_os_ext::default_os_ext()
+                .com
+                .task_mem_free(closest, None);
+
+            // validBits > bitsPerSample rejected.
+            let bad_valid = make_wfext(2, 48_000, 16, 24, pcm_guid);
+            assert_eq!(
+                is_fmt(client, 1, bad_valid.as_ptr().cast(), std::ptr::null_mut()),
+                AUDCLNT_E_UNSUPPORTED_FORMAT
+            );
+
+            let release: FnRelease = vtbl_entry(client, 2);
+            assert_eq!(release(client), 0);
+        }
+    }
+
+    #[test]
+    fn wasapi_audio_clock_and_volume_interfaces() {
+        use crate::audio_wasapi::guest_wasapi::{
+            IID_IAUDIO_CLOCK, IID_ICHANNEL_AUDIO_VOLUME, IID_ISIMPLE_AUDIO_VOLUME,
+        };
+        use crate::d3d12_com::{Guid, E_INVALIDARG, S_OK};
+        type FnInit = unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            u32,
+            i64,
+            i64,
+            *const c_void,
+            *const Guid,
+        ) -> i32;
+        type FnGetService =
+            unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+        type FnVoidHr = unsafe extern "win64" fn(*mut c_void) -> i32;
+        type FnGetBuffer = unsafe extern "win64" fn(*mut c_void, u32, *mut *mut u8) -> i32;
+        type FnReleaseBuffer = unsafe extern "win64" fn(*mut c_void, u32, u32) -> i32;
+        type FnRelease = unsafe extern "win64" fn(*mut c_void) -> u32;
+        type FnGetFreq = unsafe extern "win64" fn(*mut c_void, *mut u64) -> i32;
+        type FnGetPos = unsafe extern "win64" fn(*mut c_void, *mut u64, *mut u64) -> i32;
+        type FnGetChar = unsafe extern "win64" fn(*mut c_void, *mut u32) -> i32;
+        type FnSetVol = unsafe extern "win64" fn(*mut c_void, f32, *const Guid) -> i32;
+        type FnGetVol = unsafe extern "win64" fn(*mut c_void, *mut f32) -> i32;
+        type FnSetMute = unsafe extern "win64" fn(*mut c_void, i32, *const Guid) -> i32;
+        type FnGetMute = unsafe extern "win64" fn(*mut c_void, *mut i32) -> i32;
+        type FnGetChCount = unsafe extern "win64" fn(*mut c_void, *mut u32) -> i32;
+        type FnSetChVol = unsafe extern "win64" fn(*mut c_void, u32, f32, *const Guid) -> i32;
+        type FnGetChVol = unsafe extern "win64" fn(*mut c_void, u32, *mut f32) -> i32;
+        type FnSetAllVols =
+            unsafe extern "win64" fn(*mut c_void, u32, *const f32, *const Guid) -> i32;
+        type FnGetAllVols = unsafe extern "win64" fn(*mut c_void, u32, *mut f32) -> i32;
+
+        let capture = SharedCaptureSink::new(4096);
+        let client = create_audio_client_with_sink(Box::new(capture.clone()));
+
+        let mut wfex = [0u8; 18];
+        wfex[0..2].copy_from_slice(&1u16.to_le_bytes()); // PCM
+        wfex[2..4].copy_from_slice(&2u16.to_le_bytes()); // stereo
+        wfex[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+        wfex[8..12].copy_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wfex[12..14].copy_from_slice(&4u16.to_le_bytes());
+        wfex[14..16].copy_from_slice(&16u16.to_le_bytes());
+
+        unsafe {
+            let init: FnInit = vtbl_entry(client, 3);
+            assert_eq!(
+                init(
+                    client,
+                    0,
+                    0,
+                    1_000_000,
+                    0,
+                    wfex.as_ptr().cast(),
+                    std::ptr::null()
+                ),
+                S_OK
+            );
+            let get_service: FnGetService = vtbl_entry(client, 14);
+            let mut rc: *mut c_void = std::ptr::null_mut();
+            let mut clk: *mut c_void = std::ptr::null_mut();
+            let mut sav: *mut c_void = std::ptr::null_mut();
+            let mut cav: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                get_service(client, &IID_IAUDIO_RENDER_CLIENT, &mut rc),
+                S_OK
+            );
+            assert_eq!(get_service(client, &IID_IAUDIO_CLOCK, &mut clk), S_OK);
+            assert_eq!(
+                get_service(client, &IID_ISIMPLE_AUDIO_VOLUME, &mut sav),
+                S_OK
+            );
+            assert_eq!(
+                get_service(client, &IID_ICHANNEL_AUDIO_VOLUME, &mut cav),
+                S_OK
+            );
+
+            // IAudioClock frequency & characteristics.
+            let get_freq: FnGetFreq = vtbl_entry(clk, 3);
+            let get_pos: FnGetPos = vtbl_entry(clk, 4);
+            let get_char: FnGetChar = vtbl_entry(clk, 5);
+            let mut freq = 0u64;
+            let mut chars = 0u32;
+            assert_eq!(get_freq(clk, &mut freq), S_OK);
+            assert_eq!(freq, 48_000 * 4);
+            assert_eq!(get_char(clk, &mut chars), S_OK);
+            assert_eq!(chars, 1);
+
+            // ISimpleAudioVolume validation & mute.
+            let set_vol: FnSetVol = vtbl_entry(sav, 3);
+            let get_vol: FnGetVol = vtbl_entry(sav, 4);
+            let set_mute: FnSetMute = vtbl_entry(sav, 5);
+            let get_mute: FnGetMute = vtbl_entry(sav, 6);
+            assert_eq!(set_vol(sav, 1.5, std::ptr::null()), E_INVALIDARG);
+            assert_eq!(set_vol(sav, -0.1, std::ptr::null()), E_INVALIDARG);
+            assert_eq!(set_vol(sav, f32::NAN, std::ptr::null()), E_INVALIDARG);
+            assert_eq!(set_vol(sav, 0.5, std::ptr::null()), S_OK);
+            let mut v = 0.0f32;
+            assert_eq!(get_vol(sav, &mut v), S_OK);
+            assert!((v - 0.5).abs() < 1e-6);
+            assert_eq!(set_mute(sav, 1, std::ptr::null()), S_OK);
+            let mut m = 0i32;
+            assert_eq!(get_mute(sav, &mut m), S_OK);
+            assert_eq!(m, 1);
+            assert_eq!(set_mute(sav, 0, std::ptr::null()), S_OK);
+
+            // IChannelAudioVolume validation & round-trip.
+            let get_ch_count: FnGetChCount = vtbl_entry(cav, 3);
+            let set_ch_vol: FnSetChVol = vtbl_entry(cav, 4);
+            let get_ch_vol: FnGetChVol = vtbl_entry(cav, 5);
+            let set_all_vols: FnSetAllVols = vtbl_entry(cav, 6);
+            let get_all_vols: FnGetAllVols = vtbl_entry(cav, 7);
+            let mut count = 0u32;
+            assert_eq!(get_ch_count(cav, &mut count), S_OK);
+            assert_eq!(count, 2);
+            assert_eq!(set_ch_vol(cav, 2, 0.5, std::ptr::null()), E_INVALIDARG);
+            assert_eq!(set_ch_vol(cav, 0, 2.0, std::ptr::null()), E_INVALIDARG);
+            let desired = [1.0f32, 0.0f32];
+            assert_eq!(
+                set_all_vols(cav, 2, desired.as_ptr(), std::ptr::null()),
+                S_OK
+            );
+            let mut got = [0.0f32; 2];
+            assert_eq!(get_all_vols(cav, 2, got.as_mut_ptr()), S_OK);
+            assert_eq!(got, desired);
+            let mut ch1 = 1.0f32;
+            assert_eq!(get_ch_vol(cav, 1, &mut ch1), S_OK);
+            assert!((ch1 - 0.0).abs() < 1e-6);
+
+            // Render stereo full-scale buffer: L should be ~0.5 (master 0.5 * ch0 1.0), R should be 0.0.
+            let start: FnVoidHr = vtbl_entry(client, 10);
+            let stop: FnVoidHr = vtbl_entry(client, 11);
+            let get_buf: FnGetBuffer = vtbl_entry(rc, 3);
+            let rel_buf: FnReleaseBuffer = vtbl_entry(rc, 4);
+            assert_eq!(start(client), S_OK);
+
+            let mut pos0 = 0u64;
+            let mut qpc0 = 0u64;
+            assert_eq!(get_pos(clk, &mut pos0, &mut qpc0), S_OK);
+
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            assert_eq!(get_buf(rc, 480, &mut ptr), S_OK);
+            let samples = std::slice::from_raw_parts_mut(ptr.cast::<i16>(), 480 * 2);
+            for s in samples.iter_mut() {
+                *s = 16_384; // ~0.5
+            }
+            assert_eq!(rel_buf(rc, 480, 0), S_OK);
+            assert_eq!(stop(client), S_OK);
+
+            let mut pos1 = 0u64;
+            let mut qpc1 = 0u64;
+            assert_eq!(get_pos(clk, &mut pos1, &mut qpc1), S_OK);
+            assert!(pos1 >= pos0, "clock position must be monotonic");
+            assert_eq!(pos1, 480 * 4);
+            assert!(qpc1 >= qpc0);
+
+            let (rms_l, rms_r) = capture.buffered_rms();
+            assert!(rms_l > 0.2 && rms_l < 0.3, "expected ~0.25 L, got {rms_l}");
+            assert!(rms_r < 1e-4, "expected muted R, got {rms_r}");
+
+            let release: FnRelease = vtbl_entry(client, 2);
+            assert_eq!(release(cav), 0);
+            assert_eq!(release(sav), 0);
+            assert_eq!(release(clk), 0);
+            assert_eq!(release(rc), 0);
+            assert_eq!(release(client), 0);
+        }
+    }
+
+    #[test]
+    fn wasapi_state_machine_validation() {
+        use crate::d3d12_com::{Guid, E_INVALIDARG, S_OK};
+        const AUDCLNT_E_NOT_INITIALIZED: i32 = 0x8889_0001u32 as i32;
+        const AUDCLNT_E_ALREADY_INITIALIZED: i32 = 0x8889_0002u32 as i32;
+        const AUDCLNT_E_NOT_STOPPED: i32 = 0x8889_0005u32 as i32;
+        const AUDCLNT_E_BUFFER_TOO_LARGE: i32 = 0x8889_0006u32 as i32;
+        const AUDCLNT_E_OUT_OF_ORDER: i32 = 0x8889_0007u32 as i32;
+        const AUDCLNT_E_BUFFER_OPERATION_PENDING: i32 = 0x8889_000Bu32 as i32;
+
+        type FnInit = unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            u32,
+            i64,
+            i64,
+            *const c_void,
+            *const Guid,
+        ) -> i32;
+        type FnGetService =
+            unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+        type FnVoidHr = unsafe extern "win64" fn(*mut c_void) -> i32;
+        type FnGetBuffer = unsafe extern "win64" fn(*mut c_void, u32, *mut *mut u8) -> i32;
+        type FnReleaseBuffer = unsafe extern "win64" fn(*mut c_void, u32, u32) -> i32;
+        type FnRelease = unsafe extern "win64" fn(*mut c_void) -> u32;
+
+        let client = create_audio_client_with_sink(Box::new(SharedCaptureSink::new(1024)));
+        let mut wfex = [0u8; 18];
+        wfex[0..2].copy_from_slice(&1u16.to_le_bytes());
+        wfex[2..4].copy_from_slice(&2u16.to_le_bytes());
+        wfex[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+        wfex[8..12].copy_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wfex[12..14].copy_from_slice(&4u16.to_le_bytes());
+        wfex[14..16].copy_from_slice(&16u16.to_le_bytes());
+
+        unsafe {
+            let init: FnInit = vtbl_entry(client, 3);
+            let start: FnVoidHr = vtbl_entry(client, 10);
+            let stop: FnVoidHr = vtbl_entry(client, 11);
+            let reset: FnVoidHr = vtbl_entry(client, 12);
+            let get_service: FnGetService = vtbl_entry(client, 14);
+
+            // Calls before Initialize fail with AUDCLNT_E_NOT_INITIALIZED.
+            assert_eq!(start(client), AUDCLNT_E_NOT_INITIALIZED);
+            assert_eq!(stop(client), AUDCLNT_E_NOT_INITIALIZED);
+            assert_eq!(reset(client), AUDCLNT_E_NOT_INITIALIZED);
+            let mut rc: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                get_service(client, &IID_IAUDIO_RENDER_CLIENT, &mut rc),
+                AUDCLNT_E_NOT_INITIALIZED
+            );
+
+            // Initialize once succeeds; second Initialize fails.
+            assert_eq!(
+                init(
+                    client,
+                    0,
+                    0,
+                    1_000_000,
+                    0,
+                    wfex.as_ptr().cast(),
+                    std::ptr::null()
+                ),
+                S_OK
+            );
+            assert_eq!(
+                init(
+                    client,
+                    0,
+                    0,
+                    1_000_000,
+                    0,
+                    wfex.as_ptr().cast(),
+                    std::ptr::null()
+                ),
+                AUDCLNT_E_ALREADY_INITIALIZED
+            );
+
+            assert_eq!(
+                get_service(client, &IID_IAUDIO_RENDER_CLIENT, &mut rc),
+                S_OK
+            );
+            let get_buf: FnGetBuffer = vtbl_entry(rc, 3);
+            let rel_buf: FnReleaseBuffer = vtbl_entry(rc, 4);
+
+            // Too-large GetBuffer rejected.
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            assert_eq!(get_buf(rc, 999_999, &mut ptr), AUDCLNT_E_BUFFER_TOO_LARGE);
+
+            // Double GetBuffer rejected; Reset while buffer pending rejected.
+            assert_eq!(get_buf(rc, 128, &mut ptr), S_OK);
+            assert_eq!(get_buf(rc, 64, &mut ptr), AUDCLNT_E_OUT_OF_ORDER);
+            assert_eq!(reset(client), AUDCLNT_E_BUFFER_OPERATION_PENDING);
+            assert_eq!(rel_buf(rc, 200, 0), E_INVALIDARG);
+            assert_eq!(rel_buf(rc, 128, 0), S_OK);
+
+            // Reset while started rejected; Stop then Reset succeeds.
+            assert_eq!(start(client), S_OK);
+            assert_eq!(reset(client), AUDCLNT_E_NOT_STOPPED);
+            assert_eq!(stop(client), S_OK);
+            assert_eq!(reset(client), S_OK);
+
+            let release: FnRelease = vtbl_entry(client, 2);
+            assert_eq!(release(rc), 0);
+            assert_eq!(release(client), 0);
+        }
+    }
+
+    #[test]
+    fn wasapi_fuzz_1000_ring_wraparound_silence_and_formats() {
+        use crate::d3d12_com::{Guid, S_OK};
+        type FnInit = unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            u32,
+            i64,
+            i64,
+            *const c_void,
+            *const Guid,
+        ) -> i32;
+        type FnIsFormatSupported =
+            unsafe extern "win64" fn(*mut c_void, u32, *const c_void, *mut *mut c_void) -> i32;
+        type FnGetBufSize = unsafe extern "win64" fn(*mut c_void, *mut u32) -> i32;
+        type FnGetPadding = unsafe extern "win64" fn(*mut c_void, *mut u32) -> i32;
+        type FnGetService =
+            unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+        type FnGetBuffer = unsafe extern "win64" fn(*mut c_void, u32, *mut *mut u8) -> i32;
+        type FnReleaseBuffer = unsafe extern "win64" fn(*mut c_void, u32, u32) -> i32;
+        type FnVoidHr = unsafe extern "win64" fn(*mut c_void) -> i32;
+        type FnRelease = unsafe extern "win64" fn(*mut c_void) -> u32;
+
+        let mut seed = 0x6780_FA5A_1122_3344u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let capture = SharedCaptureSink::new(512);
+        let client = create_audio_client_with_sink(Box::new(capture));
+        let mut wfex = [0u8; 18];
+        wfex[0..2].copy_from_slice(&1u16.to_le_bytes());
+        wfex[2..4].copy_from_slice(&2u16.to_le_bytes());
+        wfex[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+        wfex[8..12].copy_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wfex[12..14].copy_from_slice(&4u16.to_le_bytes());
+        wfex[14..16].copy_from_slice(&16u16.to_le_bytes());
+
+        unsafe {
+            let init: FnInit = vtbl_entry(client, 3);
+            let get_buf_size: FnGetBufSize = vtbl_entry(client, 4);
+            let get_padding: FnGetPadding = vtbl_entry(client, 6);
+            let is_fmt: FnIsFormatSupported = vtbl_entry(client, 7);
+            let start: FnVoidHr = vtbl_entry(client, 10);
+            let stop: FnVoidHr = vtbl_entry(client, 11);
+            let reset: FnVoidHr = vtbl_entry(client, 12);
+            let get_service: FnGetService = vtbl_entry(client, 14);
+
+            assert_eq!(
+                init(
+                    client,
+                    0,
+                    0,
+                    200_000, // 20 ms -> 960 frames @ 48 kHz
+                    0,
+                    wfex.as_ptr().cast(),
+                    std::ptr::null()
+                ),
+                S_OK
+            );
+            let mut max_frames = 0u32;
+            assert_eq!(get_buf_size(client, &mut max_frames), S_OK);
+            let mut rc: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                get_service(client, &IID_IAUDIO_RENDER_CLIENT, &mut rc),
+                S_OK
+            );
+            let get_buf: FnGetBuffer = vtbl_entry(rc, 3);
+            let rel_buf: FnReleaseBuffer = vtbl_entry(rc, 4);
+            assert_eq!(start(client), S_OK);
+
+            for i in 0..1000usize {
+                let r = next_u64();
+
+                // Fuzz IsFormatSupported with arbitrary WAVEFORMATEX / WAVEFORMATEXTENSIBLE bytes.
+                let mut raw_fmt = [0u8; 40];
+                for chunk in raw_fmt.chunks_exact_mut(8) {
+                    chunk.copy_from_slice(&next_u64().to_le_bytes());
+                }
+                let mut closest: *mut c_void = std::ptr::null_mut();
+                let share = (r & 1) as u32;
+                let hr = is_fmt(client, share, raw_fmt.as_ptr().cast(), &mut closest);
+                if hr == 1 && !closest.is_null() {
+                    crate::win64_os_ext::default_os_ext()
+                        .com
+                        .task_mem_free(closest, None);
+                }
+
+                // Drive ring buffer with alternating silent/non-silent packets.
+                let mut padding = 0u32;
+                assert_eq!(get_padding(client, &mut padding), S_OK);
+                assert!(padding <= max_frames);
+                let avail = max_frames.saturating_sub(padding);
+                if avail > 0 {
+                    let req = ((r >> 16) as u32 % avail.min(256)) + 1;
+                    let mut ptr: *mut u8 = std::ptr::null_mut();
+                    if get_buf(rc, req, &mut ptr) == S_OK {
+                        let silent = (r & 2) != 0;
+                        if !silent {
+                            let s = std::slice::from_raw_parts_mut(
+                                ptr.cast::<i16>(),
+                                (req as usize) * 2,
+                            );
+                            for (j, sample) in s.iter_mut().enumerate() {
+                                *sample = (((i + j) % 256) as i16 - 128) * 64;
+                            }
+                        }
+                        assert_eq!(rel_buf(rc, req, if silent { 0x2 } else { 0 }), S_OK);
+                    }
+                }
+            }
+
+            assert_eq!(stop(client), S_OK);
+            assert_eq!(reset(client), S_OK);
+            let release: FnRelease = vtbl_entry(client, 2);
+            assert_eq!(release(rc), 0);
+            assert_eq!(release(client), 0);
+        }
     }
 }

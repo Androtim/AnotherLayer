@@ -991,6 +991,28 @@ impl EngineState {
         }
     }
 
+    fn would_create_send_cycle(&self, src_id: u64, sends: &[SendRoute]) -> bool {
+        let mut stack: Vec<u64> = sends.iter().map(|s| s.dest_id).collect();
+        let mut visited: Vec<u64> = Vec::new();
+        while let Some(curr) = stack.pop() {
+            if curr == src_id {
+                return true;
+            }
+            if visited.contains(&curr) {
+                continue;
+            }
+            visited.push(curr);
+            if let Some(v) = self.voices.get(&curr) {
+                for s in &v.sends {
+                    if !visited.contains(&s.dest_id) {
+                        stack.push(s.dest_id);
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn effective_sends(&self, voice: &VoiceState) -> Vec<SendRoute> {
         if !voice.sends.is_empty() {
             return voice.sends.clone();
@@ -1158,6 +1180,8 @@ impl EngineState {
                     }
                     if front.data.is_empty() || front.play_end == 0 {
                         let finished = src.buffers.pop_front().expect("checked front");
+                        self.owned_buffer_bytes =
+                            self.owned_buffer_bytes.saturating_sub(finished.data.len());
                         events.push(PendingVoiceEvent::BufferEnd(finished.p_context));
                         if (finished.flags & XAUDIO2_END_OF_STREAM) != 0 {
                             events.push(PendingVoiceEvent::StreamEnd);
@@ -1440,6 +1464,8 @@ unsafe fn as_voice(this: *mut c_void) -> Option<&'static VoiceComObject> {
 unsafe fn read_send_list(
     p_send_list: *const XAudio2VoiceSends,
     src_ch: usize,
+    src_engine: &Arc<EngineInner>,
+    src_voice_id: Option<u64>,
     state: &EngineState,
 ) -> Result<(Vec<SendRoute>, bool), i32> {
     if p_send_list.is_null() {
@@ -1459,18 +1485,33 @@ unsafe fn read_send_list(
     if !is_valid_ptr(list.p_sends) {
         return Err(E_POINTER);
     }
+    let src_submix_stage = src_voice_id
+        .and_then(|id| state.voices.get(&id))
+        .filter(|v| v.kind == VoiceKind::Submix)
+        .map(|v| v.processing_stage);
     let mut routes = Vec::with_capacity(count);
     for i in 0..count {
         let desc = ptr::read_unaligned(list.p_sends.add(i));
         let Some(dst_obj) = as_voice(desc.p_output_voice) else {
             return Err(XAUDIO2_E_INVALID_CALL);
         };
+        if !Arc::ptr_eq(&dst_obj.inner, src_engine) {
+            return Err(XAUDIO2_E_INVALID_CALL);
+        }
         if dst_obj.kind == VoiceKind::Source {
+            return Err(XAUDIO2_E_INVALID_CALL);
+        }
+        if src_voice_id == Some(dst_obj.voice_id) {
             return Err(XAUDIO2_E_INVALID_CALL);
         }
         let Some(dst_state) = state.voices.get(&dst_obj.voice_id) else {
             return Err(XAUDIO2_E_INVALID_CALL);
         };
+        if let Some(stage) = src_submix_stage {
+            if dst_state.kind == VoiceKind::Submix && dst_state.processing_stage <= stage {
+                return Err(XAUDIO2_E_INVALID_CALL);
+            }
+        }
         let dst_ch = dst_state.channels as usize;
         routes.push(SendRoute {
             dest_id: dst_obj.voice_id,
@@ -1481,6 +1522,11 @@ unsafe fn read_send_list(
             matrix_src_ch: src_ch,
             matrix_dst_ch: dst_ch,
         });
+    }
+    if let Some(src_id) = src_voice_id {
+        if state.would_create_send_cycle(src_id, &routes) {
+            return Err(XAUDIO2_E_INVALID_CALL);
+        }
     }
     Ok((routes, false))
 }
@@ -1687,7 +1733,13 @@ unsafe extern "win64" fn xa2_create_source_voice(
     };
 
     let mut g = obj.inner.lock();
-    let (sends, use_default) = match read_send_list(p_send_list, parsed_fmt.channels as usize, &g) {
+    let (sends, use_default) = match read_send_list(
+        p_send_list,
+        parsed_fmt.channels as usize,
+        &obj.inner,
+        None,
+        &g,
+    ) {
         Ok(res) => res,
         Err(hr) => return hr,
     };
@@ -1757,10 +1809,11 @@ unsafe extern "win64" fn xa2_create_submix_voice(
     };
 
     let mut g = obj.inner.lock();
-    let (sends, use_default) = match read_send_list(p_send_list, input_channels as usize, &g) {
-        Ok(res) => res,
-        Err(hr) => return hr,
-    };
+    let (sends, use_default) =
+        match read_send_list(p_send_list, input_channels as usize, &obj.inner, None, &g) {
+            Ok(res) => res,
+            Err(hr) => return hr,
+        };
 
     let id = g.alloc_voice_id();
     let mut voice = VoiceState::new_common(
@@ -1977,10 +2030,11 @@ unsafe extern "win64" fn voice_set_output_voices(
     let Some(src_ch) = g.voices.get(&obj.voice_id).map(|v| v.channels as usize) else {
         return XAUDIO2_E_INVALID_CALL;
     };
-    let (sends, use_default) = match read_send_list(p_send_list, src_ch, &g) {
-        Ok(res) => res,
-        Err(hr) => return hr,
-    };
+    let (sends, use_default) =
+        match read_send_list(p_send_list, src_ch, &obj.inner, Some(obj.voice_id), &g) {
+            Ok(res) => res,
+            Err(hr) => return hr,
+        };
     if let Some(v) = g.voices.get_mut(&obj.voice_id) {
         v.sends = sends;
         v.use_default_master_send = use_default;
@@ -2000,6 +2054,14 @@ unsafe extern "win64" fn voice_set_effect_chain(
         Err(hr) => return hr,
     };
     let mut g = obj.inner.lock();
+    g.pending_ops.retain(|(_, op)| {
+        !matches!(
+            op,
+            DeferredOp::SetEffectEnabled { voice_id, .. }
+                | DeferredOp::SetEffectParameters { voice_id, .. }
+                if *voice_id == obj.voice_id
+        )
+    });
     if let Some(v) = g.voices.get_mut(&obj.voice_id) {
         v.effects = effects;
         S_OK
@@ -2241,6 +2303,9 @@ unsafe extern "win64" fn voice_set_output_filter_parameters(
         let Some(dst) = as_voice(p_dest_voice) else {
             return XAUDIO2_E_INVALID_CALL;
         };
+        if !Arc::ptr_eq(&dst.inner, &obj.inner) || dst.kind == VoiceKind::Source {
+            return XAUDIO2_E_INVALID_CALL;
+        }
         Some(dst.voice_id)
     };
     let mut g = obj.inner.lock();
@@ -2271,7 +2336,9 @@ unsafe extern "win64" fn voice_get_output_filter_parameters(
     let dest_id = if p_dest_voice.is_null() {
         None
     } else {
-        as_voice(p_dest_voice).map(|d| d.voice_id)
+        as_voice(p_dest_voice)
+            .filter(|d| Arc::ptr_eq(&d.inner, &obj.inner))
+            .map(|d| d.voice_id)
     };
     let g = obj.inner.lock();
     let target = dest_id.or(g.mastering_voice_id);
@@ -2416,6 +2483,9 @@ unsafe extern "win64" fn voice_set_output_matrix(
         let Some(dst) = as_voice(p_dest_voice) else {
             return XAUDIO2_E_INVALID_CALL;
         };
+        if !Arc::ptr_eq(&dst.inner, &obj.inner) || dst.kind == VoiceKind::Source {
+            return XAUDIO2_E_INVALID_CALL;
+        }
         Some(dst.voice_id)
     };
     let mut matrix = Vec::with_capacity(len);
@@ -2476,13 +2546,22 @@ unsafe extern "win64" fn voice_get_output_matrix(
     };
     let src_ch = source_channels as usize;
     let dst_ch = destination_channels as usize;
+    if src_ch == 0
+        || dst_ch == 0
+        || src_ch > XAUDIO2_MAX_AUDIO_CHANNELS as usize
+        || dst_ch > XAUDIO2_MAX_AUDIO_CHANNELS as usize
+    {
+        return;
+    }
     let Some(len) = src_ch.checked_mul(dst_ch) else {
         return;
     };
     let dest_id = if p_dest_voice.is_null() {
         None
     } else {
-        as_voice(p_dest_voice).map(|d| d.voice_id)
+        as_voice(p_dest_voice)
+            .filter(|d| Arc::ptr_eq(&d.inner, &obj.inner))
+            .map(|d| d.voice_id)
     };
     let g = obj.inner.lock();
     let target = dest_id.or(g.mastering_voice_id);
@@ -5307,6 +5386,692 @@ mod tests {
             let release: unsafe extern "win64" fn(*mut c_void) -> u32 =
                 std::mem::transmute(*vtbl.add(2));
             assert_eq!(release(xa2), 0);
+        }
+    }
+
+    #[test]
+    fn xaudio2_send_graph_cycle_rejection_and_null_reset() {
+        unsafe {
+            let mut xa2: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_xaudio2_create(&mut xa2, 0, XAUDIO2_DEFAULT_PROCESSOR),
+                S_OK
+            );
+            let mut master: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (xa2_vtbl(xa2).create_mastering_voice)(
+                    xa2,
+                    &mut master,
+                    2,
+                    48_000,
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                    0
+                ),
+                S_OK
+            );
+
+            // Second engine to verify cross-engine voice pointers are rejected.
+            let mut xa2_other: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_xaudio2_create(&mut xa2_other, 0, XAUDIO2_DEFAULT_PROCESSOR),
+                S_OK
+            );
+            let mut master_other: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (xa2_vtbl(xa2_other).create_mastering_voice)(
+                    xa2_other,
+                    &mut master_other,
+                    2,
+                    48_000,
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                    0
+                ),
+                S_OK
+            );
+
+            let mut sub_a: *mut c_void = ptr::null_mut();
+            let mut sub_b: *mut c_void = ptr::null_mut();
+            let mut sub_c: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (xa2_vtbl(xa2).create_submix_voice)(
+                    xa2,
+                    &mut sub_a,
+                    2,
+                    48_000,
+                    0,
+                    0,
+                    ptr::null(),
+                    ptr::null()
+                ),
+                S_OK
+            );
+            assert_eq!(
+                (xa2_vtbl(xa2).create_submix_voice)(
+                    xa2,
+                    &mut sub_b,
+                    2,
+                    48_000,
+                    0,
+                    1,
+                    ptr::null(),
+                    ptr::null()
+                ),
+                S_OK
+            );
+            assert_eq!(
+                (xa2_vtbl(xa2).create_submix_voice)(
+                    xa2,
+                    &mut sub_c,
+                    2,
+                    48_000,
+                    0,
+                    0,
+                    ptr::null(),
+                    ptr::null()
+                ),
+                S_OK
+            );
+
+            // Self-send rejected.
+            let self_desc = XAudio2SendDescriptor {
+                flags: 0,
+                p_output_voice: sub_a,
+            };
+            let self_list = XAudio2VoiceSends {
+                send_count: 1,
+                p_sends: &self_desc,
+            };
+            assert_eq!(
+                (voice_vtbl(sub_a).set_output_voices)(sub_a, &self_list),
+                XAUDIO2_E_INVALID_CALL
+            );
+
+            // Same-stage send rejected (stage 0 -> stage 0).
+            let same_desc = XAudio2SendDescriptor {
+                flags: 0,
+                p_output_voice: sub_c,
+            };
+            let same_list = XAudio2VoiceSends {
+                send_count: 1,
+                p_sends: &same_desc,
+            };
+            assert_eq!(
+                (voice_vtbl(sub_a).set_output_voices)(sub_a, &same_list),
+                XAUDIO2_E_INVALID_CALL
+            );
+
+            // Forward send sub_a (stage 0) -> sub_b (stage 1) succeeds.
+            let fwd_desc = XAudio2SendDescriptor {
+                flags: 0,
+                p_output_voice: sub_b,
+            };
+            let fwd_list = XAudio2VoiceSends {
+                send_count: 1,
+                p_sends: &fwd_desc,
+            };
+            assert_eq!(
+                (voice_vtbl(sub_a).set_output_voices)(sub_a, &fwd_list),
+                S_OK
+            );
+
+            // Backward/cycle send sub_b (stage 1) -> sub_a (stage 0) rejected.
+            let back_desc = XAudio2SendDescriptor {
+                flags: 0,
+                p_output_voice: sub_a,
+            };
+            let back_list = XAudio2VoiceSends {
+                send_count: 1,
+                p_sends: &back_desc,
+            };
+            assert_eq!(
+                (voice_vtbl(sub_b).set_output_voices)(sub_b, &back_list),
+                XAUDIO2_E_INVALID_CALL
+            );
+
+            // Cross-engine voice pointer rejected even with colliding voice_id.
+            let cross_desc = XAudio2SendDescriptor {
+                flags: 0,
+                p_output_voice: master_other,
+            };
+            let cross_list = XAudio2VoiceSends {
+                send_count: 1,
+                p_sends: &cross_desc,
+            };
+            assert_eq!(
+                (voice_vtbl(sub_a).set_output_voices)(sub_a, &cross_list),
+                XAUDIO2_E_INVALID_CALL
+            );
+
+            // Mastering voice cannot have output voices set.
+            assert_eq!(
+                (voice_vtbl(master).set_output_voices)(master, ptr::null()),
+                XAUDIO2_E_INVALID_CALL
+            );
+
+            // Empty send list (SendCount == 0) silences source voice; NULL resets to mastering.
+            let fmt = make_wave_fmt(WAVE_FORMAT_IEEE_FLOAT, 1, 48_000, 32);
+            let mut sv: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (xa2_vtbl(xa2).create_source_voice)(
+                    xa2,
+                    &mut sv,
+                    &fmt,
+                    0,
+                    2.0,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null()
+                ),
+                S_OK
+            );
+            let pcm: Vec<u8> = (0..128).flat_map(|_| 0.5f32.to_le_bytes()).collect();
+            let buf = XAudio2Buffer {
+                audio_bytes: pcm.len() as u32,
+                p_audio_data: pcm.as_ptr(),
+                ..XAudio2Buffer::default()
+            };
+            assert_eq!(
+                (voice_vtbl(sv).submit_source_buffer)(sv, &buf, ptr::null()),
+                S_OK
+            );
+            assert_eq!((voice_vtbl(sv).start)(sv, 0, XAUDIO2_COMMIT_NOW), S_OK);
+
+            let empty_list = XAudio2VoiceSends {
+                send_count: 0,
+                p_sends: ptr::null(),
+            };
+            assert_eq!((voice_vtbl(sv).set_output_voices)(sv, &empty_list), S_OK);
+            let mut out = [1.0f32; 16 * 2];
+            assert_eq!(render_frames(xa2, &mut out), 16);
+            assert!(out.iter().all(|&s| s.abs() < 1e-6));
+
+            // NULL send list resets back to default mastering voice.
+            assert_eq!((voice_vtbl(sv).set_output_voices)(sv, ptr::null()), S_OK);
+            assert_eq!(render_frames(xa2, &mut out), 16);
+            assert!((out[0] - 0.5).abs() < 1e-4 && (out[1] - 0.5).abs() < 1e-4);
+
+            (voice_vtbl(sv).destroy_voice)(sv);
+            (voice_vtbl(sub_a).destroy_voice)(sub_a);
+            (voice_vtbl(sub_b).destroy_voice)(sub_b);
+            (voice_vtbl(sub_c).destroy_voice)(sub_c);
+            (voice_vtbl(master).destroy_voice)(master);
+            assert_eq!((xa2_vtbl(xa2).release)(xa2), 0);
+            (voice_vtbl(master_other).destroy_voice)(master_other);
+            assert_eq!((xa2_vtbl(xa2_other).release)(xa2_other), 0);
+        }
+    }
+
+    #[test]
+    fn xaudio2_output_matrix_upmix_and_bounds() {
+        unsafe {
+            let mut xa2: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_xaudio2_create(&mut xa2, 0, XAUDIO2_DEFAULT_PROCESSOR),
+                S_OK
+            );
+            let mut master: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (xa2_vtbl(xa2).create_mastering_voice)(
+                    xa2,
+                    &mut master,
+                    6,
+                    48_000,
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                    0
+                ),
+                S_OK
+            );
+
+            // Stereo source -> 5.1 mastering voice.
+            let fmt = make_wave_fmt(WAVE_FORMAT_IEEE_FLOAT, 2, 48_000, 32);
+            let mut sv: *mut c_void = ptr::null_mut();
+            let mut sv2: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (xa2_vtbl(xa2).create_source_voice)(
+                    xa2,
+                    &mut sv,
+                    &fmt,
+                    0,
+                    2.0,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null()
+                ),
+                S_OK
+            );
+            assert_eq!(
+                (xa2_vtbl(xa2).create_source_voice)(
+                    xa2,
+                    &mut sv2,
+                    &fmt,
+                    0,
+                    2.0,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null()
+                ),
+                S_OK
+            );
+
+            // Routing matrix to a Source voice must be rejected.
+            let dummy_mat = [1.0f32, 0.0, 0.0, 1.0];
+            assert_eq!(
+                (voice_vtbl(sv).set_output_matrix)(sv, sv2, 2, 2, dummy_mat.as_ptr(), 0),
+                XAUDIO2_E_INVALID_CALL
+            );
+
+            // Stereo -> 5.1 matrix (row-major: 6 rows x 2 cols):
+            // FL=L, FR=R, C=0.5*L+0.5*R, LFE=0.25*L, SL=0.5*L, SR=0.5*R.
+            let mat_51: [f32; 12] = [
+                1.0, 0.0, // FL
+                0.0, 1.0, // FR
+                0.5, 0.5, // C
+                0.25, 0.0, // LFE
+                0.5, 0.0, // SL
+                0.0, 0.5, // SR
+            ];
+            assert_eq!(
+                (voice_vtbl(sv).set_output_matrix)(
+                    sv,
+                    ptr::null_mut(),
+                    2,
+                    6,
+                    mat_51.as_ptr(),
+                    XAUDIO2_COMMIT_NOW
+                ),
+                S_OK
+            );
+            let mut readback = [0.0f32; 12];
+            (voice_vtbl(sv).get_output_matrix)(sv, ptr::null_mut(), 2, 6, readback.as_mut_ptr());
+            for i in 0..12 {
+                assert!((readback[i] - mat_51[i]).abs() < 1e-6);
+            }
+
+            // Oversized bogus dimensions in GetOutputMatrix must not allocate or panic.
+            let mut tiny = [0.0f32; 4];
+            (voice_vtbl(sv).get_output_matrix)(
+                sv,
+                ptr::null_mut(),
+                10_000,
+                10_000,
+                tiny.as_mut_ptr(),
+            );
+
+            let pcm: Vec<u8> = (0..16)
+                .flat_map(|_| {
+                    [0.8f32.to_le_bytes(), 0.4f32.to_le_bytes()]
+                        .into_iter()
+                        .flatten()
+                })
+                .collect();
+            let buf = XAudio2Buffer {
+                audio_bytes: pcm.len() as u32,
+                p_audio_data: pcm.as_ptr(),
+                ..XAudio2Buffer::default()
+            };
+            assert_eq!(
+                (voice_vtbl(sv).submit_source_buffer)(sv, &buf, ptr::null()),
+                S_OK
+            );
+            assert_eq!((voice_vtbl(sv).start)(sv, 0, XAUDIO2_COMMIT_NOW), S_OK);
+            let mut out = [0.0f32; 8 * 6];
+            assert_eq!(render_frames(xa2, &mut out), 8);
+            assert!((out[0] - 0.8).abs() < 1e-4, "FL={}", out[0]);
+            assert!((out[1] - 0.4).abs() < 1e-4, "FR={}", out[1]);
+            assert!((out[2] - 0.6).abs() < 1e-4, "C={}", out[2]);
+            assert!((out[3] - 0.2).abs() < 1e-4, "LFE={}", out[3]);
+            assert!((out[4] - 0.4).abs() < 1e-4, "SL={}", out[4]);
+            assert!((out[5] - 0.2).abs() < 1e-4, "SR={}", out[5]);
+
+            (voice_vtbl(sv).destroy_voice)(sv);
+            (voice_vtbl(sv2).destroy_voice)(sv2);
+            (voice_vtbl(master).destroy_voice)(master);
+            assert_eq!((xa2_vtbl(xa2).release)(xa2), 0);
+        }
+    }
+
+    #[test]
+    fn xaudio2_effect_chain_lifecycle_and_deferred_ops() {
+        unsafe {
+            let mut xa2: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_xaudio2_create(&mut xa2, 0, XAUDIO2_DEFAULT_PROCESSOR),
+                S_OK
+            );
+            let mut master: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (xa2_vtbl(xa2).create_mastering_voice)(
+                    xa2,
+                    &mut master,
+                    2,
+                    48_000,
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                    0
+                ),
+                S_OK
+            );
+            let mut sub: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (xa2_vtbl(xa2).create_submix_voice)(
+                    xa2,
+                    &mut sub,
+                    2,
+                    48_000,
+                    0,
+                    0,
+                    ptr::null(),
+                    ptr::null()
+                ),
+                S_OK
+            );
+
+            let descs = [
+                XAudio2EffectDescriptor {
+                    p_effect: ptr::null_mut(),
+                    initial_state: 1,
+                    output_channels: 2,
+                },
+                XAudio2EffectDescriptor {
+                    p_effect: ptr::null_mut(),
+                    initial_state: 0,
+                    output_channels: 2,
+                },
+            ];
+            let chain = XAudio2EffectChain {
+                effect_count: 2,
+                p_effect_descriptors: descs.as_ptr(),
+            };
+            assert_eq!((voice_vtbl(sub).set_effect_chain)(sub, &chain), S_OK);
+
+            let mut enabled = 0i32;
+            (voice_vtbl(sub).get_effect_state)(sub, 0, &mut enabled);
+            assert_eq!(enabled, 1);
+            (voice_vtbl(sub).get_effect_state)(sub, 1, &mut enabled);
+            assert_eq!(enabled, 0);
+
+            // Out-of-range effect index rejected.
+            assert_eq!(
+                (voice_vtbl(sub).enable_effect)(sub, 2, XAUDIO2_COMMIT_NOW),
+                XAUDIO2_E_INVALID_CALL
+            );
+
+            // Deferred enable + parameter update.
+            let params = [1.0f32, 2.0f32, 3.0f32];
+            assert_eq!((voice_vtbl(sub).enable_effect)(sub, 1, 9), S_OK);
+            assert_eq!(
+                (voice_vtbl(sub).set_effect_parameters)(
+                    sub,
+                    1,
+                    params.as_ptr().cast(),
+                    std::mem::size_of_val(&params) as u32,
+                    9
+                ),
+                S_OK
+            );
+            (voice_vtbl(sub).get_effect_state)(sub, 1, &mut enabled);
+            assert_eq!(enabled, 0);
+
+            assert_eq!((xa2_vtbl(xa2).commit_changes)(xa2, 9), S_OK);
+            (voice_vtbl(sub).get_effect_state)(sub, 1, &mut enabled);
+            assert_eq!(enabled, 1);
+
+            let mut read_params = [0.0f32; 3];
+            assert_eq!(
+                (voice_vtbl(sub).get_effect_parameters)(sub, 1, read_params.as_mut_ptr().cast(), 4),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                (voice_vtbl(sub).get_effect_parameters)(
+                    sub,
+                    1,
+                    read_params.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&read_params) as u32
+                ),
+                S_OK
+            );
+            assert_eq!(read_params, params);
+
+            // Disable immediately.
+            assert_eq!(
+                (voice_vtbl(sub).disable_effect)(sub, 0, XAUDIO2_COMMIT_NOW),
+                S_OK
+            );
+            (voice_vtbl(sub).get_effect_state)(sub, 0, &mut enabled);
+            assert_eq!(enabled, 0);
+
+            // Replace chain with NULL clears effects and stale deferred ops.
+            assert_eq!((voice_vtbl(sub).enable_effect)(sub, 0, 12), S_OK);
+            assert_eq!((voice_vtbl(sub).set_effect_chain)(sub, ptr::null()), S_OK);
+            assert_eq!((xa2_vtbl(xa2).commit_changes)(xa2, 12), S_OK);
+            (voice_vtbl(sub).get_effect_state)(sub, 0, &mut enabled);
+            assert_eq!(enabled, 0);
+
+            (voice_vtbl(sub).destroy_voice)(sub);
+            (voice_vtbl(master).destroy_voice)(master);
+            assert_eq!((xa2_vtbl(xa2).release)(xa2), 0);
+        }
+    }
+
+    #[test]
+    fn xaudio2_streaming_loops_flush_and_callback_order() {
+        unsafe {
+            let mut xa2: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_xaudio2_create(&mut xa2, 0, XAUDIO2_DEFAULT_PROCESSOR),
+                S_OK
+            );
+            let mut master: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (xa2_vtbl(xa2).create_mastering_voice)(
+                    xa2,
+                    &mut master,
+                    2,
+                    48_000,
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                    0
+                ),
+                S_OK
+            );
+
+            let cb = new_recording_cb();
+            let cb_raw = (&*cb as *const RecordingCallback) as *mut c_void;
+            let fmt = make_wave_fmt(WAVE_FORMAT_IEEE_FLOAT, 1, 48_000, 32);
+            let mut sv: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (xa2_vtbl(xa2).create_source_voice)(
+                    xa2,
+                    &mut sv,
+                    &fmt,
+                    0,
+                    2.0,
+                    cb_raw,
+                    ptr::null(),
+                    ptr::null()
+                ),
+                S_OK
+            );
+
+            // Buffer 1: play frames 8..24 with loop 8..16 once (LoopCount=1), ctx=1.
+            let pcm1: Vec<u8> = (0..32)
+                .flat_map(|i| (i as f32 / 32.0).to_le_bytes())
+                .collect();
+            let b1 = XAudio2Buffer {
+                audio_bytes: pcm1.len() as u32,
+                p_audio_data: pcm1.as_ptr(),
+                play_begin: 8,
+                play_length: 16,
+                loop_begin: 8,
+                loop_length: 8,
+                loop_count: 1,
+                p_context: 1usize as *mut c_void,
+                ..XAudio2Buffer::default()
+            };
+            // Buffer 2: 16 frames, ctx=2, marked EOS via Discontinuity().
+            let pcm2: Vec<u8> = (0..16).flat_map(|_| 0.4f32.to_le_bytes()).collect();
+            let b2 = XAudio2Buffer {
+                audio_bytes: pcm2.len() as u32,
+                p_audio_data: pcm2.as_ptr(),
+                p_context: 2usize as *mut c_void,
+                ..XAudio2Buffer::default()
+            };
+            assert_eq!(
+                (voice_vtbl(sv).submit_source_buffer)(sv, &b1, ptr::null()),
+                S_OK
+            );
+            assert_eq!(
+                (voice_vtbl(sv).submit_source_buffer)(sv, &b2, ptr::null()),
+                S_OK
+            );
+            assert_eq!((voice_vtbl(sv).discontinuity)(sv), S_OK);
+            assert_eq!((voice_vtbl(sv).start)(sv, 0, XAUDIO2_COMMIT_NOW), S_OK);
+
+            let mut out = [0.0f32; 64 * 2];
+            assert_eq!(render_frames(xa2, &mut out), 64);
+
+            let ev = cb.events.borrow();
+            let expected = [
+                "PassStart",
+                "BufferStart(1)",
+                "LoopEnd(1)",
+                "BufferEnd(1)",
+                "BufferStart(2)",
+                "BufferEnd(2)",
+                "StreamEnd",
+                "PassEnd",
+            ];
+            assert_eq!(ev.as_slice(), &expected);
+            drop(ev);
+
+            // Flush mid-playback clears queue and resets owned memory accounting.
+            assert_eq!(
+                (voice_vtbl(sv).submit_source_buffer)(sv, &b2, ptr::null()),
+                S_OK
+            );
+            assert_eq!((voice_vtbl(sv).flush_source_buffers)(sv), S_OK);
+            let mut st = XAudio2VoiceState::default();
+            (voice_vtbl(sv).get_state)(sv, &mut st, 0);
+            assert_eq!({ st.buffers_queued }, 0);
+            let mut perf = XAudio2PerformanceData::default();
+            (xa2_vtbl(xa2).get_performance_data)(xa2, &mut perf);
+            assert_eq!({ perf.memory_usage_in_bytes }, 0);
+
+            (voice_vtbl(sv).destroy_voice)(sv);
+            (voice_vtbl(master).destroy_voice)(master);
+            assert_eq!((xa2_vtbl(xa2).release)(xa2), 0);
+        }
+    }
+
+    #[test]
+    fn xaudio2_fuzz_1000_waveformat_and_buffer_no_panics() {
+        let mut seed = 0x6780_A0D1_0F02_CAFEu64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        unsafe {
+            let mut xa2: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_xaudio2_create(&mut xa2, 0, XAUDIO2_DEFAULT_PROCESSOR),
+                S_OK
+            );
+            let mut master: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (xa2_vtbl(xa2).create_mastering_voice)(
+                    xa2,
+                    &mut master,
+                    2,
+                    48_000,
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                    0
+                ),
+                S_OK
+            );
+            let valid_fmt = make_wave_fmt(WAVE_FORMAT_IEEE_FLOAT, 2, 48_000, 32);
+            let mut sv: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (xa2_vtbl(xa2).create_source_voice)(
+                    xa2,
+                    &mut sv,
+                    &valid_fmt,
+                    0,
+                    4.0,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null()
+                ),
+                S_OK
+            );
+
+            let scratch = [0xABu8; 256];
+            for i in 0..1000usize {
+                let r = next_u64();
+                let mut raw = [0u8; 40];
+                for chunk in raw.chunks_exact_mut(8) {
+                    chunk.copy_from_slice(&next_u64().to_le_bytes());
+                }
+                if i % 5 == 0 {
+                    raw[0..2].copy_from_slice(&WAVE_FORMAT_EXTENSIBLE.to_le_bytes());
+                    raw[16..18].copy_from_slice(&(r as u16 % 32).to_le_bytes());
+                }
+                let mut tmp_sv: *mut c_void = ptr::null_mut();
+                let hr = (xa2_vtbl(xa2).create_source_voice)(
+                    xa2,
+                    &mut tmp_sv,
+                    raw.as_ptr().cast::<XAudio2WaveFormatEx>(),
+                    (r >> 16) as u32,
+                    f32::from_bits((r >> 32) as u32),
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null(),
+                );
+                if hr == S_OK && !tmp_sv.is_null() {
+                    (voice_vtbl(tmp_sv).destroy_voice)(tmp_sv);
+                }
+
+                let buf = XAudio2Buffer {
+                    flags: if (r & 1) != 0 {
+                        XAUDIO2_END_OF_STREAM
+                    } else {
+                        0
+                    },
+                    audio_bytes: (r as u32) % (scratch.len() as u32 + 32),
+                    p_audio_data: if (r & 2) != 0 {
+                        scratch.as_ptr()
+                    } else {
+                        ptr::null()
+                    },
+                    play_begin: ((r >> 8) as u32) % 64,
+                    play_length: ((r >> 14) as u32) % 64,
+                    loop_begin: ((r >> 20) as u32) % 64,
+                    loop_length: ((r >> 26) as u32) % 64,
+                    loop_count: ((r >> 32) as u32) % 260,
+                    p_context: i as *mut c_void,
+                };
+                let _ = (voice_vtbl(sv).submit_source_buffer)(sv, &buf, ptr::null());
+                if i % 16 == 15 {
+                    let _ = (voice_vtbl(sv).flush_source_buffers)(sv);
+                }
+            }
+
+            let _ = (voice_vtbl(sv).flush_source_buffers)(sv);
+            (voice_vtbl(sv).destroy_voice)(sv);
+            (voice_vtbl(master).destroy_voice)(master);
+            assert_eq!((xa2_vtbl(xa2).release)(xa2), 0);
         }
     }
 }
