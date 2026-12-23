@@ -50,7 +50,7 @@ const NUM_LENGTH_CODES: usize = 24;
 const NUM_DISTANCE_CODES: usize = 40;
 const NUM_CODE_LENGTH_CODES: usize = 19;
 const MAX_TRANSFORM_COUNT: usize = 4;
-const MAX_HUFFMAN_GROUPS: usize = 65_536;
+const MAX_HUFFMAN_GROUPS: usize = 4_096;
 const COLOR_CACHE_HASH_MUL: u32 = 0x1E35_A7BD;
 
 const CODE_LENGTH_CODE_ORDER: [usize; NUM_CODE_LENGTH_CODES] = [
@@ -189,13 +189,15 @@ pub(crate) fn is_webp(data: &[u8]) -> bool {
 
 #[inline]
 fn read_le_u24(data: &[u8], off: usize) -> Result<u32, i32> {
-    let b = data.get(off..off + 3).ok_or(WINCODEC_ERR_BADHEADER)?;
+    let end = off.checked_add(3).ok_or(WINCODEC_ERR_BADHEADER)?;
+    let b = data.get(off..end).ok_or(WINCODEC_ERR_BADHEADER)?;
     Ok(u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16))
 }
 
 #[inline]
 fn read_le_u32(data: &[u8], off: usize) -> Result<u32, i32> {
-    let b = data.get(off..off + 4).ok_or(WINCODEC_ERR_BADHEADER)?;
+    let end = off.checked_add(4).ok_or(WINCODEC_ERR_BADHEADER)?;
+    let b = data.get(off..end).ok_or(WINCODEC_ERR_BADHEADER)?;
     Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
@@ -232,6 +234,15 @@ impl<'a> Vp8lBitReader<'a> {
             bits: 0,
             bit_count: 0,
         }
+    }
+
+    #[inline]
+    fn remaining_bits(&self) -> usize {
+        self.data
+            .len()
+            .saturating_sub(self.pos)
+            .saturating_mul(8)
+            .saturating_add(self.bit_count as usize)
     }
 
     #[inline]
@@ -655,6 +666,9 @@ impl ColorCache {
 
 #[inline]
 fn prefix_decode(code: u32, br: &mut Vp8lBitReader<'_>) -> Result<u32, i32> {
+    if code >= 40 {
+        return Err(WINCODEC_ERR_BADIMAGE);
+    }
     if code < 4 {
         return Ok(code + 1);
     }
@@ -782,6 +796,14 @@ fn apply_predictor_inverse(
     if width == 0 || height == 0 {
         return Ok(());
     }
+    let expected_px = width.checked_mul(height).ok_or(WINCODEC_ERR_BADIMAGE)?;
+    let tx_height = div_round_up(height, bits);
+    let expected_tx = tx_height
+        .checked_mul(tx_width)
+        .ok_or(WINCODEC_ERR_BADIMAGE)?;
+    if pixels.len() < expected_px || tx_data.len() < expected_tx {
+        return Err(WINCODEC_ERR_BADIMAGE);
+    }
     // Top-left pixel uses opaque black predictor.
     pixels[0] = add_pixels_mod256(pixels[0], 0xFF00_0000);
     // First row uses Left predictor.
@@ -835,7 +857,15 @@ fn apply_color_inverse(
     bits: u32,
     tx_width: usize,
     tx_data: &[u32],
-) {
+) -> Result<(), i32> {
+    let expected_px = width.checked_mul(height).ok_or(WINCODEC_ERR_BADIMAGE)?;
+    let tx_height = div_round_up(height, bits);
+    let expected_tx = tx_height
+        .checked_mul(tx_width)
+        .ok_or(WINCODEC_ERR_BADIMAGE)?;
+    if pixels.len() < expected_px || tx_data.len() < expected_tx {
+        return Err(WINCODEC_ERR_BADIMAGE);
+    }
     for y in 0..height {
         let row_off = y * width;
         let ty = y >> bits;
@@ -857,6 +887,7 @@ fn apply_color_inverse(
                 a | (u32::from(new_r) << 16) | (u32::from(g) << 8) | u32::from(new_b);
         }
     }
+    Ok(())
 }
 
 fn apply_subtract_green_inverse(pixels: &mut [u32]) {
@@ -877,6 +908,15 @@ fn apply_color_indexing_inverse(
     width_bits: u32,
     palette: &[u32],
 ) -> Result<Vec<u32>, i32> {
+    if width_bits > 3 {
+        return Err(WINCODEC_ERR_BADIMAGE);
+    }
+    let expected_packed = packed_width
+        .checked_mul(height)
+        .ok_or(WINCODEC_ERR_BADIMAGE)?;
+    if packed.len() < expected_packed || div_round_up(orig_width, width_bits) > packed_width {
+        return Err(WINCODEC_ERR_BADIMAGE);
+    }
     let total = pixel_count_checked(orig_width, height)?;
     let mut out = vec![0u32; total];
     let bits_per_pixel = 8u32 >> width_bits;
@@ -956,7 +996,10 @@ fn decode_vp8l_image_data(
         1
     };
 
-    let mut groups = Vec::with_capacity(num_htree_groups);
+    if br.remaining_bits() < num_htree_groups.saturating_mul(20) {
+        return Err(WINCODEC_ERR_BADIMAGE);
+    }
+    let mut groups = Vec::with_capacity(num_htree_groups.min(64));
     for _ in 0..num_htree_groups {
         groups.push(HtreeGroup::read(br, color_cache_size)?);
     }
@@ -1137,7 +1180,7 @@ fn decode_vp8l_body(br: &mut Vp8lBitReader<'_>, width: u32, height: u32) -> Resu
                 tx_width,
                 data,
             } => {
-                apply_color_inverse(&mut pixels, cur_width, h, bits, tx_width, &data);
+                apply_color_inverse(&mut pixels, cur_width, h, bits, tx_width, &data)?;
             }
             Vp8lTransform::SubtractGreen => {
                 apply_subtract_green_inverse(&mut pixels);
@@ -1405,12 +1448,12 @@ fn decode_anmf_payload(payload: &[u8], canvas_w: u32, canvas_h: u32) -> Result<A
     let mut decoded_frame: Option<Vec<u8>> = None;
     let mut pending_alpha: Option<&[u8]> = None;
     while pos < payload.len() {
-        if pos + 8 > payload.len() {
+        let data_start = pos.checked_add(8).ok_or(WINCODEC_ERR_BADHEADER)?;
+        if data_start > payload.len() {
             return Err(WINCODEC_ERR_BADHEADER);
         }
         let fourcc = &payload[pos..pos + 4];
         let chunk_size = read_le_u32(payload, pos + 4)? as usize;
-        let data_start = pos + 8;
         let data_end = data_start
             .checked_add(chunk_size)
             .ok_or(WINCODEC_ERR_BADIMAGE)?;
@@ -1509,12 +1552,12 @@ pub fn decode_webp(data: &[u8]) -> Result<Vec<DecodedImage>, i32> {
     let mut pending_alpha: Option<&[u8]> = None;
 
     while pos < riff_end {
-        if pos + 8 > riff_end {
+        let data_start = pos.checked_add(8).ok_or(WINCODEC_ERR_BADHEADER)?;
+        if data_start > riff_end {
             return Err(WINCODEC_ERR_BADHEADER);
         }
         let fourcc = &data[pos..pos + 4];
         let chunk_size = read_le_u32(data, pos + 4)? as usize;
-        let data_start = pos + 8;
         let data_end = data_start
             .checked_add(chunk_size)
             .ok_or(WINCODEC_ERR_BADIMAGE)?;

@@ -554,6 +554,7 @@ struct BoolDecoder<'a> {
     range: u32,
     value: u32,
     bit_count: i32,
+    overread_bytes: usize,
 }
 
 impl<'a> BoolDecoder<'a> {
@@ -567,7 +568,13 @@ impl<'a> BoolDecoder<'a> {
             range: 255,
             value: (b0 << 8) | b1,
             bit_count: 8,
+            overread_bytes: 0,
         }
+    }
+
+    #[inline]
+    fn is_overread(&self, slack_bytes: usize) -> bool {
+        self.overread_bytes > slack_bytes
     }
 
     #[inline]
@@ -591,6 +598,8 @@ impl<'a> BoolDecoder<'a> {
                 if let Some(&b) = self.data.get(self.pos) {
                     self.value |= u32::from(b);
                     self.pos += 1;
+                } else {
+                    self.overread_bytes = self.overread_bytes.saturating_add(1);
                 }
             }
         }
@@ -1774,7 +1783,8 @@ struct Vp8YuvInternal {
 }
 
 fn read_le_u24(data: &[u8], off: usize) -> Result<usize, i32> {
-    let b = data.get(off..off + 3).ok_or(WINCODEC_ERR_BADHEADER)?;
+    let end = off.checked_add(3).ok_or(WINCODEC_ERR_BADHEADER)?;
+    let b = data.get(off..end).ok_or(WINCODEC_ERR_BADHEADER)?;
     Ok(usize::from(b[0]) | (usize::from(b[1]) << 8) | (usize::from(b[2]) << 16))
 }
 
@@ -1801,6 +1811,9 @@ fn decode_vp8_yuv_internal(payload: &[u8]) -> Result<Vp8YuvInternal, i32> {
     let _v_scale = h_raw >> 14;
     let _ = validate_image_dims(width, height, 4)?;
 
+    if first_part_size == 0 {
+        return Err(WINCODEC_ERR_BADHEADER);
+    }
     let first_part_end = 10usize
         .checked_add(first_part_size)
         .ok_or(WINCODEC_ERR_BADHEADER)?;
@@ -1965,17 +1978,28 @@ fn decode_vp8_yuv_internal(payload: &[u8]) -> Result<Vp8YuvInternal, i32> {
         0
     };
 
+    if hdr.is_overread(4) {
+        return Err(WINCODEC_ERR_BADIMAGE);
+    }
+
     // Allocate padded macroblock-aligned Y, U, V planes.
     let mb_cols = (width as usize).div_ceil(16);
     let mb_rows = (height as usize).div_ceil(16);
-    let y_stride = mb_cols * 16;
-    let y_height = mb_rows * 16;
-    let uv_stride = mb_cols * 8;
-    let uv_height = mb_rows * 8;
+    let y_stride = mb_cols.checked_mul(16).ok_or(WINCODEC_ERR_BADIMAGE)?;
+    let y_height = mb_rows.checked_mul(16).ok_or(WINCODEC_ERR_BADIMAGE)?;
+    let uv_stride = mb_cols.checked_mul(8).ok_or(WINCODEC_ERR_BADIMAGE)?;
+    let uv_height = mb_rows.checked_mul(8).ok_or(WINCODEC_ERR_BADIMAGE)?;
+    let y_len = y_stride
+        .checked_mul(y_height)
+        .ok_or(WINCODEC_ERR_BADIMAGE)?;
+    let uv_len = uv_stride
+        .checked_mul(uv_height)
+        .ok_or(WINCODEC_ERR_BADIMAGE)?;
+    let mb_total = mb_cols.checked_mul(mb_rows).ok_or(WINCODEC_ERR_BADIMAGE)?;
 
-    let mut y_plane = vec![128u8; y_stride * y_height];
-    let mut u_plane = vec![128u8; uv_stride * uv_height];
-    let mut v_plane = vec![128u8; uv_stride * uv_height];
+    let mut y_plane = vec![128u8; y_len];
+    let mut u_plane = vec![128u8; uv_len];
+    let mut v_plane = vec![128u8; uv_len];
 
     // Context arrays for B_PRED modes and nonzero coefficient flags.
     let mut above_b_modes = vec![B_DC_PRED; mb_cols * 4];
@@ -1989,7 +2013,7 @@ fn decode_vp8_yuv_internal(payload: &[u8]) -> Result<Vp8YuvInternal, i32> {
             segment_id: 0,
             has_nz_coeff: false,
         };
-        mb_cols * mb_rows
+        mb_total
     ];
 
     for mb_y in 0..mb_rows {
@@ -1999,6 +2023,9 @@ fn decode_vp8_yuv_internal(payload: &[u8]) -> Result<Vp8YuvInternal, i32> {
         let mut left_nz_u = [0u8; 2];
         let mut left_nz_v = [0u8; 2];
         let part_idx = mb_y & (num_partitions - 1);
+        if hdr.is_overread(8) || token_decoders[part_idx].is_overread(8) {
+            return Err(WINCODEC_ERR_BADIMAGE);
+        }
 
         for mb_x in 0..mb_cols {
             let segment_id = if seg.enabled && seg.update_map {

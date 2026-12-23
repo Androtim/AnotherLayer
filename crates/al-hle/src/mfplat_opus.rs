@@ -304,10 +304,14 @@ pub fn parse_opus_tags(data: &[u8]) -> Result<OpusTags, i32> {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
     let vendor_len = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
+    const MAX_OPUS_TAGS_BYTES: usize = 1024 * 1024;
+    if vendor_len > MAX_OPUS_TAGS_BYTES {
+        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+    }
     let mut pos = 12usize;
     let vendor_end = pos
         .checked_add(vendor_len)
-        .filter(|&e| e + 4 <= data.len())
+        .filter(|&e| e.checked_add(4).is_some_and(|e4| e4 <= data.len()))
         .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     let vendor = String::from_utf8_lossy(&data[pos..vendor_end]).into_owned();
     pos = vendor_end;
@@ -316,13 +320,18 @@ pub fn parse_opus_tags(data: &[u8]) -> Result<OpusTags, i32> {
     pos += 4;
     let capped = count.min(4096);
     let mut comments = Vec::with_capacity(capped.min(32));
+    let mut total_bytes = vendor_len;
     for _ in 0..capped {
-        if pos + 4 > data.len() {
+        if data.len() - pos < 4 {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
         let len =
             u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         pos += 4;
+        total_bytes = total_bytes
+            .checked_add(len)
+            .filter(|&t| t <= MAX_OPUS_TAGS_BYTES)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         let end = pos
             .checked_add(len)
             .filter(|&e| e <= data.len())
@@ -577,22 +586,21 @@ pub fn parse_packet_frames(packet: &[u8]) -> Result<(OpusToc, Vec<&[u8]>), i32> 
                     }
                     let p = packet[pos] as usize;
                     pos += 1;
-                    if p == 255 {
-                        pad_total += 254;
-                    } else {
-                        pad_total += p;
+                    let add = if p == 255 { 254 } else { p };
+                    pad_total = pad_total.checked_add(add).ok_or(MF_E_INVALIDMEDIATYPE)?;
+                    if pad_total > end - pos {
+                        return Err(MF_E_INVALIDMEDIATYPE);
+                    }
+                    if p != 255 {
                         break;
                     }
-                }
-                if pad_total > end - pos {
-                    return Err(MF_E_INVALIDMEDIATYPE);
                 }
                 end -= pad_total;
             }
             if vbr {
                 let mut sizes = Vec::with_capacity(count);
                 for _ in 0..count - 1 {
-                    let sz = parse_frame_len(packet, &mut pos)?;
+                    let sz = parse_frame_len(&packet[..end], &mut pos)?;
                     if sz > end - pos || sz > MAX_OPUS_FRAME_BYTES {
                         return Err(MF_E_INVALIDMEDIATYPE);
                     }
@@ -600,7 +608,7 @@ pub fn parse_packet_frames(packet: &[u8]) -> Result<(OpusToc, Vec<&[u8]>), i32> 
                 }
                 let mut sum = 0usize;
                 for sz in &sizes {
-                    sum += *sz;
+                    sum = sum.checked_add(*sz).ok_or(MF_E_INVALIDMEDIATYPE)?;
                 }
                 if sum > end - pos {
                     return Err(MF_E_INVALIDMEDIATYPE);
@@ -710,13 +718,18 @@ impl<'a> EcDec<'a> {
     /// Renormalizes `rng` so that `rng > 2^23` (RFC 6716 Section 4.1.2.1).
     #[inline]
     fn normalize(&mut self) {
+        if self.rng == 0 {
+            self.error = true;
+            self.rng = 1u32 << 24;
+            return;
+        }
         while self.rng <= (1u32 << 23) {
             self.rng <<= 8;
             let mut sym = (self.rem << 7) & 0xFF;
             self.rem = self.read_byte() as i32;
             sym |= self.rem >> 1;
             self.val = ((self.val << 8) + ((255 - sym) as u32)) & 0x7FFF_FFFF;
-            self.nbits_total += 8;
+            self.nbits_total = self.nbits_total.saturating_add(8);
         }
     }
 
@@ -745,10 +758,10 @@ impl<'a> EcDec<'a> {
     #[inline]
     #[must_use]
     pub fn tell_frac(&self) -> i32 {
-        let nbits = self.nbits_total << 3;
+        let nbits = self.nbits_total.saturating_mul(8);
         let mut l = ilog(self.rng) as i32;
         if l < 16 {
-            return nbits - (l << 3);
+            return nbits.saturating_sub(l << 3);
         }
         let mut r = self.rng >> (l - 16);
         for _ in 0..3 {
@@ -757,24 +770,44 @@ impl<'a> EcDec<'a> {
             l = (l << 1) | (b as i32);
             r >>= b;
         }
-        nbits - l
+        nbits.saturating_sub(l)
     }
 
     /// Computes cumulative frequency `fs` in `[0, ft)` (RFC 6716 Section 4.1.2).
     #[inline]
     pub fn decode(&mut self, ft: u32) -> u32 {
+        if ft == 0 {
+            self.error = true;
+            self.ext = 1;
+            return 0;
+        }
         let ext = self.rng / ft;
+        if ext == 0 {
+            self.error = true;
+            self.ext = 1;
+            return 0;
+        }
         self.ext = ext;
-        let s = (self.val / ext) + 1;
+        let s = (self.val / ext).saturating_add(1);
         ft - s.min(ft)
     }
 
     /// Computes cumulative frequency `fs` in `[0, 1 << ftb)` (RFC 6716 Section 4.1.3.1).
     #[inline]
     pub fn decode_bin(&mut self, ftb: u32) -> u32 {
+        if ftb >= 31 {
+            self.error = true;
+            self.ext = 1;
+            return 0;
+        }
         let ext = self.rng >> ftb;
+        if ext == 0 {
+            self.error = true;
+            self.ext = 1;
+            return 0;
+        }
         self.ext = ext;
-        let s = (self.val / ext) + 1;
+        let s = (self.val / ext).saturating_add(1);
         let ft = 1u32 << ftb;
         ft - s.min(ft)
     }
@@ -782,6 +815,8 @@ impl<'a> EcDec<'a> {
     /// Updates decoder state after symbol selection (RFC 6716 Section 4.1.2).
     #[inline]
     pub fn dec_update(&mut self, fl: u32, fh: u32, ft: u32) {
+        let fh = fh.min(ft);
+        let fl = fl.min(fh);
         let s = self.ext.wrapping_mul(ft - fh);
         self.val = self.val.wrapping_sub(s);
         if fl > 0 {
@@ -795,9 +830,17 @@ impl<'a> EcDec<'a> {
     /// Decodes a single binary symbol where `P(1) = 2^(-logp)` (RFC 6716 Section 4.1.3.2).
     #[inline]
     pub fn dec_bit_logp(&mut self, logp: u32) -> i32 {
+        if logp >= 32 {
+            self.error = true;
+            return 0;
+        }
         let r = self.rng;
         let d = self.val;
         let s = r >> logp;
+        if s == 0 {
+            self.error = true;
+            return 0;
+        }
         let ret = if d >= s {
             self.val = d - s;
             self.rng = r - s;
@@ -813,6 +856,10 @@ impl<'a> EcDec<'a> {
     /// Decodes a symbol from an inverse CDF table with `ft = 1 << ftb` (RFC 6716 Section 4.1.3.3).
     #[inline]
     pub fn dec_icdf(&mut self, icdf: &[u8], ftb: u32) -> usize {
+        if icdf.is_empty() || ftb >= 32 {
+            self.error = true;
+            return 0;
+        }
         let mut s = self.rng;
         let d = self.val;
         let r = s >> ftb;
@@ -862,7 +909,7 @@ impl<'a> EcDec<'a> {
         let ret = window & mask;
         self.end_window = if bits >= 32 { 0 } else { window >> bits };
         self.nend_bits = available.saturating_sub(bits);
-        self.nbits_total += bits as i32;
+        self.nbits_total = self.nbits_total.saturating_add(bits.min(32) as i32);
         ret
     }
 
@@ -894,6 +941,7 @@ impl<'a> EcDec<'a> {
 
     /// Decodes a signed Laplace-distributed integer (RFC 6716 Section 4.3.2.1).
     pub fn dec_laplace(&mut self, mut fs: u32, decay: u32) -> i32 {
+        fs = fs.min(32_768);
         let mut val = 0i32;
         let fm = self.decode_bin(15);
         let mut fl = 0u32;
@@ -906,23 +954,24 @@ impl<'a> EcDec<'a> {
                 >> 16)
                 .saturating_add(1);
             // Search for the symbol bucket where fl <= fm < fl + 2 * fs
-            while fs > 1 && fm >= fl + 2 * fs {
-                val += 1;
-                fl += 2 * fs;
+            while fs > 1 && fm >= fl.saturating_add(fs.saturating_mul(2)) {
+                val = val.saturating_add(1);
+                fl = fl.saturating_add(fs.saturating_mul(2));
                 fs = (((fs - 1).wrapping_mul(decay)) >> 15).saturating_add(1);
             }
             if fs <= 1 {
-                let di = (fm - fl) >> 1;
-                val += di as i32;
-                fl += 2 * di;
+                let di = fm.saturating_sub(fl) >> 1;
+                val = val.saturating_add(di as i32);
+                fl = fl.saturating_add(di.saturating_mul(2));
             }
-            if fm >= fl + fs {
-                fl += fs;
+            if fm >= fl.saturating_add(fs) {
+                fl = fl.saturating_add(fs);
             } else {
                 val = -val;
             }
         }
-        let fh = (fl + fs).min(32_768);
+        let fl = fl.min(32_768);
+        let fh = fl.saturating_add(fs).min(32_768);
         self.dec_update(fl, fh, 32_768);
         val
     }
@@ -1047,7 +1096,9 @@ impl OpusDecoder {
                             celt_redundancy = true;
                             celt_to_silk = ec.dec_bit_logp(1) != 0;
                             let rb = (ec.dec_uint(256) + 2) as usize;
-                            let avail = frame.len().saturating_sub(((ec.tell() + 7) / 8) as usize);
+                            let avail = frame.len().saturating_sub(
+                                ((ec.tell().saturating_add(7)).max(0) / 8) as usize,
+                            );
                             if rb <= avail {
                                 redundant_bytes = rb;
                                 ec.shrink_end(redundant_bytes);
@@ -1151,7 +1202,14 @@ impl OpusDecoder {
 
             if self.gain_linear != 1.0 {
                 for s in &mut frame_pcm {
-                    *s *= self.gain_linear;
+                    let v = *s * self.gain_linear;
+                    *s = if v.is_finite() { v } else { 0.0 };
+                }
+            } else {
+                for s in &mut frame_pcm {
+                    if !s.is_finite() {
+                        *s = 0.0;
+                    }
                 }
             }
             out.extend_from_slice(&frame_pcm);
@@ -1280,7 +1338,7 @@ impl OpusDecoderState {
         if self.last_cursor != Some(cursor.wrapping_sub(1)) && cursor == 0 {
             self.reset();
         } else if let Some(prev) = self.last_cursor {
-            if cursor != prev + 1 {
+            if Some(cursor) != prev.checked_add(1) {
                 self.decoder.reset();
                 self.pre_skip_remaining = 0;
             }
@@ -1296,15 +1354,20 @@ impl OpusDecoderState {
         let discard_frames = discard_padding_ns_to_samples_48k(discard_padding_ns);
         let avail_frames = sliced.len() / ch;
         if discard_frames > 0 {
-            let trim = (discard_frames as usize).min(avail_frames);
+            let trim = usize::try_from(discard_frames)
+                .unwrap_or(usize::MAX)
+                .min(avail_frames);
             sliced = &sliced[..(avail_frames - trim) * ch];
         } else if discard_frames < 0 {
-            let trim = (discard_frames.unsigned_abs() as usize).min(avail_frames);
+            let trim = usize::try_from(discard_frames.unsigned_abs())
+                .unwrap_or(usize::MAX)
+                .min(avail_frames);
             sliced = &sliced[trim * ch..];
         }
 
         if let Some(limit) = self.max_output_frames {
-            let remaining = limit.saturating_sub(self.emitted_frames) as usize;
+            let remaining =
+                usize::try_from(limit.saturating_sub(self.emitted_frames)).unwrap_or(usize::MAX);
             let keep = (sliced.len() / ch).min(remaining);
             sliced = &sliced[..keep * ch];
             self.emitted_frames = self.emitted_frames.saturating_add(keep as u64);
@@ -1365,8 +1428,15 @@ pub fn decode_demuxed_opus_sample_with_discard(
     }
     if out_fmt == OpusOutputFormat::NativeOpus {
         let smp = samples[cursor];
+        let pkt_end = smp
+            .offset
+            .checked_add(smp.size)
+            .ok_or(MF_E_INVALIDMEDIATYPE)?;
+        let pkt = packet_source
+            .get(smp.offset..pkt_end)
+            .ok_or(MF_E_INVALIDMEDIATYPE)?;
         return Ok((
-            packet_source[smp.offset..smp.offset + smp.size].to_vec(),
+            pkt.to_vec(),
             smp.timestamp_100ns,
             smp.duration_100ns,
             cursor + 1,
@@ -1378,16 +1448,29 @@ pub fn decode_demuxed_opus_sample_with_discard(
     st.set_max_output_frames(max_output_frames);
     let ch = st.decoder.channels as usize;
     let bps = out_fmt.bits_per_sample() as usize / 8;
-    let frame_bytes = ch * bps;
+    let frame_bytes = ch.saturating_mul(bps);
+    if frame_bytes == 0 {
+        return Err(MF_E_INVALIDMEDIATYPE);
+    }
     while cursor < samples.len() {
         let smp = samples[cursor];
         // On non-sequential seeks into the middle of an Ogg stream, realign emitted_frames
         // to the packet timestamp so granule end-trimming remains accurate.
-        if cursor > 0 && st.last_cursor.is_some_and(|prev| cursor != prev + 1) {
+        if cursor > 0
+            && st
+                .last_cursor
+                .is_some_and(|prev| Some(cursor) != prev.checked_add(1))
+        {
             st.emitted_frames =
                 ogg_duration_100ns_to_samples_48k(smp.timestamp_100ns.max(0) as u64);
         }
-        let pkt = &packet_source[smp.offset..smp.offset + smp.size];
+        let pkt_end = smp
+            .offset
+            .checked_add(smp.size)
+            .ok_or(MF_E_INVALIDMEDIATYPE)?;
+        let pkt = packet_source
+            .get(smp.offset..pkt_end)
+            .ok_or(MF_E_INVALIDMEDIATYPE)?;
         let discard_ns = sample_discard_padding_ns.get(cursor).copied().unwrap_or(0);
         let (bytes, skipped) =
             st.decode_next_packet_with_discard(cursor, pkt, discard_ns, out_fmt)?;
@@ -2147,5 +2230,82 @@ pub(crate) mod tests {
                 ref_pcm.len()
             );
         }
+    }
+
+    #[test]
+    fn entry746_opus_internal_hardening_regressions() {
+        // Code 3 VBR + padding underflow regression.
+        let vbr_pad_underflow = [0x03u8, 0xC2, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert!(parse_packet_frames(&vbr_pad_underflow).is_err());
+
+        // EcDec degenerate calls must never panic or infinite-loop.
+        let mut ec = EcDec::new(&[]);
+        assert_eq!(ec.decode(0), 0);
+        assert!(ec.error);
+        let _ = ec.decode(u32::MAX);
+        let _ = ec.decode_bin(31);
+        let _ = ec.decode_bin(32);
+        ec.dec_update(10, 5, 8);
+        ec.dec_update(0, 0, 100);
+        let _ = ec.dec_bit_logp(31);
+        let _ = ec.dec_bit_logp(32);
+        let _ = ec.dec_icdf(&[], 8);
+        let _ = ec.dec_icdf(&[0], 32);
+        let _ = ec.dec_bits(32);
+        let _ = ec.dec_bits(64);
+        let _ = ec.dec_uint(0);
+        let _ = ec.dec_uint(u32::MAX);
+        let _ = ec.dec_laplace(40_000, 32_768);
+        let _ = ec.tell_frac();
+
+        // parse_opus_tags overflow regression.
+        let mut bad_tags = Vec::from(&b"OpusTags"[..]);
+        bad_tags.extend_from_slice(&(u32::MAX - 2).to_le_bytes());
+        bad_tags.extend_from_slice(&[0u8; 8]);
+        assert!(parse_opus_tags(&bad_tags).is_err());
+
+        // OpusDecoderState extreme cursor & discard padding.
+        let mut st = OpusDecoderState::from_header_or_channels(&[], 2, 312);
+        st.set_max_output_frames(Some(0));
+        let pkt = [0xFCu8, 0x00, 0x01, 0x02];
+        let _ =
+            st.decode_next_packet_with_discard(usize::MAX, &pkt, i64::MIN, OpusOutputFormat::Pcm16);
+        let _ = st.decode_next_packet_with_discard(
+            usize::MAX,
+            &pkt,
+            i64::MAX,
+            OpusOutputFormat::Float32,
+        );
+
+        // decode_demuxed_opus_sample_with_discard OOB slice regression.
+        let samples = [DemuxedSample {
+            offset: usize::MAX - 4,
+            size: 16,
+            timestamp_100ns: 0,
+            duration_100ns: 200_000,
+            is_keyframe: true,
+        }];
+        let mut dec_state = None;
+        assert!(decode_demuxed_opus_sample_with_discard(
+            &[0u8; 8],
+            &samples,
+            &[0],
+            0,
+            &[],
+            2,
+            0,
+            None,
+            OpusOutputFormat::Pcm16,
+            &mut dec_state,
+        )
+        .is_err());
+
+        // CeltDecoder::decode_frame with invalid frame_size, band range, and short output slice.
+        let mut celt = celt::CeltDecoder::new(2);
+        let mut ec2 = EcDec::new(&[0u8; 16]);
+        let mut short_out = [1.0f32; 4];
+        celt.decode_frame(&mut ec2, 77, 0, 21, 2, 2, false, &mut short_out);
+        celt.decode_frame(&mut ec2, 960, 25, 30, 2, 2, false, &mut short_out);
+        celt.decode_frame(&mut ec2, 960, 0, 21, 2, 2, false, &mut short_out);
     }
 }

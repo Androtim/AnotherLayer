@@ -27,6 +27,7 @@ const MAX_FLAC_METADATA_BLOCKS: usize = 1024;
 const MAX_FLAC_FRAMES: usize = 2_000_000;
 const MAX_FLAC_TOTAL_DECODED_BYTES: usize = MF_MAX_BUFFER_BYTES;
 const MAX_OGG_PAGES: usize = 2_000_000;
+const MAX_OGG_PACKETS: usize = 500_000;
 const MAX_OGG_STREAMS: usize = 64;
 const MAX_OGG_PACKET_BYTES: usize = 16 * 1024 * 1024;
 const MF_VIDEO_INTERLACE_PROGRESSIVE: u32 = 2;
@@ -194,8 +195,10 @@ impl ParsedFlac {
     /// Encodes frame `frame_idx` into little-endian interleaved PCM16, PCM32, or Float32 bytes.
     #[must_use]
     pub fn encode_frame_bytes(&self, frame_idx: usize, fmt: FlacOutputFormat) -> Vec<u8> {
-        let frame = &self.frames[frame_idx];
-        let src_bps = u32::from(self.info.bits_per_sample);
+        let Some(frame) = self.frames.get(frame_idx) else {
+            return Vec::new();
+        };
+        let src_bps = u32::from(self.info.bits_per_sample).clamp(1, 32);
         match fmt {
             FlacOutputFormat::Pcm16 => {
                 let mut out = Vec::with_capacity(frame.interleaved_i32.len() * 2);
@@ -240,11 +243,14 @@ impl ParsedFlac {
     /// Finds the frame index containing `pos_100ns` using sample-accurate block counting.
     #[must_use]
     pub fn seek_frame(&self, pos_100ns: i64) -> usize {
-        if self.frames.is_empty() || (pos_100ns as u64) >= self.duration_100ns {
-            return self.frames.len();
+        if self.frames.is_empty() {
+            return 0;
         }
         if pos_100ns <= 0 {
             return 0;
+        }
+        if (pos_100ns as u64) >= self.duration_100ns {
+            return self.frames.len();
         }
         let target_sample =
             ((pos_100ns as u128) * u128::from(self.info.sample_rate) / 10_000_000u128) as u64;
@@ -555,12 +561,10 @@ impl OggStreamInfo {
                 samples,
                 ..
             } => {
-                if samples.is_empty()
-                    || (*duration_100ns > 0 && (pos_100ns as u64) >= *duration_100ns)
-                {
-                    samples.len()
-                } else if pos_100ns <= 0 {
+                if samples.is_empty() || pos_100ns <= 0 {
                     0
+                } else if *duration_100ns > 0 && (pos_100ns as u64) >= *duration_100ns {
+                    samples.len()
                 } else {
                     samples
                         .iter()
@@ -578,13 +582,14 @@ impl OggStreamInfo {
                 samples,
                 ..
             } => {
-                if samples.is_empty()
-                    || (*duration_100ns > 0 && (pos_100ns as u64) >= *duration_100ns)
-                {
-                    return samples.len();
+                if samples.is_empty() {
+                    return 0;
                 }
                 if pos_100ns <= 0 {
                     return 0;
+                }
+                if *duration_100ns > 0 && (pos_100ns as u64) >= *duration_100ns {
+                    return samples.len();
                 }
                 let target_sample = ((pos_100ns as u128) * u128::from(headers.id.sample_rate)
                     / 10_000_000u128) as u64;
@@ -704,7 +709,9 @@ impl<'a> BitReader<'a> {
         if self.byte_pos >= self.data.len() {
             0
         } else {
-            (self.data.len() - self.byte_pos) * 8 - usize::from(self.bit_pos)
+            (self.data.len() - self.byte_pos)
+                .saturating_mul(8)
+                .saturating_sub(usize::from(self.bit_pos))
         }
     }
 
@@ -1037,18 +1044,19 @@ pub fn decode_flac_frame(
     info: &FlacStreamInfo,
     running_sample_pos: u64,
 ) -> Result<(DecodedFlacFrame, usize), i32> {
-    let b0 = *bytes
-        .get(frame_start)
+    if info.sample_rate == 0
+        || !(1..=8).contains(&info.channels)
+        || !(4..=32).contains(&info.bits_per_sample)
+    {
+        return Err(MF_E_INVALIDMEDIATYPE);
+    }
+    let hdr_end = frame_start
+        .checked_add(4)
         .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
-    let b1 = *bytes
-        .get(frame_start + 1)
+    let hdr = bytes
+        .get(frame_start..hdr_end)
         .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
-    let b2 = *bytes
-        .get(frame_start + 2)
-        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
-    let b3 = *bytes
-        .get(frame_start + 3)
-        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+    let (b0, b1, b2, b3) = (hdr[0], hdr[1], hdr[2], hdr[3]);
 
     if b0 != 0xFF || (b1 & 0xFE) != 0xF8 {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
@@ -1062,7 +1070,7 @@ pub fn decode_flac_frame(
     let channel_assign = (b3 >> 4) & 0x0F;
     let sample_size_code = (b3 >> 1) & 0x07;
 
-    let mut pos = frame_start + 4;
+    let mut pos = hdr_end;
     let (_coded_number, utf8_len) = read_flac_utf8_uint(bytes, pos)?;
     pos += utf8_len;
 
@@ -1158,17 +1166,16 @@ pub fn decode_flac_frame(
     }
 
     let footer_pos = br.align_to_byte();
-    let crc_hi = *bytes
-        .get(footer_pos)
+    let frame_end = footer_pos
+        .checked_add(2)
         .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
-    let crc_lo = *bytes
-        .get(footer_pos + 1)
+    let crc_bytes = bytes
+        .get(footer_pos..frame_end)
         .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
-    let expected_crc16 = u16::from_be_bytes([crc_hi, crc_lo]);
+    let expected_crc16 = u16::from_be_bytes([crc_bytes[0], crc_bytes[1]]);
     if flac_crc16(&bytes[frame_start..footer_pos]) != expected_crc16 {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
-    let frame_end = footer_pos + 2;
 
     // Stereo channel decorrelation.
     if channel_assign == 8 {
@@ -1184,10 +1191,10 @@ pub fn decode_flac_frame(
     } else if channel_assign == 10 {
         let (mid_slice, side_slice) = chan_bufs.split_at_mut(1);
         for (m, s) in mid_slice[0].iter_mut().zip(side_slice[0].iter_mut()) {
-            let side = *s;
-            let mid = (*m << 1) | (side & 1);
-            *m = (mid + side) >> 1;
-            *s = (mid - side) >> 1;
+            let side = i128::from(*s);
+            let mid = (i128::from(*m) << 1) | (side & 1);
+            *m = ((mid + side) >> 1).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+            *s = ((mid - side) >> 1).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
         }
     }
 
@@ -1202,10 +1209,12 @@ pub fn decode_flac_frame(
         }
     }
 
-    let timestamp_100ns =
-        ((u128::from(running_sample_pos) * 10_000_000u128) / u128::from(info.sample_rate)) as i64;
-    let duration_100ns =
-        ((u128::from(block_size as u64) * 10_000_000u128) / u128::from(info.sample_rate)) as i64;
+    let timestamp_100ns = (((u128::from(running_sample_pos) * 10_000_000u128)
+        / u128::from(info.sample_rate))
+    .min(i64::MAX as u128)) as i64;
+    let duration_100ns = (((u128::from(block_size as u64) * 10_000_000u128)
+        / u128::from(info.sample_rate))
+    .min(i64::MAX as u128)) as i64;
 
     Ok((
         DecodedFlacFrame {
@@ -1231,8 +1240,9 @@ pub fn parse_flac(bytes: &[u8]) -> Result<ParsedFlac, i32> {
     let mut pos = 4usize;
     let mut streaminfo: Option<FlacStreamInfo> = None;
     for block_idx in 0..MAX_FLAC_METADATA_BLOCKS {
+        let hdr_end = pos.checked_add(4).ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         let hdr = bytes
-            .get(pos..pos + 4)
+            .get(pos..hdr_end)
             .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         let is_last = (hdr[0] & 0x80) != 0;
         let block_type = hdr[0] & 0x7F;
@@ -1273,6 +1283,9 @@ pub fn parse_flac(bytes: &[u8]) -> Result<ParsedFlac, i32> {
             return Err(E_OUTOFMEMORY);
         }
         let (frame, consumed) = decode_flac_frame(bytes, pos, &info, running_samples)?;
+        if consumed == 0 {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         decoded_bytes = decoded_bytes
             .checked_add(frame.interleaved_i32.len() * 4)
             .ok_or(E_OUTOFMEMORY)?;
@@ -1433,6 +1446,7 @@ pub fn parse_ogg(bytes: &[u8]) -> Result<ParsedOgg, i32> {
 
     let mut pos = 0usize;
     let mut page_count = 0usize;
+    let mut total_packets = 0usize;
     let mut stream_order: Vec<u32> = Vec::new();
     let mut accum_map: BTreeMap<u32, OggLogicalAccum> = BTreeMap::new();
 
@@ -1442,8 +1456,11 @@ pub fn parse_ogg(bytes: &[u8]) -> Result<ParsedOgg, i32> {
         }
         page_count += 1;
 
+        let hdr_end = pos
+            .checked_add(27)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         let hdr = bytes
-            .get(pos..pos + 27)
+            .get(pos..hdr_end)
             .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         if &hdr[0..4] != b"OggS" || hdr[4] != 0 {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
@@ -1515,6 +1532,10 @@ pub fn parse_ogg(bytes: &[u8]) -> Result<ParsedOgg, i32> {
                 .extend_from_slice(&bytes[body_pos..body_pos + n]);
             body_pos += n;
             if seg_len < 255 {
+                if total_packets >= MAX_OGG_PACKETS {
+                    return Err(E_OUTOFMEMORY);
+                }
+                total_packets += 1;
                 let pkt = std::mem::take(&mut accum.in_progress);
                 accum.completed_packets.push((pkt, None));
             }
@@ -1576,8 +1597,10 @@ pub fn parse_ogg(bytes: &[u8]) -> Result<ParsedOgg, i32> {
                 let end_48k = gran.unwrap_or_else(|| running_48k.saturating_add(pkt_samples));
                 let start_48k = end_48k.saturating_sub(pkt_samples).max(running_48k);
                 let adj_start = start_48k.saturating_sub(u64::from(pre_skip));
-                let ts = ((u128::from(adj_start) * 10_000_000u128) / 48_000u128) as i64;
-                let dur = ((u128::from(pkt_samples) * 10_000_000u128) / 48_000u128) as i64;
+                let ts = (((u128::from(adj_start) * 10_000_000u128) / 48_000u128)
+                    .min(i64::MAX as u128)) as i64;
+                let dur = (((u128::from(pkt_samples) * 10_000_000u128) / 48_000u128)
+                    .min(i64::MAX as u128)) as i64;
                 let offset = packet_arena.len();
                 if offset.saturating_add(pkt.len()) > MF_MAX_BUFFER_BYTES {
                     return Err(E_OUTOFMEMORY);
@@ -1722,8 +1745,9 @@ pub fn parse_ogg(bytes: &[u8]) -> Result<ParsedOgg, i32> {
                 } else {
                     running_frames
                 };
-                let ts = ((u128::from(frame_idx) * u128::from(fps_den) * 10_000_000u128)
-                    / u128::from(fps_num)) as i64;
+                let ts = (((u128::from(frame_idx) * u128::from(fps_den) * 10_000_000u128)
+                    / u128::from(fps_num))
+                .min(i64::MAX as u128)) as i64;
                 let offset = packet_arena.len();
                 if offset.saturating_add(pkt.len()) > MF_MAX_BUFFER_BYTES {
                     return Err(E_OUTOFMEMORY);

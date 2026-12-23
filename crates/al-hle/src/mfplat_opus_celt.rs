@@ -62,15 +62,21 @@ fn get_pulses(i: usize) -> i32 {
 
 /// Maps pulse allocation index `n` (band width) and `bits` (in 1/8-bit) to pulse count `K`.
 fn bits2pulses(band: usize, lm: isize, bits: i32) -> usize {
+    if band >= CELT_NUM_BANDS {
+        return 0;
+    }
     let row = (lm + 1).clamp(0, 4) as usize;
     let cache_idx = CACHE_INDEX50[row * CELT_NUM_BANDS + band];
-    if cache_idx < 0 {
+    if cache_idx < 0 || (cache_idx as usize) >= CACHE_BITS50.len() {
         return 0;
     }
     let cache = &CACHE_BITS50[cache_idx as usize..];
     let mut lo = 0usize;
-    let mut hi = cache[0] as usize;
-    let b = bits - 1;
+    let mut hi = (cache[0] as usize).min(cache.len().saturating_sub(1));
+    if hi == 0 {
+        return 0;
+    }
+    let b = bits.saturating_sub(1);
     while lo + 1 < hi {
         let mid = (lo + hi) >> 1;
         if i32::from(cache[mid]) >= b {
@@ -80,7 +86,7 @@ fn bits2pulses(band: usize, lm: isize, bits: i32) -> usize {
         }
     }
     let lo_val = if lo == 0 { -1 } else { i32::from(cache[lo]) };
-    if b - lo_val <= i32::from(cache[hi]) - b {
+    if b.saturating_sub(lo_val) <= i32::from(cache[hi]).saturating_sub(b) {
         lo
     } else {
         hi
@@ -89,28 +95,31 @@ fn bits2pulses(band: usize, lm: isize, bits: i32) -> usize {
 
 /// Returns the cached bit cost (in 1/8 bits) for pulse index `q` in `(band, lm)`.
 fn pulses2bits(band: usize, lm: isize, q: usize) -> i32 {
-    if q == 0 {
+    if q == 0 || band >= CELT_NUM_BANDS {
         return 0;
     }
     let row = (lm + 1).clamp(0, 4) as usize;
     let cache_idx = CACHE_INDEX50[row * CELT_NUM_BANDS + band];
-    if cache_idx < 0 {
+    if cache_idx < 0 || (cache_idx as usize) >= CACHE_BITS50.len() {
         return 0;
     }
     let cache = &CACHE_BITS50[cache_idx as usize..];
-    let max_q = cache[0] as usize;
+    let max_q = (cache[0] as usize).min(cache.len().saturating_sub(1));
     i32::from(cache[q.min(max_q)]) + 1
 }
 
 /// Returns the maximum cached single-PVQ bit cost (in 1/8 bits) for `(band, lm)`.
 fn cache_max_bits(band: usize, lm: isize) -> i32 {
+    if band >= CELT_NUM_BANDS {
+        return 0;
+    }
     let row = (lm + 1).clamp(0, 4) as usize;
     let cache_idx = CACHE_INDEX50[row * CELT_NUM_BANDS + band];
-    if cache_idx < 0 {
+    if cache_idx < 0 || (cache_idx as usize) >= CACHE_BITS50.len() {
         return 0;
     }
     let cache = &CACHE_BITS50[cache_idx as usize..];
-    let max_q = cache[0] as usize;
+    let max_q = (cache[0] as usize).min(cache.len().saturating_sub(1));
     i32::from(cache[max_q]) + 1
 }
 
@@ -137,8 +146,11 @@ fn compute_qn(n: usize, b: i32, offset: i32, pulse_cap: i32, stereo: bool) -> us
     if n2 <= 0 {
         return 1;
     }
-    let mut qb = celt_udiv((b + n2 * offset).max(0) as u32, n2 as u32) as i32;
-    qb = qb.min(b - pulse_cap - (4 << BITRES));
+    let mut qb = celt_udiv(
+        b.saturating_add(n2.saturating_mul(offset)).max(0) as u32,
+        n2 as u32,
+    ) as i32;
+    qb = qb.min(b.saturating_sub(pulse_cap).saturating_sub(4 << BITRES));
     qb = qb.min(8 << BITRES);
     if qb < (1 << (BITRES - 1)) {
         1
@@ -174,6 +186,9 @@ fn decode_itheta_triangular(ec: &mut EcDec<'_>, qn: usize) -> u32 {
 
 /// Computes `V(N, K)` recursively into `row[0..=k]` (RFC 6716 Section 4.3.4.2).
 fn ncwrs_urow(n: usize, u: &mut [u32]) {
+    if u.is_empty() {
+        return;
+    }
     let k = u.len() - 1;
     if n == 0 {
         u[0] = 1;
@@ -222,7 +237,8 @@ fn pvq_v(n: usize, k: usize) -> u32 {
 
 /// Exact PVQ vector decoding from codebook index (RFC 6716 Section 4.3.4.2).
 fn decode_pulses(ec: &mut EcDec<'_>, x: &mut [f32], n: usize, k: usize) {
-    if k == 0 || n == 0 {
+    let n = n.min(x.len());
+    if k == 0 || n == 0 || k > 2048 {
         for v in x.iter_mut().take(n) {
             *v = 0.0;
         }
@@ -287,12 +303,21 @@ fn decode_pulses(ec: &mut EcDec<'_>, x: &mut [f32], n: usize, k: usize) {
 /// Normalizes slice `x[..n]` to unit L2 norm.
 fn renormalise_vector(x: &mut [f32], gain: f32) {
     let mut energy = 1e-15f32;
-    for &v in x.iter() {
-        energy += v * v;
-    }
-    let scale = gain / energy.sqrt();
     for v in x.iter_mut() {
-        *v *= scale;
+        if !v.is_finite() {
+            *v = 0.0;
+        } else {
+            energy += *v * *v;
+        }
+    }
+    let scale = if energy.is_finite() && energy > 0.0 && gain.is_finite() {
+        gain / energy.sqrt()
+    } else {
+        0.0
+    };
+    for v in x.iter_mut() {
+        let nv = *v * scale;
+        *v = if nv.is_finite() { nv } else { 0.0 };
     }
 }
 
@@ -323,7 +348,7 @@ fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
 /// Applies CELT spreading rotation (RFC 6716 Section 4.3.4.3, Table 59).
 fn exp_rotation(x: &mut [f32], len: usize, dir: i32, stride: usize, k: usize, spread: usize) {
     const SPREAD_FACTOR: [usize; 3] = [15, 10, 5];
-    if spread == 0 || 2 * k >= len {
+    if spread == 0 || spread > 3 || stride == 0 || len > x.len() || 2 * k >= len {
         return;
     }
     let factor = SPREAD_FACTOR[spread - 1];
@@ -360,6 +385,9 @@ fn exp_rotation(x: &mut [f32], len: usize, dir: i32, stride: usize, k: usize, sp
 
 /// Normalized Haar / Hadamard butterfly across `n` samples with stride `stride`.
 fn haar1(x: &mut [f32], n0: usize, stride: usize) {
+    if stride == 0 || n0 > x.len() {
+        return;
+    }
     let n = n0 / (2 * stride);
     let s = std::f32::consts::FRAC_1_SQRT_2;
     for i in 0..stride {
@@ -376,13 +404,20 @@ fn haar1(x: &mut [f32], n0: usize, stride: usize) {
 
 /// Deinterleaves samples for TF resolution changes (RFC 6716 Section 4.3.4.5).
 fn deinterleave_hadamard(x: &mut [f32], n0: usize, stride: usize, hadamard: bool) {
+    if stride == 0 || n0 == 0 || n0 > x.len() || n0 % stride != 0 {
+        return;
+    }
     let n = n0 / stride;
     let mut tmp = vec![0.0f32; n0];
-    if hadamard {
-        let ordery = &ORDERY_TABLE[stride - 2..];
+    if hadamard && stride.is_power_of_two() && (2..=16).contains(&stride) {
+        let ordery = &ORDERY_TABLE[stride - 2..stride - 2 + stride];
         for i in 0..stride {
+            let ord = usize::from(ordery[i]);
+            if ord >= stride {
+                return;
+            }
             for j in 0..n {
-                tmp[j * stride + i] = x[usize::from(ordery[i]) * n + j];
+                tmp[j * stride + i] = x[ord * n + j];
             }
         }
     } else {
@@ -659,12 +694,23 @@ impl CeltDecoder {
             120 => 0,
             240 => 1,
             480 => 2,
-            _ => 3,
+            960 => 3,
+            _ => {
+                out_pcm.fill(0.0);
+                return;
+            }
         };
-        let n = frame_size.min(MAX_FRAME_SIZE);
+        let n = frame_size;
         let c_enc = encoded_channels.clamp(1, 2);
         let c_out = out_channels.clamp(1, 2);
-        let total_bits = (ec.storage() as i32) * 8;
+        let end_band = end_band.min(CELT_NUM_BANDS);
+        let start_band = start_band.min(end_band);
+        if start_band >= end_band || out_pcm.len() < n * c_out {
+            out_pcm.fill(0.0);
+            return;
+        }
+        let storage_bytes = ec.storage().min(super::MAX_OPUS_FRAME_BYTES * 4);
+        let total_bits = (storage_bytes as i32).saturating_mul(8);
         let tell = ec.tell();
 
         // 1. Silence flag (Table 56)
@@ -1416,9 +1462,9 @@ impl CeltDecoder {
                 0
             };
 
-            let tf_change = tf_res[i];
+            let tf_change = tf_res[i].clamp(-3, 3);
             let eff_b = if tf_change < 0 {
-                (short_blocks.max(1) << ((-tf_change) as usize)).min(n)
+                (short_blocks.max(1) << (tf_change.unsigned_abs() as usize)).min(n)
             } else {
                 (short_blocks.max(1) >> (tf_change as usize)).max(1)
             };
@@ -1899,10 +1945,13 @@ impl CeltDecoder {
         collapse_masks: &[[u8; CELT_NUM_BANDS]; 2],
         norm_x: &mut [[f32; MAX_FRAME_SIZE]; 2],
     ) {
+        if short_blocks == 0 {
+            return;
+        }
         for i in start..end {
             let b0 = EBAND5MS[i] << lm;
             let n = (EBAND5MS[i + 1] - EBAND5MS[i]) << lm;
-            let b1 = b0 + n;
+            let b1 = (b0 + n).min(MAX_FRAME_SIZE);
             for ch in 0..channels {
                 if collapse_masks[ch][i] == 0xFF {
                     continue;
@@ -1967,6 +2016,9 @@ impl CeltDecoder {
         hybrid: bool,
     ) {
         let n = pcm.len();
+        if ch >= 2 || n > MAX_FRAME_SIZE {
+            return;
+        }
         // Always shift postfilter history buffer so transitions from gain=0 have valid history.
         let mem = &mut self.postfilter_mem[ch];
         mem.copy_within(n..(COMBFILTER_MAXPERIOD + n), 0);
@@ -2024,17 +2076,18 @@ impl CeltDecoder {
 ///
 /// `x` arrives from `quant_band` in block-contiguous order (`[b0[..], b1[..], ...]`).
 fn apply_tf_transform(x: &mut [f32], n: usize, short_blocks: usize, tf_change: i8) {
-    if n < 2 {
+    if n < 2 || n > x.len() {
         return;
     }
+    let tf_change = tf_change.clamp(-3, 3);
     let b = short_blocks.max(1);
     let eff_b = if tf_change < 0 {
-        (b << ((-tf_change) as usize)).min(n)
+        (b << (tf_change.unsigned_abs() as usize)).min(n)
     } else {
         (b >> (tf_change as usize)).max(1)
     };
     if eff_b > 1 && eff_b <= n && n % eff_b == 0 {
-        let hadamard = tf_change < 0 && eff_b <= 16;
+        let hadamard = tf_change < 0 && eff_b.is_power_of_two() && (2..=16).contains(&eff_b);
         deinterleave_hadamard(x, n, eff_b, hadamard);
     }
     if tf_change > 0 {
@@ -2048,7 +2101,7 @@ fn apply_tf_transform(x: &mut [f32], n: usize, short_blocks: usize, tf_change: i
             stride <<= 1;
         }
     } else if tf_change < 0 {
-        let levels = (-tf_change) as usize;
+        let levels = tf_change.unsigned_abs() as usize;
         let mut stride = b;
         for _ in 0..levels {
             if n < stride * 2 {
