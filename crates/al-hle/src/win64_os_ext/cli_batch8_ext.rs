@@ -2653,6 +2653,14 @@ cli8_abi_fn!(pub hle_crt_wspawnv(
     deny_sandbox_spawn(&default_os_ext().cli_batch8_ext, "_wspawnv")
 });
 
+cli8_abi_fn!(pub hle_crt_spawnvp(
+    _mode: i32,
+    _cmdname: *const u8,
+    _argv: *const *const u8,
+) -> isize {
+    deny_sandbox_spawn(&default_os_ext().cli_batch8_ext, "_spawnvp")
+});
+
 cli8_abi_fn!(pub hle_crt_cwait(
     _termstat: *mut i32,
     _proc_handle: isize,
@@ -2843,7 +2851,7 @@ pub(super) fn classify_export(canonical_dll: &str, sym: &str) -> Option<ImportRe
         ) => Some(ImportResolution::HleImplemented),
         (
             UCRTBASE_DLL | "msvcrt.dll",
-            "_wsystem" | "_wexecve" | "_wexecv" | "_cwait" | "_wspawnve" | "_wspawnv",
+            "_wsystem" | "_wexecve" | "_wexecv" | "_cwait" | "_wspawnve" | "_wspawnv" | "_spawnvp",
         ) => Some(ImportResolution::HleStubbed),
         _ => None,
     }
@@ -2991,6 +2999,7 @@ pub(super) fn lookup_export(canonical_dll: &str, sym: &str) -> Option<u64> {
         (UCRTBASE_DLL | "msvcrt.dll", "_cwait") => hle_crt_cwait as *const () as usize,
         (UCRTBASE_DLL | "msvcrt.dll", "_wspawnve") => hle_crt_wspawnve as *const () as usize,
         (UCRTBASE_DLL | "msvcrt.dll", "_wspawnv") => hle_crt_wspawnv as *const () as usize,
+        (UCRTBASE_DLL | "msvcrt.dll", "_spawnvp") => hle_crt_spawnvp as *const () as usize,
         (UCRTBASE_DLL | "msvcrt.dll", "_getche") => hle_crt_getche as *const () as usize,
         (UCRTBASE_DLL | "msvcrt.dll", "_putwch") => hle_crt_putwch as *const () as usize,
         (UCRTBASE_DLL | "msvcrt.dll", "_getwche") => hle_crt_getwche as *const () as usize,
@@ -3381,6 +3390,11 @@ mod tests {
                 ImportResolution::HleStubbed,
             ),
             (
+                "api-ms-win-crt-process-l1-1-0.dll",
+                "_spawnvp",
+                ImportResolution::HleStubbed,
+            ),
+            (
                 "api-ms-win-crt-conio-l1-1-0.dll",
                 "_getche",
                 ImportResolution::HleImplemented,
@@ -3426,7 +3440,7 @@ mod tests {
                 ImportResolution::HleImplemented,
             ),
         ];
-        assert_eq!(pairs.len(), 81);
+        assert_eq!(pairs.len(), 82);
         for &(dll, sym, expected) in pairs {
             assert_eq!(
                 classify_import(
@@ -3619,6 +3633,14 @@ mod tests {
                 0
             );
             assert_eq!(hle_lsa_nt_status_to_win_error(0xC000_000Du32 as i32), 87);
+            assert!(lookup_win64_os_export("msvcrt.dll", "_spawnvp").is_some());
+            assert_eq!(
+                hle_crt_spawnvp(0, c"child.exe".as_ptr().cast(), ptr::null()),
+                -1
+            );
+            if active_hooks().is_none() {
+                assert_eq!(TLS_ERRNO_FALLBACK.with(Cell::get), EACCES);
+            }
         }
     }
 }
