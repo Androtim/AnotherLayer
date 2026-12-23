@@ -75,6 +75,20 @@ pub const D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET: u32 = 1;
 pub const D3D12_RESIDENCY_PRIORITY_NORMAL: u32 = 0x7800_0000;
 
 pub const DXGI_MEMORY_SEGMENT_GROUP_LOCAL: u32 = 0;
+pub const DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL: u32 = 1;
+pub const DXGI_FEATURE_PRESENT_ALLOW_TEARING: u32 = 0;
+pub const DXGI_GPU_PREFERENCE_UNSPECIFIED: u32 = 0;
+pub const DXGI_GPU_PREFERENCE_MINIMUM_POWER: u32 = 1;
+pub const DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE: u32 = 2;
+pub const DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709: u32 = 0;
+pub const DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709: u32 = 1;
+pub const DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: u32 = 12;
+pub const DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT: u32 = 1;
+pub const DXGI_HDR_METADATA_TYPE_NONE: u32 = 0;
+pub const DXGI_HDR_METADATA_TYPE_HDR10: u32 = 1;
+pub const DXGI_HDR_METADATA_TYPE_HDR10PLUS: u32 = 2;
+const DXGI_HDR_METADATA_HDR10PLUS_BYTES: u32 = 72;
+const DXGI_NON_LOCAL_FALLBACK_BUDGET_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub const DXGI_ADAPTER_FLAG_NONE: u32 = 0;
 pub const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
 pub const DXGI_FORMAT_UNKNOWN: u32 = 0;
@@ -101,6 +115,9 @@ pub const D3D12_DESCRIPTOR_HEAP_TYPE_DSV: u32 = 3;
 
 pub const D3D12_RESOURCE_DIMENSION_BUFFER: u32 = 1;
 pub const D3D12_RESOURCE_DIMENSION_TEXTURE2D: u32 = 3;
+pub const D3D12_RESOURCE_DIMENSION_TEXTURE3D: u32 = 4;
+const D3D12_TEXTURE_DATA_PITCH_ALIGNMENT: u32 = 256;
+const D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT: u64 = 512;
 
 pub const D3D12_RESOURCE_STATE_COMMON: u32 = 0;
 pub const D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER: u32 = 0x1;
@@ -1232,11 +1249,62 @@ const _: () = assert!(size_of::<D3d12TileShape>() == 12);
 const _: () = assert!(size_of::<D3d12PackedMipInfo>() == 12);
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct D3d12FeatureDataD3d12Options7 {
     pub mesh_shader_tier: u32,
     pub sampler_feedback_tier: u32,
 }
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct D3d12FeatureDataD3d12Options12 {
+    pub ms_primitives_pipeline_statistic_includes_culled_primitives: i32,
+    pub enhanced_barriers_supported: i32,
+    pub relaxed_format_casting_supported: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct D3d12FeatureDataArchitecture {
+    pub node_index: u32,
+    pub tile_based_renderer: i32,
+    pub uma: i32,
+    pub cache_coherent_uma: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct D3d12FeatureDataArchitecture1 {
+    pub node_index: u32,
+    pub tile_based_renderer: i32,
+    pub uma: i32,
+    pub cache_coherent_uma: i32,
+    pub isolated_mmu: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DxgiHdrMetadataHdr10 {
+    pub red_primary: [u16; 2],
+    pub green_primary: [u16; 2],
+    pub blue_primary: [u16; 2],
+    pub white_point: [u16; 2],
+    pub max_mastering_luminance: u32,
+    pub min_mastering_luminance: u32,
+    pub max_content_light_level: u16,
+    pub max_frame_average_light_level: u16,
+}
+
+const _: () = assert!(size_of::<D3d12FeatureDataD3d12Options>() == 60);
+const _: () = assert!(size_of::<D3d12FeatureDataD3d12Options1>() == 24);
+const _: () = assert!(size_of::<D3d12FeatureDataD3d12Options2>() == 8);
+const _: () = assert!(size_of::<D3d12FeatureDataD3d12Options5>() == 12);
+const _: () = assert!(size_of::<D3d12FeatureDataD3d12Options6>() == 20);
+const _: () = assert!(size_of::<D3d12FeatureDataD3d12Options7>() == 8);
+const _: () = assert!(size_of::<D3d12FeatureDataD3d12Options12>() == 12);
+const _: () = assert!(size_of::<D3d12FeatureDataArchitecture>() == 16);
+const _: () = assert!(size_of::<D3d12FeatureDataArchitecture1>() == 20);
+const _: () = assert!(size_of::<DxgiHdrMetadataHdr10>() == 28);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -2184,6 +2252,8 @@ struct SwapChainEntry {
     present_count: u64,
     waitable_event: Option<u64>,
     color_space: u32,
+    hdr_metadata_type: u32,
+    hdr_metadata: Vec<u8>,
     bg_color: [f32; 4],
     matrix_transform: [f32; 6],
     d3d11_device: Option<Weak<crate::d3d11_com::D3d11DeviceState>>,
@@ -2385,6 +2455,7 @@ struct BridgeState {
     reserved_tilings: BTreeMap<u64, D3d12ExecResourceTiling>,
     budget_change_events: BTreeMap<u32, u64>,
     next_budget_cookie: u32,
+    vram_reservations: [u64; 2],
     ts_counter: u64,
     last_frame: Option<D3D12FrameExecutionResult>,
     adapter_desc_queries: u64,
@@ -3007,6 +3078,7 @@ impl D3D12ComBridge {
                 reserved_tilings: BTreeMap::new(),
                 budget_change_events: BTreeMap::new(),
                 next_budget_cookie: 1,
+                vram_reservations: [0, 0],
                 ts_counter: 1_000_000,
                 last_frame: None,
                 adapter_desc_queries: 0,
@@ -8491,32 +8563,63 @@ fn bytes_per_pixel_for_format(format: u32) -> u32 {
     }
 }
 
+fn align_up_u32_saturating(value: u32, alignment: u32) -> u32 {
+    let aligned = align_up_u64_saturating(u64::from(value), u64::from(alignment));
+    u32::try_from(aligned).unwrap_or(u32::MAX)
+}
+
+fn align_up_u64_saturating(value: u64, alignment: u64) -> u64 {
+    if alignment <= 1 {
+        return value;
+    }
+    let rem = value % alignment;
+    if rem == 0 {
+        value
+    } else {
+        value.saturating_add(alignment - rem)
+    }
+}
+
 fn resource_footprint_metrics(desc: &D3d12ResourceDesc) -> (u32, u32, u64, u64) {
     if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         let len = desc.width.max(1);
-        let pitch = (len as u32).next_multiple_of(256);
+        let pitch = u32::try_from(align_up_u64_saturating(
+            len,
+            u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT),
+        ))
+        .unwrap_or(u32::MAX);
         return (1, pitch, len, len);
     }
-    let w = (desc.width as u32).max(1);
+    let w = u32::try_from(desc.width).unwrap_or(u32::MAX).max(1);
     let h = desc.height.max(1);
     if let Some(block_bytes) = bc_block_bytes_for_format(desc.format) {
         let blocks_y = h.div_ceil(4);
-        let row_bytes = u64::from(w.div_ceil(4)) * u64::from(block_bytes);
-        let row_pitch = ((row_bytes as u32).max(1)).next_multiple_of(256);
+        let row_bytes = u64::from(w.div_ceil(4)).saturating_mul(u64::from(block_bytes));
+        let row_pitch = align_up_u32_saturating(
+            u32::try_from(row_bytes).unwrap_or(u32::MAX).max(1),
+            D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
+        );
         let copy_total = if blocks_y <= 1 {
             row_bytes
         } else {
-            u64::from(blocks_y - 1) * u64::from(row_pitch) + row_bytes
+            u64::from(blocks_y - 1)
+                .saturating_mul(u64::from(row_pitch))
+                .saturating_add(row_bytes)
         };
         return (blocks_y, row_pitch, row_bytes, copy_total);
     }
     let bpp = bytes_per_pixel_for_format(desc.format);
-    let row_bytes = u64::from(w) * u64::from(bpp);
-    let row_pitch = ((row_bytes as u32).max(1)).next_multiple_of(256);
+    let row_bytes = u64::from(w).saturating_mul(u64::from(bpp));
+    let row_pitch = align_up_u32_saturating(
+        u32::try_from(row_bytes).unwrap_or(u32::MAX).max(1),
+        D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
+    );
     let copy_total = if h <= 1 {
         row_bytes
     } else {
-        u64::from(h - 1) * u64::from(row_pitch) + row_bytes
+        u64::from(h - 1)
+            .saturating_mul(u64::from(row_pitch))
+            .saturating_add(row_bytes)
     };
     (h, row_pitch, row_bytes, copy_total)
 }
@@ -8534,9 +8637,13 @@ struct SubresourceFootprintInfo {
 fn compute_subresource_footprint(desc: &D3d12ResourceDesc, sub: usize) -> SubresourceFootprintInfo {
     if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         let len = desc.width.max(1);
-        let pitch = (len as u32).next_multiple_of(256);
+        let pitch = u32::try_from(align_up_u64_saturating(
+            len,
+            u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT),
+        ))
+        .unwrap_or(u32::MAX);
         return SubresourceFootprintInfo {
-            width: desc.width as u32,
+            width: u32::try_from(desc.width).unwrap_or(u32::MAX),
             height: 1,
             depth: 1,
             num_rows: 1,
@@ -8547,10 +8654,10 @@ fn compute_subresource_footprint(desc: &D3d12ResourceDesc, sub: usize) -> Subres
     }
     let mip_levels = usize::from(desc.mip_levels).max(1);
     let mip = sub % mip_levels;
-    let shift = mip.min(16);
-    let mw = ((desc.width as u32) >> shift).max(1);
+    let shift = mip.min(31);
+    let mw = (u32::try_from(desc.width).unwrap_or(u32::MAX) >> shift).max(1);
     let mh = (desc.height.max(1) >> shift).max(1);
-    let md = if desc.dimension == 4 {
+    let md = if desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         (u32::from(desc.depth_or_array_size).max(1) >> shift).max(1)
     } else {
         1
@@ -8559,20 +8666,34 @@ fn compute_subresource_footprint(desc: &D3d12ResourceDesc, sub: usize) -> Subres
         if let Some(block_bytes) = bc_block_bytes_for_format(desc.format) {
             let blocks_x = mw.div_ceil(4);
             let blocks_y = mh.div_ceil(4);
-            let rb = u64::from(blocks_x) * u64::from(block_bytes);
-            let rp = (rb as u32).max(1).next_multiple_of(256);
-            (blocks_x * 4, blocks_y * 4, blocks_y, rb, rp)
+            let rb = u64::from(blocks_x).saturating_mul(u64::from(block_bytes));
+            let rp = align_up_u32_saturating(
+                u32::try_from(rb).unwrap_or(u32::MAX).max(1),
+                D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
+            );
+            (
+                blocks_x.saturating_mul(4),
+                blocks_y.saturating_mul(4),
+                blocks_y,
+                rb,
+                rp,
+            )
         } else {
             let bpp = bytes_per_pixel_for_format(desc.format);
-            let rb = u64::from(mw) * u64::from(bpp);
-            let rp = (rb as u32).max(1).next_multiple_of(256);
+            let rb = u64::from(mw).saturating_mul(u64::from(bpp));
+            let rp = align_up_u32_saturating(
+                u32::try_from(rb).unwrap_or(u32::MAX).max(1),
+                D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
+            );
             (mw, mh, mh, rb, rp)
         };
-    let total_rows = u64::from(num_rows) * u64::from(md);
+    let total_rows = u64::from(num_rows).saturating_mul(u64::from(md));
     let sub_bytes = if total_rows <= 1 {
         row_bytes
     } else {
-        (total_rows - 1) * u64::from(row_pitch) + row_bytes
+        (total_rows - 1)
+            .saturating_mul(u64::from(row_pitch))
+            .saturating_add(row_bytes)
     };
     SubresourceFootprintInfo {
         width: fp_w,
@@ -8590,7 +8711,7 @@ fn compute_resource_total_bytes(desc: &D3d12ResourceDesc) -> u64 {
         return desc.width.max(64);
     }
     let mips = usize::from(desc.mip_levels.max(1));
-    let slices = if desc.dimension == 4 {
+    let slices = if desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         1usize
     } else {
         usize::from(desc.depth_or_array_size.max(1))
@@ -8601,7 +8722,10 @@ fn compute_resource_total_bytes(desc: &D3d12ResourceDesc) -> u64 {
     for sub in 0..num_sub {
         let info = compute_subresource_footprint(desc, sub);
         total = offset.saturating_add(info.sub_bytes);
-        offset = offset.saturating_add(info.sub_bytes.next_multiple_of(512));
+        offset = offset.saturating_add(align_up_u64_saturating(
+            info.sub_bytes,
+            D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+        ));
     }
     total.max(64)
 }
@@ -9909,7 +10033,9 @@ unsafe fn create_swapchain_common(
             flags,
             present_count: 0,
             waitable_event: None,
-            color_space: 0,
+            color_space: DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            hdr_metadata_type: DXGI_HDR_METADATA_TYPE_NONE,
+            hdr_metadata: Vec::new(),
             bg_color: [0.0, 0.0, 0.0, 1.0],
             matrix_transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             d3d11_device,
@@ -10175,19 +10301,71 @@ unsafe fn dxgi_factory_get_window_association_impl(
     S_OK
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DxgiAdapterCandidate {
+    id: u64,
+    is_discrete: bool,
+    is_software: bool,
+    dedicated_video_memory: u64,
+}
+
+fn rank_adapter_candidates_by_gpu_preference(
+    candidates: &[DxgiAdapterCandidate],
+    gpu_preference: u32,
+) -> Result<Vec<u64>, i32> {
+    let mut indexed: Vec<(usize, DxgiAdapterCandidate)> =
+        candidates.iter().copied().enumerate().collect();
+    match gpu_preference {
+        DXGI_GPU_PREFERENCE_UNSPECIFIED => {
+            indexed.sort_by_key(|(idx, c)| (u8::from(c.is_software), *idx));
+        }
+        DXGI_GPU_PREFERENCE_MINIMUM_POWER => {
+            indexed.sort_by_key(|(idx, c)| {
+                let tier = if c.is_software {
+                    2u8
+                } else if c.is_discrete {
+                    1u8
+                } else {
+                    0u8
+                };
+                (tier, c.dedicated_video_memory, *idx)
+            });
+        }
+        DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE => {
+            indexed.sort_by_key(|(idx, c)| {
+                let tier = if c.is_software {
+                    2u8
+                } else if c.is_discrete {
+                    0u8
+                } else {
+                    1u8
+                };
+                (tier, std::cmp::Reverse(c.dedicated_video_memory), *idx)
+            });
+        }
+        _ => return Err(E_INVALIDARG),
+    }
+    Ok(indexed.into_iter().map(|(_, c)| c.id).collect())
+}
+
 unsafe fn dxgi_factory5_check_feature_support_impl(
     this: *mut GuestComObject,
     feature: u32,
     p_data: *mut c_void,
     data_size: u32,
 ) -> i32 {
-    let Some(_) = valid_obj(this) else {
+    let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
     if p_data.is_null() {
         return E_POINTER;
     }
-    if feature == 0 && (data_size as usize) >= size_of::<u32>() {
+    obj.bridge.recorder.record_hle_call(
+        "dxgi.dll",
+        "IDXGIFactory5::CheckFeatureSupport",
+        HleCallDisposition::Handled,
+    );
+    if feature == DXGI_FEATURE_PRESENT_ALLOW_TEARING && (data_size as usize) == size_of::<u32>() {
         // DXGI_FEATURE_PRESENT_ALLOW_TEARING = 0 -> TRUE (Vulkan Mailbox / Immediate).
         ptr::write_unaligned(p_data.cast::<u32>(), 1);
         return S_OK;
@@ -10198,7 +10376,7 @@ unsafe fn dxgi_factory5_check_feature_support_impl(
 unsafe fn dxgi_factory6_enum_adapter_by_gpu_preference_impl(
     this: *mut GuestComObject,
     adapter_idx: u32,
-    _gpu_preference: u32,
+    gpu_preference: u32,
     riid: *const Guid,
     ppv_adapter: *mut *mut GuestComObject,
 ) -> i32 {
@@ -10206,18 +10384,66 @@ unsafe fn dxgi_factory6_enum_adapter_by_gpu_preference_impl(
         return E_POINTER;
     }
     *ppv_adapter = ptr::null_mut();
-    if !riid.is_null() {
-        let iid = ptr::read_unaligned(riid);
-        if !supports_iid(ComObjectKind::DxgiAdapter3, &iid) {
-            return E_NOINTERFACE;
-        }
+    if riid.is_null() {
+        return E_POINTER;
     }
-    dxgi_factory_enum_adapters_named(
-        this,
-        adapter_idx,
-        ppv_adapter,
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let iid = ptr::read_unaligned(riid);
+    if !supports_iid(ComObjectKind::DxgiAdapter3, &iid) {
+        return E_NOINTERFACE;
+    }
+    let (is_discrete, dedicated_video_memory) = {
+        let vk_guard = obj
+            .bridge
+            .vk_exec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(exec) = vk_guard.as_ref() {
+            let vk = exec.0.vulkan_device();
+            let info = vk.adapter_info();
+            let mem = vk.query_memory_budget().ok();
+            let budget = mem
+                .map(|m| m.budget_bytes)
+                .filter(|&b| b > 0)
+                .unwrap_or(DXGI_NON_LOCAL_FALLBACK_BUDGET_BYTES);
+            (info.is_discrete, budget)
+        } else {
+            let st = obj
+                .bridge
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let budget = if st.fallback_budget.budget_bytes > 0 {
+                st.fallback_budget.budget_bytes
+            } else {
+                DXGI_NON_LOCAL_FALLBACK_BUDGET_BYTES
+            };
+            (true, budget)
+        }
+    };
+    let candidates = [DxgiAdapterCandidate {
+        id: 1,
+        is_discrete,
+        is_software: false,
+        dedicated_video_memory,
+    }];
+    let Ok(ranked) = rank_adapter_candidates_by_gpu_preference(&candidates, gpu_preference) else {
+        return E_INVALIDARG;
+    };
+    obj.bridge.recorder.record_hle_call(
+        "dxgi.dll",
         "IDXGIFactory6::EnumAdapterByGpuPreference",
-    )
+        HleCallDisposition::Handled,
+    );
+    let Some(&adapter_id) = ranked.get(adapter_idx as usize) else {
+        return DXGI_ERROR_NOT_FOUND;
+    };
+    *ppv_adapter = obj
+        .bridge
+        .alloc_com(ComObjectKind::DxgiAdapter3, adapter_id);
+    S_OK
 }
 
 com_fn!(dxgi_factory_enum_adapters(this: *mut GuestComObject, idx: u32, pp: *mut *mut GuestComObject) -> i32 => dxgi_factory_enum_adapters_impl);
@@ -10436,9 +10662,61 @@ unsafe fn dxgi_adapter_get_desc3_impl(
     S_OK
 }
 
+fn query_segment_vram_info(
+    obj: &GuestComObject,
+    node_index: u32,
+    segment_group: u32,
+) -> Result<DxgiQueryVideoMemoryInfo, i32> {
+    if node_index != 0 {
+        return Err(E_INVALIDARG);
+    }
+    match segment_group {
+        DXGI_MEMORY_SEGMENT_GROUP_LOCAL => {
+            let (snap, effective_budget) = obj.bridge.query_live_vram().map_err(|_| E_FAIL)?;
+            let available_for_reservation = effective_budget / 2;
+            let current_reservation = obj
+                .bridge
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .vram_reservations[0]
+                .min(available_for_reservation);
+            Ok(DxgiQueryVideoMemoryInfo {
+                budget: effective_budget,
+                current_usage: snap.used_bytes,
+                available_for_reservation,
+                current_reservation,
+            })
+        }
+        DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL => {
+            let budget = DXGI_NON_LOCAL_FALLBACK_BUDGET_BYTES;
+            let available_for_reservation = budget / 2;
+            let current_reservation = obj
+                .bridge
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .vram_reservations[1]
+                .min(available_for_reservation);
+            obj.bridge.recorder.record_hle_call(
+                "dxgi.dll",
+                "IDXGIAdapter3::QueryVideoMemoryInfo",
+                HleCallDisposition::Handled,
+            );
+            Ok(DxgiQueryVideoMemoryInfo {
+                budget,
+                current_usage: 0,
+                available_for_reservation,
+                current_reservation,
+            })
+        }
+        _ => Err(E_INVALIDARG),
+    }
+}
+
 unsafe fn dxgi_adapter_query_video_memory_info_impl(
     this: *mut GuestComObject,
-    _node_index: u32,
+    node_index: u32,
     segment_group: u32,
     p_info: *mut DxgiQueryVideoMemoryInfo,
 ) -> i32 {
@@ -10448,28 +10726,44 @@ unsafe fn dxgi_adapter_query_video_memory_info_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    match obj.bridge.query_live_vram() {
-        Ok((snap, effective_budget)) => {
-            let info = if segment_group == DXGI_MEMORY_SEGMENT_GROUP_LOCAL {
-                DxgiQueryVideoMemoryInfo {
-                    budget: effective_budget,
-                    current_usage: snap.used_bytes,
-                    available_for_reservation: effective_budget / 2,
-                    current_reservation: 0,
-                }
-            } else {
-                DxgiQueryVideoMemoryInfo {
-                    budget: 8 * 1024 * 1024 * 1024,
-                    current_usage: 0,
-                    available_for_reservation: 4 * 1024 * 1024 * 1024,
-                    current_reservation: 0,
-                }
-            };
+    match query_segment_vram_info(obj, node_index, segment_group) {
+        Ok(info) => {
             ptr::write_unaligned(p_info, info);
             S_OK
         }
-        Err(_) => E_FAIL,
+        Err(hr) => hr,
     }
+}
+
+unsafe fn dxgi_adapter3_set_video_memory_reservation_impl(
+    this: *mut GuestComObject,
+    node_index: u32,
+    segment_group: u32,
+    reservation: u64,
+) -> i32 {
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let info = match query_segment_vram_info(obj, node_index, segment_group) {
+        Ok(info) => info,
+        Err(hr) => return hr,
+    };
+    if reservation > info.available_for_reservation {
+        return E_INVALIDARG;
+    }
+    let mut st = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    st.vram_reservations[segment_group as usize] = reservation;
+    drop(st);
+    obj.bridge.recorder.record_hle_call(
+        "dxgi.dll",
+        "IDXGIAdapter3::SetVideoMemoryReservation",
+        HleCallDisposition::Handled,
+    );
+    S_OK
 }
 
 unsafe fn dxgi_adapter_enum_outputs_impl(
@@ -10605,16 +10899,20 @@ unsafe fn dxgi_adapter3_register_budget_notification_impl(
     if p_cookie.is_null() {
         return E_POINTER;
     }
+    ptr::write_unaligned(p_cookie, 0);
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
+    if h_event.is_null() {
+        return E_INVALIDARG;
+    }
     let mut st = obj
         .bridge
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let cookie = st.next_budget_cookie;
-    st.next_budget_cookie = st.next_budget_cookie.wrapping_add(1).max(1);
+    let cookie = st.next_budget_cookie.max(1);
+    st.next_budget_cookie = cookie.wrapping_add(1).max(1);
     st.budget_change_events
         .insert(cookie, h_event as usize as u64);
     drop(st);
@@ -10634,6 +10932,9 @@ unsafe fn dxgi_adapter3_unregister_budget_notification_impl(
     let Some(obj) = valid_obj(this) else {
         return;
     };
+    if cookie == 0 {
+        return;
+    }
     let mut st = obj
         .bridge
         .state
@@ -10756,6 +11057,7 @@ com_fn!(dxgi_adapter_get_desc1(this: *mut GuestComObject, p_desc: *mut DxgiAdapt
 com_fn!(dxgi_adapter_get_desc2(this: *mut GuestComObject, p_desc: *mut DxgiAdapterDesc2) -> i32 => dxgi_adapter_get_desc2_impl);
 com_fn!(dxgi_adapter_get_desc3(this: *mut GuestComObject, p_desc: *mut DxgiAdapterDesc3) -> i32 => dxgi_adapter_get_desc3_impl);
 com_fn!(dxgi_adapter_query_vram(this: *mut GuestComObject, node: u32, seg: u32, p_info: *mut DxgiQueryVideoMemoryInfo) -> i32 => dxgi_adapter_query_video_memory_info_impl);
+com_fn!(dxgi_adapter3_set_vram_reservation(this: *mut GuestComObject, node: u32, seg: u32, reservation: u64) -> i32 => dxgi_adapter3_set_video_memory_reservation_impl);
 com_fn!(dxgi_adapter3_register_budget_notification(this: *mut GuestComObject, ev: *mut c_void, p_cookie: *mut u32) -> i32 => dxgi_adapter3_register_budget_notification_impl);
 com_fn!(dxgi_adapter3_unregister_budget_notification(this: *mut GuestComObject, cookie: u32) => dxgi_adapter3_unregister_budget_notification_impl);
 com_fn!(dxgi_output_get_desc(this: *mut GuestComObject, p_desc: *mut DxgiOutputDesc) -> i32 => dxgi_output_get_desc_impl);
@@ -11930,6 +12232,17 @@ unsafe fn dxgi_swapchain_get_containing_output_impl(
     S_OK
 }
 
+fn dxgi_color_space_support_flags(color_space: u32) -> u32 {
+    match color_space {
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        | DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+        | DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 => {
+            DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT
+        }
+        _ => 0,
+    }
+}
+
 unsafe fn dxgi_swapchain_check_color_space_support_impl(
     this: *mut GuestComObject,
     color_space: u32,
@@ -11941,11 +12254,7 @@ unsafe fn dxgi_swapchain_check_color_space_support_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    // Support sRGB Rec.709 (0x0), scRGB linear (0x1), and ST.2084 HDR10 (0xC) presentation.
-    let flags = match color_space {
-        0x0 | 0x1 | 0xC => 0x1, // DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT
-        _ => 0x0,
-    };
+    let flags = dxgi_color_space_support_flags(color_space);
     ptr::write_unaligned(p_support, flags);
     obj.bridge.recorder.record_hle_call(
         "dxgi.dll",
@@ -11959,6 +12268,9 @@ unsafe fn dxgi_swapchain_set_color_space1_impl(this: *mut GuestComObject, color_
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
+    if dxgi_color_space_support_flags(color_space) == 0 {
+        return E_INVALIDARG;
+    }
     let mut st = obj
         .bridge
         .state
@@ -11979,16 +12291,47 @@ unsafe fn dxgi_swapchain_set_color_space1_impl(this: *mut GuestComObject, color_
 
 unsafe fn dxgi_swapchain_set_hdr_metadata_impl(
     this: *mut GuestComObject,
-    _metadata_type: u32,
+    metadata_type: u32,
     size: u32,
     p_metadata: *const c_void,
 ) -> i32 {
-    if size > 0 && p_metadata.is_null() {
-        return E_INVALIDARG;
-    }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
+    let payload = match metadata_type {
+        DXGI_HDR_METADATA_TYPE_NONE => {
+            if size != 0 {
+                return E_INVALIDARG;
+            }
+            Vec::new()
+        }
+        DXGI_HDR_METADATA_TYPE_HDR10 => {
+            if (size as usize) != size_of::<DxgiHdrMetadataHdr10>() || p_metadata.is_null() {
+                return E_INVALIDARG;
+            }
+            let bytes = std::slice::from_raw_parts(p_metadata.cast::<u8>(), size as usize);
+            bytes.to_vec()
+        }
+        DXGI_HDR_METADATA_TYPE_HDR10PLUS => {
+            if size != DXGI_HDR_METADATA_HDR10PLUS_BYTES || p_metadata.is_null() {
+                return E_INVALIDARG;
+            }
+            let bytes = std::slice::from_raw_parts(p_metadata.cast::<u8>(), size as usize);
+            bytes.to_vec()
+        }
+        _ => return E_INVALIDARG,
+    };
+    let mut st = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(sc) = st.swapchains.get_mut(&obj.id) else {
+        return E_INVALIDARG;
+    };
+    sc.hdr_metadata_type = metadata_type;
+    sc.hdr_metadata = payload;
+    drop(st);
     obj.bridge.recorder.record_hle_call(
         "dxgi.dll",
         "IDXGISwapChain4::SetHDRMetaData",
@@ -15526,8 +15869,11 @@ unsafe fn d3d12_dev_check_feature_support_impl(
         return E_POINTER;
     }
     match feature {
-        // D3D12_FEATURE_D3D12_OPTIONS
-        0 if (feature_support_data_size as usize) >= size_of::<D3d12FeatureDataD3d12Options>() => {
+        // D3D12_FEATURE_D3D12_OPTIONS (0)
+        0 => {
+            if (feature_support_data_size as usize) != size_of::<D3d12FeatureDataD3d12Options>() {
+                return E_INVALIDARG;
+            }
             let tiled_tier = {
                 let vk_guard = obj
                     .bridge
@@ -15563,16 +15909,81 @@ unsafe fn d3d12_dev_check_feature_support_impl(
             ptr::write_unaligned(p_feature_support_data.cast(), opts);
             S_OK
         }
+        // D3D12_FEATURE_ARCHITECTURE (1)
+        1 => {
+            if (feature_support_data_size as usize) != size_of::<D3d12FeatureDataArchitecture>() {
+                return E_INVALIDARG;
+            }
+            let input =
+                ptr::read_unaligned(p_feature_support_data.cast::<D3d12FeatureDataArchitecture>());
+            if input.node_index != 0 {
+                return E_INVALIDARG;
+            }
+            let is_uma = {
+                let vk_guard = obj
+                    .bridge
+                    .vk_exec
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                vk_guard.as_ref().is_some_and(|exec| {
+                    let info = exec.0.vulkan_device().adapter_info();
+                    info.is_hardware_gpu && !info.is_discrete
+                })
+            };
+            let arch = D3d12FeatureDataArchitecture {
+                node_index: 0,
+                tile_based_renderer: 0,
+                uma: i32::from(is_uma),
+                cache_coherent_uma: i32::from(is_uma),
+            };
+            ptr::write_unaligned(p_feature_support_data.cast(), arch);
+            S_OK
+        }
         // D3D12_FEATURE_ROOT_SIGNATURE (12)
-        12 if feature_support_data_size >= 4 => {
+        12 => {
+            if (feature_support_data_size as usize) != size_of::<u32>() {
+                return E_INVALIDARG;
+            }
             let requested = ptr::read_unaligned(p_feature_support_data.cast::<u32>());
             ptr::write_unaligned(p_feature_support_data.cast::<u32>(), requested.min(2));
             S_OK
         }
+        // D3D12_FEATURE_ARCHITECTURE1 (16)
+        16 => {
+            if (feature_support_data_size as usize) != size_of::<D3d12FeatureDataArchitecture1>() {
+                return E_INVALIDARG;
+            }
+            let input =
+                ptr::read_unaligned(p_feature_support_data.cast::<D3d12FeatureDataArchitecture1>());
+            if input.node_index != 0 {
+                return E_INVALIDARG;
+            }
+            let is_uma = {
+                let vk_guard = obj
+                    .bridge
+                    .vk_exec
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                vk_guard.as_ref().is_some_and(|exec| {
+                    let info = exec.0.vulkan_device().adapter_info();
+                    info.is_hardware_gpu && !info.is_discrete
+                })
+            };
+            let arch1 = D3d12FeatureDataArchitecture1 {
+                node_index: 0,
+                tile_based_renderer: 0,
+                uma: i32::from(is_uma),
+                cache_coherent_uma: i32::from(is_uma),
+                isolated_mmu: 1,
+            };
+            ptr::write_unaligned(p_feature_support_data.cast(), arch1);
+            S_OK
+        }
         // D3D12_FEATURE_D3D12_OPTIONS2 (18)
-        18 if (feature_support_data_size as usize)
-            >= size_of::<D3d12FeatureDataD3d12Options2>() =>
-        {
+        18 => {
+            if (feature_support_data_size as usize) != size_of::<D3d12FeatureDataD3d12Options2>() {
+                return E_INVALIDARG;
+            }
             let depth_bounds_supported = {
                 let vk_guard = obj
                     .bridge
@@ -15597,7 +16008,10 @@ unsafe fn d3d12_dev_check_feature_support_impl(
             S_OK
         }
         // D3D12_FEATURE_FORMAT_SUPPORT (3)
-        3 if feature_support_data_size >= 12 => {
+        3 => {
+            if feature_support_data_size != 12 {
+                return E_INVALIDARG;
+            }
             let fmt = ptr::read_unaligned(p_feature_support_data.cast::<u32>());
             let (s1, s2) = d3d12_format_support_for_dxgi(fmt);
             ptr::write_unaligned(p_feature_support_data.cast::<u32>().add(1), s1);
@@ -15605,7 +16019,10 @@ unsafe fn d3d12_dev_check_feature_support_impl(
             S_OK
         }
         // D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS (4)
-        4 if feature_support_data_size >= 16 => {
+        4 => {
+            if feature_support_data_size != 16 {
+                return E_INVALIDARG;
+            }
             let fmt = ptr::read_unaligned(p_feature_support_data.cast::<u32>());
             let samples = ptr::read_unaligned(p_feature_support_data.cast::<u32>().add(1));
             let levels = if fmt != 0 && matches!(samples, 1 | 2 | 4 | 8) {
@@ -15617,7 +16034,10 @@ unsafe fn d3d12_dev_check_feature_support_impl(
             S_OK
         }
         // D3D12_FEATURE_FORMAT_INFO (5)
-        5 if feature_support_data_size >= 8 => {
+        5 => {
+            if feature_support_data_size != 8 {
+                return E_INVALIDARG;
+            }
             let fmt = ptr::read_unaligned(p_feature_support_data.cast::<u32>());
             let planes: u8 = if fmt == 0 {
                 0
@@ -15630,13 +16050,19 @@ unsafe fn d3d12_dev_check_feature_support_impl(
             S_OK
         }
         // D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT (19)
-        19 if feature_support_data_size >= 8 => {
+        19 => {
+            if feature_support_data_size != 8 {
+                return E_INVALIDARG;
+            }
             ptr::write_unaligned(p_feature_support_data.cast::<u32>(), 40);
             ptr::write_unaligned(p_feature_support_data.cast::<u32>().add(1), 40);
             S_OK
         }
-        // D3D12_FEATURE_FEATURE_LEVELS
-        2 if (feature_support_data_size as usize) >= size_of::<D3d12FeatureDataFeatureLevels>() => {
+        // D3D12_FEATURE_FEATURE_LEVELS (2)
+        2 => {
+            if (feature_support_data_size as usize) != size_of::<D3d12FeatureDataFeatureLevels>() {
+                return E_INVALIDARG;
+            }
             let mut fl =
                 ptr::read_unaligned(p_feature_support_data.cast::<D3d12FeatureDataFeatureLevels>());
             let mut best = 0xC100u32; // D3D_FEATURE_LEVEL_12_1
@@ -15657,14 +16083,23 @@ unsafe fn d3d12_dev_check_feature_support_impl(
             S_OK
         }
         // D3D12_FEATURE_SHADER_MODEL (7)
-        7 if feature_support_data_size >= 4 => {
+        7 => {
+            if (feature_support_data_size as usize) != size_of::<u32>() {
+                return E_INVALIDARG;
+            }
             let requested = ptr::read_unaligned(p_feature_support_data.cast::<u32>());
+            if !matches!(requested, 0x51 | 0x60..=0x69) {
+                return E_INVALIDARG;
+            }
             let supported = requested.min(0x66);
             ptr::write_unaligned(p_feature_support_data.cast::<u32>(), supported);
             S_OK
         }
-        // D3D12_FEATURE_D3D12_OPTIONS1
-        8 if (feature_support_data_size as usize) >= size_of::<D3d12FeatureDataD3d12Options1>() => {
+        // D3D12_FEATURE_D3D12_OPTIONS1 (8)
+        8 => {
+            if (feature_support_data_size as usize) != size_of::<D3d12FeatureDataD3d12Options1>() {
+                return E_INVALIDARG;
+            }
             let wave_max = if obj.bridge.wave_target() == WaveTarget::Wave64 {
                 64
             } else {
@@ -15681,10 +16116,11 @@ unsafe fn d3d12_dev_check_feature_support_impl(
             ptr::write_unaligned(p_feature_support_data.cast(), opts1);
             S_OK
         }
-        // D3D12_FEATURE_D3D12_OPTIONS5
-        27 if (feature_support_data_size as usize)
-            >= size_of::<D3d12FeatureDataD3d12Options5>() =>
-        {
+        // D3D12_FEATURE_D3D12_OPTIONS5 (27)
+        27 => {
+            if (feature_support_data_size as usize) != size_of::<D3d12FeatureDataD3d12Options5>() {
+                return E_INVALIDARG;
+            }
             let rt_supported = obj
                 .bridge
                 .caps
@@ -15711,9 +16147,10 @@ unsafe fn d3d12_dev_check_feature_support_impl(
             S_OK
         }
         // D3D12_FEATURE_D3D12_OPTIONS6 (30)
-        30 if (feature_support_data_size as usize)
-            >= size_of::<D3d12FeatureDataD3d12Options6>() =>
-        {
+        30 => {
+            if (feature_support_data_size as usize) != size_of::<D3d12FeatureDataD3d12Options6>() {
+                return E_INVALIDARG;
+            }
             let (vsr_supported, additional_rates) = {
                 let vk_guard = obj
                     .bridge
@@ -15748,9 +16185,10 @@ unsafe fn d3d12_dev_check_feature_support_impl(
             S_OK
         }
         // D3D12_FEATURE_D3D12_OPTIONS7 (32)
-        32 if (feature_support_data_size as usize)
-            >= size_of::<D3d12FeatureDataD3d12Options7>() =>
-        {
+        32 => {
+            if (feature_support_data_size as usize) != size_of::<D3d12FeatureDataD3d12Options7>() {
+                return E_INVALIDARG;
+            }
             let mesh_supported = obj
                 .bridge
                 .caps
@@ -15764,24 +16202,28 @@ unsafe fn d3d12_dev_check_feature_support_impl(
             ptr::write_unaligned(p_feature_support_data.cast(), opts7);
             S_OK
         }
-        // D3D12_FEATURE_D3D12_OPTIONS12 (41): EnhancedBarriersSupported (+4 BOOL = 1)
-        41 if feature_support_data_size > 0 => {
-            ptr::write_bytes(
-                p_feature_support_data.cast::<u8>(),
-                0,
-                (feature_support_data_size as usize).min(64),
-            );
-            if (feature_support_data_size as usize) >= 8 {
-                ptr::write_unaligned(p_feature_support_data.cast::<u32>().add(1), 1);
+        // D3D12_FEATURE_D3D12_OPTIONS12 (41): EnhancedBarriersSupported = TRUE
+        41 => {
+            if (feature_support_data_size as usize) != size_of::<D3d12FeatureDataD3d12Options12>() {
+                return E_INVALIDARG;
             }
+            let opts12 = D3d12FeatureDataD3d12Options12 {
+                ms_primitives_pipeline_statistic_includes_culled_primitives: 0,
+                enhanced_barriers_supported: 1,
+                relaxed_format_casting_supported: 0,
+            };
+            ptr::write_unaligned(p_feature_support_data.cast(), opts12);
             S_OK
         }
         // D3D12_FEATURE_ASYNC_COMMANDS (63): D3D12_ASYNC_COMMANDS_IMPL_NATIVE = 2
-        63 if (feature_support_data_size as usize) >= size_of::<u32>() => {
+        63 => {
+            if (feature_support_data_size as usize) != size_of::<u32>() {
+                return E_INVALIDARG;
+            }
             ptr::write_unaligned(p_feature_support_data.cast::<u32>(), 2);
             S_OK
         }
-        _ => S_OK,
+        _ => E_INVALIDARG,
     }
 }
 
@@ -16833,7 +17275,7 @@ unsafe fn d3d12_dev_get_copyable_footprints_impl(
     let mut offset = base_offset;
     let mut total = 0u64;
     for i in 0..num_subresources as usize {
-        let sub = first_subresource as usize + i;
+        let sub = (first_subresource as usize).saturating_add(i);
         let info = compute_subresource_footprint(&desc, sub);
         if !p_layouts.is_null() {
             ptr::write_unaligned(
@@ -16859,7 +17301,10 @@ unsafe fn d3d12_dev_get_copyable_footprints_impl(
         total = offset
             .saturating_sub(base_offset)
             .saturating_add(info.sub_bytes);
-        offset = offset.saturating_add(info.sub_bytes.next_multiple_of(512));
+        offset = offset.saturating_add(align_up_u64_saturating(
+            info.sub_bytes,
+            D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+        ));
     }
     if !p_total_bytes.is_null() {
         ptr::write_unaligned(p_total_bytes, total);
@@ -20732,7 +21177,7 @@ static VTBL_DXGI_ADAPTER3: ComVTable<19> = ComVTable([
     s_hr(),         // 12: RegisterHardwareContentProtectionTeardownStatusEvent
     s_vd(),         // 13: UnregisterHardwareContentProtectionTeardownStatus
     dxgi_adapter_query_vram as *const () as *const c_void, // 14: QueryVideoMemoryInfo
-    s_hr(),         // 15: SetVideoMemoryReservation
+    dxgi_adapter3_set_vram_reservation as *const () as *const c_void, // 15: SetVideoMemoryReservation
     dxgi_adapter3_register_budget_notification as *const () as *const c_void, // 16: RegisterVideoMemoryBudgetChangeNotificationEvent
     dxgi_adapter3_unregister_budget_notification as *const () as *const c_void, // 17: UnregisterVideoMemoryBudgetChangeNotification
     dxgi_adapter_get_desc3 as *const () as *const c_void, // 18: IDXGIAdapter4::GetDesc3

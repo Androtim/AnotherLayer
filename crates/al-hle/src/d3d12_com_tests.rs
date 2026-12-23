@@ -2910,11 +2910,30 @@ fn root_sig_v3_visibility_list8_options12_and_uav_counter_work() {
         let dev = bridge.create_d3d12_device();
         let f_rel: AbiFnRel = vslot(dev, 2);
 
-        // D3D12_FEATURE_D3D12_OPTIONS12 (41): EnhancedBarriersSupported = TRUE at offset +4
+        // D3D12_FEATURE_D3D12_OPTIONS12 (41): EnhancedBarriersSupported = TRUE (12-byte struct)
         let f_feat: AbiFnCheckFeat = vslot(dev, 13);
-        let mut opts12 = [0xFFu32; 4];
-        assert_eq!(f_feat(dev, 41, opts12.as_mut_ptr().cast(), 16), S_OK);
-        assert_eq!(opts12, [0, 1, 0, 0]);
+        let mut opts12 = D3d12FeatureDataD3d12Options12 {
+            ms_primitives_pipeline_statistic_includes_culled_primitives: -1,
+            enhanced_barriers_supported: -1,
+            relaxed_format_casting_supported: -1,
+        };
+        assert_eq!(
+            f_feat(
+                dev,
+                41,
+                (&raw mut opts12).cast(),
+                size_of::<D3d12FeatureDataD3d12Options12>() as u32
+            ),
+            S_OK
+        );
+        assert_eq!(
+            opts12,
+            D3d12FeatureDataD3d12Options12 {
+                ms_primitives_pipeline_statistic_includes_culled_primitives: 0,
+                enhanced_barriers_supported: 1,
+                relaxed_format_casting_supported: 0,
+            }
+        );
 
         let mut alloc = ptr::null_mut();
         let f_ca: AbiFnAlloc = vslot(dev, 9);
@@ -5397,7 +5416,7 @@ fn entry56_depth_bounds_pso_cache_residency_and_reserved_com_work() {
         let f_unreg_budget: AbiUnregBudget = vslot(adapter, 17);
         let f_query_vram: AbiQueryVram = vslot(adapter, 14);
         let mut cookie = 0u32;
-        assert_eq!(f_reg_budget(adapter, 0, &mut cookie), S_OK);
+        assert_eq!(f_reg_budget(adapter, 0x1234, &mut cookie), S_OK);
         assert!(cookie != 0);
         let mut vram_before = DxgiQueryVideoMemoryInfo::default();
         assert_eq!(f_query_vram(adapter, 0, 0, &mut vram_before), S_OK);
@@ -5923,9 +5942,17 @@ fn dxgi_fullscreen_async_cmds_barriers_rdat_and_aabb_blas_hle_roundtrip() {
             S_OK
         );
         assert_eq!(async_tier, 2);
-        let mut opts12 = [0u32; 4];
-        assert_eq!(f_chk(dev, 41, opts12.as_mut_ptr().cast(), 16), S_OK);
-        assert_eq!(opts12[1], 1);
+        let mut opts12 = D3d12FeatureDataD3d12Options12::default();
+        assert_eq!(
+            f_chk(
+                dev,
+                41,
+                (&raw mut opts12).cast(),
+                size_of::<D3d12FeatureDataD3d12Options12>() as u32
+            ),
+            S_OK
+        );
+        assert_eq!(opts12.enhanced_barriers_supported, 1);
 
         // 4. ID3D12GraphicsCommandList12 + >64 EnhancedBarriers + FillBuffers + ClearTexture + AABB BLAS
         let f_ca: AbiCa = vslot(dev, 9);
@@ -7791,6 +7818,8 @@ fn entry517_multi_window_auto_close_posts_all_guest_hwnds_once() {
         present_count: 0,
         waitable_event: None,
         color_space: 0,
+        hdr_metadata_type: 0,
+        hdr_metadata: Vec::new(),
         bg_color: [0.0, 0.0, 0.0, 1.0],
         matrix_transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
         d3d11_device: None,
@@ -8008,4 +8037,840 @@ fn entry554_parallel_com_objects_and_swapchain_cross_type_safe() {
     let st = shared_bridge.stats();
     assert_eq!(st.live_com_objects, 0);
     assert_eq!(st.total_com_created, st.total_com_released);
+}
+
+#[test]
+fn entry661_dxgi15_16_gpu_pref_tearing_vram_reservation_hdr_and_notifications() {
+    #[cfg(target_arch = "x86_64")]
+    type AbiQi =
+        unsafe extern "win64" fn(*mut GuestComObject, *const Guid, *mut *mut c_void) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type AbiQi =
+        unsafe extern "system" fn(*mut GuestComObject, *const Guid, *mut *mut c_void) -> i32;
+    #[cfg(target_arch = "x86_64")]
+    type AbiRel = unsafe extern "win64" fn(*mut GuestComObject) -> u32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type AbiRel = unsafe extern "system" fn(*mut GuestComObject) -> u32;
+    #[cfg(target_arch = "x86_64")]
+    type AbiFactoryCheckFeat =
+        unsafe extern "win64" fn(*mut GuestComObject, u32, *mut c_void, u32) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type AbiFactoryCheckFeat =
+        unsafe extern "system" fn(*mut GuestComObject, u32, *mut c_void, u32) -> i32;
+    #[cfg(target_arch = "x86_64")]
+    type AbiEnumByPref = unsafe extern "win64" fn(
+        *mut GuestComObject,
+        u32,
+        u32,
+        *const Guid,
+        *mut *mut GuestComObject,
+    ) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type AbiEnumByPref = unsafe extern "system" fn(
+        *mut GuestComObject,
+        u32,
+        u32,
+        *const Guid,
+        *mut *mut GuestComObject,
+    ) -> i32;
+    #[cfg(target_arch = "x86_64")]
+    type AbiSetVramRes = unsafe extern "win64" fn(*mut GuestComObject, u32, u32, u64) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type AbiSetVramRes = unsafe extern "system" fn(*mut GuestComObject, u32, u32, u64) -> i32;
+    #[cfg(target_arch = "x86_64")]
+    type AbiRegBudget = unsafe extern "win64" fn(*mut GuestComObject, *mut c_void, *mut u32) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type AbiRegBudget =
+        unsafe extern "system" fn(*mut GuestComObject, *mut c_void, *mut u32) -> i32;
+    #[cfg(target_arch = "x86_64")]
+    type AbiUnregBudget = unsafe extern "win64" fn(*mut GuestComObject, u32);
+    #[cfg(not(target_arch = "x86_64"))]
+    type AbiUnregBudget = unsafe extern "system" fn(*mut GuestComObject, u32);
+    #[cfg(target_arch = "x86_64")]
+    type AbiCreateScHwnd = unsafe extern "win64" fn(
+        *mut GuestComObject,
+        *mut GuestComObject,
+        u64,
+        *const DxgiSwapChainDesc1,
+        *const c_void,
+        *mut c_void,
+        *mut *mut GuestComObject,
+    ) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type AbiCreateScHwnd = unsafe extern "system" fn(
+        *mut GuestComObject,
+        *mut GuestComObject,
+        u64,
+        *const DxgiSwapChainDesc1,
+        *const c_void,
+        *mut c_void,
+        *mut *mut GuestComObject,
+    ) -> i32;
+    #[cfg(target_arch = "x86_64")]
+    type AbiCheckCs = unsafe extern "win64" fn(*mut GuestComObject, u32, *mut u32) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type AbiCheckCs = unsafe extern "system" fn(*mut GuestComObject, u32, *mut u32) -> i32;
+    #[cfg(target_arch = "x86_64")]
+    type AbiSetCs = unsafe extern "win64" fn(*mut GuestComObject, u32) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type AbiSetCs = unsafe extern "system" fn(*mut GuestComObject, u32) -> i32;
+    #[cfg(target_arch = "x86_64")]
+    type AbiSetHdr = unsafe extern "win64" fn(*mut GuestComObject, u32, u32, *const c_void) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type AbiSetHdr = unsafe extern "system" fn(*mut GuestComObject, u32, u32, *const c_void) -> i32;
+
+    // 1. Multi-adapter preference ranking contract.
+    let cands = [
+        DxgiAdapterCandidate {
+            id: 10,
+            is_discrete: false,
+            is_software: false,
+            dedicated_video_memory: 2 * 1024 * 1024 * 1024,
+        },
+        DxgiAdapterCandidate {
+            id: 20,
+            is_discrete: true,
+            is_software: false,
+            dedicated_video_memory: 8 * 1024 * 1024 * 1024,
+        },
+        DxgiAdapterCandidate {
+            id: 30,
+            is_discrete: false,
+            is_software: true,
+            dedicated_video_memory: 4 * 1024 * 1024 * 1024,
+        },
+        DxgiAdapterCandidate {
+            id: 40,
+            is_discrete: true,
+            is_software: false,
+            dedicated_video_memory: 16 * 1024 * 1024 * 1024,
+        },
+    ];
+    assert_eq!(
+        rank_adapter_candidates_by_gpu_preference(&cands, DXGI_GPU_PREFERENCE_UNSPECIFIED),
+        Ok(vec![10, 20, 40, 30])
+    );
+    assert_eq!(
+        rank_adapter_candidates_by_gpu_preference(&cands, DXGI_GPU_PREFERENCE_MINIMUM_POWER),
+        Ok(vec![10, 20, 40, 30])
+    );
+    assert_eq!(
+        rank_adapter_candidates_by_gpu_preference(&cands, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE),
+        Ok(vec![40, 20, 10, 30])
+    );
+    assert_eq!(
+        rank_adapter_candidates_by_gpu_preference(&cands, 99),
+        Err(E_INVALIDARG)
+    );
+
+    let budget_bytes = 4 * 1024 * 1024 * 1024u64;
+    let sim = SimulatedRhiDevice::vulkan_baseline("Entry661Dxgi", budget_bytes);
+    let rec = FlightRecorder::new(ProvenanceMetadata::new(
+        "entry661-dxgi-test",
+        "AnotherLayer",
+        "test",
+        HostCpuFeatures::default(),
+        false,
+        RunKind::SyntheticUnitHarness,
+    ));
+    let bridge = D3D12ComBridge::new(
+        sim.capabilities().clone(),
+        sim.query_memory_budget().unwrap(),
+        None,
+        None,
+        rec,
+    )
+    .expect("bridge init");
+
+    unsafe {
+        let factory = bridge.create_dxgi_factory4();
+        let f_rel: AbiRel = vslot(factory, 2);
+        let f_qi: AbiQi = vslot(factory, 0);
+
+        // 2. IDXGIFactory5::CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING) exact size.
+        let f_f5_check: AbiFactoryCheckFeat = vslot(factory, 28);
+        let mut tearing = 0u32;
+        assert_eq!(
+            f_f5_check(
+                factory,
+                DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                (&raw mut tearing).cast(),
+                4
+            ),
+            S_OK
+        );
+        assert_eq!(tearing, 1);
+        assert_eq!(
+            f_f5_check(
+                factory,
+                DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                ptr::null_mut(),
+                4
+            ),
+            E_POINTER
+        );
+        for bad_sz in [0u32, 1, 2, 3, 5, 8, 16] {
+            let mut buf = [0u8; 16];
+            assert_eq!(
+                f_f5_check(
+                    factory,
+                    DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                    buf.as_mut_ptr().cast(),
+                    bad_sz
+                ),
+                E_INVALIDARG
+            );
+        }
+        assert_eq!(
+            f_f5_check(factory, 1, (&raw mut tearing).cast(), 4),
+            E_INVALIDARG
+        );
+
+        // 3. IDXGIFactory6::EnumAdapterByGpuPreference ordering & error guards.
+        let f_by_pref: AbiEnumByPref = vslot(factory, 29);
+        let mut ad: *mut GuestComObject = ptr::null_mut();
+        assert_eq!(
+            f_by_pref(
+                factory,
+                0,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                ptr::null(),
+                &mut ad
+            ),
+            E_POINTER
+        );
+        assert!(ad.is_null());
+        let bad_iid = Guid::new(0x1122_3344, 0x5566, 0x7788, [0; 8]);
+        assert_eq!(
+            f_by_pref(
+                factory,
+                0,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                &bad_iid,
+                &mut ad
+            ),
+            E_NOINTERFACE
+        );
+        assert_eq!(
+            f_by_pref(factory, 0, 77, &IID_IDXGI_ADAPTER4, &mut ad),
+            E_INVALIDARG
+        );
+        for pref in [
+            DXGI_GPU_PREFERENCE_UNSPECIFIED,
+            DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+            DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+        ] {
+            assert_eq!(
+                f_by_pref(factory, 0, pref, &IID_IDXGI_ADAPTER4, &mut ad),
+                S_OK
+            );
+            assert!(!ad.is_null());
+            assert_eq!(f_rel(ad), 0);
+            assert_eq!(
+                f_by_pref(factory, 1, pref, &IID_IDXGI_ADAPTER4, &mut ad),
+                DXGI_ERROR_NOT_FOUND
+            );
+            assert!(ad.is_null());
+        }
+
+        // 4. IDXGIAdapter3::QueryVideoMemoryInfo + SetVideoMemoryReservation + Budget notifications.
+        assert_eq!(
+            f_by_pref(
+                factory,
+                0,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                &IID_IDXGI_ADAPTER4,
+                &mut ad
+            ),
+            S_OK
+        );
+        let f_qvmi: AbiFnQueryVram = vslot(ad, 14);
+        let f_set_res: AbiSetVramRes = vslot(ad, 15);
+        let f_reg: AbiRegBudget = vslot(ad, 16);
+        let f_unreg: AbiUnregBudget = vslot(ad, 17);
+
+        let mut local_info = DxgiQueryVideoMemoryInfo::default();
+        assert_eq!(
+            f_qvmi(ad, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, ptr::null_mut()),
+            E_POINTER
+        );
+        assert_eq!(
+            f_qvmi(ad, 1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local_info),
+            E_INVALIDARG
+        );
+        assert_eq!(f_qvmi(ad, 0, 2, &mut local_info), E_INVALIDARG);
+        assert_eq!(
+            f_qvmi(ad, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local_info),
+            S_OK
+        );
+        assert_eq!(local_info.budget, budget_bytes);
+        assert_eq!(local_info.available_for_reservation, budget_bytes / 2);
+        assert_eq!(local_info.current_reservation, 0);
+
+        let wanted_local = 512 * 1024 * 1024u64;
+        assert_eq!(
+            f_set_res(ad, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, wanted_local),
+            S_OK
+        );
+        assert_eq!(
+            f_set_res(
+                ad,
+                0,
+                DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                local_info.available_for_reservation + 1
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            f_set_res(ad, 1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, 4096),
+            E_INVALIDARG
+        );
+        assert_eq!(f_set_res(ad, 0, 9, 4096), E_INVALIDARG);
+        assert_eq!(
+            f_qvmi(ad, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local_info),
+            S_OK
+        );
+        assert_eq!(local_info.current_reservation, wanted_local);
+
+        let mut non_local = DxgiQueryVideoMemoryInfo::default();
+        assert_eq!(
+            f_qvmi(ad, 0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut non_local),
+            S_OK
+        );
+        assert_eq!(non_local.budget, 8 * 1024 * 1024 * 1024);
+        assert_eq!(non_local.current_usage, 0);
+        assert_eq!(non_local.current_reservation, 0);
+        let wanted_non_local = 256 * 1024 * 1024u64;
+        assert_eq!(
+            f_set_res(ad, 0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, wanted_non_local),
+            S_OK
+        );
+        assert_eq!(
+            f_qvmi(ad, 0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut non_local),
+            S_OK
+        );
+        assert_eq!(non_local.current_reservation, wanted_non_local);
+
+        let mut cookie1 = 0xDEADu32;
+        let mut cookie2 = 0u32;
+        assert_eq!(
+            f_reg(ad, std::ptr::dangling_mut::<c_void>(), ptr::null_mut()),
+            E_POINTER
+        );
+        assert_eq!(f_reg(ad, ptr::null_mut(), &mut cookie1), E_INVALIDARG);
+        assert_eq!(cookie1, 0);
+        assert_eq!(f_reg(ad, 0x1000usize as *mut c_void, &mut cookie1), S_OK);
+        assert_eq!(f_reg(ad, 0x2000usize as *mut c_void, &mut cookie2), S_OK);
+        assert_ne!(cookie1, 0);
+        assert_ne!(cookie2, 0);
+        assert_ne!(cookie1, cookie2);
+        assert_eq!(bridge.state.lock().unwrap().budget_change_events.len(), 2);
+        f_unreg(ad, 0);
+        f_unreg(ad, cookie1);
+        assert_eq!(bridge.state.lock().unwrap().budget_change_events.len(), 1);
+        f_unreg(ad, cookie1);
+        f_unreg(ad, cookie2);
+        assert!(bridge.state.lock().unwrap().budget_change_events.is_empty());
+
+        // 5. IDXGISwapChain3 color space & IDXGISwapChain4 HDR metadata.
+        let dev = bridge.create_d3d12_device();
+        let f_q: AbiFnCreateQueue = vslot(dev, 8);
+        let mut q = ptr::null_mut();
+        let qd = D3d12CommandQueueDesc::default();
+        assert_eq!(f_q(dev, &qd, &IID_ID3D12_COMMAND_QUEUE, &mut q), S_OK);
+        let sc_desc = DxgiSwapChainDesc1 {
+            width: 320,
+            height: 240,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            stereo: 0,
+            sample_desc: DxgiSampleDesc {
+                count: 1,
+                quality: 0,
+            },
+            buffer_usage: 0x20,
+            buffer_count: 2,
+            scaling: 0,
+            swap_effect: 4,
+            alpha_mode: 0,
+            flags: 0,
+        };
+        let f_sc_hwnd: AbiCreateScHwnd = vslot(factory, 15);
+        let mut sc = ptr::null_mut();
+        assert_eq!(
+            f_sc_hwnd(
+                factory,
+                q,
+                0,
+                &sc_desc,
+                ptr::null(),
+                ptr::null_mut(),
+                &mut sc
+            ),
+            S_OK
+        );
+        let mut sc4_raw = ptr::null_mut();
+        assert_eq!(f_qi(sc, &IID_IDXGI_SWAP_CHAIN4, &mut sc4_raw), S_OK);
+        let sc4 = sc4_raw.cast::<GuestComObject>();
+        let f_chk_cs: AbiCheckCs = vslot(sc4, 37);
+        let f_set_cs: AbiSetCs = vslot(sc4, 38);
+        let f_set_hdr: AbiSetHdr = vslot(sc4, 40);
+
+        assert_eq!(
+            f_chk_cs(
+                sc4,
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                ptr::null_mut()
+            ),
+            E_POINTER
+        );
+        for cs in [
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+        ] {
+            let mut flags = 0u32;
+            assert_eq!(f_chk_cs(sc4, cs, &mut flags), S_OK);
+            assert_eq!(flags, DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT);
+            assert_eq!(f_set_cs(sc4, cs), S_OK);
+            assert_eq!(
+                bridge.state.lock().unwrap().swapchains[&(*sc4).id].color_space,
+                cs
+            );
+        }
+        let mut unsupported_flags = 0xFFu32;
+        assert_eq!(f_chk_cs(sc4, 0x99, &mut unsupported_flags), S_OK);
+        assert_eq!(unsupported_flags, 0);
+        assert_eq!(f_set_cs(sc4, 0x99), E_INVALIDARG);
+        assert_eq!(
+            bridge.state.lock().unwrap().swapchains[&(*sc4).id].color_space,
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+        );
+
+        let hdr10 = DxgiHdrMetadataHdr10 {
+            red_primary: [34000, 16000],
+            green_primary: [13250, 34500],
+            blue_primary: [7500, 3000],
+            white_point: [15635, 16450],
+            max_mastering_luminance: 1000 * 10000,
+            min_mastering_luminance: 50,
+            max_content_light_level: 1000,
+            max_frame_average_light_level: 400,
+        };
+        assert_eq!(
+            f_set_hdr(
+                sc4,
+                DXGI_HDR_METADATA_TYPE_HDR10,
+                size_of::<DxgiHdrMetadataHdr10>() as u32,
+                (&raw const hdr10).cast()
+            ),
+            S_OK
+        );
+        {
+            let st = bridge.state.lock().unwrap();
+            let entry = &st.swapchains[&(*sc4).id];
+            assert_eq!(entry.hdr_metadata_type, DXGI_HDR_METADATA_TYPE_HDR10);
+            assert_eq!(entry.hdr_metadata.len(), 28);
+        }
+        assert_eq!(
+            f_set_hdr(
+                sc4,
+                DXGI_HDR_METADATA_TYPE_HDR10,
+                24,
+                (&raw const hdr10).cast()
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            f_set_hdr(sc4, DXGI_HDR_METADATA_TYPE_HDR10, 28, ptr::null()),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            f_set_hdr(
+                sc4,
+                DXGI_HDR_METADATA_TYPE_NONE,
+                4,
+                (&raw const hdr10).cast()
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            f_set_hdr(sc4, 99, 28, (&raw const hdr10).cast()),
+            E_INVALIDARG
+        );
+        let hdr10plus = [7u8; 72];
+        assert_eq!(
+            f_set_hdr(
+                sc4,
+                DXGI_HDR_METADATA_TYPE_HDR10PLUS,
+                72,
+                hdr10plus.as_ptr().cast()
+            ),
+            S_OK
+        );
+        assert_eq!(
+            f_set_hdr(sc4, DXGI_HDR_METADATA_TYPE_NONE, 0, ptr::null()),
+            S_OK
+        );
+        {
+            let st = bridge.state.lock().unwrap();
+            let entry = &st.swapchains[&(*sc4).id];
+            assert_eq!(entry.hdr_metadata_type, DXGI_HDR_METADATA_TYPE_NONE);
+            assert!(entry.hdr_metadata.is_empty());
+        }
+
+        for o in [sc4, sc, q, dev, ad, factory] {
+            f_rel(o);
+        }
+    }
+    assert_eq!(bridge.leaked_com_object_count(), 0);
+}
+
+#[test]
+fn entry661_d3d12_check_feature_support_exact_sizes_and_footprints_edge_cases() {
+    #[cfg(target_arch = "x86_64")]
+    type AbiCheckFeat = unsafe extern "win64" fn(*mut GuestComObject, u32, *mut c_void, u32) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type AbiCheckFeat =
+        unsafe extern "system" fn(*mut GuestComObject, u32, *mut c_void, u32) -> i32;
+    #[cfg(target_arch = "x86_64")]
+    type AbiRel = unsafe extern "win64" fn(*mut GuestComObject) -> u32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type AbiRel = unsafe extern "system" fn(*mut GuestComObject) -> u32;
+    #[cfg(target_arch = "x86_64")]
+    type AbiFnGetFootprints = unsafe extern "win64" fn(
+        *mut GuestComObject,
+        *const D3d12ResourceDesc,
+        u32,
+        u32,
+        u64,
+        *mut D3d12PlacedSubresourceFootprint,
+        *mut u32,
+        *mut u64,
+        *mut u64,
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    type AbiFnGetFootprints = unsafe extern "system" fn(
+        *mut GuestComObject,
+        *const D3d12ResourceDesc,
+        u32,
+        u32,
+        u64,
+        *mut D3d12PlacedSubresourceFootprint,
+        *mut u32,
+        *mut u64,
+        *mut u64,
+    );
+
+    // Build a bridge with RT + Mesh caps enabled to check OPTIONS5 and OPTIONS7.
+    let sim = SimulatedRhiDevice::vulkan_baseline("Entry661", 256 * 1024 * 1024);
+    let mut caps = sim.capabilities().clone();
+    if let Some(ref mut vk) = caps.vulkan {
+        vk.ray_tracing_pipeline = true;
+        vk.mesh_shader = true;
+    }
+    let rec = FlightRecorder::new(ProvenanceMetadata::new(
+        "entry661-d3d12-test",
+        "AnotherLayer",
+        "test",
+        HostCpuFeatures::default(),
+        false,
+        RunKind::SyntheticUnitHarness,
+    ));
+    let bridge = D3D12ComBridge::new(
+        caps,
+        MemoryBudgetSnapshot {
+            used_bytes: 0,
+            budget_bytes: 2 * 1024 * 1024 * 1024,
+            external_process_bytes: 0,
+            timestamp_ns: 0,
+        },
+        None,
+        None,
+        rec,
+    )
+    .expect("bridge init");
+
+    unsafe {
+        let dev = bridge.create_d3d12_device();
+        let f_chk: AbiCheckFeat = vslot(dev, 13);
+        let f_footprints: AbiFnGetFootprints = vslot(dev, 38);
+        let f_rel: AbiRel = vslot(dev, 2);
+
+        // 1. Exact struct size validation for CheckFeatureSupport.
+        assert_eq!(f_chk(dev, 0, ptr::null_mut(), 60), E_POINTER);
+        let mut dummy = [0u8; 64];
+        assert_eq!(
+            f_chk(dev, 9999, dummy.as_mut_ptr().cast(), 64),
+            E_INVALIDARG
+        );
+
+        for (feat, exact) in [
+            (0u32, size_of::<D3d12FeatureDataD3d12Options>() as u32),
+            (1, size_of::<D3d12FeatureDataArchitecture>() as u32),
+            (2, size_of::<D3d12FeatureDataFeatureLevels>() as u32),
+            (3, 12),
+            (4, 16),
+            (5, 8),
+            (7, 4),
+            (8, size_of::<D3d12FeatureDataD3d12Options1>() as u32),
+            (12, 4),
+            (16, size_of::<D3d12FeatureDataArchitecture1>() as u32),
+            (18, size_of::<D3d12FeatureDataD3d12Options2>() as u32),
+            (19, 8),
+            (27, size_of::<D3d12FeatureDataD3d12Options5>() as u32),
+            (30, size_of::<D3d12FeatureDataD3d12Options6>() as u32),
+            (32, size_of::<D3d12FeatureDataD3d12Options7>() as u32),
+            (41, size_of::<D3d12FeatureDataD3d12Options12>() as u32),
+            (63, 4),
+        ] {
+            let mut buf = [0u8; 96];
+            assert_eq!(
+                f_chk(dev, feat, buf.as_mut_ptr().cast(), exact - 1),
+                E_INVALIDARG,
+                "feature {feat} accepted short size"
+            );
+            assert_eq!(
+                f_chk(dev, feat, buf.as_mut_ptr().cast(), exact + 1),
+                E_INVALIDARG,
+                "feature {feat} accepted oversized buffer"
+            );
+        }
+
+        // Valid calls for key features.
+        let mut opts0 = D3d12FeatureDataD3d12Options::default();
+        assert_eq!(
+            f_chk(
+                dev,
+                0,
+                (&raw mut opts0).cast(),
+                size_of::<D3d12FeatureDataD3d12Options>() as u32
+            ),
+            S_OK
+        );
+        assert_eq!(opts0.resource_binding_tier, 3);
+        assert_eq!(opts0.resource_heap_tier, 2);
+
+        let mut opts5 = D3d12FeatureDataD3d12Options5::default();
+        assert_eq!(
+            f_chk(
+                dev,
+                27,
+                (&raw mut opts5).cast(),
+                size_of::<D3d12FeatureDataD3d12Options5>() as u32
+            ),
+            S_OK
+        );
+        assert_eq!(opts5.raytracing_tier, 11);
+
+        let mut opts7 = D3d12FeatureDataD3d12Options7::default();
+        assert_eq!(
+            f_chk(
+                dev,
+                32,
+                (&raw mut opts7).cast(),
+                size_of::<D3d12FeatureDataD3d12Options7>() as u32
+            ),
+            S_OK
+        );
+        assert_eq!(opts7.mesh_shader_tier, 10);
+        assert_eq!(opts7.sampler_feedback_tier, 0);
+
+        let mut opts12 = D3d12FeatureDataD3d12Options12::default();
+        assert_eq!(
+            f_chk(
+                dev,
+                41,
+                (&raw mut opts12).cast(),
+                size_of::<D3d12FeatureDataD3d12Options12>() as u32
+            ),
+            S_OK
+        );
+        assert_eq!(opts12.enhanced_barriers_supported, 1);
+
+        let mut arch1 = D3d12FeatureDataArchitecture1 {
+            node_index: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            f_chk(
+                dev,
+                16,
+                (&raw mut arch1).cast(),
+                size_of::<D3d12FeatureDataArchitecture1>() as u32
+            ),
+            E_INVALIDARG
+        );
+        arch1.node_index = 0;
+        assert_eq!(
+            f_chk(
+                dev,
+                16,
+                (&raw mut arch1).cast(),
+                size_of::<D3d12FeatureDataArchitecture1>() as u32
+            ),
+            S_OK
+        );
+        assert_eq!(arch1.isolated_mmu, 1);
+        assert_eq!(arch1.tile_based_renderer, 0);
+
+        for (req, exp) in [(0x51u32, 0x51u32), (0x60, 0x60), (0x66, 0x66), (0x67, 0x66)] {
+            let mut sm = req;
+            assert_eq!(f_chk(dev, 7, (&raw mut sm).cast(), 4), S_OK);
+            assert_eq!(sm, exp);
+        }
+        for bad_sm in [0u32, 0x50, 0xFF] {
+            let mut sm = bad_sm;
+            assert_eq!(f_chk(dev, 7, (&raw mut sm).cast(), 4), E_INVALIDARG);
+        }
+
+        // 2. GetCopyableFootprints: BC1/BC3/BC5/BC7 odd non-POT mip chain 37x23 down to 1x1.
+        for (fmt, block_bytes) in [(71u32, 8u64), (77, 16), (83, 16), (98, 16)] {
+            let desc = D3d12ResourceDesc {
+                dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                width: 37,
+                height: 23,
+                depth_or_array_size: 1,
+                mip_levels: 6,
+                format: fmt,
+                ..Default::default()
+            };
+            let base_offset = 1024u64;
+            let mut layouts = [D3d12PlacedSubresourceFootprint::default(); 6];
+            let mut rows = [0u32; 6];
+            let mut row_bytes = [0u64; 6];
+            let mut total = 0u64;
+            f_footprints(
+                dev,
+                &desc,
+                0,
+                6,
+                base_offset,
+                layouts.as_mut_ptr(),
+                rows.as_mut_ptr(),
+                row_bytes.as_mut_ptr(),
+                &mut total,
+            );
+            let expected_mips = [(37u32, 23u32), (18, 11), (9, 5), (4, 2), (2, 1), (1, 1)];
+            let mut exp_off = base_offset;
+            let mut exp_total = 0u64;
+            for (mip, &(mw, mh)) in expected_mips.iter().enumerate() {
+                let bx = mw.div_ceil(4);
+                let by = mh.div_ceil(4);
+                let rb = u64::from(bx) * block_bytes;
+                let rp = (rb as u32).next_multiple_of(256);
+                let sub_bytes = if by <= 1 {
+                    rb
+                } else {
+                    u64::from(by - 1) * u64::from(rp) + rb
+                };
+                assert_eq!(layouts[mip].offset, exp_off);
+                assert_eq!((layouts[mip].offset - base_offset) % 512, 0);
+                assert_eq!(layouts[mip].footprint.width, bx * 4);
+                assert_eq!(layouts[mip].footprint.height, by * 4);
+                assert_eq!(layouts[mip].footprint.depth, 1);
+                assert_eq!(layouts[mip].footprint.row_pitch, rp);
+                assert_eq!(rp % 256, 0);
+                assert_eq!(rows[mip], by);
+                assert_eq!(row_bytes[mip], rb);
+                exp_total = (exp_off - base_offset) + sub_bytes;
+                exp_off += sub_bytes.next_multiple_of(512);
+            }
+            assert_eq!(total, exp_total);
+        }
+
+        // 3. Texture3D slice totals (uncompressed RGBA8 and BC7).
+        let tex3d_rgba = D3d12ResourceDesc {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            width: 9,
+            height: 7,
+            depth_or_array_size: 5,
+            mip_levels: 4,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ..Default::default()
+        };
+        let mut l3d = [D3d12PlacedSubresourceFootprint::default(); 4];
+        let mut r3d = [0u32; 4];
+        let mut rb3d = [0u64; 4];
+        let mut tot3d = 0u64;
+        f_footprints(
+            dev,
+            &tex3d_rgba,
+            0,
+            4,
+            0,
+            l3d.as_mut_ptr(),
+            r3d.as_mut_ptr(),
+            rb3d.as_mut_ptr(),
+            &mut tot3d,
+        );
+        // Mip 0: 9x7x5 RGBA8 -> row_bytes=36, pitch=256, num_rows=7, total_rows=35 -> 34*256+36 = 8740.
+        assert_eq!(l3d[0].footprint.depth, 5);
+        assert_eq!(r3d[0], 7);
+        assert_eq!(rb3d[0], 36);
+        assert_eq!(l3d[0].footprint.row_pitch, 256);
+        assert_eq!(l3d[1].offset, 8740u64.next_multiple_of(512));
+        assert_eq!(l3d[1].footprint.depth, 2);
+        assert_eq!(l3d[2].footprint.depth, 1);
+        assert_eq!(l3d[3].footprint.depth, 1);
+        let mip1_bytes = (3u64 * 2 - 1) * 256 + 16; // 4x3x2
+        let expected_3d_total = 8740u64.next_multiple_of(512)
+            + mip1_bytes.next_multiple_of(512)
+            + 8u64.next_multiple_of(512)
+            + 4;
+        assert_eq!(tot3d, expected_3d_total);
+
+        let tex3d_bc7 = D3d12ResourceDesc {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            width: 13,
+            height: 9,
+            depth_or_array_size: 3,
+            mip_levels: 1,
+            format: 98,
+            ..Default::default()
+        };
+        let mut l3d_bc = D3d12PlacedSubresourceFootprint::default();
+        let mut r3d_bc = 0u32;
+        let mut rb3d_bc = 0u64;
+        let mut tot3d_bc = 0u64;
+        f_footprints(
+            dev,
+            &tex3d_bc7,
+            0,
+            1,
+            0,
+            &mut l3d_bc,
+            &mut r3d_bc,
+            &mut rb3d_bc,
+            &mut tot3d_bc,
+        );
+        // 13x9x3 BC7 -> 4x3 blocks, row_bytes=64, pitch=256, total_rows=9 -> 8*256+64 = 2112.
+        assert_eq!(
+            (
+                l3d_bc.footprint.width,
+                l3d_bc.footprint.height,
+                l3d_bc.footprint.depth
+            ),
+            (16, 12, 3)
+        );
+        assert_eq!(r3d_bc, 3);
+        assert_eq!(rb3d_bc, 64);
+        assert_eq!(tot3d_bc, 8 * 256 + 64);
+
+        // 4. Huge buffer width cannot panic in pitch alignment.
+        let huge_buf = D3d12ResourceDesc {
+            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            width: u64::MAX,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_UNKNOWN,
+            ..Default::default()
+        };
+        let huge_fp = compute_subresource_footprint(&huge_buf, 0);
+        assert_eq!(huge_fp.row_pitch, u32::MAX);
+        assert_eq!(huge_fp.sub_bytes, u64::MAX);
+
+        f_rel(dev);
+    }
+    assert_eq!(bridge.leaked_com_object_count(), 0);
 }
