@@ -91,6 +91,7 @@ pub mod gui_apps_batch9;
 pub mod gui_apps_ext;
 pub mod human_cpp_batch1;
 pub mod human_cpp_batch10;
+pub mod human_cpp_batch11;
 pub mod human_cpp_batch2;
 pub mod human_cpp_batch3;
 pub mod human_cpp_batch4;
@@ -1723,6 +1724,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             .or_else(|| human_cpp_batch8::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch9::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch10::classify_export(&canonical, name))
+            .or_else(|| human_cpp_batch11::classify_export(&canonical, name))
             .or_else(|| gdiplus_vec::classify_export(&canonical, name))
             .or_else(|| wezterm_ext::classify_export(&canonical, name))
             .or_else(|| uv_ext::classify_export(&canonical, name)),
@@ -1872,6 +1874,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| human_cpp_batch7::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch8::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch10::lookup_export(&canonical, sym_name))
+                .or_else(|| human_cpp_batch11::lookup_export(&canonical, sym_name))
                 .or_else(|| wezterm_ext::lookup_export(&canonical, sym_name))
         }
         "ws2_32.dll" | "wsock32.dll" => godot_batch4::lookup_export(&canonical, sym_name)
@@ -2140,7 +2143,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| gui_apps_batch10::lookup_export(&canonical, sym_name))
             .or_else(|| human_cpp_batch2::lookup_export(&canonical, sym_name))
             .or_else(|| human_cpp_batch3::lookup_export(&canonical, sym_name))
-            .or_else(|| human_cpp_batch10::lookup_export(&canonical, sym_name)),
+            .or_else(|| human_cpp_batch10::lookup_export(&canonical, sym_name))
+            .or_else(|| human_cpp_batch11::lookup_export(&canonical, sym_name)),
         "wtsapi32.dll" => cli_batch17_ext::lookup_export(&canonical, sym_name)
             .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name)),
         "msimg32.dll"
