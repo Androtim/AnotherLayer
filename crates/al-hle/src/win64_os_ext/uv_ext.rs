@@ -316,7 +316,11 @@ enum FallbackHandle {
     File(#[allow(dead_code)] Option<File>, PathBuf),
     Dir(PathBuf),
     Afd,
+    Cng,
 }
+
+const IOCTL_KSEC_RNG: u32 = 0x0039_0004;
+const IOCTL_KSEC_RANDOM_FILL_BUFFER: u32 = 0x0039_0008;
 
 #[derive(Debug, Clone)]
 struct PendingAcceptEx {
@@ -546,6 +550,26 @@ impl UvExtState {
         ))
     }
 
+    /// Allocates a synthetic handle representing `\Device\CNG` or `\Device\KsecDD`.
+    pub fn open_cng_handle(&self) -> usize {
+        let h = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        self.fallback_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(h, FallbackHandle::Cng);
+        h
+    }
+
+    fn is_cng_handle(&self, h: usize) -> bool {
+        matches!(
+            self.fallback_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&h),
+            Some(FallbackHandle::Cng)
+        )
+    }
+
     fn is_known_handle(&self, h: usize) -> bool {
         if h == 0 || h == INVALID_HANDLE_VAL {
             return false;
@@ -606,7 +630,7 @@ impl UvExtState {
                         FallbackHandle::File(_, path) | FallbackHandle::Dir(path) => {
                             Some(path.clone())
                         }
-                        FallbackHandle::Afd => None,
+                        FallbackHandle::Afd | FallbackHandle::Cng => None,
                     })
             })
     }
@@ -819,7 +843,7 @@ uv_abi_fn!(pub hle_nt_create_file(
                         FallbackHandle::File(_, path) | FallbackHandle::Dir(path) => {
                             Some(path.clone())
                         }
-                        FallbackHandle::Afd => None,
+                        FallbackHandle::Afd | FallbackHandle::Cng => None,
                     })
             });
         let Some(base_dir) = base_dir else {
@@ -1110,6 +1134,25 @@ uv_abi_fn!(pub hle_nt_device_io_control_file(
         FSCTL_GET_REPARSE_POINT => {
             unsafe { write_io_status_block(io_status_block, STATUS_NOT_A_REPARSE_POINT_NT, 0) };
             STATUS_NOT_A_REPARSE_POINT_NT
+        }
+        IOCTL_KSEC_RNG | IOCTL_KSEC_RANDOM_FILL_BUFFER => {
+            let is_runtime_file =
+                active_hooks().is_some_and(|hooks| (hooks.is_known_file_handle)(h));
+            if !st.is_cng_handle(h) && !is_runtime_file {
+                unsafe { write_io_status_block(io_status_block, NTSTATUS_INVALID_HANDLE, 0) };
+                return NTSTATUS_INVALID_HANDLE;
+            }
+            let len = output_buffer_length as usize;
+            if len > 0 {
+                // SAFETY: `output_buffer` passed `is_valid_guest_mut_ptr` and `len == output_buffer_length`.
+                let out_slice = unsafe { std::slice::from_raw_parts_mut(output_buffer.cast::<u8>(), len) };
+                if super::bcrypt::fill_os_csprng(out_slice).is_err() {
+                    unsafe { write_io_status_block(io_status_block, NTSTATUS_NOT_SUPPORTED, 0) };
+                    return NTSTATUS_NOT_SUPPORTED;
+                }
+            }
+            unsafe { write_io_status_block(io_status_block, NTSTATUS_SUCCESS, len) };
+            NTSTATUS_SUCCESS
         }
         _ => {
             unsafe { write_io_status_block(io_status_block, NTSTATUS_NOT_SUPPORTED, 0) };
@@ -4593,5 +4636,77 @@ mod tests {
         assert!(!dir.join("dir_other").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cng_device_ioctl_fills_csprng_and_rejects_non_cng_handle() {
+        let st = &default_os_ext().uv_ext;
+        let cng_h = st.open_cng_handle() as *mut c_void;
+        let mut iosb = IoStatusBlock {
+            status: usize::MAX,
+            information: 0,
+        };
+        let mut buf1 = [0u8; 32];
+        let mut buf2 = [0u8; 32];
+        assert_eq!(
+            unsafe {
+                hle_nt_device_io_control_file(
+                    cng_h,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    &mut iosb,
+                    IOCTL_KSEC_RANDOM_FILL_BUFFER,
+                    ptr::null(),
+                    0,
+                    buf1.as_mut_ptr().cast(),
+                    buf1.len() as u32,
+                )
+            },
+            NTSTATUS_SUCCESS
+        );
+        assert_eq!(iosb.status, NTSTATUS_SUCCESS as usize);
+        assert_eq!(iosb.information, 32);
+
+        assert_eq!(
+            unsafe {
+                hle_nt_device_io_control_file(
+                    cng_h,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    &mut iosb,
+                    IOCTL_KSEC_RNG,
+                    ptr::null(),
+                    0,
+                    buf2.as_mut_ptr().cast(),
+                    buf2.len() as u32,
+                )
+            },
+            NTSTATUS_SUCCESS
+        );
+        assert_eq!(iosb.information, 32);
+        assert_ne!(buf1, [0u8; 32]);
+        assert_ne!(buf1, buf2);
+
+        let fake_afd_h = 0x5555_0001usize;
+        st.register_fallback_handle(fake_afd_h);
+        assert_eq!(
+            unsafe {
+                hle_nt_device_io_control_file(
+                    fake_afd_h as *mut c_void,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    &mut iosb,
+                    IOCTL_KSEC_RANDOM_FILL_BUFFER,
+                    ptr::null(),
+                    0,
+                    buf1.as_mut_ptr().cast(),
+                    buf1.len() as u32,
+                )
+            },
+            NTSTATUS_INVALID_HANDLE
+        );
     }
 }

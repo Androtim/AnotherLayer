@@ -1052,6 +1052,14 @@ win64_abi_fn!(hle_nt_open_file(
         write_io_status(io_status_block, NTSTATUS_OBJECT_NAME_INVALID, 0);
         return NTSTATUS_OBJECT_NAME_INVALID;
     }
+    let normalized_dev = raw_name.replace('/', "\\").to_ascii_lowercase();
+    if normalized_dev == r"\device\cng" || normalized_dev == r"\device\ksecdd" {
+        let handle = default_os_ext().uv_ext.open_cng_handle();
+        // SAFETY: `file_handle` passed `is_valid_guest_mut_ptr`.
+        unsafe { ptr::write_unaligned(file_handle, handle as *mut c_void) };
+        write_io_status(io_status_block, NTSTATUS_SUCCESS, FILE_OPENED);
+        return NTSTATUS_SUCCESS;
+    }
     let win32_path = nt_path_to_win32(&raw_name);
     if let Some(hooks) = active_hooks() {
         match (hooks.open_existing_file)(&win32_path, desired_access) {

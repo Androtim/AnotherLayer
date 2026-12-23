@@ -159,6 +159,85 @@ struct FileLockTable {
     cv: Condvar,
 }
 
+struct SyncedEnvironCache {
+    entries: Vec<String>,
+    env_a_cstrs: Vec<Pin<Box<[u8]>>>,
+    env_a_ptrs: Pin<Box<[*const u8]>>,
+    env_w_strs: Vec<Pin<Box<[u16]>>>,
+    env_w_ptrs: Pin<Box<[*const u16]>>,
+    retired_a_ptrs: Vec<Pin<Box<[*const u8]>>>,
+    retired_w_ptrs: Vec<Pin<Box<[*const u16]>>>,
+    retired_a_cstrs: Vec<Pin<Box<[u8]>>>,
+    retired_w_strs: Vec<Pin<Box<[u16]>>>,
+}
+
+impl std::fmt::Debug for SyncedEnvironCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncedEnvironCache")
+            .field("entry_count", &self.entries.len())
+            .finish()
+    }
+}
+
+// SAFETY: Pointers inside `env_a_ptrs`/`env_w_ptrs` and retired slices only reference pinned heap buffers owned by this struct.
+unsafe impl Send for SyncedEnvironCache {}
+
+impl SyncedEnvironCache {
+    fn new(empty_a: Pin<Box<[*const u8]>>, empty_w: Pin<Box<[*const u16]>>) -> Self {
+        Self {
+            entries: Vec::new(),
+            env_a_cstrs: Vec::new(),
+            env_a_ptrs: empty_a,
+            env_w_strs: Vec::new(),
+            env_w_ptrs: empty_w,
+            retired_a_ptrs: Vec::new(),
+            retired_w_ptrs: Vec::new(),
+            retired_a_cstrs: Vec::new(),
+            retired_w_strs: Vec::new(),
+        }
+    }
+}
+
+/// Merges base sandbox environment entries (`KEY=VALUE`) with host variables,
+/// preserving base entry precedence and deduplicating keys ASCII case-insensitively.
+pub(crate) fn merge_environ_entries(
+    base_entries: &[String],
+    host_vars: &[(String, String)],
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(base_entries.len() + host_vars.len());
+    let mut seen_keys: Vec<String> = Vec::with_capacity(base_entries.len() + host_vars.len());
+
+    for entry in base_entries {
+        if entry.is_empty() || entry.contains('\0') {
+            continue;
+        }
+        let Some((key, _)) = entry.split_once('=') else {
+            continue;
+        };
+        if key.is_empty() {
+            continue;
+        }
+        let lower = key.to_ascii_lowercase();
+        if !seen_keys.contains(&lower) {
+            seen_keys.push(lower);
+            out.push(entry.clone());
+        }
+    }
+
+    for (key, val) in host_vars {
+        if key.is_empty() || key.contains('=') || key.contains('\0') || val.contains('\0') {
+            continue;
+        }
+        let lower = key.to_ascii_lowercase();
+        if !seen_keys.contains(&lower) {
+            seen_keys.push(lower);
+            out.push(format!("{key}={val}"));
+        }
+    }
+
+    out
+}
+
 /// Thread-safe sandboxed state for `ucrt_cli_ext` Win64 OS/UCRT HLE exports.
 #[derive(Debug)]
 pub struct UcrtCliState {
@@ -171,10 +250,9 @@ pub struct UcrtCliState {
     fd_modes: Mutex<BTreeMap<i32, i32>>,
     signal_handlers: Mutex<BTreeMap<i32, usize>>,
     file_locks: FileLockTable,
-    _standalone_env_a_null: Pin<Box<[*const u8; 1]>>,
-    standalone_env_a_ptr: Box<*const *const u8>,
-    _standalone_env_w_null: Pin<Box<[*const u16; 1]>>,
-    standalone_env_w_ptr: Box<*const *const u16>,
+    synced_env_a_ptr: AtomicPtr<*const u8>,
+    synced_env_w_ptr: AtomicPtr<*const u16>,
+    synced_env_cache: Mutex<SyncedEnvironCache>,
     standalone_daylight: Box<i32>,
     standalone_timezone: Box<i32>,
     _standalone_tz_std: Pin<Box<[u8; 4]>>,
@@ -216,10 +294,10 @@ impl UcrtCliState {
     /// Creates a new isolated sandboxed state for `ucrt_cli_ext`.
     #[must_use]
     pub fn new() -> Self {
-        let env_a_null = Box::pin([ptr::null()]);
-        let env_a_ptr = Box::new(env_a_null.as_ptr());
-        let env_w_null = Box::pin([ptr::null()]);
-        let env_w_ptr = Box::new(env_w_null.as_ptr());
+        let env_a_null: Pin<Box<[*const u8]>> = Box::pin([ptr::null()]);
+        let env_a_ptr = AtomicPtr::new(env_a_null.as_ptr().cast_mut());
+        let env_w_null: Pin<Box<[*const u16]>> = Box::pin([ptr::null()]);
+        let env_w_ptr = AtomicPtr::new(env_w_null.as_ptr().cast_mut());
         let tz_std = Box::pin(*b"UTC\0");
         let tz_dst = Box::pin(*b"UTC\0");
         let tzname = Box::new([tz_std.as_ptr(), tz_dst.as_ptr()]);
@@ -233,10 +311,9 @@ impl UcrtCliState {
             fd_modes: Mutex::new(BTreeMap::new()),
             signal_handlers: Mutex::new(BTreeMap::new()),
             file_locks: FileLockTable::default(),
-            _standalone_env_a_null: env_a_null,
-            standalone_env_a_ptr: env_a_ptr,
-            _standalone_env_w_null: env_w_null,
-            standalone_env_w_ptr: env_w_ptr,
+            synced_env_a_ptr: env_a_ptr,
+            synced_env_w_ptr: env_w_ptr,
+            synced_env_cache: Mutex::new(SyncedEnvironCache::new(env_a_null, env_w_null)),
             standalone_daylight: Box::new(0),
             standalone_timezone: Box::new(0),
             _standalone_tz_std: tz_std,
@@ -934,28 +1011,139 @@ ucrt_abi_fn!(pub hle_crt_wcrtomb(s: *mut u8, wc: u16, ps: *mut u64) -> usize {
 
 // ---- 5. UCRT Environment Pointers (__p__environ, __p__wenviron) ----
 
+impl UcrtCliState {
+    fn read_base_env_entries_a(base_ptr: *const *const u8) -> Vec<String> {
+        let mut out = Vec::new();
+        if base_ptr.is_null() {
+            return out;
+        }
+        for i in 0..4096usize {
+            // SAFETY: `base_ptr` comes from the runtime's null-terminated `environ` table.
+            let entry_ptr = unsafe { *base_ptr.add(i) };
+            if entry_ptr.is_null() {
+                break;
+            }
+            // SAFETY: `entry_ptr` is a NUL-terminated C string in the runtime's `environ` table.
+            if let Some(s) = unsafe { read_cstr_bounded(entry_ptr, 32768) } {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    fn read_base_env_entries_w(base_ptr: *const *const u16) -> Vec<String> {
+        let mut out = Vec::new();
+        if base_ptr.is_null() {
+            return out;
+        }
+        for i in 0..4096usize {
+            // SAFETY: `base_ptr` comes from the runtime's null-terminated `wenviron` table.
+            let entry_ptr = unsafe { *base_ptr.add(i) };
+            if entry_ptr.is_null() {
+                break;
+            }
+            let mut units = Vec::new();
+            for j in 0..32768usize {
+                // SAFETY: `entry_ptr` is a NUL-terminated UTF-16 string in the runtime's table.
+                let ch = unsafe { *entry_ptr.add(j) };
+                if ch == 0 {
+                    break;
+                }
+                units.push(ch);
+            }
+            out.push(String::from_utf16_lossy(&units));
+        }
+        out
+    }
+
+    fn sync_environ(&self) {
+        let base_entries = if let Some(hooks) = active_hooks() {
+            let p_a = (hooks.get_environ_ptr)();
+            if !p_a.is_null() {
+                // SAFETY: Runtime hook returns a valid readable pointer to the base `environ` table pointer.
+                let table_a = unsafe { *p_a };
+                Self::read_base_env_entries_a(table_a)
+            } else {
+                let p_w = (hooks.get_wenviron_ptr)();
+                if !p_w.is_null() {
+                    // SAFETY: Runtime hook returns a valid readable pointer to the base `wenviron` table pointer.
+                    let table_w = unsafe { *p_w };
+                    Self::read_base_env_entries_w(table_w)
+                } else {
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
+        let host_vars: Vec<(String, String)> = std::env::vars_os()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        let merged = merge_environ_entries(&base_entries, &host_vars);
+
+        let mut cache = self
+            .synced_env_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.entries == merged {
+            return;
+        }
+
+        let mut a_cstrs = Vec::with_capacity(merged.len());
+        let mut w_strs = Vec::with_capacity(merged.len());
+        for entry in &merged {
+            let mut bytes = entry.as_bytes().to_vec();
+            bytes.push(0);
+            a_cstrs.push(Pin::new(bytes.into_boxed_slice()));
+            let mut wide: Vec<u16> = entry.encode_utf16().collect();
+            wide.push(0);
+            w_strs.push(Pin::new(wide.into_boxed_slice()));
+        }
+
+        let mut a_ptrs_vec: Vec<*const u8> = a_cstrs.iter().map(|s| s.as_ptr()).collect();
+        a_ptrs_vec.push(ptr::null());
+        let a_ptrs = Pin::new(a_ptrs_vec.into_boxed_slice());
+
+        let mut w_ptrs_vec: Vec<*const u16> = w_strs.iter().map(|s| s.as_ptr()).collect();
+        w_ptrs_vec.push(ptr::null());
+        let w_ptrs = Pin::new(w_ptrs_vec.into_boxed_slice());
+
+        let new_a_ptr = a_ptrs.as_ptr().cast_mut();
+        let new_w_ptr = w_ptrs.as_ptr().cast_mut();
+
+        let old_a_ptrs = std::mem::replace(&mut cache.env_a_ptrs, a_ptrs);
+        let old_w_ptrs = std::mem::replace(&mut cache.env_w_ptrs, w_ptrs);
+        let mut old_a_cstrs = std::mem::replace(&mut cache.env_a_cstrs, a_cstrs);
+        let mut old_w_strs = std::mem::replace(&mut cache.env_w_strs, w_strs);
+        cache.retired_a_ptrs.push(old_a_ptrs);
+        cache.retired_w_ptrs.push(old_w_ptrs);
+        cache.retired_a_cstrs.append(&mut old_a_cstrs);
+        cache.retired_w_strs.append(&mut old_w_strs);
+        cache.entries = merged;
+
+        self.synced_env_a_ptr.store(new_a_ptr, Ordering::Release);
+        self.synced_env_w_ptr.store(new_w_ptr, Ordering::Release);
+    }
+}
+
 ucrt_abi_fn!(pub hle_crt_p_environ() -> *mut *const *const u8 {
     let st = &default_os_ext().ucrt_cli_ext;
     st.record_call(UCRTBASE_DLL, "__p__environ", HleCallDisposition::Handled);
-    if let Some(hooks) = active_hooks() {
-        let p = (hooks.get_environ_ptr)();
-        if !p.is_null() {
-            return p;
-        }
-    }
-    ptr::from_ref(&*st.standalone_env_a_ptr).cast_mut()
+    st.sync_environ();
+    st.synced_env_a_ptr.as_ptr().cast::<*const *const u8>()
 });
 
 ucrt_abi_fn!(pub hle_crt_p_wenviron() -> *mut *const *const u16 {
     let st = &default_os_ext().ucrt_cli_ext;
     st.record_call(UCRTBASE_DLL, "__p__wenviron", HleCallDisposition::Handled);
-    if let Some(hooks) = active_hooks() {
-        let p = (hooks.get_wenviron_ptr)();
-        if !p.is_null() {
-            return p;
-        }
-    }
-    ptr::from_ref(&*st.standalone_env_w_ptr).cast_mut()
+    st.sync_environ();
+    st.synced_env_w_ptr.as_ptr().cast::<*const *const u16>()
 });
 
 // ---- 6. UCRT Filesystem & Locking (_fullpath, _stat64, _lock_file, _unlock_file) ----
@@ -3592,5 +3780,31 @@ mod tests {
             assert_eq!(matched, 2);
             assert_eq!((maj, min), (3, 5));
         }
+    }
+
+    #[test]
+    fn merge_environ_entries_dedups_and_preserves_base_precedence() {
+        let base = vec![
+            "PATH=C:\\Windows\\System32".to_owned(),
+            "USERPROFILE=C:\\Users\\AnotherLayer".to_owned(),
+            "EMPTY_IGNORED".to_owned(),
+            "=BAD".to_owned(),
+        ];
+        let host = vec![
+            ("path".to_owned(), "/usr/bin".to_owned()),
+            ("AL_TCC_TEST".to_owned(), "jit_ok_660".to_owned()),
+            ("al_tcc_test".to_owned(), "dup_ignored".to_owned()),
+            ("BAD=KEY".to_owned(), "x".to_owned()),
+            ("NUL_VAL".to_owned(), "a\0b".to_owned()),
+        ];
+        let merged = merge_environ_entries(&base, &host);
+        assert_eq!(
+            merged,
+            vec![
+                "PATH=C:\\Windows\\System32".to_owned(),
+                "USERPROFILE=C:\\Users\\AnotherLayer".to_owned(),
+                "AL_TCC_TEST=jit_ok_660".to_owned(),
+            ]
+        );
     }
 }
