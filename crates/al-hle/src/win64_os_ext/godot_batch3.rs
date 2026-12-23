@@ -2248,21 +2248,20 @@ fn format_final_path_for_win32(host_path: &std::path::Path, vol_mode: u32) -> St
         .or_else(|| raw.strip_prefix(r"\??\"))
         .unwrap_or(&raw);
     let win_slashes = stripped.replace('/', "\\");
-    let win_with_drive = if win_slashes.len() >= 2
+    let has_drive = win_slashes.len() >= 2
         && win_slashes.as_bytes()[0].is_ascii_alphabetic()
-        && win_slashes.as_bytes()[1] == b':'
-    {
-        win_slashes
+        && win_slashes.as_bytes()[1] == b':';
+    let rel_leading_backslash = if has_drive {
+        let no_drive = &win_slashes[2..];
+        if no_drive.starts_with('\\') {
+            no_drive.to_owned()
+        } else {
+            format!("\\{no_drive}")
+        }
     } else if win_slashes.starts_with('\\') {
-        format!("Z:{win_slashes}")
+        win_slashes.clone()
     } else {
-        format!("Z:\\{win_slashes}")
-    };
-    let no_drive = &win_with_drive[2..];
-    let rel_leading_backslash = if no_drive.starts_with('\\') {
-        no_drive.to_owned()
-    } else {
-        format!("\\{no_drive}")
+        format!("\\{win_slashes}")
     };
 
     match vol_mode {
@@ -2271,7 +2270,10 @@ fn format_final_path_for_win32(host_path: &std::path::Path, vol_mode: u32) -> St
         }
         VOLUME_NAME_NT => format!(r"\Device\HarddiskVolume1{rel_leading_backslash}"),
         VOLUME_NAME_NONE => rel_leading_backslash,
-        _ => format!(r"\\?\{win_with_drive}"),
+        // Preserve unmapped host POSIX paths under `\\?\` (e.g. `\\?\\tmp\file`) instead of
+        // synthesizing an unmounted `Z:` drive letter so `CreateFileW` round-trips cleanly.
+        _ if has_drive => format!(r"\\?\{win_slashes}"),
+        _ => format!(r"\\?\{rel_leading_backslash}"),
     }
 }
 
@@ -4606,5 +4608,36 @@ mod tests {
         assert_eq!(st.get_system_metrics_for_dpi(0, 192), 1920);
         assert_eq!(st.get_system_metrics_for_dpi(4, 0), 0);
         assert_eq!(st.last_error(), ERROR_INVALID_PARAMETER);
+    }
+
+    #[test]
+    fn format_final_path_preserves_unmapped_posix_and_win32_drives() {
+        let posix = std::path::Path::new("/tmp/sample_cross.txt");
+        assert_eq!(
+            format_final_path_for_win32(posix, VOLUME_NAME_DOS),
+            r"\\?\\tmp\sample_cross.txt"
+        );
+        assert_eq!(
+            format_final_path_for_win32(posix, VOLUME_NAME_NONE),
+            r"\tmp\sample_cross.txt"
+        );
+        assert_eq!(
+            format_final_path_for_win32(posix, VOLUME_NAME_NT),
+            r"\Device\HarddiskVolume1\tmp\sample_cross.txt"
+        );
+        assert_eq!(
+            format_final_path_for_win32(posix, VOLUME_NAME_GUID),
+            r"\\?\Volume{00000000-0000-0000-0000-000000000001}\tmp\sample_cross.txt"
+        );
+
+        let win32 = std::path::Path::new(r"C:\work\hello.txt");
+        assert_eq!(
+            format_final_path_for_win32(win32, VOLUME_NAME_DOS),
+            r"\\?\C:\work\hello.txt"
+        );
+        assert_eq!(
+            format_final_path_for_win32(win32, VOLUME_NAME_NONE),
+            r"\work\hello.txt"
+        );
     }
 }
