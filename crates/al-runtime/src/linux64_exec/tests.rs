@@ -12011,3 +12011,62 @@ fn overlaps_guest_heap_alloc_matches_interior_and_page_aligned_spans() {
     unsafe { dealloc(removed.ptr.as_ptr(), removed.layout) };
     assert!(!overlaps_guest_heap_alloc(&shards, addr_u64, addr_u64 + 16));
 }
+
+#[test]
+fn parse_pe64_main_stack_size_honors_and_clamps_reserve() {
+    let make_pe = |magic: u16, reserve: u64| {
+        let mut buf = vec![0u8; 0x200];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let opt = 0x80 + 24;
+        buf[opt..opt + 2].copy_from_slice(&magic.to_le_bytes());
+        buf[opt + 72..opt + 80].copy_from_slice(&reserve.to_le_bytes());
+        buf
+    };
+
+    assert_eq!(
+        parse_pe64_main_stack_size(&make_pe(0x020b, 4 * 1024 * 1024)),
+        4 * 1024 * 1024
+    );
+    // Clamps small PE reserve up to 2 MiB host minimum.
+    assert_eq!(
+        parse_pe64_main_stack_size(&make_pe(0x020b, 512 * 1024)),
+        2 * 1024 * 1024
+    );
+    // Clamps huge PE reserve down to 64 MiB safety ceiling.
+    assert_eq!(
+        parse_pe64_main_stack_size(&make_pe(0x020b, 512 * 1024 * 1024)),
+        64 * 1024 * 1024
+    );
+    // Non-PE32+ or truncated inputs fall back safely to 2 MiB.
+    assert_eq!(
+        parse_pe64_main_stack_size(&make_pe(0x010b, 8 * 1024 * 1024)),
+        2 * 1024 * 1024
+    );
+    assert_eq!(parse_pe64_main_stack_size(b"bad"), 2 * 1024 * 1024);
+}
+
+#[test]
+fn teb_deallocation_stack_and_pthread_bounds_match_current_thread() {
+    let _teb = GuestTeb::install().expect("install GuestTeb");
+    let marker = 0u8;
+    let sp = &raw const marker as usize as u64;
+
+    let (low, high) =
+        current_pthread_stack_bounds().expect("pthread_getattr_np returns stack bounds");
+    assert!(
+        low < sp && sp < high,
+        "sp=0x{sp:x} not in [0x{low:x}, 0x{high:x})"
+    );
+
+    unsafe { ensure_current_teb_deallocation_stack() };
+    let teb = unsafe { active_guest_teb_words() }.expect("active TEB words");
+    let stack_base = unsafe { *teb.add(1) };
+    let stack_limit = unsafe { *teb.add(2) };
+    let dealloc_stack = unsafe { *teb.add(TEB_DEALLOCATION_STACK_WORD) };
+    assert_eq!(stack_base, high);
+    assert_eq!(stack_limit, low);
+    assert_eq!(dealloc_stack, low);
+    assert!(dealloc_stack > 0 && dealloc_stack < sp && sp < stack_base);
+}

@@ -2111,6 +2111,9 @@ unsafe extern "win64" fn hle_try_submit_threadpool_callback_with_teb(
             } else {
                 None
             };
+            if _teb.is_some() {
+                ensure_current_teb_deallocation_stack();
+            }
             let _guest_thread = env_opt
                 .as_ref()
                 .map(|env| GuestThreadGuard::enter(&env.input_runtime, false));

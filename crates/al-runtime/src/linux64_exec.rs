@@ -5534,6 +5534,7 @@ unsafe extern "win64" fn hle_create_thread(
                 Some(Arc::clone(&worker_args.env.peb)),
                 worker_args.env.tls_template.as_ref(),
             );
+            unsafe { ensure_current_teb_deallocation_stack() };
             let os_tid = GuestTeb::current_thread_id();
             {
                 let mut g = worker_args
@@ -6579,6 +6580,7 @@ unsafe extern "win64" fn hle_register_wait_for_single_object(
                     return;
                 }
             };
+            unsafe { ensure_current_teb_deallocation_stack() };
             let _guest_thread = GuestThreadGuard::enter(&env_c.input_runtime, false);
             let dll_tls: Vec<(GuestStaticTlsTemplate, Vec<u64>, u64)> = env_c
                 .dll_tls_templates
@@ -7513,6 +7515,7 @@ struct LinuxFiberRuntime {
     _stack: Option<LinuxVmMapping>,
     stack_base: AtomicU64,
     stack_limit: AtomicU64,
+    deallocation_stack: AtomicU64,
     // Inline Windows x64 `GetFiberData()` reads `*(PVOID *)__readgsqword(0x20)`.
     // Storing a stable pointer to this field in `TEB+0x20` satisfies both inline and imported callers.
     fiber_data_slot: AtomicU64,
@@ -7608,6 +7611,7 @@ fn spawn_xaudio2_pump(pump: al_hle::xaudio2_com::LivePump) {
             ) else {
                 return 1;
             };
+            unsafe { ensure_current_teb_deallocation_stack() };
             let _guest_thread = GuestThreadGuard::enter(&env.input_runtime, false);
             pump.run(&|| {
                 env.guest_exited.load(Ordering::Acquire) || env.input_runtime.output_closed()
@@ -7627,6 +7631,114 @@ unsafe extern "C" fn al_fiber_trampoline_entry(start_addr: u64, param: u64) -> !
         entry(param as usize as *mut c_void);
     }
     exit_current_guest_thread(0);
+}
+
+/// Parses `OptionalHeader.SizeOfStackReserve` from a PE32+ image and clamps it to a safe
+/// host thread stack range (at least 2 MiB, at most 64 MiB).
+fn parse_pe64_main_stack_size(pe_bytes: &[u8]) -> usize {
+    const MIN_MAIN_STACK: usize = 2 * 1024 * 1024;
+    const MAX_MAIN_STACK: usize = 64 * 1024 * 1024;
+    if pe_bytes.len() < 0x40 || pe_bytes.get(0..2) != Some(b"MZ") {
+        return MIN_MAIN_STACK;
+    }
+    let e_lfanew = u32::from_le_bytes([
+        pe_bytes[0x3c],
+        pe_bytes[0x3d],
+        pe_bytes[0x3e],
+        pe_bytes[0x3f],
+    ]) as usize;
+    let opt = e_lfanew.saturating_add(24);
+    if pe_bytes.get(e_lfanew..e_lfanew + 4) != Some(b"PE\0\0")
+        || pe_bytes.len() < opt.saturating_add(80)
+        || u16::from_le_bytes([pe_bytes[opt], pe_bytes[opt + 1]]) != 0x020b
+    {
+        return MIN_MAIN_STACK;
+    }
+    let reserve_off = opt + 72;
+    let reserve = u64::from_le_bytes([
+        pe_bytes[reserve_off],
+        pe_bytes[reserve_off + 1],
+        pe_bytes[reserve_off + 2],
+        pe_bytes[reserve_off + 3],
+        pe_bytes[reserve_off + 4],
+        pe_bytes[reserve_off + 5],
+        pe_bytes[reserve_off + 6],
+        pe_bytes[reserve_off + 7],
+    ]);
+    let reserve_usize = usize::try_from(reserve).unwrap_or(MAX_MAIN_STACK);
+    reserve_usize
+        .clamp(MIN_MAIN_STACK, MAX_MAIN_STACK)
+        .next_multiple_of(PAGE_SIZE)
+}
+
+/// Windows x64 `TEB.DeallocationStack` offset (immediately before `TlsSlots` at `0x1480`).
+pub(crate) const TEB_DEALLOCATION_STACK_WORD: usize = 0x1478 / 8;
+
+/// Queries the exact, unmerged stack bounds `(low, high)` of the calling Linux pthread via
+/// `pthread_getattr_np` + `pthread_attr_getstack`. Unlike scanning `/proc/self/maps`, this is
+/// unaffected when the kernel merges a thread stack VMA with an adjacent anonymous RW mapping.
+fn current_pthread_stack_bounds() -> Option<(u64, u64)> {
+    #[repr(C, align(16))]
+    struct RawPthreadAttr([u64; 16]);
+
+    extern "C" {
+        fn pthread_self() -> usize;
+        fn pthread_getattr_np(thread: usize, attr: *mut RawPthreadAttr) -> i32;
+        fn pthread_attr_getstack(
+            attr: *const RawPthreadAttr,
+            stackaddr: *mut *mut c_void,
+            stacksize: *mut usize,
+        ) -> i32;
+        fn pthread_attr_destroy(attr: *mut RawPthreadAttr) -> i32;
+    }
+
+    let mut attr = RawPthreadAttr([0u64; 16]);
+    // SAFETY: `RawPthreadAttr` (128 B, 16-byte aligned) is strictly larger than glibc/musl `pthread_attr_t` (56 B).
+    if unsafe { pthread_getattr_np(pthread_self(), &raw mut attr) } != 0 {
+        return None;
+    }
+    let mut stackaddr: *mut c_void = ptr::null_mut();
+    let mut stacksize: usize = 0;
+    let rc =
+        unsafe { pthread_attr_getstack(&raw const attr, &raw mut stackaddr, &raw mut stacksize) };
+    unsafe {
+        let _ = pthread_attr_destroy(&raw mut attr);
+    }
+    if rc != 0 || stackaddr.is_null() || stacksize == 0 {
+        return None;
+    }
+    let low = stackaddr as usize as u64;
+    let high = low.checked_add(stacksize as u64)?;
+    Some((low, high))
+}
+
+/// Ensures `TEB.StackBase` (`gs:[0x08]`), `TEB.StackLimit` (`gs:[0x10]`), and
+/// `TEB.DeallocationStack` (`gs:[0x1478]`) hold exact unmerged stack bounds for the calling thread.
+///
+/// - `pthread_getattr_np` prevents merged `/proc/self/maps` VMAs from shifting `StackBase`
+///   megabytes above the real stack top (which otherwise triggers immediate V8 `RangeError` stack
+///   overflows during bootstrap in `deno.exe`).
+/// - Seeding `TEB.DeallocationStack` satisfies V8's `IsOnCentralStack()` check, which reads
+///   `gs:[0x30] + 0x1478` directly and aborts if it is zero.
+pub(crate) unsafe fn ensure_current_teb_deallocation_stack() {
+    if let Some(teb) = active_guest_teb_words() {
+        if let Some((low, high)) = current_pthread_stack_bounds() {
+            let marker = 0u8;
+            let sp = &raw const marker as usize as u64;
+            if sp >= low && sp < high {
+                *teb.add(1) = high;
+                *teb.add(2) = low;
+                *teb.add(TEB_DEALLOCATION_STACK_WORD) = low;
+                return;
+            }
+        }
+        if *teb.add(TEB_DEALLOCATION_STACK_WORD) == 0 {
+            let limit = *teb.add(2);
+            if limit != 0 {
+                *teb.add(TEB_DEALLOCATION_STACK_WORD) = limit;
+            }
+        }
+    }
 }
 
 unsafe fn active_guest_teb_words() -> Option<*mut u64> {
@@ -7668,11 +7780,15 @@ unsafe extern "win64" fn hle_convert_thread_to_fiber_ex(
         .convert_thread_to_fiber_ex(param as usize as u64, flags, &env.recorder)
     {
         Ok(id) => {
-            let (stack_base, stack_limit) = if let Some(teb) = active_guest_teb_words() {
-                (*teb.add(1), *teb.add(2))
-            } else {
-                (0, 0)
-            };
+            let (stack_base, stack_limit, dealloc_stack) =
+                if let Some(teb) = active_guest_teb_words() {
+                    let sb = *teb.add(1);
+                    let sl = *teb.add(2);
+                    let ds = *teb.add(TEB_DEALLOCATION_STACK_WORD);
+                    (sb, sl, if ds != 0 { ds } else { sl })
+                } else {
+                    (0, 0, 0)
+                };
             let rt = env
                 .fiber_contexts
                 .lock()
@@ -7684,6 +7800,7 @@ unsafe extern "win64" fn hle_convert_thread_to_fiber_ex(
                         _stack: None,
                         stack_base: AtomicU64::new(stack_base),
                         stack_limit: AtomicU64::new(stack_limit),
+                        deallocation_stack: AtomicU64::new(dealloc_stack),
                         fiber_data_slot: AtomicU64::new(param as usize as u64),
                     })
                 })
@@ -7777,6 +7894,7 @@ unsafe extern "win64" fn hle_create_fiber_ex(
                 _stack: Some(mapping),
                 stack_base: AtomicU64::new(stack_base),
                 stack_limit: AtomicU64::new(stack_limit),
+                deallocation_stack: AtomicU64::new(map_base),
                 fiber_data_slot: AtomicU64::new(param as usize as u64),
             }),
         );
@@ -7810,15 +7928,21 @@ unsafe extern "win64" fn hle_switch_to_fiber(fiber: *mut c_void) {
     if let Some(teb) = active_guest_teb_words() {
         if let Some(old) = old_rt.as_ref() {
             if old.stack_base.load(Ordering::Relaxed) == 0 {
+                let sl = *teb.add(2);
+                let ds = *teb.add(TEB_DEALLOCATION_STACK_WORD);
                 old.stack_base.store(*teb.add(1), Ordering::Relaxed);
-                old.stack_limit.store(*teb.add(2), Ordering::Relaxed);
+                old.stack_limit.store(sl, Ordering::Relaxed);
+                old.deallocation_stack
+                    .store(if ds != 0 { ds } else { sl }, Ordering::Relaxed);
             }
         }
         let nb = new_rt.stack_base.load(Ordering::Relaxed);
         let nl = new_rt.stack_limit.load(Ordering::Relaxed);
+        let nd = new_rt.deallocation_stack.load(Ordering::Relaxed);
         if nb != 0 && nl != 0 {
             *teb.add(1) = nb;
             *teb.add(2) = nl;
+            *teb.add(TEB_DEALLOCATION_STACK_WORD) = if nd != 0 { nd } else { nl };
         }
     }
     let old_ptr = old_rt.as_ref().map_or(ptr::null_mut(), |rt| rt.cpu.get());
@@ -28711,11 +28835,14 @@ pub(super) fn run_native_linux64(
         _sidecar_arena: Option<ExecutableThunkArena>,
     }
 
+    let main_stack_size = parse_pe64_main_stack_size(pe_bytes);
     let join_res = std::thread::Builder::new()
         .name("al-linux-pe64-main".to_owned())
+        .stack_size(main_stack_size)
         .spawn(move || -> Result<GuestMainSpawnOutput, AlError> {
             let _guest_thread = GuestThreadGuard::enter(&run_env.input_runtime, true);
             let _teb = GuestTeb::install_with_context(Some(run_peb), run_tls.as_ref())?;
+            unsafe { ensure_current_teb_deallocation_stack() };
             // Ensure current-thread FLS destructors never fire during glibc `__call_tls_dtors()`
             // after `_teb` or `thunk_arena` have been dropped/unmapped (e.g., `msvcr120.dll`
             // `_freefls` calling `HeapFree` through a thunk after an early startup error or exit).
