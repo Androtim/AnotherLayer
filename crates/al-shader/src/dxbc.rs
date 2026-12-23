@@ -27,6 +27,13 @@ pub const DXIL_LLVM_BITCODE_MAGIC: u32 = 0xDEC0_4342;
 const DXBC_HEADER_BYTES: usize = 32;
 const MAX_CHUNK_COUNT: usize = 64;
 const MAX_CONTAINER_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TOTAL_CHUNK_PAYLOAD_BYTES: usize = MAX_CONTAINER_BYTES * 2;
+const MAX_SIG_ELEMENTS: usize = 1024;
+const MAX_RDEF_ENTRIES: usize = 8192;
+const MAX_RDEF_STRING_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RDAT_RECORDS: usize = 4096;
+const MAX_RDAT_DECODED_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RDAT_EXPORTS: usize = 65_536;
 const MAX_SM5_INSTRUCTIONS: usize = 65_536;
 
 // SM4/SM5 (`d3d10TokenizedProgramFormat` / `d3d11TokenizedProgramFormat`) opcode numbers.
@@ -1283,6 +1290,15 @@ pub fn parse_dxil_rdat_subobjects(dxbc_bytes: &[u8]) -> Result<Vec<DxilRdatSubob
 /// Parses DXIL `RDAT` subobjects directly from an `RDAT` chunk payload.
 // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DxilContainer/DxilRuntimeReflection.h
 pub fn parse_rdat_subobjects_payload(payload: &[u8]) -> Result<Vec<DxilRdatSubobject>, AlError> {
+    if payload.len() > MAX_CONTAINER_BYTES {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            format!(
+                "DXIL RDAT chunk exceeds 16 MiB cap ({} bytes)",
+                payload.len()
+            ),
+        ));
+    }
     if payload.len() < 8 {
         return Err(AlError::parse(
             "shader::dxbc",
@@ -1316,6 +1332,7 @@ pub fn parse_rdat_subobjects_payload(payload: &[u8]) -> Result<Vec<DxilRdatSubob
 
     let mut string_buf: &[u8] = &[];
     let mut index_arrays: Vec<u32> = Vec::new();
+    let mut saw_index_arrays = false;
     let mut raw_bytes: &[u8] = &[];
     let mut subobject_table: Option<&[u8]> = None;
 
@@ -1344,6 +1361,13 @@ pub fn parse_rdat_subobjects_payload(payload: &[u8]) -> Result<Vec<DxilRdatSubob
             1 => string_buf = part_data, // RuntimeDataPartType::StringBuffer
             2 => {
                 // RuntimeDataPartType::IndexArrays
+                if saw_index_arrays {
+                    return Err(AlError::parse(
+                        "shader::dxbc",
+                        "duplicate DXIL RDAT IndexArrays part",
+                    ));
+                }
+                saw_index_arrays = true;
                 let u32_count = part_data.len() / 4;
                 index_arrays.reserve(u32_count);
                 for wi in 0..u32_count {
@@ -1370,6 +1394,12 @@ pub fn parse_rdat_subobjects_payload(payload: &[u8]) -> Result<Vec<DxilRdatSubob
     if record_count == 0 {
         return Ok(Vec::new());
     }
+    if record_count > MAX_RDAT_RECORDS {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            format!("DXIL RDAT SubobjectTable record_count {record_count} exceeds limit"),
+        ));
+    }
     if record_stride < 24 {
         return Err(AlError::parse(
             "shader::dxbc",
@@ -1391,11 +1421,20 @@ pub fn parse_rdat_subobjects_payload(payload: &[u8]) -> Result<Vec<DxilRdatSubob
     }
 
     let mut out = Vec::with_capacity(record_count);
+    let mut decoded_bytes = 0usize;
+    let mut total_exports = 0usize;
     for ri in 0..record_count {
         let rec = 8 + ri * record_stride;
         let kind_raw = read_u32_le(table, rec)?;
         let name_off = read_u32_le(table, rec + 4)? as usize;
         let name = read_c_str(string_buf, name_off)?;
+        decoded_bytes = decoded_bytes.saturating_add(name.len());
+        if decoded_bytes > MAX_RDAT_DECODED_BYTES {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                "DXIL RDAT decoded payload exceeds memory safety limit",
+            ));
+        }
         let w0 = read_u32_le(table, rec + 8)?;
         let w1 = read_u32_le(table, rec + 12)?;
         let w2 = read_u32_le(table, rec + 16)?;
@@ -1414,6 +1453,13 @@ pub fn parse_rdat_subobjects_payload(payload: &[u8]) -> Result<Vec<DxilRdatSubob
                         format!("DXIL RDAT root signature [{raw_off}..{raw_end}] out of RawBytes"),
                     )
                 })?;
+                decoded_bytes = decoded_bytes.saturating_add(slice.len());
+                if decoded_bytes > MAX_RDAT_DECODED_BYTES {
+                    return Err(AlError::parse(
+                        "shader::dxbc",
+                        "DXIL RDAT decoded payload exceeds memory safety limit",
+                    ));
+                }
                 if kind_raw == 1 {
                     DxilRdatSubobjectKind::GlobalRootSignature {
                         serialized_rts0: slice.to_vec(),
@@ -1437,8 +1483,22 @@ pub fn parse_rdat_subobjects_payload(payload: &[u8]) -> Result<Vec<DxilRdatSubob
                             "DXIL RDAT SubobjectToExportsAssociation export list exceeds IndexArrays",
                         ));
                     }
+                    total_exports = total_exports.saturating_add(count);
+                    if total_exports > MAX_RDAT_EXPORTS {
+                        return Err(AlError::parse(
+                            "shader::dxbc",
+                            "DXIL RDAT export count exceeds safety limit",
+                        ));
+                    }
                     for &str_off in &avail[..count] {
                         if let Some(exp_name) = non_empty_c_str(string_buf, str_off as usize)? {
+                            decoded_bytes = decoded_bytes.saturating_add(exp_name.len());
+                            if decoded_bytes > MAX_RDAT_DECODED_BYTES {
+                                return Err(AlError::parse(
+                                    "shader::dxbc",
+                                    "DXIL RDAT decoded payload exceeds memory safety limit",
+                                ));
+                            }
                             exports.push(exp_name);
                         }
                     }
@@ -1528,6 +1588,7 @@ pub fn parse_dxbc_container(bytes: &[u8]) -> Result<DxbcContainer, AlError> {
 
     let bounded = &bytes[..total_usize];
     let mut chunks = Vec::with_capacity(chunk_count);
+    let mut total_chunk_bytes = 0usize;
     for idx in 0..chunk_count {
         let offset = read_u32_le(bounded, DXBC_HEADER_BYTES + idx * 4)?;
         let off_usize = offset as usize;
@@ -1560,6 +1621,13 @@ pub fn parse_dxbc_container(bytes: &[u8]) -> Result<DxbcContainer, AlError> {
                     payload_end,
                     total_usize
                 ),
+            ));
+        }
+        total_chunk_bytes = total_chunk_bytes.saturating_add(chunk_size);
+        if total_chunk_bytes > MAX_TOTAL_CHUNK_PAYLOAD_BYTES {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                "DXBC cumulative chunk payload size exceeds safety limit",
             ));
         }
         chunks.push(DxbcChunk {
@@ -1674,6 +1742,12 @@ fn parse_signature_chunk(
     if elem_count == 0 {
         return Ok(Vec::new());
     }
+    if elem_count > MAX_SIG_ELEMENTS {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            format!("ISGN/OSGN element count {elem_count} exceeds {MAX_SIG_ELEMENTS} limit"),
+        ));
+    }
     if header_off < 8 || header_off > payload.len() {
         return Err(AlError::parse(
             "shader::dxbc",
@@ -1760,8 +1834,15 @@ fn parse_rdef_chunk(payload: &[u8]) -> Result<ParsedRdefData, AlError> {
         None
     };
 
+    let mut total_name_bytes = 0usize;
     let mut cbs = Vec::with_capacity(cb_count.min(256));
     if cb_count > 0 {
+        if cb_count > MAX_RDEF_ENTRIES {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                format!("RDEF constant buffer count {cb_count} exceeds {MAX_RDEF_ENTRIES} limit"),
+            ));
+        }
         if cb_offset < 28 {
             return Err(AlError::parse(
                 "shader::dxbc",
@@ -1781,8 +1862,16 @@ fn parse_rdef_chunk(payload: &[u8]) -> Result<ParsedRdefData, AlError> {
         for i in 0..cb_count {
             let base = cb_offset + i * 24;
             let name_off = read_u32_le(payload, base)? as usize;
+            let name = read_c_str(payload, name_off)?;
+            total_name_bytes = total_name_bytes.saturating_add(name.len());
+            if total_name_bytes > MAX_RDEF_STRING_BYTES {
+                return Err(AlError::parse(
+                    "shader::dxbc",
+                    "RDEF cumulative string bytes exceed safety limit",
+                ));
+            }
             cbs.push(DxbcConstantBufferDesc {
-                name: read_c_str(payload, name_off)?,
+                name,
                 buffer_type: read_u32_le(payload, base + 4)?,
                 variables: read_u32_le(payload, base + 8)?,
                 size_bytes: read_u32_le(payload, base + 16)?,
@@ -1793,6 +1882,12 @@ fn parse_rdef_chunk(payload: &[u8]) -> Result<ParsedRdefData, AlError> {
 
     let mut rbs = Vec::with_capacity(rb_count.min(256));
     if rb_count > 0 {
+        if rb_count > MAX_RDEF_ENTRIES {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                format!("RDEF resource binding count {rb_count} exceeds {MAX_RDEF_ENTRIES} limit"),
+            ));
+        }
         if rb_offset < 28 {
             return Err(AlError::parse(
                 "shader::dxbc",
@@ -1814,8 +1909,16 @@ fn parse_rdef_chunk(payload: &[u8]) -> Result<ParsedRdefData, AlError> {
         for i in 0..rb_count {
             let base = rb_offset + i * rb_stride;
             let name_off = read_u32_le(payload, base)? as usize;
+            let name = read_c_str(payload, name_off)?;
+            total_name_bytes = total_name_bytes.saturating_add(name.len());
+            if total_name_bytes > MAX_RDEF_STRING_BYTES {
+                return Err(AlError::parse(
+                    "shader::dxbc",
+                    "RDEF cumulative string bytes exceed safety limit",
+                ));
+            }
             rbs.push(DxbcResourceBindingDesc {
-                name: read_c_str(payload, name_off)?,
+                name,
                 shader_input_type: read_u32_le(payload, base + 4)?,
                 return_type: read_u32_le(payload, base + 8)?,
                 dimension: read_u32_le(payload, base + 12)?,
@@ -2456,6 +2559,15 @@ fn parse_operand_depth(
 
 /// Decodes an SM4/SM5 (`SHEX`/`SHDR`) chunk payload into a structured [`Sm5Program`].
 pub fn parse_sm5_program(payload: &[u8]) -> Result<Sm5Program, AlError> {
+    if payload.len() > MAX_CONTAINER_BYTES {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            format!(
+                "SHEX/SHDR payload exceeds 16 MiB cap ({} bytes)",
+                payload.len()
+            ),
+        ));
+    }
     if payload.len() < 8 || (payload.len() % 4) != 0 {
         return Err(AlError::parse(
             "shader::dxbc",

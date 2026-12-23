@@ -34,10 +34,15 @@ mod dxil_cfg;
 const MAX_BITCODE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BLOCK_DEPTH: usize = 16;
 const MAX_RECORDS: usize = 262_144;
+const MAX_TOTAL_BITCODE_OPS: usize = 4_194_304;
+const MAX_TOTAL_BLOB_BYTES: usize = MAX_BITCODE_BYTES;
 const MAX_ABBREVS_PER_BLOCK: usize = 4096;
 const MAX_TYPES: usize = 16_384;
 const MAX_METADATA: usize = 65_536;
 const MAX_VALUES: usize = 131_072;
+const MAX_FUNCTIONS: usize = 1024;
+const MAX_TOTAL_FN_VALUES: usize = 524_288;
+const MAX_BASIC_BLOCKS: usize = 16_384;
 
 // ---- LLVM 3.7 Bitcode Block & Record Constants ----
 
@@ -1079,6 +1084,8 @@ impl<'a> BitstreamReader<'a> {
         &mut self,
         def: &AbbrevDef,
         end_bits: usize,
+        total_ops: &mut usize,
+        total_blob_bytes: &mut usize,
     ) -> Result<BitcodeRecord, AlError> {
         if def.ops.is_empty() {
             return Err(AlError::parse("shader::dxil", "empty abbreviation"));
@@ -1090,15 +1097,20 @@ impl<'a> BitstreamReader<'a> {
             match op {
                 AbbrevOp::Array(elem_op) => {
                     let len = self.read_vbr(6, end_bits)? as usize;
-                    let max_array_len = if matches!(&**elem_op, AbbrevOp::Literal(_)) {
-                        1024
-                    } else {
-                        262_144
-                    };
+                    let is_zero_bit =
+                        matches!(&**elem_op, AbbrevOp::Literal(_) | AbbrevOp::Fixed(0));
+                    let max_array_len = if is_zero_bit { 1024 } else { 262_144 };
                     if len > max_array_len {
                         return Err(AlError::parse(
                             "shader::dxil",
                             "bitcode array length overflow",
+                        ));
+                    }
+                    *total_ops = total_ops.saturating_add(len);
+                    if *total_ops > MAX_TOTAL_BITCODE_OPS {
+                        return Err(AlError::parse(
+                            "shader::dxil",
+                            "DXIL bitcode total operand count exceeds safety limit",
                         ));
                     }
                     ops.reserve(len.min(1024));
@@ -1113,14 +1125,28 @@ impl<'a> BitstreamReader<'a> {
                     let byte_end = byte_off
                         .checked_add(len)
                         .ok_or_else(|| AlError::parse("shader::dxil", "blob length overflow"))?;
-                    if byte_end * 8 > end_bits || byte_end > self.data.len() {
+                    if byte_end > end_bits / 8 || byte_end > self.data.len() {
                         return Err(AlError::parse("shader::dxil", "blob exceeds block bounds"));
+                    }
+                    *total_blob_bytes = total_blob_bytes.saturating_add(len);
+                    if *total_blob_bytes > MAX_TOTAL_BLOB_BYTES {
+                        return Err(AlError::parse(
+                            "shader::dxil",
+                            "DXIL bitcode cumulative blob bytes exceed safety limit",
+                        ));
                     }
                     blob = self.data[byte_off..byte_end].to_vec();
                     self.bit_pos = byte_end * 8;
                     self.align_32(end_bits)?;
                 }
                 scalar => {
+                    *total_ops = total_ops.saturating_add(1);
+                    if *total_ops > MAX_TOTAL_BITCODE_OPS {
+                        return Err(AlError::parse(
+                            "shader::dxil",
+                            "DXIL bitcode total operand count exceeds safety limit",
+                        ));
+                    }
                     ops.push(self.read_abbrev_scalar(scalar, end_bits)?);
                 }
             }
@@ -1148,6 +1174,8 @@ fn parse_bitcode_stream(bytes: &[u8]) -> Result<Vec<BitcodeBlock>, AlError> {
     let mut block_info_abbrevs: BTreeMap<u32, Vec<AbbrevDef>> = BTreeMap::new();
     let mut top_blocks = Vec::new();
     let mut record_count = 0usize;
+    let mut total_ops = 0usize;
+    let mut total_blob_bytes = 0usize;
 
     while r.bit_pos < r.total_bits {
         let total_bits = r.total_bits;
@@ -1164,6 +1192,8 @@ fn parse_bitcode_stream(bytes: &[u8]) -> Result<Vec<BitcodeBlock>, AlError> {
             0,
             &mut block_info_abbrevs,
             &mut record_count,
+            &mut total_ops,
+            &mut total_blob_bytes,
         )?;
         if blk.id != BLOCKINFO_BLOCK_ID {
             top_blocks.push(blk);
@@ -1185,6 +1215,8 @@ fn parse_subblock(
     depth: usize,
     block_info_abbrevs: &mut BTreeMap<u32, Vec<AbbrevDef>>,
     record_count: &mut usize,
+    total_ops: &mut usize,
+    total_blob_bytes: &mut usize,
 ) -> Result<BitcodeBlock, AlError> {
     if depth >= MAX_BLOCK_DEPTH {
         return Err(AlError::parse(
@@ -1257,6 +1289,8 @@ fn parse_subblock(
                     depth + 1,
                     block_info_abbrevs,
                     record_count,
+                    total_ops,
+                    total_blob_bytes,
                 )?;
                 if sub.id != BLOCKINFO_BLOCK_ID {
                     items.push(BitcodeItem::Block(sub));
@@ -1292,6 +1326,13 @@ fn parse_subblock(
                         "unabbrev operand count overflow",
                     ));
                 }
+                *total_ops = total_ops.saturating_add(num_ops);
+                if *total_ops > MAX_TOTAL_BITCODE_OPS {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        "DXIL bitcode total operand count exceeds safety limit",
+                    ));
+                }
                 let mut ops = Vec::with_capacity(num_ops.min(1024));
                 for _ in 0..num_ops {
                     ops.push(r.read_vbr(6, block_end_bits)?);
@@ -1317,7 +1358,8 @@ fn parse_subblock(
                         format!("unknown abbreviation ID {idx} in block {block_id}"),
                     )
                 })?;
-                let rec = r.read_abbreviated_record(def, block_end_bits)?;
+                let rec =
+                    r.read_abbreviated_record(def, block_end_bits, total_ops, total_blob_bytes)?;
                 if block_id != BLOCKINFO_BLOCK_ID {
                     items.push(BitcodeItem::Record(rec));
                 }
@@ -2775,7 +2817,13 @@ fn read_plain_val(
     Ok(val_id)
 }
 
-fn push_inst_value(values: &mut Vec<LlvmValue>, slot_id: usize, ty: usize) {
+fn push_inst_value(values: &mut Vec<LlvmValue>, slot_id: usize, ty: usize) -> Result<(), AlError> {
+    if slot_id >= MAX_VALUES {
+        return Err(AlError::parse(
+            "shader::dxil",
+            "DXIL instruction value ID exceeds safety limit",
+        ));
+    }
     while values.len() <= slot_id {
         values.push(LlvmValue {
             ty,
@@ -2785,9 +2833,14 @@ fn push_inst_value(values: &mut Vec<LlvmValue>, slot_id: usize, ty: usize) {
     }
     values[slot_id].ty = ty;
     values[slot_id].kind = LlvmValueKind::Inst { ty };
+    Ok(())
 }
 
-fn find_or_insert_ptr_type(types: &mut Vec<LlvmType>, pointee: usize, addr_space: u32) -> usize {
+fn find_or_insert_ptr_type(
+    types: &mut Vec<LlvmType>,
+    pointee: usize,
+    addr_space: u32,
+) -> Result<usize, AlError> {
     if let Some(pos) = types.iter().position(|t| {
         matches!(
             t,
@@ -2797,14 +2850,20 @@ fn find_or_insert_ptr_type(types: &mut Vec<LlvmType>, pointee: usize, addr_space
             } if *p == pointee && *a == addr_space
         )
     }) {
-        return pos;
+        return Ok(pos);
+    }
+    if types.len() >= MAX_TYPES {
+        return Err(AlError::parse(
+            "shader::dxil",
+            "DXIL type table exceeds safety limit",
+        ));
     }
     let idx = types.len();
     types.push(LlvmType::Pointer {
         pointee,
         addr_space,
     });
-    idx
+    Ok(idx)
 }
 
 fn parse_function_block(
@@ -2847,13 +2906,19 @@ fn parse_function_block(
             }
             BitcodeItem::Block(_) => {}
             BitcodeItem::Record(rec) => {
+                if cur_bb >= MAX_BASIC_BLOCKS {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        "DXIL basic block count exceeds safety limit",
+                    ));
+                }
                 while cur_bb >= blocks.len() {
                     blocks.push(Vec::new());
                 }
                 match rec.code {
                     FUNC_CODE_DECLAREBLOCKS => {
                         let n = rec.ops.first().copied().unwrap_or(1).max(1) as usize;
-                        if n > 16_384 {
+                        if n > MAX_BASIC_BLOCKS {
                             return Err(AlError::parse("shader::dxil", "too many basic blocks"));
                         }
                         if blocks.len() < n {
@@ -2880,7 +2945,7 @@ fn parse_function_block(
                         let op = *rec.ops.get(c).unwrap_or(&0) as u32;
                         let res_id = cur_val_id;
                         cur_val_id += 1;
-                        push_inst_value(&mut values, res_id, ty);
+                        push_inst_value(&mut values, res_id, ty)?;
                         blocks[cur_bb].push(IrInstruction::BinOp {
                             res_id,
                             ty,
@@ -2902,7 +2967,7 @@ fn parse_function_block(
                         let op = *rec.ops.get(c + 1).unwrap_or(&0) as u32;
                         let res_id = cur_val_id;
                         cur_val_id += 1;
-                        push_inst_value(&mut values, res_id, dst_ty);
+                        push_inst_value(&mut values, res_id, dst_ty)?;
                         blocks[cur_bb].push(IrInstruction::Cast {
                             res_id,
                             dst_ty,
@@ -2934,7 +2999,7 @@ fn parse_function_block(
                             .unwrap_or(op_ty);
                         let res_id = cur_val_id;
                         cur_val_id += 1;
-                        push_inst_value(&mut values, res_id, bool_ty);
+                        push_inst_value(&mut values, res_id, bool_ty)?;
                         blocks[cur_bb].push(IrInstruction::Cmp {
                             res_id,
                             ty: bool_ty,
@@ -2970,7 +3035,7 @@ fn parse_function_block(
                         )?;
                         let res_id = cur_val_id;
                         cur_val_id += 1;
-                        push_inst_value(&mut values, res_id, ty);
+                        push_inst_value(&mut values, res_id, ty)?;
                         blocks[cur_bb].push(IrInstruction::Select {
                             res_id,
                             ty,
@@ -3001,7 +3066,7 @@ fn parse_function_block(
                         }
                         let res_id = cur_val_id;
                         cur_val_id += 1;
-                        push_inst_value(&mut values, res_id, ty);
+                        push_inst_value(&mut values, res_id, ty)?;
                         blocks[cur_bb].push(IrInstruction::ExtractVal {
                             res_id,
                             ty,
@@ -3028,7 +3093,7 @@ fn parse_function_block(
                         let indices: Vec<u32> = rec.ops[c..].iter().map(|&v| v as u32).collect();
                         let res_id = cur_val_id;
                         cur_val_id += 1;
-                        push_inst_value(&mut values, res_id, agg_ty);
+                        push_inst_value(&mut values, res_id, agg_ty)?;
                         blocks[cur_bb].push(IrInstruction::InsertVal {
                             res_id,
                             ty: agg_ty,
@@ -3059,7 +3124,7 @@ fn parse_function_block(
                         };
                         let res_id = cur_val_id;
                         cur_val_id += 1;
-                        push_inst_value(&mut values, res_id, elem_ty);
+                        push_inst_value(&mut values, res_id, elem_ty)?;
                         blocks[cur_bb].push(IrInstruction::ExtractElt {
                             res_id,
                             ty: elem_ty,
@@ -3093,7 +3158,7 @@ fn parse_function_block(
                         )?;
                         let res_id = cur_val_id;
                         cur_val_id += 1;
-                        push_inst_value(&mut values, res_id, vec_ty);
+                        push_inst_value(&mut values, res_id, vec_ty)?;
                         blocks[cur_bb].push(IrInstruction::InsertElt {
                             res_id,
                             ty: vec_ty,
@@ -3121,7 +3186,7 @@ fn parse_function_block(
                         )?;
                         let res_id = cur_val_id;
                         cur_val_id += 1;
-                        push_inst_value(&mut values, res_id, v1_ty);
+                        push_inst_value(&mut values, res_id, v1_ty)?;
                         let _ = v1;
                     }
                     FUNC_CODE_INST_ALLOCA => {
@@ -3131,7 +3196,7 @@ fn parse_function_block(
                         let (elem_ty, ptr_ty) = if explicit_type
                             || !matches!(types.get(ty0), Some(LlvmType::Pointer { .. }))
                         {
-                            let pty = find_or_insert_ptr_type(types, ty0, 0);
+                            let pty = find_or_insert_ptr_type(types, ty0, 0)?;
                             (ty0, pty)
                         } else {
                             let elem = match types.get(ty0) {
@@ -3142,7 +3207,7 @@ fn parse_function_block(
                         };
                         let res_id = cur_val_id;
                         cur_val_id += 1;
-                        push_inst_value(&mut values, res_id, ptr_ty);
+                        push_inst_value(&mut values, res_id, ptr_ty)?;
                         blocks[cur_bb].push(IrInstruction::Alloca {
                             res_id,
                             elem_ty,
@@ -3168,7 +3233,7 @@ fn parse_function_block(
                         };
                         let res_id = cur_val_id;
                         cur_val_id += 1;
-                        push_inst_value(&mut values, res_id, elem_ty);
+                        push_inst_value(&mut values, res_id, elem_ty)?;
                         blocks[cur_bb].push(IrInstruction::Load {
                             res_id,
                             ty: elem_ty,
@@ -3237,7 +3302,7 @@ fn parse_function_block(
                             .unwrap_or(0);
                         let res_id = cur_val_id;
                         cur_val_id += 1;
-                        push_inst_value(&mut values, res_id, res_ty);
+                        push_inst_value(&mut values, res_id, res_ty)?;
                         blocks[cur_bb].push(IrInstruction::AtomicCmpXchg {
                             res_id,
                             elem_ty,
@@ -3270,7 +3335,7 @@ fn parse_function_block(
                         let op = *rec.ops.get(c).unwrap_or(&0) as u32;
                         let res_id = cur_val_id;
                         cur_val_id += 1;
-                        push_inst_value(&mut values, res_id, elem_ty);
+                        push_inst_value(&mut values, res_id, elem_ty)?;
                         blocks[cur_bb].push(IrInstruction::AtomicRmw {
                             res_id,
                             ty: elem_ty,
@@ -3336,13 +3401,13 @@ fn parse_function_block(
                             };
                         }
                         let res_ptr_ty = if walked_elem_ty != 0 {
-                            find_or_insert_ptr_type(types, walked_elem_ty, base_addr_space)
+                            find_or_insert_ptr_type(types, walked_elem_ty, base_addr_space)?
                         } else {
                             ptr_ty
                         };
                         let res_id = cur_val_id;
                         cur_val_id += 1;
-                        push_inst_value(&mut values, res_id, res_ptr_ty);
+                        push_inst_value(&mut values, res_id, res_ptr_ty)?;
                         blocks[cur_bb].push(IrInstruction::Gep {
                             res_id,
                             ptr_ty: res_ptr_ty,
@@ -3394,7 +3459,7 @@ fn parse_function_block(
                         }
                         let res_id = cur_val_id;
                         cur_val_id += 1;
-                        push_inst_value(&mut values, res_id, ty);
+                        push_inst_value(&mut values, res_id, ty)?;
                         blocks[cur_bb].push(IrInstruction::Phi {
                             res_id,
                             ty,
@@ -3485,7 +3550,7 @@ fn parse_function_block(
                         } else {
                             let id = cur_val_id;
                             cur_val_id += 1;
-                            push_inst_value(&mut values, id, ret_ty);
+                            push_inst_value(&mut values, id, ret_ty)?;
                             Some(id)
                         };
                         blocks[cur_bb].push(IrInstruction::Call {
@@ -3649,6 +3714,12 @@ fn parse_dxil_module_for_entry(
                     // value/pointee type and must be wrapped in a Pointer; `(flags & 2) == 0` is already Pointer.
                     let explicit_ty = (flags & 2) != 0;
                     let ptr_ty = if explicit_ty {
+                        if types.len() >= MAX_TYPES {
+                            return Err(AlError::parse(
+                                "shader::dxil",
+                                "DXIL type table exceeds safety limit",
+                            ));
+                        }
                         let aspace = (flags >> 2) as u32;
                         let new_idx = types.len();
                         types.push(LlvmType::Pointer {
@@ -3693,6 +3764,9 @@ fn parse_dxil_module_for_entry(
                     }
                 }
                 MODULE_CODE_ALIAS | MODULE_CODE_ALIAS_NEW => {
+                    if values.len() >= MAX_VALUES {
+                        return Err(AlError::parse("shader::dxil", "value limit exceeded"));
+                    }
                     let ty = rec.ops.first().copied().unwrap_or(0) as usize;
                     values.push(LlvmValue {
                         ty,
@@ -3759,7 +3833,17 @@ fn parse_dxil_module_for_entry(
         }
     }
 
+    if fn_blocks.len() > MAX_FUNCTIONS {
+        return Err(AlError::parse(
+            "shader::dxil",
+            format!(
+                "DXIL function block count {} exceeds {MAX_FUNCTIONS} limit",
+                fn_blocks.len()
+            ),
+        ));
+    }
     let mut parsed_fns = Vec::new();
+    let mut total_fn_values = 0usize;
     for (idx, blk) in fn_blocks.into_iter().enumerate() {
         let Some(&(fn_val_id, fn_ty)) = defined_fn_queue.get(idx) else {
             return Err(AlError::parse(
@@ -3783,6 +3867,13 @@ fn parse_dxil_module_for_entry(
             &values,
             use_relative,
         )?;
+        total_fn_values = total_fn_values.saturating_add(pf.values.len());
+        if total_fn_values > MAX_TOTAL_FN_VALUES {
+            return Err(AlError::parse(
+                "shader::dxil",
+                "DXIL cumulative function value table exceeds safety limit",
+            ));
+        }
         parsed_fns.push(pf);
     }
 

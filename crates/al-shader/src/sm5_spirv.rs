@@ -7789,11 +7789,18 @@ impl<'a> LowerCtx<'a> {
         let mut cf_stack: Vec<CfScope> = Vec::new();
         let mut dead_cf_depth = 0usize;
         let mut lowered = 0usize;
+        const MAX_SM5_CF_DEPTH: usize = 128;
 
         for (idx, insn) in insns.iter().enumerate() {
             if self.cur_terminated {
                 match insn.opcode {
                     Sm5Opcode::If | Sm5Opcode::Loop | Sm5Opcode::Switch => {
+                        if dead_cf_depth >= MAX_SM5_CF_DEPTH {
+                            return Err(AlError::parse(
+                                "shader::dxbc",
+                                "SM5 control flow nesting exceeds safety limit",
+                            ));
+                        }
                         dead_cf_depth += 1;
                         continue;
                     }
@@ -8031,10 +8038,31 @@ impl<'a> LowerCtx<'a> {
 
             lowered += 1;
             if insn.opcode == Sm5Opcode::Switch {
+                if cf_stack.len() >= MAX_SM5_CF_DEPTH {
+                    return Err(AlError::parse(
+                        "shader::dxbc",
+                        "SM5 control flow nesting exceeds safety limit",
+                    ));
+                }
                 self.lower_switch(insn, insns, idx + 1, &mut cf_stack)?;
                 continue;
             }
+            if matches!(insn.opcode, Sm5Opcode::If | Sm5Opcode::Loop)
+                && cf_stack.len() >= MAX_SM5_CF_DEPTH
+            {
+                return Err(AlError::parse(
+                    "shader::dxbc",
+                    "SM5 control flow nesting exceeds safety limit",
+                ));
+            }
             self.lower_single_op(insn, &mut cf_stack)?;
+        }
+
+        if !cf_stack.is_empty() || dead_cf_depth != 0 {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                "unterminated SM5 control flow scope (missing endif/endloop/endswitch)",
+            ));
         }
 
         if emit_epilogue {
