@@ -97,6 +97,7 @@ pub mod human_cpp_batch5;
 pub mod human_cpp_batch6;
 pub mod human_cpp_batch7;
 pub mod human_cpp_batch8;
+pub mod human_cpp_batch9;
 pub mod kernel32_rsrc;
 pub(crate) mod keyboard;
 pub mod mfplat;
@@ -1719,6 +1720,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             .or_else(|| human_cpp_batch6::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch7::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch8::classify_export(&canonical, name))
+            .or_else(|| human_cpp_batch9::classify_export(&canonical, name))
             .or_else(|| gdiplus_vec::classify_export(&canonical, name))
             .or_else(|| wezterm_ext::classify_export(&canonical, name))
             .or_else(|| uv_ext::classify_export(&canonical, name)),
@@ -1765,6 +1767,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| human_cpp_batch6::lookup_export(&canonical, sym_name))
             .or_else(|| human_cpp_batch7::lookup_export(&canonical, sym_name))
             .or_else(|| human_cpp_batch8::lookup_export(&canonical, sym_name))
+            .or_else(|| human_cpp_batch9::lookup_export(&canonical, sym_name))
             .or_else(|| wezterm_ext::lookup_export(&canonical, sym_name)),
         "bcrypt.dll" => bcrypt::lookup_export(sym_name),
         "bcryptprimitives.dll" => bcrypt::lookup_bcryptprimitives_export(sym_name),
@@ -1785,6 +1788,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| gui_apps_batch8::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch15::lookup_export(&canonical, sym_name))
             .or_else(|| human_cpp_batch8::lookup_export(&canonical, sym_name))
+            .or_else(|| human_cpp_batch9::lookup_export(&canonical, sym_name))
             .or_else(|| wezterm_ext::lookup_export(&canonical, sym_name)),
         "shell32.dll" | "shlwapi.dll" => shell32::lookup_export(&canonical, sym_name)
             .or_else(|| shlwapi_ext::lookup_export(&canonical, sym_name))
@@ -2002,6 +2006,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| human_cpp_batch6::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch7::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch8::lookup_export(&canonical, sym_name))
+                .or_else(|| human_cpp_batch9::lookup_export(&canonical, sym_name))
                 .or_else(|| wezterm_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| uv_ext::lookup_export(&canonical, sym_name))
         }
@@ -2020,6 +2025,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| gui_apps_batch7::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch15::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch3::lookup_export(&canonical, sym_name))
+                .or_else(|| human_cpp_batch9::lookup_export(&canonical, sym_name))
         }
         "rstrtmgr.dll" => cli_batch_ext::lookup_export(&canonical, sym_name),
         "cfgmgr32.dll" => sdl3_raylib_wgpu::lookup_export(&canonical, sym_name)
@@ -2080,7 +2086,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| gui_apps_ext::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name)),
         "rpcrt4.dll" => gui_apps_ext::lookup_export(&canonical, sym_name)
-            .or_else(|| human_cpp_batch7::lookup_export(&canonical, sym_name)),
+            .or_else(|| human_cpp_batch7::lookup_export(&canonical, sym_name))
+            .or_else(|| human_cpp_batch9::lookup_export(&canonical, sym_name)),
         "wininet.dll" => wininet_ext::lookup_export(sym_name),
         "secur32.dll" | "sspicli.dll" => secur32_ext::lookup_export(sym_name)
             .or_else(|| cli_batch5_ext::lookup_export(&canonical, sym_name))
@@ -2098,6 +2105,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch9::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch12::lookup_export(&canonical, sym_name))
+                .or_else(|| human_cpp_batch9::lookup_export(&canonical, sym_name))
         }
         "wintrust.dll" | "imagehlp.dll" => wintrust_ext::lookup_export(&canonical, sym_name)
             .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name)),
@@ -2142,7 +2150,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| gui_apps_batch12::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch15::lookup_export(&canonical, sym_name))
             .or_else(|| gdiplus_vec::lookup_export(&canonical, sym_name))
-            .or_else(|| human_cpp_batch6::lookup_export(&canonical, sym_name)),
+            .or_else(|| human_cpp_batch6::lookup_export(&canonical, sym_name))
+            .or_else(|| human_cpp_batch9::lookup_export(&canonical, sym_name)),
         "mswsock.dll" | "wlanapi.dll" | "httpapi.dll" | "coremessaging.dll" | "tdh.dll" => {
             gui_apps_batch12::lookup_export(&canonical, sym_name)
                 .or_else(|| gui_apps_batch14::lookup_export(&canonical, sym_name))
