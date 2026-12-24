@@ -1749,10 +1749,13 @@ impl<'a> DxilSpirvCtx<'a> {
             ti
         });
         let id = self.spv.alloc();
+        // SPIR-V requires signed integer OpConstant literals narrower than 32 bits
+        // to be sign-extended to 32 bits.
+        let sign_ext_word = i32::from(bits as i16) as u32;
         SpvEmitter::inst(
             &mut self.spv.types_globals,
             OP_CONSTANT,
-            &[ty, id, u32::from(bits)],
+            &[ty, id, sign_ext_word],
         );
         self.i16_consts.insert(bits, id);
         id

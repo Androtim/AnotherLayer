@@ -3540,7 +3540,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut pending_type_sampled_image_checks: Vec<(u32, u32)> = Vec::new();
     let mut pending_composite_construct_checks: Vec<(u32, u32, Vec<u32>)> = Vec::new();
     let mut pending_constant_composite_checks: Vec<(u16, u32, u32, Vec<u32>)> = Vec::new();
-    let mut pending_scalar_const_checks: Vec<(u16, u32, u32, usize)> = Vec::new();
+    let mut pending_scalar_const_checks: Vec<(u16, u32, u32, usize, u32)> = Vec::new();
     let mut pending_bool_const_checks: Vec<(u16, u32, u32)> = Vec::new();
     let mut pending_const_null_checks: Vec<(u32, u32)> = Vec::new();
     let mut pending_type_array_checks: Vec<(u32, u32)> = Vec::new();
@@ -5383,7 +5383,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     }
                     const_ids.insert(ops[1]);
                     f16_non_storage_use_types.push(ops[0]);
-                    pending_scalar_const_checks.push((op, ops[0], ops[1], ops.len() - 2));
+                    pending_scalar_const_checks.push((op, ops[0], ops[1], ops.len() - 2, ops[2]));
                     if op == OP_CONSTANT {
                         let raw = if ops.len() >= 4 {
                             u64::from(ops[2]) | (u64::from(ops[3]) << 32)
@@ -11358,16 +11358,16 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             ));
         }
     }
-    for (op, res_ty, res_id, lit_words) in pending_scalar_const_checks {
+    for (op, res_ty, res_id, lit_words, lit_word0) in pending_scalar_const_checks {
         let op_name = if op == OP_SPEC_CONSTANT {
             "OpSpecConstant"
         } else {
             "OpConstant"
         };
-        let bit_width = if let Some(&w) = int_types.get(&res_ty) {
-            w
+        let (bit_width, is_signed_int) = if let Some(&w) = int_types.get(&res_ty) {
+            (w, int_signedness.get(&res_ty).copied() == Some(1))
         } else if let Some(&w) = float_types.get(&res_ty) {
-            w
+            (w, false)
         } else {
             return Err(AlError::parse(
                 "shader::spirv",
@@ -11388,6 +11388,23 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     "{op_name} %{res_id} ({bit_width}-bit type %{res_ty}) requires {expected_words} literal word(s), got {lit_words}"
                 ),
             ));
+        }
+        if bit_width > 0 && bit_width < 32 {
+            let low_mask = (1u32 << bit_width) - 1;
+            let high_bits = lit_word0 & !low_mask;
+            let expected_high = if is_signed_int && ((lit_word0 >> (bit_width - 1)) & 1) != 0 {
+                !low_mask
+            } else {
+                0
+            };
+            if high_bits != expected_high {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "{op_name} %{res_id} ({bit_width}-bit type %{res_ty}) has invalid high-order literal bits 0x{lit_word0:08x}"
+                    ),
+                ));
+            }
         }
     }
     for (op, res_ty, res_id) in pending_bool_const_checks {
