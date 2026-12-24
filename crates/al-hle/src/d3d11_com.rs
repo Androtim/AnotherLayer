@@ -829,6 +829,9 @@ fn is_valid_slice_range<T>(ptr: *const T, count: usize) -> bool {
     let Some(byte_len) = count.checked_mul(std::mem::size_of::<T>()) else {
         return false;
     };
+    if byte_len > isize::MAX as usize {
+        return false;
+    }
     let Some(last) = addr.checked_add(byte_len.saturating_sub(1)) else {
         return false;
     };
@@ -865,6 +868,9 @@ fn same_device(a: &D3d11ComObject, b: &D3d11ComObject) -> bool {
 fn add_ref_saturating(rc: &AtomicU32) -> u32 {
     let mut cur = rc.load(Ordering::Relaxed);
     loop {
+        if cur == 0 {
+            return 0;
+        }
         if cur == u32::MAX {
             return u32::MAX;
         }
@@ -6516,7 +6522,7 @@ unsafe fn ctx_om_set_render_targets_impl(
         if n > 0 && is_valid_slice_range(pp_rtvs, n) {
             ctx.num_rtvs = n;
             for (i, slot) in ctx.rtvs.iter_mut().enumerate().take(n) {
-                let p = *pp_rtvs.add(i);
+                let p = ptr::read_unaligned(pp_rtvs.add(i));
                 *slot = valid_obj(p).map(|v| v.payload.object_id());
             }
         } else {
@@ -6552,7 +6558,7 @@ unsafe fn ctx_om_set_render_targets_and_uavs_impl(
             if n > 0 && is_valid_slice_range(pp_rtvs, n) {
                 ctx.num_rtvs = n;
                 for (i, slot) in ctx.rtvs.iter_mut().enumerate().take(n) {
-                    let p = *pp_rtvs.add(i);
+                    let p = ptr::read_unaligned(pp_rtvs.add(i));
                     *slot = valid_obj(p).map(|v| v.payload.object_id());
                 }
             } else {
@@ -6641,18 +6647,18 @@ unsafe fn ctx_ia_set_vbs_impl(
         for i in 0..count {
             let slot = base + i;
             let vb_id = if vbs_ok && !pp_vbs.is_null() {
-                valid_obj(*pp_vbs.add(i)).and_then(|v| v.payload.resource_id())
+                valid_obj(ptr::read_unaligned(pp_vbs.add(i))).and_then(|v| v.payload.resource_id())
             } else {
                 None
             };
             if let Some(res_id) = vb_id {
                 let stride = if strides_ok && !p_strides.is_null() {
-                    *p_strides.add(i)
+                    ptr::read_unaligned(p_strides.add(i))
                 } else {
                     0
                 };
                 let offset = if offsets_ok && !p_offsets.is_null() {
-                    *p_offsets.add(i)
+                    ptr::read_unaligned(p_offsets.add(i))
                 } else {
                     0
                 };
@@ -6796,19 +6802,19 @@ unsafe fn set_cbv_slots(
     for i in 0..count {
         let s = base + i;
         let rid = if bufs_ok && !pp_bufs.is_null() {
-            valid_obj(*pp_bufs.add(i)).and_then(|v| v.payload.resource_id())
+            valid_obj(ptr::read_unaligned(pp_bufs.add(i))).and_then(|v| v.payload.resource_id())
         } else {
             None
         };
         slots[s] = rid.map(|res_id| BoundBufferSlot {
             res_id,
             first_constant: if first_ok && !p_first.is_null() {
-                *p_first.add(i)
+                ptr::read_unaligned(p_first.add(i))
             } else {
                 0
             },
             num_constants: if num_ok && !p_num.is_null() {
-                *p_num.add(i)
+                ptr::read_unaligned(p_num.add(i))
             } else {
                 0
             },
@@ -6831,7 +6837,7 @@ unsafe fn set_obj_slots<const N: usize>(
     for i in 0..count {
         let s = base + i;
         slots[s] = if objs_ok && !pp_objs.is_null() {
-            valid_obj(*pp_objs.add(i)).map(|v| v.payload.object_id())
+            valid_obj(ptr::read_unaligned(pp_objs.add(i))).map(|v| v.payload.object_id())
         } else {
             None
         };
@@ -9023,7 +9029,8 @@ unsafe fn ctx_generate_mips_impl(this: *mut D3d11ComObject, p_srv: *mut D3d11Com
     // transitioned to SHADER_READ_ONLY_OPTIMAL once (avoiding same-image SRV/RTV layout conflicts
     // in per-image layout tracking), then copy all generated mips back into the target texture.
     for slice in first_slice..(first_slice + slice_count) {
-        let mut chain: Vec<(u64, u32, u32, u32)> = Vec::with_capacity(mip_count as usize - 1);
+        let mut chain: Vec<(u64, u32, u32, u32)> =
+            Vec::with_capacity(mip_count.saturating_sub(1) as usize);
         for mip in (first_mip + 1)..(first_mip + mip_count) {
             let mw = mip_dim(tex_desc.width, mip);
             let mh = mip_dim(tex_desc.height, mip);
@@ -10744,10 +10751,8 @@ unsafe fn negotiate_feature_level(
     if !is_valid_slice_range(p_feature_levels, count) {
         return None;
     }
-    let slice = std::slice::from_raw_parts(p_feature_levels, count);
-    slice
-        .iter()
-        .copied()
+    (0..count)
+        .map(|i| ptr::read_unaligned(p_feature_levels.add(i)))
         .find(|&fl| fl == D3D_FEATURE_LEVEL_11_1 || fl == D3D_FEATURE_LEVEL_11_0)
 }
 

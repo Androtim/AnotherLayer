@@ -119,6 +119,10 @@ pub(crate) unsafe fn valid_com_obj<'a>(ptr: *mut GuestComObject) -> Option<&'a G
 
 impl Drop for GuestComObject {
     fn drop(&mut self) {
+        live_d3d12_objects()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(self as *const Self as usize));
         let mut dropped_vk_res_ids: Vec<u64> = Vec::new();
         let mut dropped_vk_heap_id: Option<u64> = None;
         let mut dropped_vk_fence_id: Option<u64> = None;
@@ -1590,7 +1594,12 @@ impl D3D12ComBridge {
             id,
             bridge: Arc::clone(self),
         });
-        Box::into_raw(obj)
+        let raw = Box::into_raw(obj);
+        live_d3d12_objects()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(raw as usize);
+        raw
     }
 
     /// Attaches a [`ThreadingRuntime`] after bridge creation (for Win64 event waits on fences).
@@ -2593,17 +2602,27 @@ impl D3D12ComBridge {
                             aligned_dst_offset,
                             ..
                         } => {
-                            let mut vals = Vec::with_capacity(*num_queries as usize);
-                            for _ in 0..*num_queries {
+                            let capped_queries = (*num_queries as usize).min(65_536);
+                            let mut vals = Vec::with_capacity(capped_queries);
+                            for _ in 0..capped_queries {
                                 st.ts_counter = st.ts_counter.saturating_add(125_000);
                                 vals.push(st.ts_counter);
                             }
                             write_resource_bytes(&mut st, *dst_res_id, |dst| {
-                                let base = *aligned_dst_offset as usize;
+                                let Ok(base) = usize::try_from(*aligned_dst_offset) else {
+                                    return;
+                                };
                                 for (qi, ts) in vals.iter().enumerate() {
-                                    let off = base + qi * 8;
-                                    if off + 8 <= dst.len() {
-                                        dst[off..off + 8].copy_from_slice(&ts.to_le_bytes());
+                                    let Some(off) =
+                                        qi.checked_mul(8).and_then(|d| base.checked_add(d))
+                                    else {
+                                        break;
+                                    };
+                                    let Some(end) = off.checked_add(8) else {
+                                        break;
+                                    };
+                                    if end <= dst.len() {
+                                        dst[off..end].copy_from_slice(&ts.to_le_bytes());
                                     }
                                 }
                             });
@@ -4271,9 +4290,9 @@ impl D3D12ComBridge {
                                         inst_total,
                                     )
                                     .unwrap_or_default();
-                                    let mut blas_targets =
-                                        Vec::with_capacity(*num_instances as usize);
-                                    for i in 0..(*num_instances as usize) {
+                                    let capped_instances = (*num_instances as usize).min(65_536);
+                                    let mut blas_targets = Vec::with_capacity(capped_instances);
+                                    for i in 0..capped_instances {
                                         let off = i * 64;
                                         let blas_va =
                                             inst_bytes.get(off + 56..off + 64).map_or(0, |b| {
@@ -7352,26 +7371,41 @@ fn copy_texture_region_in_state(
                 allow_unordered_access: (dst_desc.flags & 0x4) != 0,
             };
             if let Ok(layout) = compute_texture_layout(&xg_desc) {
-                let w = src_fp.footprint.width.max(1);
-                let h = src_fp.footprint.height.max(1);
+                let w = src_fp.footprint.width.max(1) as usize;
+                let h = src_fp.footprint.height.max(1) as usize;
                 let bpp = bytes_per_pixel_for_format(dst_desc.format) as usize;
-                let row_pitch = src_fp.footprint.row_pitch.max(w * bpp as u32) as usize;
-                let base = src_fp.offset as usize;
-                let mut tight_linear = vec![0u8; (w as usize) * (h as usize) * bpp];
-                for y in 0..h as usize {
-                    let s_off = base.saturating_add(y * row_pitch);
-                    let row_b = (w as usize) * bpp;
-                    if s_off + row_b <= src_bytes.len() {
-                        tight_linear[y * row_b..(y + 1) * row_b]
-                            .copy_from_slice(&src_bytes[s_off..s_off + row_b]);
+                let row_b_opt = w.checked_mul(bpp);
+                let total_opt = row_b_opt
+                    .and_then(|rb| rb.checked_mul(h))
+                    .filter(|&tot| tot <= 256 * 1024 * 1024);
+                if let (Some(row_b), Some(total_bytes)) = (row_b_opt, total_opt) {
+                    let row_pitch = (src_fp.footprint.row_pitch as usize).max(row_b);
+                    if let Ok(base) = usize::try_from(src_fp.offset) {
+                        let mut tight_linear = vec![0u8; total_bytes];
+                        for y in 0..h {
+                            let Some(s_off) =
+                                y.checked_mul(row_pitch).and_then(|dy| base.checked_add(dy))
+                            else {
+                                break;
+                            };
+                            let Some(s_end) = s_off.checked_add(row_b) else {
+                                break;
+                            };
+                            if s_end <= src_bytes.len() {
+                                tight_linear[y * row_b..(y + 1) * row_b]
+                                    .copy_from_slice(&src_bytes[s_off..s_end]);
+                            }
+                        }
+                        if let Ok(tiled) =
+                            tile_linear_to_xg_64kb(&xg_desc, &layout, 0, &tight_linear)
+                        {
+                            write_resource_bytes(st, dst_id, |dst| {
+                                let n = tiled.len().min(dst.len());
+                                dst[..n].copy_from_slice(&tiled[..n]);
+                            });
+                            return;
+                        }
                     }
-                }
-                if let Ok(tiled) = tile_linear_to_xg_64kb(&xg_desc, &layout, 0, &tight_linear) {
-                    write_resource_bytes(st, dst_id, |dst| {
-                        let n = tiled.len().min(dst.len());
-                        dst[..n].copy_from_slice(&tiled[..n]);
-                    });
-                    return;
                 }
             }
         }
@@ -7630,7 +7664,9 @@ fn decode_shader_bytecode_or_dxbc(
     ptr_addr: u64,
     byte_len: u64,
 ) -> Option<DecodedShaderInfo> {
-    if !is_valid_guest_addr_u64(ptr_addr) || !(4..=4 * 1024 * 1024).contains(&byte_len) {
+    if !(4..=4 * 1024 * 1024).contains(&byte_len)
+        || !is_valid_slice_range(ptr_addr as usize as *const u8, byte_len as usize)
+    {
         return None;
     }
     let raw =
@@ -7803,6 +7839,12 @@ const MAX_PAGEABLE_BATCH: usize = 65_536;
 const MAX_BUFFER_RESOURCE_BYTES: u64 = 1u64 << 40;
 
 #[inline]
+fn live_d3d12_objects() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
+    static LIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::OnceLock::new();
+    LIVE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
 fn is_valid_slice_range<T>(ptr: *const T, count: usize) -> bool {
     if count == 0 {
         return true;
@@ -7814,6 +7856,9 @@ fn is_valid_slice_range<T>(ptr: *const T, count: usize) -> bool {
     let Some(byte_len) = count.checked_mul(size_of::<T>()) else {
         return false;
     };
+    if byte_len > isize::MAX as usize {
+        return false;
+    }
     let Some(last) = addr.checked_add(byte_len.saturating_sub(1)) else {
         return false;
     };
@@ -7832,6 +7877,13 @@ fn same_bridge(a: &GuestComObject, b: &GuestComObject) -> bool {
 
 unsafe fn valid_obj<'a>(this: *mut GuestComObject) -> Option<&'a GuestComObject> {
     if !is_valid_mut_ptr(this) || !this.is_aligned() {
+        return None;
+    }
+    let is_live = live_d3d12_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&(this as usize));
+    if !is_live {
         return None;
     }
     let magic = ptr::read_unaligned(ptr::addr_of!((*this).magic));
@@ -7856,6 +7908,9 @@ unsafe fn valid_child_of<'a>(
 fn add_ref_saturating(rc: &AtomicU32) -> u32 {
     let mut cur = rc.load(Ordering::Relaxed);
     loop {
+        if cur == 0 {
+            return 0;
+        }
         if cur == u32::MAX {
             return u32::MAX;
         }
@@ -8084,24 +8139,27 @@ unsafe fn iunknown_add_ref_impl(this: *mut GuestComObject) -> u32 {
 }
 
 unsafe fn iunknown_release_impl(this: *mut GuestComObject) -> u32 {
-    if !is_valid_mut_ptr(this) || !this.is_aligned() {
+    let Some(obj) = valid_obj(this) else {
         return 0;
-    }
-    if ptr::read_unaligned(ptr::addr_of!((*this).magic)) != COM_MAGIC {
-        return 0;
-    }
-    let rc_ptr = ptr::addr_of!((*this).ref_count);
-    let mut cur = (*rc_ptr).load(Ordering::Acquire);
+    };
+    let mut cur = obj.ref_count.load(Ordering::Acquire);
     loop {
         if cur == 0 {
             return 0;
         }
         let next = cur - 1;
-        match (*rc_ptr).compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+        match obj
+            .ref_count
+            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+        {
             Ok(_) => {
                 if next == 0 {
-                    ptr::write_unaligned(ptr::addr_of_mut!((*this).magic), 0);
-                    let boxed = Box::from_raw(this);
+                    live_d3d12_objects()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&(this as usize));
+                    let mut boxed = Box::from_raw(this);
+                    boxed.magic = 0;
                     drop(boxed);
                 }
                 return next;
@@ -8997,7 +9055,9 @@ fn maybe_override_ps_dual_source(
         return fallback_info;
     }
     let mut info = fallback_info?;
-    if !is_valid_guest_addr_u64(ptr_addr) || !(4..=4 * 1024 * 1024).contains(&byte_len) {
+    if !(4..=4 * 1024 * 1024).contains(&byte_len)
+        || !is_valid_slice_range(ptr_addr as usize as *const u8, byte_len as usize)
+    {
         return Some(info);
     }
     let raw =
@@ -14029,7 +14089,10 @@ unsafe fn d3d12_dev5_create_state_object_impl(
             5 => {
                 // D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY
                 let lib = ptr::read_unaligned(sub.p_desc.cast::<D3d12DxilLibraryDesc>());
-                if !is_valid_ptr(lib.bytecode_ptr) || lib.bytecode_len == 0 {
+                if lib.bytecode_len == 0
+                    || lib.bytecode_len > 16 * 1024 * 1024
+                    || !is_valid_slice_range(lib.bytecode_ptr, lib.bytecode_len)
+                {
                     continue;
                 }
                 let bytes = std::slice::from_raw_parts(lib.bytecode_ptr, lib.bytecode_len);
@@ -14037,8 +14100,9 @@ unsafe fn d3d12_dev5_create_state_object_impl(
                     return E_INVALIDARG;
                 };
                 let mut export_defs: Vec<(String, String)> = Vec::new();
-                if lib.num_exports > 0 && !lib.p_exports.is_null() {
-                    for ei in 0..lib.num_exports as usize {
+                let export_count = (lib.num_exports as usize).min(4096);
+                if export_count > 0 && is_valid_slice_range(lib.p_exports, export_count) {
+                    for ei in 0..export_count {
                         let exp = ptr::read_unaligned(lib.p_exports.add(ei));
                         let Some(name) = read_widestring_guest(exp.name) else {
                             continue;
@@ -15945,7 +16009,9 @@ unsafe fn d3d12_cl_set_cmp_root_consts_impl(
     if !is_valid_slice_range(p_src_data, cnt) {
         return;
     }
-    let values = std::slice::from_raw_parts(p_src_data, cnt).to_vec();
+    let values = (0..cnt)
+        .map(|i| ptr::read_unaligned(p_src_data.add(i)))
+        .collect();
     record_cmd_op(
         this,
         RecordedD3d12Op::SetComputeRoot32BitConstants {
@@ -15970,7 +16036,9 @@ unsafe fn d3d12_cl_set_gfx_root_consts_impl(
     if !is_valid_slice_range(p_src_data, cnt) {
         return;
     }
-    let values = std::slice::from_raw_parts(p_src_data, cnt).to_vec();
+    let values = (0..cnt)
+        .map(|i| ptr::read_unaligned(p_src_data.add(i)))
+        .collect();
     record_cmd_op(
         this,
         RecordedD3d12Op::SetGraphicsRoot32BitConstants {

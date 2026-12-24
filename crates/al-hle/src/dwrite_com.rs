@@ -808,6 +808,9 @@ fn is_valid_slice_range<T>(ptr: *const T, count: usize) -> bool {
     let Some(byte_len) = count.checked_mul(std::mem::size_of::<T>()) else {
         return false;
     };
+    if byte_len > isize::MAX as usize {
+        return false;
+    }
     let Some(last) = addr.checked_add(byte_len.saturating_sub(1)) else {
         return false;
     };
@@ -843,6 +846,9 @@ unsafe fn read_wstr_bounded(ptr: *const u16, max_units: usize) -> Option<String>
 fn add_ref_saturating(rc: &AtomicU32) -> u32 {
     let mut cur = rc.load(Ordering::Relaxed);
     loop {
+        if cur == 0 {
+            return 0;
+        }
         if cur == u32::MAX {
             return u32::MAX;
         }
@@ -4577,16 +4583,26 @@ fn vtable_for(payload: &DWritePayload) -> *const *const c_void {
     }
 }
 
+fn live_dwrite_objects() -> &'static Mutex<std::collections::HashSet<usize>> {
+    static LIVE: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
 fn alloc_dwrite_com_untracked(payload: DWritePayload) -> *mut DWriteComObject {
     let vtbl = vtable_for(&payload);
     let tracker = Arc::clone(global_tracker());
-    Box::into_raw(Box::new(DWriteComObject {
+    let obj = Box::into_raw(Box::new(DWriteComObject {
         lp_vtbl: vtbl,
         magic: DWRITE_COM_MAGIC,
         ref_count: AtomicU32::new(1),
         payload,
         tracker,
-    }))
+    }));
+    live_dwrite_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(obj as usize);
+    obj
 }
 
 fn alloc_dwrite_com(payload: DWritePayload) -> *mut DWriteComObject {
@@ -4599,6 +4615,10 @@ fn alloc_dwrite_com(payload: DWritePayload) -> *mut DWriteComObject {
         payload,
         tracker: Arc::clone(&tracker),
     }));
+    live_dwrite_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(obj as usize);
     tracker.register(obj);
     obj
 }
@@ -4609,6 +4629,13 @@ unsafe fn valid_dwrite_obj<'a>(ptr: *mut c_void) -> Option<&'a DWriteComObject> 
     }
     let p = ptr.cast::<DWriteComObject>();
     if !p.is_aligned() {
+        return None;
+    }
+    let is_live = live_dwrite_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&(p as usize));
+    if !is_live {
         return None;
     }
     let magic = unsafe { ptr::read_unaligned(ptr::addr_of!((*p).magic)) };
@@ -4763,9 +4790,14 @@ unsafe fn dw_release_impl(this: *mut c_void) -> u32 {
                 if next == 0 {
                     let ptr = this.cast::<DWriteComObject>();
                     let tracker = Arc::clone(&obj.tracker);
-                    unsafe { ptr::write_unaligned(ptr::addr_of_mut!((*ptr).magic), 0) };
+                    live_dwrite_objects()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&(ptr as usize));
                     tracker.unregister(ptr);
-                    unsafe { drop(Box::from_raw(ptr)) };
+                    let mut boxed = unsafe { Box::from_raw(ptr) };
+                    boxed.magic = 0;
+                    drop(boxed);
                 }
                 return next;
             }

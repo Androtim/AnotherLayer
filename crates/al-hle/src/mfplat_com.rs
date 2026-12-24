@@ -822,6 +822,9 @@ pub(crate) fn is_valid_slice_range<T>(ptr: *const T, count: usize) -> bool {
     let Some(byte_len) = count.checked_mul(size_of::<T>()) else {
         return false;
     };
+    if byte_len > isize::MAX as usize {
+        return false;
+    }
     let Some(last) = addr.checked_add(byte_len.saturating_sub(1)) else {
         return false;
     };
@@ -2064,6 +2067,10 @@ impl MfComTracker {
             match action {
                 PopAction::Yield => std::thread::yield_now(),
                 PopAction::DropPtr(addr) => {
+                    live_mf_objects()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&addr);
                     // SAFETY: All nested `ComUnknownRef` edges were cleared in Pass 1 and
                     // `addr` has not been dropped yet.
                     unsafe { drop(Box::from_raw(addr as *mut MfComObject)) };
@@ -2149,7 +2156,7 @@ impl MfPlatformState {
         if api != MF_API_VERSION || sdk > MF_SDK_VERSION {
             return MF_E_BAD_STARTUP_VERSION;
         }
-        self.startup_refs.fetch_add(1, Ordering::AcqRel);
+        saturating_inc(&self.startup_refs);
         self.last_version.store(version, Ordering::Release);
         S_OK
     }
@@ -2162,7 +2169,7 @@ impl MfPlatformState {
 
     /// Increments the platform lock counter (`MFLockPlatform`).
     pub fn lock_platform(&self) -> i32 {
-        self.platform_locks.fetch_add(1, Ordering::AcqRel);
+        saturating_inc(&self.platform_locks);
         S_OK
     }
 
@@ -5637,11 +5644,52 @@ impl MfComObject {
     }
 }
 
+fn live_mf_objects() -> &'static Mutex<std::collections::HashSet<usize>> {
+    static LIVE: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+fn saturating_inc(counter: &AtomicU32) -> u32 {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur == u32::MAX {
+            return u32::MAX;
+        }
+        let next = cur + 1;
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return next,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+fn add_ref_saturating(rc: &AtomicU32) -> u32 {
+    let mut cur = rc.load(Ordering::Relaxed);
+    loop {
+        if cur == 0 {
+            return 0;
+        }
+        if cur == u32::MAX {
+            return u32::MAX;
+        }
+        let next = cur + 1;
+        match rc.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 impl Drop for MfComObject {
     fn drop(&mut self) {
         self.magic = 0;
+        let addr = self as *const Self as usize;
+        live_mf_objects()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&addr);
         if let Some(reg) = self.tracker.take() {
-            reg.remove(self as *const Self as usize);
+            reg.remove(addr);
         }
     }
 }
@@ -5678,6 +5726,10 @@ pub(crate) fn alloc_mf_com(
         payload,
         tracker: tracker.clone(),
     }));
+    live_mf_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(ptr as usize);
     if let Some(reg) = tracker {
         reg.insert(ptr as usize);
     }
@@ -5691,7 +5743,14 @@ pub(crate) unsafe fn valid_mf_obj<'a>(ptr: *mut MfComObject) -> Option<&'a MfCom
     if (ptr as usize) % std::mem::align_of::<MfComObject>() != 0 {
         return None;
     }
-    // SAFETY: Caller verified non-null, aligned address above minimum guard page.
+    let is_live = live_mf_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&(ptr as usize));
+    if !is_live {
+        return None;
+    }
+    // SAFETY: Caller verified non-null, aligned, live `MfComObject` address.
     let obj = unsafe { &*ptr };
     (obj.magic == MF_COM_MAGIC).then_some(obj)
 }
@@ -5756,7 +5815,7 @@ unsafe fn mf_qi_impl(this: *mut MfComObject, riid: *const Guid, ppv: *mut *mut c
         }
     }
     if supports_mf_iid(&obj.payload, &iid) {
-        obj.ref_count.fetch_add(1, Ordering::Relaxed);
+        add_ref_saturating(&obj.ref_count);
         // SAFETY: `ppv` was validated writable by `init_out_ptr`.
         unsafe { ptr::write_unaligned(ppv, this.cast()) };
         return S_OK;
@@ -5768,21 +5827,37 @@ unsafe fn mf_add_ref_impl(this: *mut MfComObject) -> u32 {
     let Some(obj) = (unsafe { valid_mf_obj(this) }) else {
         return 0;
     };
-    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+    add_ref_saturating(&obj.ref_count)
 }
 
 pub(crate) unsafe fn mf_release_impl(this: *mut MfComObject) -> u32 {
     let Some(obj) = (unsafe { valid_mf_obj(this) }) else {
         return 0;
     };
-    let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
-    if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        // SAFETY: Refcount hit zero; `this` was allocated via `Box::into_raw`.
-        unsafe { drop(Box::from_raw(this)) };
-        return 0;
+    let mut cur = obj.ref_count.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return 0;
+        }
+        let next = cur - 1;
+        match obj
+            .ref_count
+            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                if next == 0 {
+                    live_mf_objects()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&(this as usize));
+                    // SAFETY: Refcount hit zero; `this` was allocated via `Box::into_raw`.
+                    unsafe { drop(Box::from_raw(this)) };
+                }
+                return next;
+            }
+            Err(observed) => cur = observed,
+        }
     }
-    prev.saturating_sub(1)
 }
 
 // ---- `IMFAttributes` Method Implementations (Slots 3..=32) ----
@@ -6029,8 +6104,14 @@ unsafe fn mf_attr_get_string_impl(
         return E_POINTER;
     }
     if !units.is_empty() {
-        // SAFETY: `cch_buf_size >= char_len + 1` ensures writable buffer capacity.
-        unsafe { ptr::copy_nonoverlapping(units.as_ptr(), pwsz_value, char_len) };
+        // SAFETY: `cch_buf_size >= char_len + 1` ensures writable buffer capacity; byte copy avoids u16 alignment UB.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                units.as_ptr().cast::<u8>(),
+                pwsz_value.cast::<u8>(),
+                char_len * 2,
+            );
+        }
     }
     // SAFETY: Trailing NUL fits within `cch_buf_size`.
     unsafe { ptr::write_unaligned(pwsz_value.add(char_len), 0) };
@@ -6817,7 +6898,7 @@ unsafe fn write_bytes_to_com_buffer(p_dest: *mut MfComObject, data: &[u8]) -> i3
     let copy_hr = if (max_len as usize) < data.len() {
         Err(MF_E_BUFFERTOOSMALL)
     } else if !data.is_empty() {
-        if !is_valid_guest_mut_ptr(ptr_data) {
+        if !is_valid_mut_slice_range(ptr_data, data.len()) {
             Err(E_POINTER)
         } else {
             // SAFETY: `max_len >= data.len()` and `ptr_data` is writable until `Unlock`.
@@ -9637,7 +9718,10 @@ unsafe fn mf_buf2d_contiguous_copy_from_impl(
     if len > buf.backing.max_length() {
         return E_INVALIDARG;
     }
-    if len > 0 && !is_valid_slice_range(pb_src, len) {
+    if len == 0 {
+        return buf.write_contiguous_bytes(&[]);
+    }
+    if !is_valid_slice_range(pb_src, len) {
         return E_POINTER;
     }
     // SAFETY: `pb_src` is valid for `len` bytes per caller contract.

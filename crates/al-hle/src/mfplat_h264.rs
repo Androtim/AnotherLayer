@@ -1744,12 +1744,17 @@ fn next_mp4_box(data: &[u8], pos: usize) -> Option<([u8; 4], &[u8], usize)> {
     Some((box_type, &data[pos + hdr..pos + size], pos + size))
 }
 
+const MAX_MP4_AVCC_TRACKS: usize = 256;
+
 fn scan_mp4_for_avcc(data: &[u8], depth: usize, out: &mut Vec<Option<Vec<u8>>>) {
-    if depth >= MAX_MP4_BOX_DEPTH {
+    if depth >= MAX_MP4_BOX_DEPTH || out.len() >= MAX_MP4_AVCC_TRACKS {
         return;
     }
     let mut pos = 0usize;
     while let Some((box_type, payload, next)) = next_mp4_box(data, pos) {
+        if out.len() >= MAX_MP4_AVCC_TRACKS {
+            break;
+        }
         match &box_type {
             b"moov" => scan_mp4_for_avcc(payload, depth + 1, out),
             b"trak" => {
@@ -1786,7 +1791,7 @@ fn find_avcc_in_trak(trak: &[u8], depth: usize) -> Option<Vec<u8>> {
                     if (&etype == b"avc1" || &etype == b"avc3") && epayload.len() > 78 {
                         let mut cpos = 78usize;
                         while let Some((ctype, cpayload, cnext)) = next_mp4_box(epayload, cpos) {
-                            if &ctype == b"avcC" {
+                            if &ctype == b"avcC" && cpayload.len() <= MAX_H264_NAL_BYTES {
                                 return Some(cpayload.to_vec());
                             }
                             cpos = cnext;
@@ -2970,12 +2975,14 @@ fn parse_slice_header(
     if pps_id as usize >= MAX_PPS_COUNT {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
-    let pps = pps_table[pps_id as usize]
-        .as_ref()
+    let pps = pps_table
+        .get(pps_id as usize)
+        .and_then(Option::as_ref)
         .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     pps.validate_supported()?;
-    let sps = sps_table[pps.sps_id as usize]
-        .as_ref()
+    let sps = sps_table
+        .get(pps.sps_id as usize)
+        .and_then(Option::as_ref)
         .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     sps.validate_supported()?;
 
@@ -3392,6 +3399,7 @@ fn inv_hadamard_4x4_scale(coeffs: &[i32; 16], qp_y_prime: i32, ls_dc: i32) -> [i
         tmp[base + 3] = t3 - t2;
     }
     let mut out = [0i32; 16];
+    let qp_y_prime = qp_y_prime.clamp(0, 87);
     let qp_div6 = qp_y_prime / 6;
     let ls = i64::from(ls_dc);
     for c in 0..4 {
