@@ -703,19 +703,7 @@ pub(super) fn resolve_relative_under_dir(base_dir: &Path, raw_name: &str) -> Res
 }
 
 pub(super) fn strip_nt_or_dos_prefix(raw: &str) -> &str {
-    let lower = raw.to_ascii_lowercase();
-    if lower.starts_with(r"\??\") || lower.starts_with(r"\\?\") || lower.starts_with(r"\\.\") {
-        let rest = &raw[4..];
-        let rest_lower = rest.to_ascii_lowercase();
-        if rest_lower.starts_with("unc\\") {
-            return &rest[4..];
-        }
-        return rest;
-    }
-    if lower.starts_with(r"\dosdevices\") {
-        return &raw[12..];
-    }
-    raw
+    super::human_cpp_batch21::strip_nt_or_dos_local_prefix(raw)
 }
 
 pub(super) fn win32_err_to_ntstatus(err: u32) -> i32 {

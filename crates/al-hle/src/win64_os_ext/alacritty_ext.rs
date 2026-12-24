@@ -579,16 +579,7 @@ unsafe fn read_object_attributes_name(object_attributes: *const c_void) -> Optio
 }
 
 fn nt_path_to_win32(nt_path: &str) -> String {
-    if let Some(rest) = nt_path.strip_prefix(r"\??\") {
-        return rest.to_owned();
-    }
-    if let Some(rest) = nt_path.strip_prefix(r"\DosDevices\") {
-        return rest.to_owned();
-    }
-    if let Some(rest) = nt_path.strip_prefix(r"\Device\NamedPipe\") {
-        return format!(r"\\.\pipe\{rest}");
-    }
-    nt_path.to_owned()
+    super::human_cpp_batch21::normalize_nt_object_path(nt_path)
 }
 
 fn write_io_status(io_status_block: *mut [u64; 2], status: i32, info: u64) {

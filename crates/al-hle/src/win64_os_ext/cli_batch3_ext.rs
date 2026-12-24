@@ -718,10 +718,7 @@ cli3_abi_fn!(pub hle_path_is_network_path_w(psz_path: *const u16) -> i32 {
     let Some(path) = (unsafe { read_wstr_bounded(psz_path, 4096) }) else {
         return 0;
     };
-    let is_unc = path.starts_with("\\\\")
-        && !path.starts_with("\\\\?\\")
-        && !path.starts_with("\\\\.\\");
-    i32::from(is_unc)
+    i32::from(super::human_cpp_batch21::is_network_unc_path(&path))
 });
 
 // ---- 7. ole32.dll (2 symbols) ----
