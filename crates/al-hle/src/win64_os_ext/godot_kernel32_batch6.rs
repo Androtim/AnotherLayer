@@ -1807,11 +1807,7 @@ fn shorten_segment(dir_key: &str, seg: &str, used: &mut BTreeMap<String, u32>) -
 }
 
 pub fn build_short_path(norm_long: &str, used: &mut BTreeMap<String, u32>) -> String {
-    let (prefix, body) = if let Some(rest) = norm_long.strip_prefix(r"\\?\") {
-        (r"\\?\", rest)
-    } else {
-        ("", norm_long)
-    };
+    let (prefix, body) = super::human_cpp_batch20::split_extended_prefix(norm_long);
     let trailing_slash = body.ends_with('\\') && body.len() > 3;
     let mut parts: Vec<&str> = body.split('\\').collect();
     let mut out_parts: Vec<String> = Vec::with_capacity(parts.len());

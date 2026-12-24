@@ -450,41 +450,9 @@ cli10_abi_fn!(pub hle_thread32_next(
 
 // ---- 4. ntdll.dll ----
 
-fn dos_to_nt_path(dos_path: &str, vfs: Option<&VfsRouter>) -> String {
-    let normalized = dos_path.replace('/', "\\");
-    if normalized.starts_with(r"\??\") {
-        return normalized;
-    }
-    if let Some(rest) = normalized
-        .strip_prefix(r"\\?\")
-        .or_else(|| normalized.strip_prefix(r"\\.\"))
-    {
-        if let Some(unc) = rest
-            .strip_prefix("UNC\\")
-            .or_else(|| rest.strip_prefix("unc\\"))
-        {
-            return format!(r"\??\UNC\{unc}");
-        }
-        return format!(r"\??\{rest}");
-    }
-    if let Some(unc) = normalized.strip_prefix(r"\\") {
-        return format!(r"\??\UNC\{unc}");
-    }
-    let bytes = normalized.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return format!(r"\??\{normalized}");
-    }
-    if let Some(router) = vfs {
-        if let Some(cwd) = router.guest_cwd() {
-            let full = super::ucrt_cli_ext::normalize_win_or_posix_fullpath(&cwd, &normalized);
-            if !full.starts_with(r"\??\") {
-                return format!(r"\??\{full}");
-            }
-            return full;
-        }
-    }
-    let trimmed = normalized.trim_start_matches('\\');
-    format!(r"\??\C:\{trimmed}")
+fn dos_to_nt_path(dos_path: &str, vfs: Option<&VfsRouter>) -> Option<String> {
+    let cwd = vfs.and_then(VfsRouter::guest_cwd);
+    super::human_cpp_batch20::dos_to_nt_local_path(dos_path, cwd.as_deref())
 }
 
 cli10_abi_fn!(pub hle_rtl_dos_path_name_to_nt_path_name_u_with_status(
@@ -516,7 +484,9 @@ cli10_abi_fn!(pub hle_rtl_dos_path_name_to_nt_path_name_u_with_status(
     }
 
     let vfs = st.vfs();
-    let nt_path = dos_to_nt_path(&dos, vfs.as_deref());
+    let Some(nt_path) = dos_to_nt_path(&dos, vfs.as_deref()) else {
+        return STATUS_OBJECT_NAME_INVALID;
+    };
     let units: Vec<u16> = nt_path.encode_utf16().collect();
     let Some(byte_len_no_nul) = units.len().checked_mul(2) else {
         return NTSTATUS_INVALID_PARAMETER;

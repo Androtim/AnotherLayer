@@ -2231,10 +2231,7 @@ fn has_unsafe_path_escape(path: &str) -> bool {
 
 fn format_final_path_for_win32(host_path: &std::path::Path, vol_mode: u32) -> String {
     let raw = host_path.to_string_lossy();
-    let stripped = raw
-        .strip_prefix(r"\\?\")
-        .or_else(|| raw.strip_prefix(r"\??\"))
-        .unwrap_or(&raw);
+    let stripped = super::human_cpp_batch20::strip_final_path_prefix(&raw);
     let win_slashes = stripped.replace('/', "\\");
     let has_drive = win_slashes.len() >= 2
         && win_slashes.as_bytes()[0].is_ascii_alphabetic()
