@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 pub const ERROR_SUCCESS: u32 = 0;
 pub const ERROR_INVALID_HANDLE: u32 = 6;
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 pub const ERROR_HANDLE_EOF: u32 = 38;
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
 pub const WAIT_TIMEOUT: u32 = 258;
@@ -35,6 +36,14 @@ pub const INVALID_HANDLE_VALUE: u64 = u64::MAX;
 const ASYNC_READ_CHUNK_BYTES: usize = 16 * 1024;
 const DEFAULT_IO_WORKERS: usize = 4;
 const MAX_IOCP_CONCURRENCY: usize = 64;
+/// Maximum number of open IOCP handles permitted concurrently per manager.
+pub const MAX_IOCP_PORTS: usize = 1_024;
+/// Maximum queued completion packets retained per completion port.
+pub const MAX_IOCP_QUEUE_LEN: usize = 8_192;
+/// Maximum retained/pending overlapped I/O request records per manager.
+pub const MAX_PENDING_IO_REQUESTS: usize = 4_096;
+/// Maximum byte length allowed for a single overlapped read request (64 MiB).
+pub const MAX_OVERLAPPED_READ_BYTES: usize = 64 * 1024 * 1024;
 
 fn clamp_iocp_concurrency(requested: u32, fallback_workers: usize) -> u32 {
     if requested == 0 {
@@ -95,6 +104,13 @@ struct IocpPortState {
     cv: Condvar,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IocpPushResult {
+    Pushed,
+    Closed,
+    QueueFull,
+}
+
 impl IocpPortState {
     fn new(max_concurrent_threads: u32) -> Self {
         Self {
@@ -104,17 +120,20 @@ impl IocpPortState {
         }
     }
 
-    fn push(&self, pkt: QueuedCompletionStatus) -> bool {
+    fn push(&self, pkt: QueuedCompletionStatus) -> IocpPushResult {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.closed {
-            return false;
+            return IocpPushResult::Closed;
+        }
+        if guard.queue.len() >= MAX_IOCP_QUEUE_LEN {
+            return IocpPushResult::QueueFull;
         }
         guard.queue.push_back(pkt);
         self.cv.notify_one();
-        true
+        IocpPushResult::Pushed
     }
 
     fn close(&self) {
@@ -176,6 +195,7 @@ impl OverlappedRequestState {
 struct AsyncReadTask {
     request: Arc<OverlappedRequestState>,
     host_path: PathBuf,
+    file_size: u64,
     offset: u64,
     max_bytes: usize,
     port: Option<(Arc<IocpPortState>, u64)>,
@@ -240,7 +260,7 @@ impl AsyncIoManager {
         threading: Arc<ThreadingRuntime>,
         worker_count: usize,
     ) -> Self {
-        let count = worker_count.max(1);
+        let count = worker_count.clamp(1, MAX_IOCP_CONCURRENCY);
         let work_queue = Arc::new((Mutex::new(WorkQueueInner::default()), Condvar::new()));
         let active_requests = Arc::new(AtomicUsize::new(0));
         let live_worker_threads = Arc::new(AtomicUsize::new(0));
@@ -289,6 +309,20 @@ impl AsyncIoManager {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             port.cv.notify_all();
+        }
+        let reqs: Vec<Arc<OverlappedRequestState>> = self
+            .requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for req in reqs {
+            let _g = req
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            req.cv.notify_all();
         }
     }
 
@@ -408,7 +442,24 @@ impl AsyncIoManager {
                     existing
                 }
                 None => {
-                    let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
+                    if ports.len() >= MAX_IOCP_PORTS {
+                        return Err(AlError::new(
+                            ErrorKind::PolicyViolation,
+                            "hle::async_io",
+                            format!(
+                                "IOCP handle cap ({MAX_IOCP_PORTS}) reached (ERROR_NOT_ENOUGH_MEMORY={ERROR_NOT_ENOUGH_MEMORY})"
+                            ),
+                        ));
+                    }
+                    let id = loop {
+                        let candidate = self.next_handle.fetch_add(1, Ordering::Relaxed);
+                        if candidate != 0
+                            && candidate != INVALID_HANDLE_VALUE
+                            && !ports.contains_key(&candidate)
+                        {
+                            break candidate;
+                        }
+                    };
                     let port = IoCompletionPortHandle(id);
                     ports.insert(id, Arc::new(IocpPortState::new(concurrency)));
                     port
@@ -459,7 +510,7 @@ impl AsyncIoManager {
         recorder: &FlightRecorder,
     ) -> Result<(), AlError> {
         let port_state = self.lookup_port(port)?;
-        if !port_state.push(QueuedCompletionStatus {
+        match port_state.push(QueuedCompletionStatus {
             completion_key,
             overlapped_ptr,
             request_id: OverlappedRequestId(0),
@@ -467,13 +518,26 @@ impl AsyncIoManager {
             error_code: ERROR_SUCCESS,
             data: Vec::new(),
         }) {
-            return Err(AlError::invalid_input(
-                "hle::async_io",
-                format!(
-                    "IoCompletionPortHandle {} closed (ERROR_ABANDONED_WAIT_0={ERROR_ABANDONED_WAIT_0})",
-                    port.0
-                ),
-            ));
+            IocpPushResult::Pushed => {}
+            IocpPushResult::Closed => {
+                return Err(AlError::invalid_input(
+                    "hle::async_io",
+                    format!(
+                        "IoCompletionPortHandle {} closed (ERROR_ABANDONED_WAIT_0={ERROR_ABANDONED_WAIT_0})",
+                        port.0
+                    ),
+                ));
+            }
+            IocpPushResult::QueueFull => {
+                return Err(AlError::new(
+                    ErrorKind::PolicyViolation,
+                    "hle::async_io",
+                    format!(
+                        "IoCompletionPortHandle {} completion queue full (cap={MAX_IOCP_QUEUE_LEN}, ERROR_NOT_ENOUGH_MEMORY={ERROR_NOT_ENOUGH_MEMORY})",
+                        port.0
+                    ),
+                ));
+            }
         }
         recorder.record_hle_call(
             "KERNEL32.dll",
@@ -496,7 +560,36 @@ impl AsyncIoManager {
         recorder: &FlightRecorder,
     ) -> Result<OverlappedRequestId, AlError> {
         let start = Instant::now();
-        let (host_path, _file_size) = vfs.resolve_open_handle(handle)?;
+        if self.exiting.load(Ordering::Acquire) {
+            return Err(AlError::new(
+                ErrorKind::Io,
+                "hle::async_io",
+                "AsyncIoManager is exiting",
+            ));
+        }
+        if max_bytes > MAX_OVERLAPPED_READ_BYTES {
+            return Err(AlError::invalid_input(
+                "hle::async_io",
+                format!(
+                    "ReadFileOverlapped max_bytes {max_bytes} exceeds cap {MAX_OVERLAPPED_READ_BYTES} (ERROR_INVALID_PARAMETER={ERROR_INVALID_PARAMETER})"
+                ),
+            ));
+        }
+        let max_bytes_u64 = u64::try_from(max_bytes).map_err(|_| {
+            AlError::invalid_input(
+                "hle::async_io",
+                format!("ReadFileOverlapped max_bytes overflow (ERROR_INVALID_PARAMETER={ERROR_INVALID_PARAMETER})"),
+            )
+        })?;
+        if offset.checked_add(max_bytes_u64).is_none() {
+            return Err(AlError::invalid_input(
+                "hle::async_io",
+                format!(
+                    "ReadFileOverlapped offset {offset} + max_bytes {max_bytes} overflows u64 (ERROR_INVALID_PARAMETER={ERROR_INVALID_PARAMETER})"
+                ),
+            ));
+        }
+        let (host_path, file_size) = vfs.resolve_open_handle(handle)?;
 
         let associated_port = {
             let map = self
@@ -516,17 +609,39 @@ impl AsyncIoManager {
             None
         };
 
-        let req_id = OverlappedRequestId(self.next_handle.fetch_add(1, Ordering::Relaxed));
-        let req = Arc::new(OverlappedRequestState::new(
-            req_id,
-            handle,
-            overlapped_ptr,
-            event_handle,
-        ));
-        self.requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(req_id.0, Arc::clone(&req));
+        let (req_id, req) = {
+            let mut reqs = self
+                .requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if reqs.len() >= MAX_PENDING_IO_REQUESTS {
+                return Err(AlError::new(
+                    ErrorKind::PolicyViolation,
+                    "hle::async_io",
+                    format!(
+                        "retained overlapped request cap ({MAX_PENDING_IO_REQUESTS}) reached (ERROR_NOT_ENOUGH_MEMORY={ERROR_NOT_ENOUGH_MEMORY})"
+                    ),
+                ));
+            }
+            let id = loop {
+                let candidate = self.next_handle.fetch_add(1, Ordering::Relaxed);
+                if candidate != 0
+                    && candidate != INVALID_HANDLE_VALUE
+                    && !reqs.contains_key(&candidate)
+                {
+                    break candidate;
+                }
+            };
+            let req_id = OverlappedRequestId(id);
+            let req = Arc::new(OverlappedRequestState::new(
+                req_id,
+                handle,
+                overlapped_ptr,
+                event_handle,
+            ));
+            reqs.insert(req_id.0, Arc::clone(&req));
+            (req_id, req)
+        };
         self.active_requests.fetch_add(1, Ordering::AcqRel);
 
         {
@@ -534,21 +649,34 @@ impl AsyncIoManager {
             let mut q = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if q.shutdown {
+            if q.shutdown || q.tasks.len() >= MAX_PENDING_IO_REQUESTS {
+                let is_shutdown = q.shutdown;
+                drop(q);
                 self.active_requests.fetch_sub(1, Ordering::AcqRel);
                 self.requests
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&req_id.0);
-                return Err(AlError::new(
-                    ErrorKind::Io,
-                    "hle::async_io",
-                    "AsyncIoManager is shutting down",
-                ));
+                return Err(if is_shutdown {
+                    AlError::new(
+                        ErrorKind::Io,
+                        "hle::async_io",
+                        "AsyncIoManager is shutting down",
+                    )
+                } else {
+                    AlError::new(
+                        ErrorKind::PolicyViolation,
+                        "hle::async_io",
+                        format!(
+                            "async I/O work queue cap ({MAX_PENDING_IO_REQUESTS}) reached (ERROR_NOT_ENOUGH_MEMORY={ERROR_NOT_ENOUGH_MEMORY})"
+                        ),
+                    )
+                });
             }
             q.tasks.push_back(AsyncReadTask {
                 request: req,
                 host_path,
+                file_size,
                 offset,
                 max_bytes,
                 port: port_state,
@@ -612,7 +740,7 @@ impl AsyncIoManager {
         }
         self.dequeue_completion_packets(
             port,
-            max_entries,
+            max_entries.min(MAX_IOCP_QUEUE_LEN),
             timeout_ms,
             "GetQueuedCompletionStatusEx",
             recorder,
@@ -704,6 +832,15 @@ impl AsyncIoManager {
 
     /// Cancels pending overlapped I/O issued by the calling thread on `handle` (`CancelIo` shim).
     pub fn cancel_io(&self, handle: VfsHandle, recorder: &FlightRecorder) -> Result<u32, AlError> {
+        if handle.0 == 0 || handle.0 == INVALID_HANDLE_VALUE {
+            return Err(AlError::invalid_input(
+                "hle::async_io",
+                format!(
+                    "CancelIo invalid file handle {} (ERROR_INVALID_HANDLE={ERROR_INVALID_HANDLE})",
+                    handle.0
+                ),
+            ));
+        }
         let caller = thread::current().id();
         let port_state = self.lookup_file_port_state(handle);
         let matching: Vec<Arc<OverlappedRequestState>> = {
@@ -765,6 +902,15 @@ impl AsyncIoManager {
         overlapped_ptr: Option<u64>,
         recorder: &FlightRecorder,
     ) -> Result<u32, AlError> {
+        if handle.0 == 0 || handle.0 == INVALID_HANDLE_VALUE {
+            return Err(AlError::invalid_input(
+                "hle::async_io",
+                format!(
+                    "CancelIoEx invalid file handle {} (ERROR_INVALID_HANDLE={ERROR_INVALID_HANDLE})",
+                    handle.0
+                ),
+            ));
+        }
         let port_state = self.lookup_file_port_state(handle);
 
         let matching: Vec<Arc<OverlappedRequestState>> = {
@@ -845,7 +991,7 @@ impl AsyncIoManager {
         let deadline = if !wait || timeout_ms == 0 || timeout_ms == INFINITE {
             None
         } else {
-            Some(Instant::now() + Duration::from_millis(u64::from(timeout_ms)))
+            Instant::now().checked_add(Duration::from_millis(u64::from(timeout_ms)))
         };
 
         let mut guard = req
@@ -870,7 +1016,7 @@ impl AsyncIoManager {
                 return Ok(res);
             }
 
-            if !wait {
+            if !wait || self.exiting.load(Ordering::Acquire) {
                 drop(guard);
                 recorder.record_hle_call(
                     "KERNEL32.dll",
@@ -964,6 +1110,9 @@ impl AsyncIoManager {
 
     /// Detaches and cleans up any IOCP association and finished requests for a closed [`VfsHandle`].
     pub fn on_vfs_handle_closed(&self, handle: VfsHandle, recorder: &FlightRecorder) {
+        if handle.0 == 0 || handle.0 == INVALID_HANDLE_VALUE {
+            return;
+        }
         let _ = self.cancel_io_ex(handle, None, recorder);
         self.file_ports
             .lock()
@@ -1118,7 +1267,7 @@ fn finalize_request(
     }
 
     if let Some((p, _)) = port {
-        p.push(pkt);
+        let _ = p.push(pkt);
     }
     true
 }
@@ -1145,7 +1294,10 @@ fn execute_read_task(
     let read_res = (|| -> Result<Vec<u8>, AlError> {
         let mut file = File::open(&task.host_path)?;
         file.seek(SeekFrom::Start(task.offset))?;
-        let mut out = Vec::with_capacity(task.max_bytes.min(1024 * 1024));
+        let remaining_in_file =
+            usize::try_from(task.file_size.saturating_sub(task.offset)).unwrap_or(usize::MAX);
+        let initial_cap = task.max_bytes.min(remaining_in_file).min(1024 * 1024);
+        let mut out = Vec::with_capacity(initial_cap);
         let mut scratch = vec![0u8; ASYNC_READ_CHUNK_BYTES.min(task.max_bytes.max(1))];
         let mut remaining = task.max_bytes;
 

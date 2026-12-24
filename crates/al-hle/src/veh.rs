@@ -40,6 +40,10 @@ pub const EXCEPTION_NONCONTINUABLE: u32 = 0x0000_0001;
 pub const EXCEPTION_MAXIMUM_PARAMETERS: usize = 15;
 /// Hard per-thread nested exception recursion cap preventing infinite handler loops.
 pub const MAX_NESTED_EXCEPTION_DEPTH: usize = 16;
+/// Maximum number of concurrently registered Vectored Exception Handlers (VEH).
+pub const MAX_VEH_HANDLERS: usize = 256;
+/// Maximum number of concurrently registered Vectored Continue Handlers (VCH).
+pub const MAX_VCH_HANDLERS: usize = 256;
 
 /// Opaque handle returned by [`VehManager::add_vectored_exception_handler`] or
 /// [`VehManager::add_vectored_continue_handler`].
@@ -160,6 +164,7 @@ pub struct VehManager {
 
 thread_local! {
     static VEH_NEST_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static VCH_NEST_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
 struct NestDepthGuard;
@@ -183,6 +188,33 @@ impl NestDepthGuard {
 impl Drop for NestDepthGuard {
     fn drop(&mut self) {
         VEH_NEST_DEPTH.with(|c| {
+            let cur = c.get();
+            c.set(cur.saturating_sub(1));
+        });
+    }
+}
+
+struct ContinueNestDepthGuard;
+
+impl ContinueNestDepthGuard {
+    fn enter() -> Result<Self, usize> {
+        let next = VCH_NEST_DEPTH.with(|c| {
+            let cur = c.get();
+            if cur >= MAX_NESTED_EXCEPTION_DEPTH {
+                Err(cur)
+            } else {
+                c.set(cur + 1);
+                Ok(cur + 1)
+            }
+        })?;
+        let _ = next;
+        Ok(Self)
+    }
+}
+
+impl Drop for ContinueNestDepthGuard {
+    fn drop(&mut self) {
+        VCH_NEST_DEPTH.with(|c| {
             let cur = c.get();
             c.set(cur.saturating_sub(1));
         });
@@ -217,16 +249,25 @@ impl VehManager {
 
     /// Win32 `AddVectoredExceptionHandler(First, Handler)`:
     /// if `first != 0`, prepends to the front of the chain; if `first == 0`, appends to the back.
+    /// Returns [`VehHandle::NULL`] when [`MAX_VEH_HANDLERS`] is already registered.
     pub fn add_vectored_exception_handler(&self, first: u32, handler: VehCallback) -> VehHandle {
-        let handle = self.alloc_handle();
-        let entry = VehEntry {
-            handle,
-            callback: handler,
-        };
         let mut guard = self
             .chain
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_VEH_HANDLERS {
+            return VehHandle::NULL;
+        }
+        let handle = loop {
+            let candidate = self.alloc_handle();
+            if !guard.iter().any(|e| e.handle == candidate) {
+                break candidate;
+            }
+        };
+        let entry = VehEntry {
+            handle,
+            callback: handler,
+        };
         if first != 0 {
             guard.push_front(entry);
         } else {
@@ -268,16 +309,25 @@ impl VehManager {
 
     /// Win32 `AddVectoredContinueHandler(First, Handler)`:
     /// if `first != 0`, prepends to the front of the continue chain; if `first == 0`, appends.
+    /// Returns [`VehHandle::NULL`] when [`MAX_VCH_HANDLERS`] is already registered.
     pub fn add_vectored_continue_handler(&self, first: u32, handler: VehCallback) -> VehHandle {
-        let handle = self.alloc_handle();
-        let entry = VehEntry {
-            handle,
-            callback: handler,
-        };
         let mut guard = self
             .continue_chain
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_VCH_HANDLERS {
+            return VehHandle::NULL;
+        }
+        let handle = loop {
+            let candidate = self.alloc_handle();
+            if !guard.iter().any(|e| e.handle == candidate) {
+                break candidate;
+            }
+        };
+        let entry = VehEntry {
+            handle,
+            callback: handler,
+        };
         if first != 0 {
             guard.push_front(entry);
         } else {
@@ -422,13 +472,20 @@ impl VehManager {
         }
     }
 
-    /// Dispatches registered Vectored Continue Handlers across a lock-free snapshot.
+    /// Dispatches registered Vectored Continue Handlers across a lock-free snapshot,
+    /// enforcing [`MAX_NESTED_EXCEPTION_DEPTH`] against recursive continue dispatch.
     /// Called automatically when a VEH handler resumes execution on a continuable exception.
     pub fn dispatch_continue_handlers(
         &self,
         record: &mut GuestExceptionRecord,
         context: &mut GuestContextRecord,
     ) -> VehDispatchResult {
+        let Ok(_depth_guard) = ContinueNestDepthGuard::enter() else {
+            self.recursion_guarded_count.fetch_add(1, Ordering::Relaxed);
+            return VehDispatchResult::NestedRecursionGuarded {
+                depth: MAX_NESTED_EXCEPTION_DEPTH,
+            };
+        };
         let snapshot: Vec<VehCallback> = {
             let guard = self
                 .continue_chain

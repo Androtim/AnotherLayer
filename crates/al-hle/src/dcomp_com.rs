@@ -13,7 +13,7 @@
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/dcomp/
 
 use crate::d3d12_com::{
-    D3D12ComBridge, Guid, E_INVALIDARG, E_NOINTERFACE, E_POINTER, IID_IUNKNOWN, S_OK,
+    D3D12ComBridge, Guid, E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER, IID_IUNKNOWN, S_OK,
 };
 use al_core::HleCallDisposition;
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,6 +24,19 @@ use std::sync::{Arc, Mutex};
 
 const DCOMP_DLL: &str = "dcomp.dll";
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
+
+/// Maximum number of DirectComposition HWND targets allowed per device.
+pub const MAX_DCOMP_TARGETS: usize = 1_024;
+/// Maximum number of DirectComposition visuals allowed per device.
+pub const MAX_DCOMP_VISUALS: usize = 16_384;
+/// Maximum number of direct child visuals allowed under a single visual.
+pub const MAX_DCOMP_CHILDREN_PER_VISUAL: usize = 4_096;
+/// Maximum visual tree nesting depth allowed per device.
+pub const MAX_DCOMP_TREE_DEPTH: usize = 128;
+/// Maximum surface width/height dimension accepted by `CreateSurface` / `CreateVirtualSurface`.
+pub const MAX_DCOMP_SURFACE_DIM: u32 = 16_384;
+/// Maximum transform count accepted by `CreateTransformGroup` / `CreateTransform3DGroup`.
+pub const MAX_DCOMP_TRANSFORM_GROUP_ITEMS: u32 = 1_024;
 
 // ---- Public DirectComposition Interface IIDs (`dcomp.h`, Windows SDK 10.0.22000.0) ----
 
@@ -181,6 +194,7 @@ struct DcompTargetState {
 struct DcompVisualState {
     content_ptr: usize,
     content_is_addrefed_swapchain: bool,
+    parent: Option<u64>,
     children: Vec<u64>,
     offset_x: f32,
     offset_y: f32,
@@ -196,6 +210,7 @@ impl Default for DcompVisualState {
         Self {
             content_ptr: 0,
             content_is_addrefed_swapchain: false,
+            parent: None,
             children: Vec::new(),
             offset_x: 0.0,
             offset_y: 0.0,
@@ -263,9 +278,12 @@ impl DcompDeviceState {
                 let Some(root_id) = root_opt else {
                     continue;
                 };
-                let mut stack = vec![root_id];
+                let mut stack = vec![(root_id, 0usize)];
                 let mut visited = BTreeSet::new();
-                while let Some(vid) = stack.pop() {
+                while let Some((vid, depth)) = stack.pop() {
+                    if depth > MAX_DCOMP_TREE_DEPTH || visited.len() >= MAX_DCOMP_VISUALS {
+                        continue;
+                    }
                     if !visited.insert(vid) {
                         continue;
                     }
@@ -273,8 +291,10 @@ impl DcompDeviceState {
                         if vis.content_ptr != 0 {
                             out.push((vis.content_ptr, hwnd));
                         }
-                        for &child in vis.children.iter().rev() {
-                            stack.push(child);
+                        if depth < MAX_DCOMP_TREE_DEPTH {
+                            for &child in vis.children.iter().rev() {
+                                stack.push((child, depth + 1));
+                            }
                         }
                     }
                 }
@@ -367,8 +387,15 @@ unsafe fn addref_com_raw(p: *mut c_void) {
     if !is_valid_mut_ptr(p) {
         return;
     }
-    let vtbl = *(p as *const *const *const c_void);
-    let add_ref: unsafe extern "win64" fn(*mut c_void) -> u32 = std::mem::transmute(*vtbl.add(1));
+    let vtbl = ptr::read_unaligned(p as *const *const *const c_void);
+    if !is_valid_ptr(vtbl) {
+        return;
+    }
+    let fn_ptr = ptr::read_unaligned(vtbl.add(1));
+    if !is_valid_ptr(fn_ptr) {
+        return;
+    }
+    let add_ref: unsafe extern "win64" fn(*mut c_void) -> u32 = std::mem::transmute(fn_ptr);
     let _ = add_ref(p);
 }
 
@@ -377,8 +404,15 @@ unsafe fn addref_com_raw(p: *mut c_void) {
     if !is_valid_mut_ptr(p) {
         return;
     }
-    let vtbl = *(p as *const *const *const c_void);
-    let add_ref: unsafe extern "C" fn(*mut c_void) -> u32 = std::mem::transmute(*vtbl.add(1));
+    let vtbl = ptr::read_unaligned(p as *const *const *const c_void);
+    if !is_valid_ptr(vtbl) {
+        return;
+    }
+    let fn_ptr = ptr::read_unaligned(vtbl.add(1));
+    if !is_valid_ptr(fn_ptr) {
+        return;
+    }
+    let add_ref: unsafe extern "C" fn(*mut c_void) -> u32 = std::mem::transmute(fn_ptr);
     let _ = add_ref(p);
 }
 
@@ -387,8 +421,15 @@ unsafe fn release_com_raw(p: *mut c_void) {
     if !is_valid_mut_ptr(p) {
         return;
     }
-    let vtbl = *(p as *const *const *const c_void);
-    let release: unsafe extern "win64" fn(*mut c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
+    let vtbl = ptr::read_unaligned(p as *const *const *const c_void);
+    if !is_valid_ptr(vtbl) {
+        return;
+    }
+    let fn_ptr = ptr::read_unaligned(vtbl.add(2));
+    if !is_valid_ptr(fn_ptr) {
+        return;
+    }
+    let release: unsafe extern "win64" fn(*mut c_void) -> u32 = std::mem::transmute(fn_ptr);
     let _ = release(p);
 }
 
@@ -397,8 +438,15 @@ unsafe fn release_com_raw(p: *mut c_void) {
     if !is_valid_mut_ptr(p) {
         return;
     }
-    let vtbl = *(p as *const *const *const c_void);
-    let release: unsafe extern "C" fn(*mut c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
+    let vtbl = ptr::read_unaligned(p as *const *const *const c_void);
+    if !is_valid_ptr(vtbl) {
+        return;
+    }
+    let fn_ptr = ptr::read_unaligned(vtbl.add(2));
+    if !is_valid_ptr(fn_ptr) {
+        return;
+    }
+    let release: unsafe extern "C" fn(*mut c_void) -> u32 = std::mem::transmute(fn_ptr);
     let _ = release(p);
 }
 
@@ -484,7 +532,7 @@ unsafe fn qi_impl(this: *mut DcompComObject, riid: *const Guid, ppv: *mut *mut c
     if !is_valid_mut_ptr(ppv) {
         return E_POINTER;
     }
-    *ppv = ptr::null_mut();
+    ptr::write_unaligned(ppv, ptr::null_mut());
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
@@ -494,7 +542,7 @@ unsafe fn qi_impl(this: *mut DcompComObject, riid: *const Guid, ppv: *mut *mut c
     let iid = ptr::read_unaligned(riid);
     if supports_iid(&obj.payload, &iid) {
         let _ = saturating_add_ref(&obj.ref_count);
-        *ppv = this.cast();
+        ptr::write_unaligned(ppv, this.cast());
         return S_OK;
     }
     let is_dev = matches!(
@@ -515,7 +563,7 @@ unsafe fn qi_impl(this: *mut DcompComObject, riid: *const Guid, ppv: *mut *mut c
         } else {
             DcompPayload::Device2(s)
         };
-        *ppv = alloc_obj(payload).cast();
+        ptr::write_unaligned(ppv, alloc_obj(payload).cast());
         return S_OK;
     }
     E_NOINTERFACE
@@ -532,14 +580,28 @@ unsafe fn release_impl(this: *mut DcompComObject) -> u32 {
     let Some(obj) = valid_obj(this) else {
         return 0;
     };
-    let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
-    if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        ptr::write_unaligned(ptr::addr_of_mut!((*this).magic), 0);
-        drop(Box::from_raw(this));
-        return 0;
+    let mut cur = obj.ref_count.load(Ordering::Relaxed);
+    loop {
+        if cur == 0 {
+            return 0;
+        }
+        let next = cur - 1;
+        match obj
+            .ref_count
+            .compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed)
+        {
+            Ok(_) => {
+                if next == 0 {
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    ptr::write_unaligned(ptr::addr_of_mut!((*this).magic), 0);
+                    drop(Box::from_raw(this));
+                    return 0;
+                }
+                return next;
+            }
+            Err(actual) => cur = actual,
+        }
     }
-    prev.saturating_sub(1)
 }
 
 // ---- Device Methods ----
@@ -603,11 +665,11 @@ unsafe fn dev_create_target_for_hwnd_impl(
     if !is_valid_mut_ptr(pp_target) {
         return E_POINTER;
     }
-    *pp_target = ptr::null_mut();
+    ptr::write_unaligned(pp_target, ptr::null_mut());
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if hwnd == 0 {
+    if hwnd == 0 || hwnd == u64::MAX {
         return E_INVALIDARG;
     }
     let state = Arc::clone(obj.payload.state());
@@ -616,6 +678,9 @@ unsafe fn dev_create_target_for_hwnd_impl(
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.targets.len() >= MAX_DCOMP_TARGETS {
+            return E_OUTOFMEMORY;
+        }
         let Some(next) = inner.next_id.checked_add(1) else {
             return E_INVALIDARG;
         };
@@ -633,7 +698,10 @@ unsafe fn dev_create_target_for_hwnd_impl(
         id
     };
     state.record("IDCompositionDesktopDevice::CreateTargetForHwnd");
-    *pp_target = alloc_obj(DcompPayload::Target { state, id }).cast();
+    ptr::write_unaligned(
+        pp_target,
+        alloc_obj(DcompPayload::Target { state, id }).cast(),
+    );
     S_OK
 }
 
@@ -641,7 +709,7 @@ unsafe fn dev_create_visual_impl(this: *mut DcompComObject, pp_visual: *mut *mut
     if !is_valid_mut_ptr(pp_visual) {
         return E_POINTER;
     }
-    *pp_visual = ptr::null_mut();
+    ptr::write_unaligned(pp_visual, ptr::null_mut());
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
@@ -651,6 +719,9 @@ unsafe fn dev_create_visual_impl(this: *mut DcompComObject, pp_visual: *mut *mut
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.visuals.len() >= MAX_DCOMP_VISUALS {
+            return E_OUTOFMEMORY;
+        }
         let Some(next) = inner.next_id.checked_add(1) else {
             return E_INVALIDARG;
         };
@@ -660,7 +731,10 @@ unsafe fn dev_create_visual_impl(this: *mut DcompComObject, pp_visual: *mut *mut
         id
     };
     state.record("IDCompositionDevice::CreateVisual");
-    *pp_visual = alloc_obj(DcompPayload::Visual { state, id }).cast();
+    ptr::write_unaligned(
+        pp_visual,
+        alloc_obj(DcompPayload::Visual { state, id }).cast(),
+    );
     S_OK
 }
 
@@ -679,14 +753,17 @@ unsafe fn dev_create_generic_1_impl(this: *mut DcompComObject, pp_out: *mut *mut
     if !is_valid_mut_ptr(pp_out) {
         return E_POINTER;
     }
-    *pp_out = ptr::null_mut();
+    ptr::write_unaligned(pp_out, ptr::null_mut());
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    *pp_out = alloc_obj(DcompPayload::GenericObj {
-        state: Arc::clone(obj.payload.state()),
-    })
-    .cast();
+    ptr::write_unaligned(
+        pp_out,
+        alloc_obj(DcompPayload::GenericObj {
+            state: Arc::clone(obj.payload.state()),
+        })
+        .cast(),
+    );
     S_OK
 }
 
@@ -700,29 +777,71 @@ unsafe fn dev_create_surface_factory_impl(
 
 unsafe fn dev_create_surface_impl(
     this: *mut DcompComObject,
-    _w: u32,
-    _h: u32,
+    w: u32,
+    h: u32,
     _fmt: u32,
     _alpha: u32,
     pp_out: *mut *mut c_void,
 ) -> i32 {
+    if !is_valid_mut_ptr(pp_out) {
+        return E_POINTER;
+    }
+    ptr::write_unaligned(pp_out, ptr::null_mut());
+    if w == 0 || h == 0 || w > MAX_DCOMP_SURFACE_DIM || h > MAX_DCOMP_SURFACE_DIM {
+        return E_INVALIDARG;
+    }
+    dev_create_generic_1_impl(this, pp_out)
+}
+
+unsafe fn dev_create_virtual_surface_impl(
+    this: *mut DcompComObject,
+    w: u32,
+    h: u32,
+    _fmt: u32,
+    _alpha: u32,
+    pp_out: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(pp_out) {
+        return E_POINTER;
+    }
+    ptr::write_unaligned(pp_out, ptr::null_mut());
+    if w > MAX_DCOMP_SURFACE_DIM || h > MAX_DCOMP_SURFACE_DIM {
+        return E_INVALIDARG;
+    }
     dev_create_generic_1_impl(this, pp_out)
 }
 
 unsafe fn dev_create_surface_from_handle_impl(
     this: *mut DcompComObject,
-    _handle: u64,
+    handle: u64,
     pp_out: *mut *mut c_void,
 ) -> i32 {
+    if !is_valid_mut_ptr(pp_out) {
+        return E_POINTER;
+    }
+    ptr::write_unaligned(pp_out, ptr::null_mut());
+    if handle == 0 || handle == u64::MAX {
+        return E_INVALIDARG;
+    }
     dev_create_generic_1_impl(this, pp_out)
 }
 
 unsafe fn dev_create_transform_group_impl(
     this: *mut DcompComObject,
-    _items: *const *mut c_void,
-    _count: u32,
+    items: *const *mut c_void,
+    count: u32,
     pp_out: *mut *mut c_void,
 ) -> i32 {
+    if !is_valid_mut_ptr(pp_out) {
+        return E_POINTER;
+    }
+    ptr::write_unaligned(pp_out, ptr::null_mut());
+    if count > MAX_DCOMP_TRANSFORM_GROUP_ITEMS {
+        return E_INVALIDARG;
+    }
+    if count > 0 && !is_valid_ptr(items) {
+        return E_INVALIDARG;
+    }
     dev_create_generic_1_impl(this, pp_out)
 }
 
@@ -931,6 +1050,9 @@ unsafe fn vis_set_content_impl(this: *mut DcompComObject, p_content: *mut c_void
     let DcompPayload::Visual { state, id } = &obj.payload else {
         return E_INVALIDARG;
     };
+    if !p_content.is_null() && !is_valid_mut_ptr(p_content) {
+        return E_INVALIDARG;
+    }
     let is_sc = !p_content.is_null() && D3D12ComBridge::is_guest_swapchain_ptr(p_content);
     if is_sc {
         addref_com_raw(p_content);
@@ -984,6 +1106,43 @@ fn is_descendant_or_self(
         }
     }
     false
+}
+
+fn visual_ancestor_depth(visuals: &BTreeMap<u64, DcompVisualState>, start: u64) -> usize {
+    let mut depth = 0usize;
+    let mut cur = start;
+    let mut visited = BTreeSet::new();
+    while let Some(parent_id) = visuals.get(&cur).and_then(|v| v.parent) {
+        if !visited.insert(parent_id) || depth > MAX_DCOMP_TREE_DEPTH {
+            return MAX_DCOMP_TREE_DEPTH + 1;
+        }
+        depth += 1;
+        cur = parent_id;
+    }
+    depth
+}
+
+fn visual_subtree_height(visuals: &BTreeMap<u64, DcompVisualState>, root: u64) -> usize {
+    let mut max_h = 0usize;
+    let mut stack = vec![(root, 0usize)];
+    let mut visited = BTreeSet::new();
+    while let Some((cur, h)) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        if h > max_h {
+            max_h = h;
+        }
+        if h > MAX_DCOMP_TREE_DEPTH {
+            return MAX_DCOMP_TREE_DEPTH + 1;
+        }
+        if let Some(v) = visuals.get(&cur) {
+            for &ch in &v.children {
+                stack.push((ch, h + 1));
+            }
+        }
+    }
+    max_h
 }
 
 unsafe fn vis_add_visual_impl(
@@ -1040,12 +1199,27 @@ unsafe fn vis_add_visual_impl(
         return E_INVALIDARG;
     }
     // Reject if child is already parented under this visual or any other visual.
-    if inner.visuals.values().any(|vis| vis.children.contains(cid)) {
+    if inner.visuals.get(cid).is_some_and(|c| c.parent.is_some())
+        || inner.visuals.values().any(|vis| vis.children.contains(cid))
+    {
         return E_INVALIDARG;
     }
     // Reject ancestor cycles (adding an ancestor of `this` as a child).
     if is_descendant_or_self(&inner.visuals, *cid, *id) {
         return E_INVALIDARG;
+    }
+    // Enforce max tree depth and per-visual child count caps.
+    let parent_depth = visual_ancestor_depth(&inner.visuals, *id);
+    let child_height = visual_subtree_height(&inner.visuals, *cid);
+    if parent_depth.saturating_add(1).saturating_add(child_height) > MAX_DCOMP_TREE_DEPTH {
+        return E_INVALIDARG;
+    }
+    if inner
+        .visuals
+        .get(id)
+        .is_some_and(|v| v.children.len() >= MAX_DCOMP_CHILDREN_PER_VISUAL)
+    {
+        return E_OUTOFMEMORY;
     }
     let Some(v) = inner.visuals.get_mut(id) else {
         return E_INVALIDARG;
@@ -1060,6 +1234,9 @@ unsafe fn vis_add_visual_impl(
         v.children.push(*cid);
     } else {
         v.children.insert(0, *cid);
+    }
+    if let Some(c) = inner.visuals.get_mut(cid) {
+        c.parent = Some(*id);
     }
     drop(inner);
     state.record("IDCompositionVisual::AddVisual");
@@ -1097,6 +1274,9 @@ unsafe fn vis_remove_visual_impl(this: *mut DcompComObject, p_child: *mut DcompC
         return E_INVALIDARG;
     };
     v.children.remove(pos);
+    if let Some(c) = inner.visuals.get_mut(cid) {
+        c.parent = None;
+    }
     S_OK
 }
 
@@ -1111,10 +1291,17 @@ unsafe fn vis_remove_all_visuals_impl(this: *mut DcompComObject) -> i32 {
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(v) = inner.visuals.get_mut(id) else {
-        return E_INVALIDARG;
+    let removed: Vec<u64> = {
+        let Some(v) = inner.visuals.get_mut(id) else {
+            return E_INVALIDARG;
+        };
+        std::mem::take(&mut v.children)
     };
-    v.children.clear();
+    for cid in removed {
+        if let Some(c) = inner.visuals.get_mut(&cid) {
+            c.parent = None;
+        }
+    }
     S_OK
 }
 
@@ -1136,6 +1323,7 @@ dcomp_fn!(dc_check(this: *mut DcompComObject, p: *mut i32) -> i32 => dev_check_d
 dcomp_fn!(dc_gen1(this: *mut DcompComObject, pp: *mut *mut c_void) -> i32 => dev_create_generic_1_impl);
 dcomp_fn!(dc_sfac(this: *mut DcompComObject, dev: *mut c_void, pp: *mut *mut c_void) -> i32 => dev_create_surface_factory_impl);
 dcomp_fn!(dc_surf(this: *mut DcompComObject, w: u32, h: u32, f: u32, a: u32, pp: *mut *mut c_void) -> i32 => dev_create_surface_impl);
+dcomp_fn!(dc_vsurf(this: *mut DcompComObject, w: u32, h: u32, f: u32, a: u32, pp: *mut *mut c_void) -> i32 => dev_create_virtual_surface_impl);
 dcomp_fn!(dc_shnd(this: *mut DcompComObject, h: u64, pp: *mut *mut c_void) -> i32 => dev_create_surface_from_handle_impl);
 dcomp_fn!(dc_tgrp(this: *mut DcompComObject, it: *const *mut c_void, n: u32, pp: *mut *mut c_void) -> i32 => dev_create_transform_group_impl);
 
@@ -1173,7 +1361,7 @@ static VTBL_DCOMP_DEVICE: ComVTable<27> = ComVTable([
     dc_target as *const () as *const c_void, // 6: CreateTargetForHwnd
     dc_visual as *const () as *const c_void, // 7: CreateVisual
     dc_surf as *const () as *const c_void,   // 8: CreateSurface
-    dc_surf as *const () as *const c_void,   // 9: CreateVirtualSurface
+    dc_vsurf as *const () as *const c_void,  // 9: CreateVirtualSurface
     dc_shnd as *const () as *const c_void,   // 10: CreateSurfaceFromHandle
     dc_shnd as *const () as *const c_void,   // 11: CreateSurfaceFromHwnd
     gen1(),                                  // 12: CreateTranslateTransform
@@ -1204,7 +1392,7 @@ static VTBL_DCOMP_DEVICE2: ComVTable<24> = ComVTable([
     dc_visual as *const () as *const c_void, // 6: CreateVisual
     dc_sfac as *const () as *const c_void,   // 7: CreateSurfaceFactory
     dc_surf as *const () as *const c_void,   // 8: CreateSurface
-    dc_surf as *const () as *const c_void,   // 9: CreateVirtualSurface
+    dc_vsurf as *const () as *const c_void,  // 9: CreateVirtualSurface
     gen1(),                                  // 10: CreateTranslateTransform
     gen1(),                                  // 11: CreateScaleTransform
     gen1(),                                  // 12: CreateRotateTransform
@@ -1232,7 +1420,7 @@ static VTBL_DCOMP_DESKTOP_DEVICE: ComVTable<27> = ComVTable([
     dc_visual as *const () as *const c_void, // 6: CreateVisual
     dc_sfac as *const () as *const c_void,   // 7: CreateSurfaceFactory
     dc_surf as *const () as *const c_void,   // 8: CreateSurface
-    dc_surf as *const () as *const c_void,   // 9: CreateVirtualSurface
+    dc_vsurf as *const () as *const c_void,  // 9: CreateVirtualSurface
     gen1(),                                  // 10: CreateTranslateTransform
     gen1(),                                  // 11: CreateScaleTransform
     gen1(),                                  // 12: CreateRotateTransform
@@ -1263,7 +1451,7 @@ static VTBL_DCOMP_DEVICE3: ComVTable<37> = ComVTable([
     dc_visual as *const () as *const c_void, // 6: CreateVisual
     dc_sfac as *const () as *const c_void,   // 7: CreateSurfaceFactory
     dc_surf as *const () as *const c_void,   // 8: CreateSurface
-    dc_surf as *const () as *const c_void,   // 9: CreateVirtualSurface
+    dc_vsurf as *const () as *const c_void,  // 9: CreateVirtualSurface
     gen1(),                                  // 10: CreateTranslateTransform
     gen1(),                                  // 11: CreateScaleTransform
     gen1(),                                  // 12: CreateRotateTransform
@@ -1357,7 +1545,7 @@ unsafe fn create_dcomp_device_common(
     if !is_valid_mut_ptr(dcomposition_device) {
         return E_POINTER;
     }
-    *dcomposition_device = ptr::null_mut();
+    ptr::write_unaligned(dcomposition_device, ptr::null_mut());
     if !is_valid_ptr(iid) {
         return E_INVALIDARG;
     }
@@ -1380,7 +1568,7 @@ unsafe fn create_dcomp_device_common(
         // callers can immediately QI to IDCompositionDesktopDevice or Device3.
         DcompPayload::DesktopDevice(state)
     };
-    *dcomposition_device = alloc_obj(payload).cast();
+    ptr::write_unaligned(dcomposition_device, alloc_obj(payload).cast());
     S_OK
 }
 

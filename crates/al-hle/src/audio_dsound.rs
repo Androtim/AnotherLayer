@@ -17,7 +17,7 @@ use crate::d3d12_com::{
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 fn dsound_trace_enabled() -> bool {
@@ -60,6 +60,17 @@ const DSBSIZE_MAX: usize = 0x0FFF_FFFF;
 const MAX_SANDBOX_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_PRIMARY_BUFFER_BYTES: usize = 65_536;
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
+#[cfg(target_arch = "x86_64")]
+const MAX_VALID_GUEST_PTR: usize = 0x0000_7FFF_FFFF_FFFF;
+#[cfg(not(target_arch = "x86_64"))]
+const MAX_VALID_GUEST_PTR: usize = usize::MAX;
+
+/// Maximum number of DirectSound effect slots accepted in `SetFX` / `AcquireResources` / `GetFXStatus`.
+pub const MAX_DSOUND_FX_COUNT: u32 = 64;
+/// Maximum number of live playback sound buffers allowed per `IDirectSound` device.
+pub const MAX_DSOUND_BUFFERS_PER_DEVICE: usize = 256;
+/// Maximum number of live capture buffers allowed per `IDirectSoundCapture` device.
+pub const MAX_DSOUND_CAPTURE_BUFFERS_PER_DEVICE: usize = 64;
 
 const DSOUND_COM_MAGIC: u64 = 0x414C_4453_4E44_3038; // "ALDSND08"
 
@@ -179,12 +190,50 @@ pub fn dsound_telemetry() -> (usize, usize, usize) {
 
 #[inline]
 fn valid_ptr<T>(p: *const T) -> bool {
-    !p.is_null() && (p as usize) >= MIN_VALID_GUEST_PTR
+    let addr = p as usize;
+    (MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr)
 }
 
 #[inline]
 fn valid_mut_ptr<T>(p: *mut T) -> bool {
-    !p.is_null() && (p as usize) >= MIN_VALID_GUEST_PTR
+    let addr = p as usize;
+    (MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr)
+}
+
+unsafe fn parse_dsound_wave_format(fmt_ptr: *const c_void) -> Result<ParsedWaveFormat, i32> {
+    if !valid_ptr(fmt_ptr) {
+        return Err(DSERR_INVALIDPARAM);
+    }
+    parse_wave_format_ex(fmt_ptr).map_err(|_| DSERR_BADFORMAT)
+}
+
+struct BufferCountGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl BufferCountGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Relaxed);
+        loop {
+            if cur >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => {
+                    return Some(Self {
+                        counter: Arc::clone(counter),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for BufferCountGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 // ---- Win64 COM callback typedefs ----
@@ -355,6 +404,7 @@ struct DsDeviceState {
     coop_level: u32,
     speaker_config: u32,
     primary_format: ParsedWaveFormat,
+    live_buffers: Arc<AtomicUsize>,
     initialized: bool,
 }
 
@@ -383,10 +433,12 @@ struct DsBufferState {
     pending_locks: Vec<PendingLock>,
     decode_scratch: Vec<f32>,
     mix_scratch: Vec<f32>,
+    _count_guard: BufferCountGuard,
     initialized: bool,
 }
 
 struct DsCaptureDeviceState {
+    live_buffers: Arc<AtomicUsize>,
     initialized: bool,
 }
 
@@ -398,6 +450,7 @@ struct DsCaptureBufferState {
     looping: bool,
     start_time: Option<Instant>,
     base_cursor: usize,
+    _count_guard: BufferCountGuard,
     initialized: bool,
 }
 
@@ -420,11 +473,18 @@ impl DsBufferState {
         if self.playing {
             if let Some(started) = self.play_start {
                 let elapsed = started.elapsed().as_secs_f64();
-                let advance = (elapsed * self.byte_rate()) as usize;
+                let rate = self.byte_rate();
+                let raw_adv =
+                    if elapsed.is_finite() && elapsed >= 0.0 && rate.is_finite() && rate > 0.0 {
+                        (elapsed * rate).min(usize::MAX as f64) as usize
+                    } else {
+                        0
+                    };
                 let align = usize::from(self.format.block_align.max(1));
-                let aligned_advance = (advance / align) * align;
+                let aligned_advance = (raw_adv / align) * align;
                 if self.looping {
-                    play_pos = self.base_cursor.wrapping_add(aligned_advance) % total;
+                    let rem = aligned_advance % total;
+                    play_pos = (play_pos + rem) % total;
                 } else {
                     let next = self.base_cursor.saturating_add(aligned_advance);
                     if next >= total {
@@ -438,7 +498,12 @@ impl DsBufferState {
                 }
             }
         }
-        let lead = ((self.byte_rate() * 0.015) as usize).min(total / 4);
+        let lead_f = self.byte_rate() * 0.015;
+        let lead = if lead_f.is_finite() && lead_f >= 0.0 {
+            (lead_f.min(usize::MAX as f64) as usize).min(total / 4)
+        } else {
+            0
+        };
         let align = usize::from(self.format.block_align.max(1));
         let aligned_lead = (lead / align) * align;
         let write_pos = if self.playing {
@@ -513,13 +578,19 @@ impl DsCaptureBufferState {
         let mut pos = self.base_cursor % total;
         if self.capturing {
             if let Some(started) = self.start_time {
+                let elapsed = started.elapsed().as_secs_f64();
                 let rate = f64::from(self.format.sample_rate_hz)
                     * f64::from(self.format.block_align.max(1));
-                let adv = (started.elapsed().as_secs_f64() * rate) as usize;
+                let adv = if elapsed.is_finite() && elapsed >= 0.0 && rate.is_finite() && rate > 0.0
+                {
+                    (elapsed * rate).min(usize::MAX as f64) as usize
+                } else {
+                    0
+                };
                 let align = usize::from(self.format.block_align.max(1));
                 let aligned = (adv / align) * align;
                 pos = if self.looping {
-                    self.base_cursor.wrapping_add(aligned) % total
+                    (pos + (aligned % total)) % total
                 } else {
                     self.base_cursor
                         .saturating_add(aligned)
@@ -532,14 +603,15 @@ impl DsCaptureBufferState {
 }
 
 unsafe fn as_ds_obj<'a>(this: *mut c_void) -> Option<&'a DsComObject> {
-    if !valid_ptr(this) {
+    if !valid_ptr(this) || (this as usize) % std::mem::align_of::<DsComObject>() != 0 {
         return None;
     }
-    let obj = &*(this.cast::<DsComObject>());
-    if obj.magic != DSOUND_COM_MAGIC {
+    let typed = this.cast::<DsComObject>();
+    let magic = ptr::read_unaligned(ptr::addr_of!((*typed).magic));
+    if magic != DSOUND_COM_MAGIC {
         return None;
     }
-    Some(obj)
+    Some(&*typed)
 }
 
 fn alloc_ds_obj(vtable: *const *const c_void, payload: DsObjectPayload) -> *mut c_void {
@@ -555,28 +627,54 @@ fn alloc_ds_obj(vtable: *const *const c_void, payload: DsObjectPayload) -> *mut 
 
 // ---- Shared IUnknown methods ----
 
+#[inline]
+fn saturating_add_ref(ref_count: &AtomicU32) -> u32 {
+    let mut cur = ref_count.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(1) else {
+            return u32::MAX;
+        };
+        match ref_count.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 unsafe extern "win64" fn ds_add_ref(this: *mut c_void) -> u32 {
     let Some(obj) = as_ds_obj(this) else {
         return 0;
     };
-    obj.ref_count
-        .fetch_add(1, Ordering::Relaxed)
-        .saturating_add(1)
+    saturating_add_ref(&obj.ref_count)
 }
 
 unsafe extern "win64" fn ds_release(this: *mut c_void) -> u32 {
     let Some(obj) = as_ds_obj(this) else {
         return 0;
     };
-    let prev = obj.ref_count.fetch_sub(1, Ordering::AcqRel);
-    if prev == 1 {
-        let mut boxed = Box::from_raw(this.cast::<DsComObject>());
-        boxed.magic = 0;
-        drop(boxed);
-        LIVE_COM_OBJECTS.fetch_sub(1, Ordering::Relaxed);
-        return 0;
+    let mut cur = obj.ref_count.load(Ordering::Relaxed);
+    loop {
+        if cur == 0 {
+            return 0;
+        }
+        let next = cur - 1;
+        match obj
+            .ref_count
+            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
+        {
+            Ok(_) => {
+                if next == 0 {
+                    let mut boxed = Box::from_raw(this.cast::<DsComObject>());
+                    boxed.magic = 0;
+                    drop(boxed);
+                    LIVE_COM_OBJECTS.fetch_sub(1, Ordering::Relaxed);
+                    return 0;
+                }
+                return next;
+            }
+            Err(actual) => cur = actual,
+        }
     }
-    prev.saturating_sub(1)
 }
 
 unsafe extern "win64" fn ds_query_interface(
@@ -606,8 +704,8 @@ unsafe extern "win64" fn ds_query_interface(
             }
         };
     if ok {
-        obj.ref_count.fetch_add(1, Ordering::Relaxed);
-        *ppv = this;
+        let _ = saturating_add_ref(&obj.ref_count);
+        ptr::write_unaligned(ppv, this);
         DS_OK
     } else {
         DSERR_NOINTERFACE
@@ -640,30 +738,37 @@ unsafe extern "win64" fn ds_create_sound_buffer(
         return DSERR_INVALIDPARAM;
     }
     let is_primary = (desc.dw_flags & DSBCAPS_PRIMARYBUFFER) != 0;
-    let primary_fmt = dev_mtx
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .primary_format;
+    let (primary_fmt, live_buffers) = {
+        let dev = dev_mtx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (dev.primary_format, Arc::clone(&dev.live_buffers))
+    };
     let (format, buf_bytes) = if is_primary {
-        let fmt = if valid_ptr(desc.lpwfx_format) {
-            match parse_wave_format_ex(desc.lpwfx_format) {
-                Ok(f) => f,
-                Err(_) => return DSERR_BADFORMAT,
-            }
-        } else {
+        let fmt = if desc.lpwfx_format.is_null() {
             primary_fmt
+        } else {
+            match parse_dsound_wave_format(desc.lpwfx_format) {
+                Ok(f) => f,
+                Err(hr) => return hr,
+            }
         };
         (fmt, DEFAULT_PRIMARY_BUFFER_BYTES)
     } else {
-        let fmt = match parse_wave_format_ex(desc.lpwfx_format) {
+        let fmt = match parse_dsound_wave_format(desc.lpwfx_format) {
             Ok(f) => f,
-            Err(_) => return DSERR_BADFORMAT,
+            Err(hr) => return hr,
         };
         let requested = desc.dw_buffer_bytes as usize;
         if !(DSBSIZE_MIN..=DSBSIZE_MAX).contains(&requested) {
             return DSERR_INVALIDPARAM;
         }
         (fmt, requested.min(MAX_SANDBOX_BUFFER_BYTES))
+    };
+    let Some(count_guard) =
+        BufferCountGuard::try_acquire(&live_buffers, MAX_DSOUND_BUFFERS_PER_DEVICE)
+    else {
+        return DSERR_OUTOFMEMORY;
     };
 
     let silence_byte = if format.format_tag == 1 && format.bits_per_sample == 8 {
@@ -690,6 +795,7 @@ unsafe extern "win64" fn ds_create_sound_buffer(
             pending_locks: Vec::new(),
             decode_scratch: Vec::new(),
             mix_scratch: Vec::new(),
+            _count_guard: count_guard,
             initialized: true,
         })),
     );
@@ -705,8 +811,11 @@ unsafe extern "win64" fn ds_create_sound_buffer(
 }
 
 unsafe extern "win64" fn ds_get_caps(this: *mut c_void, caps_ptr: *mut DsCaps) -> i32 {
-    if as_ds_obj(this).is_none() || !valid_mut_ptr(caps_ptr) {
+    let (Some(obj), true) = (as_ds_obj(this), valid_mut_ptr(caps_ptr)) else {
         return DSERR_INVALIDPARAM;
+    };
+    if !matches!(obj.payload, DsObjectPayload::Device(_)) {
+        return DSERR_INVALIDCALL;
     }
     let size = ptr::read_unaligned(&(*caps_ptr).dw_size);
     if size < std::mem::size_of::<DsCaps>() as u32 {
@@ -741,19 +850,36 @@ unsafe extern "win64" fn ds_duplicate_sound_buffer(
     if !valid_mut_ptr(pp_dst) {
         return E_POINTER;
     }
-    *pp_dst = ptr::null_mut();
-    if as_ds_obj(this).is_none() {
+    ptr::write_unaligned(pp_dst, ptr::null_mut());
+    let Some(dev_obj) = as_ds_obj(this) else {
         return DSERR_INVALIDPARAM;
-    }
+    };
+    let DsObjectPayload::Device(dev_mtx) = &dev_obj.payload else {
+        return DSERR_INVALIDCALL;
+    };
     let Some(src_obj) = as_ds_obj(src_buf) else {
         return DSERR_INVALIDPARAM;
     };
     let DsObjectPayload::Buffer(mtx) = &src_obj.payload else {
         return DSERR_INVALIDPARAM;
     };
+    let live_buffers = Arc::clone(
+        &dev_mtx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .live_buffers,
+    );
     let st = mtx
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if st.is_primary {
+        return DSERR_INVALIDCALL;
+    }
+    let Some(count_guard) =
+        BufferCountGuard::try_acquire(&live_buffers, MAX_DSOUND_BUFFERS_PER_DEVICE)
+    else {
+        return DSERR_OUTOFMEMORY;
+    };
     let dup = alloc_ds_obj(
         ds_buffer_vtable(),
         DsObjectPayload::Buffer(Mutex::new(DsBufferState {
@@ -772,11 +898,12 @@ unsafe extern "win64" fn ds_duplicate_sound_buffer(
             pending_locks: Vec::new(),
             decode_scratch: Vec::new(),
             mix_scratch: Vec::new(),
+            _count_guard: count_guard,
             initialized: true,
         })),
     );
     TOTAL_BUFFERS_CREATED.fetch_add(1, Ordering::Relaxed);
-    *pp_dst = dup;
+    ptr::write_unaligned(pp_dst, dup);
     DS_OK
 }
 
@@ -802,10 +929,13 @@ unsafe extern "win64" fn ds_set_cooperative_level(
 }
 
 unsafe extern "win64" fn ds_compact(this: *mut c_void) -> i32 {
-    if as_ds_obj(this).is_some() {
+    let Some(obj) = as_ds_obj(this) else {
+        return DSERR_INVALIDPARAM;
+    };
+    if matches!(obj.payload, DsObjectPayload::Device(_)) {
         DS_OK
     } else {
-        DSERR_INVALIDPARAM
+        DSERR_INVALIDCALL
     }
 }
 
@@ -853,8 +983,11 @@ unsafe extern "win64" fn ds_initialize(this: *mut c_void, _guid: *const Guid) ->
 }
 
 unsafe extern "win64" fn ds_verify_certification(this: *mut c_void, out: *mut u32) -> i32 {
-    if as_ds_obj(this).is_none() || !valid_mut_ptr(out) {
+    let (Some(obj), true) = (as_ds_obj(this), valid_mut_ptr(out)) else {
         return DSERR_INVALIDPARAM;
+    };
+    if !matches!(obj.payload, DsObjectPayload::Device(_)) {
+        return DSERR_INVALIDCALL;
     }
     ptr::write_unaligned(out, DS_CERTIFIED);
     DS_OK
@@ -1030,13 +1163,16 @@ unsafe extern "win64" fn dsb_lock(
     if !valid_mut_ptr(pp1) || !valid_mut_ptr(plen1) {
         return DSERR_INVALIDPARAM;
     }
-    *pp1 = ptr::null_mut();
-    *plen1 = 0;
+    if (!pp2.is_null() && !valid_mut_ptr(pp2)) || (!plen2.is_null() && !valid_mut_ptr(plen2)) {
+        return DSERR_INVALIDPARAM;
+    }
+    ptr::write_unaligned(pp1, ptr::null_mut());
+    ptr::write_unaligned(plen1, 0);
     if valid_mut_ptr(pp2) {
-        *pp2 = ptr::null_mut();
+        ptr::write_unaligned(pp2, ptr::null_mut());
     }
     if valid_mut_ptr(plen2) {
-        *plen2 = 0;
+        ptr::write_unaligned(plen2, 0);
     }
     let Some(obj) = as_ds_obj(this) else {
         return DSERR_INVALIDPARAM;
@@ -1053,18 +1189,23 @@ unsafe extern "win64" fn dsb_lock(
     }
     let start = if (flags & DSBLOCK_FROMWRITECURSOR) != 0 {
         let (_, write_pos) = st.current_cursors();
-        write_pos as usize
+        (write_pos as usize) % total
     } else {
-        (offset as usize) % total
+        let off = offset as usize;
+        if off >= total {
+            return DSERR_INVALIDPARAM;
+        }
+        off
     };
     let req = if (flags & DSBLOCK_ENTIREBUFFER) != 0 {
         total
     } else {
-        (bytes as usize).min(total)
+        let b = bytes as usize;
+        if b == 0 || b > total {
+            return DSERR_INVALIDPARAM;
+        }
+        b
     };
-    if req == 0 {
-        return DSERR_INVALIDPARAM;
-    }
     let len1 = req.min(total - start);
     let len2 = req - len1;
     let base = st.data.as_mut_ptr();
@@ -1074,12 +1215,12 @@ unsafe extern "win64" fn dsb_lock(
     } else {
         0
     };
-    *pp1 = ptr1 as *mut c_void;
-    *plen1 = len1 as u32;
+    ptr::write_unaligned(pp1, ptr1 as *mut c_void);
+    ptr::write_unaligned(plen1, len1 as u32);
     if len2 > 0 && valid_mut_ptr(pp2) {
-        *pp2 = ptr2 as *mut c_void;
+        ptr::write_unaligned(pp2, ptr2 as *mut c_void);
         if valid_mut_ptr(plen2) {
-            *plen2 = len2 as u32;
+            ptr::write_unaligned(plen2, len2 as u32);
         }
     }
     st.pending_locks.push(PendingLock {
@@ -1142,7 +1283,10 @@ unsafe extern "win64" fn dsb_set_current_position(this: *mut c_void, new_pos: u3
     if st.data.is_empty() {
         return DSERR_INVALIDCALL;
     }
-    st.base_cursor = (new_pos as usize) % st.data.len();
+    if (new_pos as usize) >= st.data.len() {
+        return DSERR_INVALIDPARAM;
+    }
+    st.base_cursor = new_pos as usize;
     if st.playing {
         st.play_start = Some(Instant::now());
     }
@@ -1156,9 +1300,9 @@ unsafe extern "win64" fn dsb_set_format(this: *mut c_void, fmt_ptr: *const c_voi
     let DsObjectPayload::Buffer(mtx) = &obj.payload else {
         return DSERR_INVALIDCALL;
     };
-    let parsed = match parse_wave_format_ex(fmt_ptr) {
+    let parsed = match parse_dsound_wave_format(fmt_ptr) {
         Ok(f) => f,
-        Err(_) => return DSERR_BADFORMAT,
+        Err(hr) => return hr,
     };
     let mut st = mtx
         .lock()
@@ -1277,10 +1421,13 @@ unsafe extern "win64" fn dsb_unlock(
     } else {
         let base = st.data.as_ptr() as usize;
         let total = st.data.len();
-        if p1 >= base && p1 < base + total {
+        let Some(end) = base.checked_add(total) else {
+            return DSERR_INVALIDPARAM;
+        };
+        if p1 >= base && p1 < end {
             let o1 = p1 - base;
             let l1 = (bytes1 as usize).min(total - o1);
-            let (o2, l2) = if p2 >= base && p2 < base + total {
+            let (o2, l2) = if p2 >= base && p2 < end {
                 let o = p2 - base;
                 (o, (bytes2 as usize).min(total - o))
             } else {
@@ -1311,23 +1458,38 @@ unsafe extern "win64" fn dsb_unlock(
 }
 
 unsafe extern "win64" fn dsb_restore(this: *mut c_void) -> i32 {
-    if as_ds_obj(this).is_some() {
+    let Some(obj) = as_ds_obj(this) else {
+        return DSERR_INVALIDPARAM;
+    };
+    if matches!(obj.payload, DsObjectPayload::Buffer(_)) {
         DS_OK
     } else {
-        DSERR_INVALIDPARAM
+        DSERR_INVALIDCALL
     }
 }
 
 unsafe extern "win64" fn dsb_set_fx(
     this: *mut c_void,
     count: u32,
-    _desc: *const c_void,
+    desc: *const c_void,
     result_codes: *mut u32,
 ) -> i32 {
-    if as_ds_obj(this).is_none() {
+    let Some(obj) = as_ds_obj(this) else {
+        return DSERR_INVALIDPARAM;
+    };
+    if !matches!(obj.payload, DsObjectPayload::Buffer(_)) {
+        return DSERR_INVALIDCALL;
+    }
+    if count > MAX_DSOUND_FX_COUNT {
         return DSERR_INVALIDPARAM;
     }
-    if valid_mut_ptr(result_codes) {
+    if count > 0 && !valid_ptr(desc) {
+        return DSERR_INVALIDPARAM;
+    }
+    if count > 0 && !result_codes.is_null() && !valid_mut_ptr(result_codes) {
+        return DSERR_INVALIDPARAM;
+    }
+    if count > 0 && valid_mut_ptr(result_codes) {
         for i in 0..count as usize {
             ptr::write_unaligned(result_codes.add(i), DSFX_LOCHARDWARE);
         }
@@ -1341,10 +1503,19 @@ unsafe extern "win64" fn dsb_acquire_resources(
     count: u32,
     result_codes: *mut u32,
 ) -> i32 {
-    if as_ds_obj(this).is_none() {
+    let Some(obj) = as_ds_obj(this) else {
+        return DSERR_INVALIDPARAM;
+    };
+    if !matches!(obj.payload, DsObjectPayload::Buffer(_)) {
+        return DSERR_INVALIDCALL;
+    }
+    if count > MAX_DSOUND_FX_COUNT {
         return DSERR_INVALIDPARAM;
     }
-    if valid_mut_ptr(result_codes) {
+    if count > 0 && !result_codes.is_null() && !valid_mut_ptr(result_codes) {
+        return DSERR_INVALIDPARAM;
+    }
+    if count > 0 && valid_mut_ptr(result_codes) {
         for i in 0..count as usize {
             ptr::write_unaligned(result_codes.add(i), 0);
         }
@@ -1383,45 +1554,63 @@ unsafe extern "win64" fn dsc_create_capture_buffer(
     let (Some(obj), true) = (as_ds_obj(this), valid_ptr(desc_ptr)) else {
         return DSERR_INVALIDPARAM;
     };
-    let DsObjectPayload::CaptureDevice(_) = &obj.payload else {
+    let DsObjectPayload::CaptureDevice(cap_mtx) = &obj.payload else {
         return DSERR_INVALIDCALL;
     };
     let desc = ptr::read_unaligned(desc_ptr);
     if desc.dw_size < 20 {
         return DSERR_INVALIDPARAM;
     }
-    let fmt = match parse_wave_format_ex(desc.lpwfx_format) {
+    let fmt = match parse_dsound_wave_format(desc.lpwfx_format) {
         Ok(f) => f,
-        Err(_) => return DSERR_BADFORMAT,
+        Err(hr) => return hr,
     };
     let req = desc.dw_buffer_bytes as usize;
     if !(DSBSIZE_MIN..=DSBSIZE_MAX).contains(&req) {
         return DSERR_INVALIDPARAM;
     }
+    let live_buffers = Arc::clone(
+        &cap_mtx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .live_buffers,
+    );
+    let Some(count_guard) =
+        BufferCountGuard::try_acquire(&live_buffers, MAX_DSOUND_CAPTURE_BUFFERS_PER_DEVICE)
+    else {
+        return DSERR_OUTOFMEMORY;
+    };
     let silence_byte = if fmt.format_tag == 1 && fmt.bits_per_sample == 8 {
         0x80u8
     } else {
         0x00u8
     };
-    *pp_buf = alloc_ds_obj(
-        ds_capture_buffer_vtable(),
-        DsObjectPayload::CaptureBuffer(Mutex::new(DsCaptureBufferState {
-            flags: desc.dw_flags,
-            format: fmt,
-            data: vec![silence_byte; req.min(MAX_SANDBOX_BUFFER_BYTES)],
-            capturing: false,
-            looping: false,
-            start_time: None,
-            base_cursor: 0,
-            initialized: true,
-        })),
+    ptr::write_unaligned(
+        pp_buf,
+        alloc_ds_obj(
+            ds_capture_buffer_vtable(),
+            DsObjectPayload::CaptureBuffer(Mutex::new(DsCaptureBufferState {
+                flags: desc.dw_flags,
+                format: fmt,
+                data: vec![silence_byte; req.min(MAX_SANDBOX_BUFFER_BYTES)],
+                capturing: false,
+                looping: false,
+                start_time: None,
+                base_cursor: 0,
+                _count_guard: count_guard,
+                initialized: true,
+            })),
+        ),
     );
     DS_OK
 }
 
 unsafe extern "win64" fn dsc_get_caps(this: *mut c_void, out: *mut DscCaps) -> i32 {
-    if as_ds_obj(this).is_none() || !valid_mut_ptr(out) {
+    let (Some(obj), true) = (as_ds_obj(this), valid_mut_ptr(out)) else {
         return DSERR_INVALIDPARAM;
+    };
+    if !matches!(obj.payload, DsObjectPayload::CaptureDevice(_)) {
+        return DSERR_INVALIDCALL;
     }
     let size = ptr::read_unaligned(&(*out).dw_size);
     if size < std::mem::size_of::<DscCaps>() as u32 {
@@ -1575,13 +1764,16 @@ unsafe extern "win64" fn dscb_lock(
     if !valid_mut_ptr(pp1) || !valid_mut_ptr(plen1) {
         return DSERR_INVALIDPARAM;
     }
-    *pp1 = ptr::null_mut();
-    *plen1 = 0;
+    if (!pp2.is_null() && !valid_mut_ptr(pp2)) || (!plen2.is_null() && !valid_mut_ptr(plen2)) {
+        return DSERR_INVALIDPARAM;
+    }
+    ptr::write_unaligned(pp1, ptr::null_mut());
+    ptr::write_unaligned(plen1, 0);
     if valid_mut_ptr(pp2) {
-        *pp2 = ptr::null_mut();
+        ptr::write_unaligned(pp2, ptr::null_mut());
     }
     if valid_mut_ptr(plen2) {
-        *plen2 = 0;
+        ptr::write_unaligned(plen2, 0);
     }
     let Some(obj) = as_ds_obj(this) else {
         return DSERR_INVALIDPARAM;
@@ -1596,21 +1788,28 @@ unsafe extern "win64" fn dscb_lock(
     if total == 0 {
         return DSERR_INVALIDCALL;
     }
-    let start = (offset as usize) % total;
+    let start = offset as usize;
+    if start >= total {
+        return DSERR_INVALIDPARAM;
+    }
     let req = if (flags & DSBLOCK_ENTIREBUFFER) != 0 {
         total
     } else {
-        (bytes as usize).min(total)
+        let b = bytes as usize;
+        if b == 0 || b > total {
+            return DSERR_INVALIDPARAM;
+        }
+        b
     };
     let len1 = req.min(total - start);
     let len2 = req - len1;
     let base = st.data.as_mut_ptr();
-    *pp1 = base.add(start).cast::<c_void>();
-    *plen1 = len1 as u32;
+    ptr::write_unaligned(pp1, base.add(start).cast::<c_void>());
+    ptr::write_unaligned(plen1, len1 as u32);
     if len2 > 0 && valid_mut_ptr(pp2) {
-        *pp2 = base.cast::<c_void>();
+        ptr::write_unaligned(pp2, base.cast::<c_void>());
         if valid_mut_ptr(plen2) {
-            *plen2 = len2 as u32;
+            ptr::write_unaligned(plen2, len2 as u32);
         }
     }
     DS_OK
@@ -1652,23 +1851,52 @@ unsafe extern "win64" fn dscb_stop(this: *mut c_void) -> i32 {
 
 unsafe extern "win64" fn dscb_unlock(
     this: *mut c_void,
-    _p1: *mut c_void,
-    _l1: u32,
-    _p2: *mut c_void,
-    _l2: u32,
+    p1: *mut c_void,
+    l1: u32,
+    p2: *mut c_void,
+    l2: u32,
 ) -> i32 {
-    if as_ds_obj(this).is_some() {
-        DS_OK
-    } else {
-        DSERR_INVALIDPARAM
+    let Some(obj) = as_ds_obj(this) else {
+        return DSERR_INVALIDPARAM;
+    };
+    let DsObjectPayload::CaptureBuffer(mtx) = &obj.payload else {
+        return DSERR_INVALIDCALL;
+    };
+    let st = mtx
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let base = st.data.as_ptr() as usize;
+    let total = st.data.len();
+    let Some(end) = base.checked_add(total) else {
+        return DSERR_INVALIDPARAM;
+    };
+    let p1_addr = p1 as usize;
+    if !(p1_addr >= base && p1_addr < end) || (l1 as usize) > total {
+        return DSERR_INVALIDPARAM;
     }
+    if !p2.is_null() {
+        let p2_addr = p2 as usize;
+        if !(p2_addr >= base && p2_addr < end) || (l2 as usize) > total {
+            return DSERR_INVALIDPARAM;
+        }
+    }
+    DS_OK
 }
 
 unsafe extern "win64" fn dscb_get_fx_status(this: *mut c_void, count: u32, out: *mut u32) -> i32 {
-    if as_ds_obj(this).is_none() {
+    let Some(obj) = as_ds_obj(this) else {
+        return DSERR_INVALIDPARAM;
+    };
+    if !matches!(obj.payload, DsObjectPayload::CaptureBuffer(_)) {
+        return DSERR_INVALIDCALL;
+    }
+    if count > MAX_DSOUND_FX_COUNT {
         return DSERR_INVALIDPARAM;
     }
-    if valid_mut_ptr(out) {
+    if count > 0 && !out.is_null() && !valid_mut_ptr(out) {
+        return DSERR_INVALIDPARAM;
+    }
+    if count > 0 && valid_mut_ptr(out) {
         for i in 0..count as usize {
             ptr::write_unaligned(out.add(i), 0);
         }
@@ -1788,14 +2016,18 @@ pub unsafe extern "win64" fn hle_direct_sound_create(
     if !p_unk_outer.is_null() {
         return DSERR_INVALIDPARAM;
     }
-    *pp_ds = alloc_ds_obj(
-        ds_device_vtable(),
-        DsObjectPayload::Device(Mutex::new(DsDeviceState {
-            coop_level: 1,
-            speaker_config: DSSPEAKER_STEREO,
-            primary_format: ParsedWaveFormat::stereo_48k_f32(),
-            initialized: true,
-        })),
+    ptr::write_unaligned(
+        pp_ds,
+        alloc_ds_obj(
+            ds_device_vtable(),
+            DsObjectPayload::Device(Mutex::new(DsDeviceState {
+                coop_level: 1,
+                speaker_config: DSSPEAKER_STEREO,
+                primary_format: ParsedWaveFormat::stereo_48k_f32(),
+                live_buffers: Arc::new(AtomicUsize::new(0)),
+                initialized: true,
+            })),
+        ),
     );
     DS_OK
 }
@@ -1812,13 +2044,19 @@ pub unsafe extern "win64" fn hle_direct_sound_capture_create(
     if !valid_mut_ptr(pp_dsc) {
         return E_POINTER;
     }
-    *pp_dsc = ptr::null_mut();
+    ptr::write_unaligned(pp_dsc, ptr::null_mut());
     if !p_unk_outer.is_null() {
         return DSERR_INVALIDPARAM;
     }
-    *pp_dsc = alloc_ds_obj(
-        ds_capture_device_vtable(),
-        DsObjectPayload::CaptureDevice(Mutex::new(DsCaptureDeviceState { initialized: true })),
+    ptr::write_unaligned(
+        pp_dsc,
+        alloc_ds_obj(
+            ds_capture_device_vtable(),
+            DsObjectPayload::CaptureDevice(Mutex::new(DsCaptureDeviceState {
+                live_buffers: Arc::new(AtomicUsize::new(0)),
+                initialized: true,
+            })),
+        ),
     );
     DS_OK
 }

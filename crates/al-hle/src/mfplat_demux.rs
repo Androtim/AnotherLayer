@@ -20,6 +20,12 @@ use std::sync::Arc;
 const MAX_BOX_DEPTH: usize = 16;
 const MAX_MP4_TRACKS: usize = 64;
 const MAX_MP4_SAMPLES_PER_TRACK: usize = 1_000_000;
+/// Maximum cumulative samples across all tracks in a single MP4 container.
+pub const MAX_MP4_TOTAL_SAMPLES: usize = 1_000_000;
+/// Maximum number of child boxes parsed inside any single ISO BMFF container box.
+pub const MAX_BOXES_PER_CONTAINER: usize = 65_536;
+/// Maximum number of video frames parsed from a single Y4M stream.
+pub const MAX_Y4M_FRAMES: usize = 1_000_000;
 const MAX_Y4M_HEADER_BYTES: usize = 4096;
 const MAX_Y4M_FRAME_HEADER_BYTES: usize = 1024;
 const MF_VIDEO_INTERLACE_PROGRESSIVE: u32 = 2;
@@ -231,8 +237,9 @@ impl ParsedY4m {
     /// Total stream duration in 100-nanosecond units.
     #[must_use]
     pub fn duration_100ns(&self) -> u64 {
-        ticks_to_100ns(
-            self.frame_offsets.len() as u64 * u64::from(self.fps_den),
+        scaled_ticks_to_100ns(
+            self.frame_offsets.len() as u64,
+            u64::from(self.fps_den),
             u64::from(self.fps_num),
         )
     }
@@ -240,16 +247,18 @@ impl ParsedY4m {
     /// Timestamp in 100-nanosecond units for frame `frame_index`.
     #[must_use]
     pub fn frame_timestamp_100ns(&self, frame_index: usize) -> i64 {
-        ticks_to_100ns(
-            frame_index as u64 * u64::from(self.fps_den),
+        scaled_ticks_to_100ns(
+            frame_index as u64,
+            u64::from(self.fps_den),
             u64::from(self.fps_num),
-        ) as i64
+        )
+        .min(i64::MAX as u64) as i64
     }
 
     /// Duration in 100-nanosecond units of a single frame.
     #[must_use]
     pub fn frame_duration_100ns(&self) -> i64 {
-        ticks_to_100ns(u64::from(self.fps_den), u64::from(self.fps_num)) as i64
+        ticks_to_100ns(u64::from(self.fps_den), u64::from(self.fps_num)).min(i64::MAX as u64) as i64
     }
 
     /// Populates an `IMFAttributes` / `IMFMediaType` store with `MFVideoFormat_I420`.
@@ -268,7 +277,10 @@ impl ParsedY4m {
             store.set_u32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1),
             store.set_u32(MF_MT_FIXED_SIZE_SAMPLES, 1),
             store.set_u32(MF_MT_COMPRESSED, 0),
-            store.set_u32(MF_MT_SAMPLE_SIZE, self.frame_bytes as u32),
+            store.set_u32(
+                MF_MT_SAMPLE_SIZE,
+                u32::try_from(self.frame_bytes).unwrap_or(u32::MAX),
+            ),
         ] {
             if result != S_OK {
                 return result;
@@ -296,6 +308,20 @@ fn ticks_to_100ns(ticks: u64, timescale: u64) -> u64 {
         return 0;
     }
     ((u128::from(ticks) * 10_000_000u128) / u128::from(timescale)).min(u128::from(u64::MAX)) as u64
+}
+
+#[inline]
+fn scaled_ticks_to_100ns(count: u64, mul: u64, timescale: u64) -> u64 {
+    if timescale == 0 {
+        return 0;
+    }
+    let Some(ticks) = u128::from(count).checked_mul(u128::from(mul)) else {
+        return u64::MAX;
+    };
+    let Some(scaled) = ticks.checked_mul(10_000_000u128) else {
+        return u64::MAX;
+    };
+    (scaled / u128::from(timescale)).min(u128::from(u64::MAX)) as u64
 }
 
 #[inline]
@@ -363,6 +389,9 @@ fn parse_boxes<'a>(container: &'a [u8], depth: usize) -> Result<Vec<BoxSlice<'a>
     let mut boxes = Vec::new();
     let mut pos = 0usize;
     while pos < container.len() {
+        if boxes.len() >= MAX_BOXES_PER_CONTAINER {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         let rem = container.len() - pos;
         if rem < 8 {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
@@ -509,7 +538,12 @@ enum SampleEntryMeta {
 
 fn find_child_box_payload<'a>(data: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
     let mut pos = 0usize;
+    let mut scanned = 0usize;
     while pos + 8 <= data.len() {
+        if scanned >= MAX_BOXES_PER_CONTAINER {
+            break;
+        }
+        scanned += 1;
         let size32 = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
         let box_type = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]];
         let (hdr, total) = if size32 == 1 {
@@ -679,16 +713,83 @@ fn parse_ctts(payload: &[u8]) -> Result<Vec<(u32, i64)>, i32> {
     Ok(entries)
 }
 
+fn stsc_sample_capacity_and_max_chunk(
+    stsc: &[StscRun],
+    chunk_count: usize,
+) -> Result<(usize, usize), i32> {
+    if chunk_count == 0 {
+        return Ok((0, 0));
+    }
+    let chunk_count_u64 =
+        u64::try_from(chunk_count).map_err(|_| MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+    if stsc[0].first_chunk != 1 {
+        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+    }
+    let mut total: u64 = 0;
+    let mut max_per_chunk: usize = 0;
+    for (idx, run) in stsc.iter().enumerate() {
+        let start = u64::from(run.first_chunk);
+        if start > chunk_count_u64 {
+            break;
+        }
+        let end_exclusive = stsc.get(idx + 1).map_or(chunk_count_u64 + 1, |next| {
+            u64::from(next.first_chunk).min(chunk_count_u64 + 1)
+        });
+        if end_exclusive <= start {
+            continue;
+        }
+        let chunks_in_run = end_exclusive - start;
+        let spc = u64::from(run.samples_per_chunk);
+        max_per_chunk = max_per_chunk.max(run.samples_per_chunk as usize);
+        total = total.saturating_add(chunks_in_run.saturating_mul(spc));
+    }
+    let capped_total = usize::try_from(total).unwrap_or(usize::MAX);
+    Ok((capped_total, max_per_chunk))
+}
+
+#[cfg(test)]
 fn parse_stsz(payload: &[u8]) -> Result<Vec<usize>, i32> {
+    parse_stsz_bounded(
+        payload,
+        usize::MAX,
+        MAX_MP4_SAMPLES_PER_TRACK,
+        usize::MAX,
+        0,
+    )
+}
+
+fn parse_stsz_bounded(
+    payload: &[u8],
+    file_len: usize,
+    max_samples: usize,
+    stsc_capacity: usize,
+    max_chunk_samples: usize,
+) -> Result<Vec<usize>, i32> {
     if payload.len() < 12 {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
     let fixed_size = read_u32_be(payload, 4)? as usize;
     let sample_count = read_u32_be(payload, 8)? as usize;
-    if sample_count > MAX_MP4_SAMPLES_PER_TRACK {
+    if sample_count > MAX_MP4_SAMPLES_PER_TRACK
+        || sample_count > max_samples
+        || sample_count > stsc_capacity
+    {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
     if fixed_size != 0 {
+        if sample_count > 0 {
+            if fixed_size > file_len {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
+            if max_chunk_samples > 0 {
+                let first_chunk_samples = max_chunk_samples.min(sample_count);
+                let chunk_bytes = u128::from(first_chunk_samples as u64)
+                    .saturating_mul(u128::from(fixed_size as u64));
+                if chunk_bytes > u128::from(file_len as u64) {
+                    return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                }
+            }
+        }
         return Ok(vec![fixed_size; sample_count]);
     }
     let needed = sample_count
@@ -840,6 +941,7 @@ fn parse_trak(
     trak_payload: &[u8],
     file_len: usize,
     depth: usize,
+    remaining_sample_budget: usize,
 ) -> Result<Option<DemuxStreamInfo>, i32> {
     let trak_boxes = parse_boxes(trak_payload, depth)?;
     let (tkhd_w, tkhd_h) = match find_box(&trak_boxes, b"tkhd") {
@@ -867,15 +969,23 @@ fn parse_trak(
     let stts_payload = find_box(&stbl_boxes, b"stts").ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     let stts = parse_stts(stts_payload)?;
 
-    let stsz_payload = find_box(&stbl_boxes, b"stsz").ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
-    let sample_sizes = parse_stsz(stsz_payload)?;
-
     let stsc_payload = find_box(&stbl_boxes, b"stsc").ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     let stsc = parse_stsc(stsc_payload)?;
 
     let chunk_offsets = parse_chunk_offsets(
         find_box(&stbl_boxes, b"stco"),
         find_box(&stbl_boxes, b"co64"),
+    )?;
+    let (stsc_capacity, max_chunk_samples) =
+        stsc_sample_capacity_and_max_chunk(&stsc, chunk_offsets.len())?;
+
+    let stsz_payload = find_box(&stbl_boxes, b"stsz").ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+    let sample_sizes = parse_stsz_bounded(
+        stsz_payload,
+        file_len,
+        remaining_sample_budget,
+        stsc_capacity,
+        max_chunk_samples,
     )?;
     let sync_samples = match find_box(&stbl_boxes, b"stss") {
         Some(p) => Some(parse_stss(p)?),
@@ -1042,12 +1152,17 @@ pub fn parse_mp4(bytes: &[u8]) -> Result<ParsedMp4, i32> {
     let (movie_timescale, movie_duration_ticks) = parse_mvhd(mvhd_payload)?;
 
     let mut streams = Vec::new();
+    let mut trak_count = 0usize;
+    let mut remaining_sample_budget = MAX_MP4_TOTAL_SAMPLES;
     for b in &moov_boxes {
         if &b.box_type == b"trak" {
-            if streams.len() >= MAX_MP4_TRACKS {
+            if trak_count >= MAX_MP4_TRACKS {
                 return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
             }
-            if let Some(stream) = parse_trak(b.payload, bytes.len(), 2)? {
+            trak_count += 1;
+            if let Some(stream) = parse_trak(b.payload, bytes.len(), 2, remaining_sample_budget)? {
+                remaining_sample_budget =
+                    remaining_sample_budget.saturating_sub(stream.samples().len());
                 streams.push(stream);
             }
         }
@@ -1160,6 +1275,9 @@ pub fn parse_y4m(bytes: &[u8]) -> Result<ParsedY4m, i32> {
     let mut frame_offsets = Vec::new();
     let mut pos = header_end + 1;
     while pos < bytes.len() {
+        if frame_offsets.len() >= MAX_Y4M_FRAMES {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         if !bytes[pos..].starts_with(b"FRAME") {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
@@ -1167,7 +1285,9 @@ pub fn parse_y4m(bytes: &[u8]) -> Result<ParsedY4m, i32> {
         if after_kw >= bytes.len() || (bytes[after_kw] != b'\n' && bytes[after_kw] != b' ') {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
-        let scan_end = bytes.len().min(pos + MAX_Y4M_FRAME_HEADER_BYTES);
+        let scan_end = bytes
+            .len()
+            .min(pos.saturating_add(MAX_Y4M_FRAME_HEADER_BYTES));
         let rel_nl = bytes[pos..scan_end]
             .iter()
             .position(|&b| b == b'\n')
