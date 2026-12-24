@@ -1548,6 +1548,38 @@ impl ParsedDxilModule {
         }
         (rov, coherent)
     }
+
+    /// Extracts the SM 6.6+ `[WaveSize(N)]` attribute from DXIL `!dx.entryPoints`
+    /// extended property tag 11 (`kDxilWaveSizeTag`), if declared.
+    pub(super) fn declared_wave_size(&self) -> Option<u32> {
+        let ep_nodes = self.named_metadata.get("dx.entryPoints")?;
+        for &ep_id in ep_nodes {
+            let Some(ep) = md_as_node(&self.metadata, Some(ep_id)) else {
+                continue;
+            };
+            let Some(props) = md_as_node(&self.metadata, ep.get(4).copied().flatten()) else {
+                continue;
+            };
+            let mut i = 0usize;
+            while i + 1 < props.len() {
+                if md_as_int(&self.metadata, &self.module_values, props[i]) == Some(11) {
+                    if let Some(ws_node) = md_as_node(&self.metadata, props[i + 1]) {
+                        if let Some(ws) = md_as_int(
+                            &self.metadata,
+                            &self.module_values,
+                            ws_node.first().copied().flatten(),
+                        ) {
+                            if ws > 0 {
+                                return Some(ws as u32);
+                            }
+                        }
+                    }
+                }
+                i += 2;
+            }
+        }
+        None
+    }
 }
 
 pub(super) fn read_val_id_rel(

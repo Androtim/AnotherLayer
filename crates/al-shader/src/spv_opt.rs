@@ -5819,7 +5819,8 @@ fn share_block_fdiv_reciprocals(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx
 
     for bi in 0..m.functions[f_idx].blocks.len() {
         let mut denom_counts: HashMap<(u32, u32), usize> = HashMap::new();
-        let mut existing_rcp: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut has_existing_rcp: std::collections::HashSet<(u32, u32)> =
+            std::collections::HashSet::new();
         for inst in &m.functions[f_idx].blocks[bi].insts {
             if inst.op == OP_F_DIV && inst.ops.len() == 4 {
                 let res_ty = inst.ops[0];
@@ -5835,21 +5836,23 @@ fn share_block_fdiv_reciprocals(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx
                         Some(ConstVal::Scalar32 { bits, .. }) if *bits == one_bits
                     );
                     if is_one {
-                        existing_rcp.entry((res_ty, denom)).or_insert(res_id);
+                        has_existing_rcp.insert((res_ty, denom));
                     } else {
                         *denom_counts.entry((res_ty, denom)).or_default() += 1;
                     }
                 }
             }
         }
-        denom_counts.retain(|k, c| *c >= 2 || existing_rcp.contains_key(k));
+        denom_counts.retain(|k, c| *c >= 2 || has_existing_rcp.contains(k));
         if denom_counts.is_empty() {
             continue;
         }
 
         let old_insts = std::mem::take(&mut m.functions[f_idx].blocks[bi].insts);
         let mut new_insts = Vec::with_capacity(old_insts.len() + denom_counts.len());
-        let mut rcp_ids: HashMap<(u32, u32), u32> = existing_rcp;
+        // Track reciprocals strictly in program order so every OpFMul only uses an
+        // `OpFDiv 1.0, denom` that already dominates it in this basic block.
+        let mut rcp_ids: HashMap<(u32, u32), u32> = HashMap::new();
         for inst in old_insts {
             if inst.op == OP_F_DIV && inst.ops.len() == 4 {
                 let res_ty = inst.ops[0];
@@ -5861,23 +5864,30 @@ fn share_block_fdiv_reciprocals(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx
                     tbl.consts.get(&num),
                     Some(ConstVal::Scalar32 { bits, .. }) if *bits == one_bits
                 );
-                if denom_counts.contains_key(&key)
-                    && !is_one
-                    && !tbl.decorated_ids.any_dec.contains(&res_id)
-                {
-                    let rcp_id = if let Some(&existing) = rcp_ids.get(&key) {
-                        existing
+                if denom_counts.contains_key(&key) && !tbl.decorated_ids.any_dec.contains(&res_id) {
+                    if is_one {
+                        if let Some(&existing) = rcp_ids.get(&key) {
+                            new_insts
+                                .push(SpvInst::new(OP_COPY_OBJECT, vec![res_ty, res_id, existing]));
+                            changed = true;
+                            continue;
+                        }
+                        rcp_ids.insert(key, res_id);
                     } else {
-                        let one_c = tbl.get_or_create_const_32(m, res_ty, one_bits);
-                        let rid = m.alloc();
-                        tbl.id_types.insert(rid, res_ty);
-                        new_insts.push(SpvInst::new(OP_F_DIV, vec![res_ty, rid, one_c, denom]));
-                        rcp_ids.insert(key, rid);
-                        rid
-                    };
-                    new_insts.push(SpvInst::new(OP_F_MUL, vec![res_ty, res_id, num, rcp_id]));
-                    changed = true;
-                    continue;
+                        let rcp_id = if let Some(&existing) = rcp_ids.get(&key) {
+                            existing
+                        } else {
+                            let one_c = tbl.get_or_create_const_32(m, res_ty, one_bits);
+                            let rid = m.alloc();
+                            tbl.id_types.insert(rid, res_ty);
+                            new_insts.push(SpvInst::new(OP_F_DIV, vec![res_ty, rid, one_c, denom]));
+                            rcp_ids.insert(key, rid);
+                            rid
+                        };
+                        new_insts.push(SpvInst::new(OP_F_MUL, vec![res_ty, res_id, num, rcp_id]));
+                        changed = true;
+                        continue;
+                    }
                 }
             }
             new_insts.push(inst);

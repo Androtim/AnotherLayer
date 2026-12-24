@@ -48,8 +48,8 @@ use dxil_parse::*;
 #[path = "dxil_bindings.rs"]
 mod dxil_bindings;
 pub(crate) use dxil_bindings::extract_dxil_bitcode_slice;
-pub use dxil_bindings::extract_dxil_spirv_bindings_and_wg;
 use dxil_bindings::*;
+pub use dxil_bindings::{extract_dxil_spirv_bindings_and_wg, extract_dxil_wave_size};
 
 // ---- SPIR-V 1.5 Lowering ----
 
@@ -1182,16 +1182,23 @@ impl<'a> DxilSpirvCtx<'a> {
         }
     }
 
-    fn walk_gep_pointee_llvm_ty(
-        &self,
+    fn walk_gep_pointee_spv_ty(
+        &mut self,
         mut ty: usize,
         chain_indices: &[usize],
         values: &[LlvmValue],
-    ) -> usize {
+    ) -> u32 {
+        let mut stepped_into_vec: Option<u32> = None;
         for &idx_val in chain_indices {
+            stepped_into_vec = None;
             ty = match self.module.types.get(ty) {
                 Some(LlvmType::Array { elem, .. }) => *elem,
-                Some(LlvmType::Vector { elem, .. }) => *elem,
+                Some(LlvmType::Vector { elem, .. }) => {
+                    let elem_ty = *elem;
+                    let vec_spv = self.materialize_spv_type(ty);
+                    stepped_into_vec = Some(vec_spv);
+                    elem_ty
+                }
                 Some(LlvmType::Struct { fields, .. }) => {
                     let ci = self.resolve_const_u32(idx_val, values).unwrap_or(0) as usize;
                     fields.get(ci).copied().unwrap_or(ty)
@@ -1199,7 +1206,15 @@ impl<'a> DxilSpirvCtx<'a> {
                 _ => break,
             };
         }
-        ty
+        if let Some(vec_spv) = stepped_into_vec {
+            if vec_spv == self.t_v2u32 || vec_spv == self.t_v3u32 || vec_spv == self.t_v4u32 {
+                return self.t_u32;
+            }
+            if vec_spv == self.t_v2f32 || vec_spv == self.t_v3f32 || vec_spv == self.t_v4f32 {
+                return self.t_f32;
+            }
+        }
+        self.materialize_spv_type(ty)
     }
 
     fn lower_gep_chain(
@@ -1222,9 +1237,8 @@ impl<'a> DxilSpirvCtx<'a> {
         if chain_indices.is_empty() {
             return Some((base_var, base_elem_spv_ty, sc));
         }
-        let res_pointee_llvm_ty =
-            self.walk_gep_pointee_llvm_ty(base_pointee_llvm_ty, chain_indices, func_values);
-        let res_elem_spv_ty = self.materialize_spv_type(res_pointee_llvm_ty);
+        let res_elem_spv_ty =
+            self.walk_gep_pointee_spv_ty(base_pointee_llvm_ty, chain_indices, func_values);
         let res_ptr_ty = self.ptr_type(sc, res_elem_spv_ty);
         let spv_indices: Vec<u32> = chain_indices
             .iter()
@@ -1773,8 +1787,20 @@ impl<'a> DxilSpirvCtx<'a> {
             Some(LlvmType::Integer(16)) => self.t_i16.unwrap_or(self.t_i32),
             Some(LlvmType::Integer(64)) => self.t_i64.unwrap_or(self.t_i32),
             Some(LlvmType::Integer(_)) => self.t_i32,
-            Some(LlvmType::Vector { len: 2, .. }) => self.t_v2f32,
-            Some(LlvmType::Vector { len: 3, .. }) => self.t_v3f32,
+            Some(LlvmType::Vector { len: 2, elem }) => {
+                if matches!(self.module.types.get(*elem), Some(LlvmType::Integer(_))) {
+                    self.t_v2u32
+                } else {
+                    self.t_v2f32
+                }
+            }
+            Some(LlvmType::Vector { len: 3, elem }) => {
+                if matches!(self.module.types.get(*elem), Some(LlvmType::Integer(_))) {
+                    self.t_v3u32
+                } else {
+                    self.t_v3f32
+                }
+            }
             Some(LlvmType::Vector { len: 4, elem }) => {
                 if matches!(self.module.types.get(*elem), Some(LlvmType::Integer(_))) {
                     self.t_v4u32
@@ -6628,15 +6654,17 @@ impl<'a> DxilSpirvCtx<'a> {
                     }) if vty == self.t_v2f32
                         || vty == self.t_v3f32
                         || vty == self.t_v4f32
+                        || vty == self.t_v2u32
                         || vty == self.t_v3u32
                         || vty == self.t_v4u32 =>
                     {
-                        let comp_ty = if vty == self.t_v3u32 || vty == self.t_v4u32 {
-                            self.t_u32
-                        } else {
-                            self.t_f32
-                        };
-                        let max_lane = if vty == self.t_v2f32 {
+                        let comp_ty =
+                            if vty == self.t_v2u32 || vty == self.t_v3u32 || vty == self.t_v4u32 {
+                                self.t_u32
+                            } else {
+                                self.t_f32
+                            };
+                        let max_lane = if vty == self.t_v2f32 || vty == self.t_v2u32 {
                             1
                         } else if vty == self.t_v3f32 || vty == self.t_v3u32 {
                             2
@@ -6676,11 +6704,12 @@ impl<'a> DxilSpirvCtx<'a> {
                     Some(LlvmType::Vector { len, .. }) => (*len as usize).clamp(2, 4),
                     _ => 4,
                 };
-                let elem_ty = if spv_ty == self.t_v3u32 || spv_ty == self.t_v4u32 {
-                    self.t_u32
-                } else {
-                    self.t_f32
-                };
+                let elem_ty =
+                    if spv_ty == self.t_v2u32 || spv_ty == self.t_v3u32 || spv_ty == self.t_v4u32 {
+                        self.t_u32
+                    } else {
+                        self.t_f32
+                    };
                 let lane = self.resolve_const_u32(*idx, func_values).unwrap_or(0) as usize;
                 let (new_elt, _) = self.resolve_val_scalar(*elt, func_values, Some(elem_ty));
                 let mut lanes = Vec::with_capacity(len);

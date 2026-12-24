@@ -23,6 +23,24 @@ pub fn extract_dxil_spirv_bindings_and_wg(
     Ok((module.stage, module.workgroup_size, bindings))
 }
 
+/// Extracts the SM 6.6+ `[WaveSize(N)]` attribute (DXIL `!dx.entryPoints` tag 11), if declared.
+pub fn extract_dxil_wave_size(container: &DxbcContainer) -> Result<Option<u32>, AlError> {
+    let bitcode = extract_dxil_bitcode_slice(container)?;
+    let hint = container.dxil_info.as_ref().and_then(|i| {
+        i.program_stage
+            .to_shader_stage()
+            .ok()
+            .map(|st| (st, i.sm_major, i.sm_minor))
+    });
+    let module = parse_dxil_module(
+        bitcode,
+        hint,
+        &container.input_signature,
+        &container.output_signature,
+    )?;
+    Ok(module.declared_wave_size())
+}
+
 pub(super) fn resolve_const_u32_in_values(val_id: usize, func_values: &[LlvmValue]) -> Option<u32> {
     let v = func_values.get(val_id)?;
     match &v.kind {
