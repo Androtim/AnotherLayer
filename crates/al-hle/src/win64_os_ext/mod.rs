@@ -103,6 +103,7 @@ pub mod human_cpp_batch19;
 pub mod human_cpp_batch2;
 pub mod human_cpp_batch20;
 pub mod human_cpp_batch21;
+pub mod human_cpp_batch22;
 pub mod human_cpp_batch3;
 pub mod human_cpp_batch4;
 pub mod human_cpp_batch5;
@@ -1745,6 +1746,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             .or_else(|| human_cpp_batch19::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch20::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch21::classify_export(&canonical, name))
+            .or_else(|| human_cpp_batch22::classify_export(&canonical, name))
             .or_else(|| gdiplus_vec::classify_export(&canonical, name))
             .or_else(|| wezterm_ext::classify_export(&canonical, name))
             .or_else(|| uv_ext::classify_export(&canonical, name)),
@@ -1907,6 +1909,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| human_cpp_batch19::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch20::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch21::lookup_export(&canonical, sym_name))
+                .or_else(|| human_cpp_batch22::lookup_export(&canonical, sym_name))
                 .or_else(|| wezterm_ext::lookup_export(&canonical, sym_name))
         }
         "ws2_32.dll" | "wsock32.dll" => godot_batch4::lookup_export(&canonical, sym_name)
@@ -1942,7 +1945,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| cli_batch24_ext::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_ext::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name))
-            .or_else(|| gui_apps_batch4::lookup_export(&canonical, sym_name)),
+            .or_else(|| gui_apps_batch4::lookup_export(&canonical, sym_name))
+            .or_else(|| human_cpp_batch22::lookup_export(&canonical, sym_name)),
         "mfplat.dll" => mfplat::lookup_export(sym_name)
             .or_else(|| gui_apps_batch9::lookup_export(&canonical, sym_name))
             .or_else(|| human_cpp_batch12::lookup_export(&canonical, sym_name)),
@@ -2052,6 +2056,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| human_cpp_batch10::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch12::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch13::lookup_export(&canonical, sym_name))
+                .or_else(|| human_cpp_batch22::lookup_export(&canonical, sym_name))
                 .or_else(|| wezterm_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| uv_ext::lookup_export(&canonical, sym_name))
         }

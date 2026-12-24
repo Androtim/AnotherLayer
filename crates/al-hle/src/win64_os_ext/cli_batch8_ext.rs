@@ -346,7 +346,7 @@ impl CliBatch8State {
         }
     }
 
-    fn set_last_error(&self, err: u32) {
+    pub(crate) fn set_last_error(&self, err: u32) {
         self.last_error_fallback.store(err, Ordering::Release);
         if let Some(hook) = *self
             .last_error_hook
