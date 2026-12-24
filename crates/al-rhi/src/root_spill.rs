@@ -133,6 +133,14 @@ impl RootSpillRing {
                 ),
             ));
         }
+        if base_bda.checked_add(capacity_bytes).is_none() {
+            return Err(AlError::invalid_input(
+                "rhi::root_spill",
+                format!(
+                    "BDA ring range [0x{base_bda:016x}..+{capacity_bytes}] overflows u64 address space"
+                ),
+            ));
+        }
         Ok(Self {
             base_bda,
             capacity_bytes,
@@ -197,7 +205,6 @@ impl RootSpillRing {
         &mut self,
         guest_dwords: &[u32],
     ) -> Result<RootArgumentAllocation, AlError> {
-        self.total_allocations += 1;
         let mut push_constant_bytes = [0u8; PUSH_CONSTANT_BUDGET_BYTES];
 
         if guest_dwords.len() <= PUSH_CONSTANT_BUDGET_DWORDS {
@@ -205,6 +212,7 @@ impl RootSpillRing {
                 let off = idx * 4;
                 push_constant_bytes[off..off + 4].copy_from_slice(&dw.to_le_bytes());
             }
+            self.total_allocations += 1;
             self.inline_fast_path_count += 1;
             return Ok(RootArgumentAllocation {
                 push_constant_bytes,
@@ -266,6 +274,7 @@ impl RootSpillRing {
         push_constant_bytes[120..124].copy_from_slice(&spill_dword_count.to_le_bytes());
         push_constant_bytes[124..128].copy_from_slice(&ROOT_SPILL_FLAG_ACTIVE.to_le_bytes());
 
+        self.total_allocations += 1;
         self.spill_count += 1;
         self.total_spilled_bytes += raw_spill_bytes;
 

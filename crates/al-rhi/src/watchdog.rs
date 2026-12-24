@@ -65,23 +65,28 @@ impl WatchdogConfig {
     /// Validates watchdog thresholds.
     pub fn validate(&self) -> Result<(), AlError> {
         if self.window_capacity < 4
+            || self.window_capacity > 1_000_000
             || self.min_samples < 3
             || self.min_samples > self.window_capacity
         {
             return Err(AlError::invalid_input(
                 "rhi::watchdog",
-                "window_capacity must be >= min_samples >= 3",
+                "window_capacity must be in [min_samples..=1_000_000] with min_samples >= 3",
             ));
         }
         if !self.leak_slope_threshold_mib_per_min.is_finite()
             || self.leak_slope_threshold_mib_per_min <= 0.0
             || !self.min_net_growth_mib.is_finite()
             || self.min_net_growth_mib < 0.0
+            || !self.max_steady_step_jump_mib.is_finite()
+            || self.max_steady_step_jump_mib < 0.0
+            || !self.min_free_reset_drop_mib.is_finite()
+            || self.min_free_reset_drop_mib < 0.0
             || self.required_consecutive_intervals == 0
         {
             return Err(AlError::invalid_input(
                 "rhi::watchdog",
-                "slope threshold, net growth, and consecutive interval count must be positive",
+                "thresholds must be finite/non-negative and slope/consecutive intervals must be positive",
             ));
         }
         Ok(())
@@ -187,8 +192,6 @@ impl MemoryGrowthWatchdog {
             ));
         }
 
-        self.total_samples = self.total_samples.saturating_add(1);
-
         // Distinguish sudden external-app memory spikes / releases from steady-state leaks.
         if let Some(prev) = self.last_sample {
             if sample.timestamp_ms < prev.timestamp_ms {
@@ -207,6 +210,8 @@ impl MemoryGrowthWatchdog {
                 self.consecutive_climbing = 0;
             }
         }
+
+        self.total_samples = self.total_samples.saturating_add(1);
 
         if self.window.len() == self.config.window_capacity {
             self.window.pop_front();
@@ -342,10 +347,15 @@ where
         num += dt * dy;
         den += dt * dt;
     }
-    if den <= 1e-12 {
+    if !den.is_finite() || den <= 1e-12 || !num.is_finite() {
         0.0
     } else {
-        num / den
+        let slope = num / den;
+        if slope.is_finite() {
+            slope
+        } else {
+            0.0
+        }
     }
 }
 

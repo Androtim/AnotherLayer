@@ -956,7 +956,17 @@ pub fn decode_pm4_stream(
                     });
                 } else {
                     for (idx, &val) in vals.iter().enumerate() {
-                        let r = reg_off.wrapping_add(idx as u16);
+                        let r = u16::try_from(idx)
+                            .ok()
+                            .and_then(|off| reg_off.checked_add(off))
+                            .ok_or_else(|| {
+                                AlError::invalid_input(
+                                    "rhi::pm4",
+                                    format!(
+                                        "SET_CONTEXT_REG offset overflow at base 0x{reg_off:04x} + {idx}"
+                                    ),
+                                )
+                            })?;
                         match r {
                             CTX_REG_COLOR_TARGET_ID => {
                                 let id = GuestImageId(val);

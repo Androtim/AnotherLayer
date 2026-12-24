@@ -94,18 +94,24 @@ impl DrsConfig {
                 "ema_alpha must lie in (0.0, 1.0]",
             ));
         }
-        if !(0.0 < self.upscale_utilization_threshold
-            && self.upscale_utilization_threshold < self.downscale_utilization_threshold)
+        if !self.upscale_utilization_threshold.is_finite()
+            || !self.downscale_utilization_threshold.is_finite()
+            || !(0.0 < self.upscale_utilization_threshold
+                && self.upscale_utilization_threshold < self.downscale_utilization_threshold)
         {
             return Err(AlError::invalid_input(
                 "rhi::drs",
-                "upscale_utilization_threshold must be strictly less than downscale_utilization_threshold",
+                "upscale_utilization_threshold must be finite and strictly less than downscale_utilization_threshold",
             ));
         }
-        if self.max_step_down <= 0.0 || self.max_step_up <= 0.0 {
+        if !self.max_step_down.is_finite()
+            || !self.max_step_up.is_finite()
+            || self.max_step_down <= 0.0
+            || self.max_step_up <= 0.0
+        {
             return Err(AlError::invalid_input(
                 "rhi::drs",
-                "max_step_down and max_step_up must be positive",
+                "max_step_down and max_step_up must be finite and positive",
             ));
         }
         Ok(())
@@ -159,25 +165,33 @@ impl DrsViewport {
     /// Computes active viewport dimensions and exact UV bounds from `scale` without reallocating.
     #[must_use]
     pub fn from_scale(backing_width: u32, backing_height: u32, scale: f32) -> Self {
-        let clamped_scale = scale.clamp(0.25, 1.0);
-        let raw_w = ((backing_width as f32) * clamped_scale).round() as u32;
-        let raw_h = ((backing_height as f32) * clamped_scale).round() as u32;
+        let safe_bw = backing_width.max(1);
+        let safe_bh = backing_height.max(1);
+        let clamped_scale = if scale.is_finite() {
+            scale.clamp(0.25, 1.0)
+        } else {
+            1.0
+        };
+        let raw_w = ((safe_bw as f32) * clamped_scale).round() as u32;
+        let raw_h = ((safe_bh as f32) * clamped_scale).round() as u32;
         // Align to 2-pixel boundaries while staying strictly inside the backing image.
-        let active_width = (raw_w & !1).clamp(2, backing_width);
-        let active_height = (raw_h & !1).clamp(2, backing_height);
-        let bw = backing_width as f32;
-        let bh = backing_height as f32;
+        let min_w = 2u32.min(safe_bw);
+        let min_h = 2u32.min(safe_bh);
+        let active_width = (raw_w & !1).clamp(min_w, safe_bw);
+        let active_height = (raw_h & !1).clamp(min_h, safe_bh);
+        let bw = safe_bw as f32;
+        let bh = safe_bh as f32;
         let aw = active_width as f32;
         let ah = active_height as f32;
         Self {
             scale: clamped_scale,
             active_width,
             active_height,
-            backing_width,
-            backing_height,
+            backing_width: safe_bw,
+            backing_height: safe_bh,
             uv_scale: [aw / bw, ah / bh],
             uv_min: [0.5 / bw, 0.5 / bh],
-            uv_max: [(aw - 0.5) / bw, (ah - 0.5) / bh],
+            uv_max: [(aw - 0.5).max(0.5) / bw, (ah - 0.5).max(0.5) / bh],
             texel_size: [1.0 / bw, 1.0 / bh],
         }
     }
@@ -277,7 +291,8 @@ impl DynamicResolutionController {
         } else if utilization >= self.config.downscale_utilization_threshold {
             self.upscale_dwell = 0;
             let excess = (utilization - self.config.downscale_utilization_threshold).max(0.02);
-            let step = (excess * 0.22).clamp(0.01, self.config.max_step_down);
+            let min_step = 0.01f32.min(self.config.max_step_down);
+            let step = (excess * 0.22).clamp(min_step, self.config.max_step_down);
             let mut next_scale =
                 (self.scale - step).clamp(self.config.min_scale, self.config.max_scale);
             if (next_scale - self.config.min_scale).abs() < 0.005 {
@@ -292,7 +307,8 @@ impl DynamicResolutionController {
             self.upscale_dwell = self.upscale_dwell.saturating_add(1);
             if self.upscale_dwell >= self.config.upscale_dwell_frames {
                 let surplus = (self.config.upscale_utilization_threshold - utilization).max(0.02);
-                let step = (surplus * 0.22).clamp(0.01, self.config.max_step_up);
+                let min_step = 0.01f32.min(self.config.max_step_up);
+                let step = (surplus * 0.22).clamp(min_step, self.config.max_step_up);
                 let mut next_scale =
                     (self.scale + step).clamp(self.config.min_scale, self.config.max_scale);
                 if (self.config.max_scale - next_scale).abs() < 0.005 {

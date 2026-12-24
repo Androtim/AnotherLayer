@@ -2027,7 +2027,8 @@ fn translate_barrier_access_inner(
         let extra = access.0 & !D3d12BarrierAccess::NO_ACCESS.0;
         if extra != 0 {
             if let Some(diag) = diagnostics.as_deref_mut() {
-                diag.sanitized_no_access_conflicts += 1;
+                diag.sanitized_no_access_conflicts =
+                    diag.sanitized_no_access_conflicts.saturating_add(1);
             }
         }
         return (VkAccessFlags2::NONE, 0);
@@ -2412,7 +2413,8 @@ pub fn translate_texture_barrier(
     let present_after = resource.is_swapchain && layout_after == D3d12BarrierLayout::PRESENT;
     let mut new_layout = if layout_after == D3d12BarrierLayout::UNDEFINED {
         if let Some(diag) = diag_ref.as_deref_mut() {
-            diag.sanitized_undefined_new_layout += 1;
+            diag.sanitized_undefined_new_layout =
+                diag.sanitized_undefined_new_layout.saturating_add(1);
         }
         if old_layout == VkImageLayout::UNDEFINED {
             VkImageLayout::GENERAL
@@ -2671,7 +2673,8 @@ impl EnhancedBarrierTranslator {
                 match role {
                     SplitBarrierRole::Begin => {
                         if let Some(prev) = self.pending_splits.remove(&key) {
-                            self.diagnostics.split_conflicts_flushed += 1;
+                            self.diagnostics.split_conflicts_flushed =
+                                self.diagnostics.split_conflicts_flushed.saturating_add(1);
                             self.emit_pending_split(prev, batch);
                         }
                         self.pending_splits.insert(
@@ -2694,7 +2697,8 @@ impl EnhancedBarrierTranslator {
                             ..
                         }) = self.pending_splits.remove(&key)
                         {
-                            self.diagnostics.paired_split_barriers += 1;
+                            self.diagnostics.paired_split_barriers =
+                                self.diagnostics.paired_split_barriers.saturating_add(1);
                             let merged_sync_before =
                                 begin_sync | sync_before.difference(D3d12BarrierSync::SPLIT);
                             let eff_access_before = if access_before == D3d12BarrierAccess::COMMON
@@ -2744,7 +2748,8 @@ impl EnhancedBarrierTranslator {
                     }
                     SplitBarrierRole::Normal | SplitBarrierRole::Both => {
                         if let Some(prev) = self.pending_splits.remove(&key) {
-                            self.diagnostics.split_conflicts_flushed += 1;
+                            self.diagnostics.split_conflicts_flushed =
+                                self.diagnostics.split_conflicts_flushed.saturating_add(1);
                             self.emit_pending_split(prev, batch);
                         }
                         batch.buffer_barriers.push(translate_buffer_barrier(
@@ -2781,7 +2786,8 @@ impl EnhancedBarrierTranslator {
                 match role {
                     SplitBarrierRole::Begin => {
                         if let Some(prev) = self.pending_splits.remove(&key) {
-                            self.diagnostics.split_conflicts_flushed += 1;
+                            self.diagnostics.split_conflicts_flushed =
+                                self.diagnostics.split_conflicts_flushed.saturating_add(1);
                             self.emit_pending_split(prev, batch);
                         }
                         self.pending_splits.insert(
@@ -2809,7 +2815,8 @@ impl EnhancedBarrierTranslator {
                             ..
                         }) = self.pending_splits.remove(&key)
                         {
-                            self.diagnostics.paired_split_barriers += 1;
+                            self.diagnostics.paired_split_barriers =
+                                self.diagnostics.paired_split_barriers.saturating_add(1);
                             let merged_sync_before =
                                 begin_sync | sync_before.difference(D3d12BarrierSync::SPLIT);
                             let eff_layout_before = if begin_layout_before
@@ -2885,7 +2892,8 @@ impl EnhancedBarrierTranslator {
                     }
                     SplitBarrierRole::Normal | SplitBarrierRole::Both => {
                         if let Some(prev) = self.pending_splits.remove(&key) {
-                            self.diagnostics.split_conflicts_flushed += 1;
+                            self.diagnostics.split_conflicts_flushed =
+                                self.diagnostics.split_conflicts_flushed.saturating_add(1);
                             self.emit_pending_split(prev, batch);
                         }
                         let translated = translate_texture_barrier(
@@ -2915,7 +2923,8 @@ impl EnhancedBarrierTranslator {
         let mut batch = TranslatedBarrierBatch::default();
         let pending = std::mem::take(&mut self.pending_splits);
         for (_, item) in pending {
-            self.diagnostics.unpaired_split_flushes += 1;
+            self.diagnostics.unpaired_split_flushes =
+                self.diagnostics.unpaired_split_flushes.saturating_add(1);
             self.emit_pending_split(item, &mut batch);
         }
         batch.diagnostics = self.diagnostics;

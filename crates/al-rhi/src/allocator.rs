@@ -148,8 +148,9 @@ impl SmallTexSlab {
     }
 
     fn free_blocks(&mut self, start_block: usize, count: usize) {
-        let end = start_block.saturating_add(count).min(self.occupied.len());
-        for slot in &mut self.occupied[start_block..end] {
+        let start = start_block.min(self.occupied.len());
+        let end = start.saturating_add(count).min(self.occupied.len());
+        for slot in &mut self.occupied[start..end] {
             if *slot {
                 *slot = false;
                 self.used_blocks = self.used_blocks.saturating_sub(1);
@@ -397,7 +398,7 @@ pub struct GpuResourceAllocator {
     next_lru_seq: u64,
     completed_fence_epoch: u64,
     effective_reuse_cap_bytes: u64,
-    cached_reuse_bytes: u64,
+    cached_reuse_bytes: u128,
     reuse_entries: VecDeque<CachedPlacedEntry>,
     live_placed: BTreeMap<u64, PlacedResourceHandle>,
     live_dma_buffers: BTreeMap<u64, DmaBufferHandle>,
@@ -450,7 +451,11 @@ impl GpuResourceAllocator {
 
     #[must_use]
     pub const fn cached_reuse_bytes(&self) -> u64 {
-        self.cached_reuse_bytes
+        if self.cached_reuse_bytes > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            self.cached_reuse_bytes as u64
+        }
     }
 
     #[must_use]
@@ -537,7 +542,7 @@ impl GpuResourceAllocator {
         let mut evicted_count = 0u64;
         let mut evicted_bytes = 0u64;
 
-        while self.cached_reuse_bytes > self.effective_reuse_cap_bytes {
+        while self.cached_reuse_bytes > u128::from(self.effective_reuse_cap_bytes) {
             // Find the oldest (lowest lru_seq) entry whose GPU fence has completed.
             let candidate_pos = self
                 .reuse_entries
@@ -553,7 +558,7 @@ impl GpuResourceAllocator {
             let removed = self.reuse_entries.remove(pos).expect("valid index");
             self.cached_reuse_bytes = self
                 .cached_reuse_bytes
-                .saturating_sub(removed.key.size_bucket);
+                .saturating_sub(u128::from(removed.key.size_bucket));
             self.placed_evictions = self.placed_evictions.saturating_add(1);
             evicted_count += 1;
             evicted_bytes = evicted_bytes.saturating_add(removed.key.size_bucket);
@@ -670,7 +675,7 @@ impl GpuResourceAllocator {
             let entry = self.reuse_entries.remove(pos).expect("valid index");
             self.cached_reuse_bytes = self
                 .cached_reuse_bytes
-                .saturating_sub(entry.key.size_bucket);
+                .saturating_sub(u128::from(entry.key.size_bucket));
             self.placed_reuse_hits = self.placed_reuse_hits.saturating_add(1);
             if let Some(rec) = recorder {
                 rec.record_pool_reuse(0, 0, 1, 0);
@@ -726,7 +731,9 @@ impl GpuResourceAllocator {
             size_bucket: handle.size_bucket,
             alignment: handle.alignment,
         };
-        self.cached_reuse_bytes = self.cached_reuse_bytes.saturating_add(key.size_bucket);
+        self.cached_reuse_bytes = self
+            .cached_reuse_bytes
+            .saturating_add(u128::from(key.size_bucket));
         self.reuse_entries.push_back(CachedPlacedEntry {
             id: handle.id,
             key,
@@ -898,8 +905,8 @@ impl GpuResourceAllocator {
             ));
         }
 
-        let projected = self.frame_readback_bytes.saturating_add(byte_len);
-        if projected > self.config.per_frame_readback_cap_bytes {
+        let projected = self.frame_readback_bytes.checked_add(byte_len);
+        if !matches!(projected, Some(p) if p <= self.config.per_frame_readback_cap_bytes) {
             self.readback_cap_hits = self.readback_cap_hits.saturating_add(1);
             if let Some(rec) = recorder {
                 rec.record_dma_transfer(0, 0, true);
@@ -924,17 +931,18 @@ impl GpuResourceAllocator {
                     fields,
                 );
             }
+            let projected_disp = projected.unwrap_or(u64::MAX);
             return Err(AlError::new(
                 ErrorKind::BudgetExhausted,
                 "rhi::dma",
                 format!(
-                    "per-frame readback cap exceeded ({projected} > {})",
+                    "per-frame readback cap exceeded ({projected_disp} > {})",
                     self.config.per_frame_readback_cap_bytes
                 ),
             ));
         }
 
-        self.frame_readback_bytes = projected;
+        self.frame_readback_bytes = projected.expect("checked_add succeeded");
         if let Some(rec) = recorder {
             rec.record_dma_transfer(0, byte_len, false);
             let mut fields = BTreeMap::new();

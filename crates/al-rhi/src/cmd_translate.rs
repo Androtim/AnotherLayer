@@ -843,7 +843,10 @@ pub fn validate_and_lower_command_list(
                                     format!("ResourceBarrier references unknown buffer {}", id.0),
                                 )
                             })?;
-                            if size != u64::MAX && offset.saturating_add(size) > desc.size_bytes {
+                            if offset > desc.size_bytes
+                                || (size != u64::MAX
+                                    && !matches!(offset.checked_add(size), Some(end) if end <= desc.size_bytes))
+                            {
                                 return Err(AlError::invalid_input(
                                     "rhi::cmd_translate",
                                     format!(
@@ -1044,7 +1047,9 @@ pub fn validate_and_lower_command_list(
                     )
                 })?;
                 let span = u64::from(*vertex_count) * u64::from(*stride_bytes);
-                if *stride_bytes == 0 || offset.saturating_add(span) > desc.size_bytes {
+                if *stride_bytes == 0
+                    || !matches!(offset.checked_add(span), Some(end) if end <= desc.size_bytes)
+                {
                     return Err(AlError::invalid_input(
                         "rhi::cmd_translate",
                         format!("BindVertexBuffer out of range for buffer {}", buffer.0),
@@ -1078,7 +1083,7 @@ pub fn validate_and_lower_command_list(
                     )
                 })?;
                 let span = u64::from(*index_count) * 2;
-                if offset.saturating_add(span) > desc.size_bytes {
+                if !matches!(offset.checked_add(span), Some(end) if end <= desc.size_bytes) {
                     return Err(AlError::invalid_input(
                         "rhi::cmd_translate",
                         format!("BindIndexBuffer out of range for buffer {}", buffer.0),
@@ -1110,7 +1115,9 @@ pub fn validate_and_lower_command_list(
                         format!("BindUniformBuffer unknown buffer {}", buffer.0),
                     )
                 })?;
-                if *size_bytes == 0 || offset.saturating_add(*size_bytes) > desc.size_bytes {
+                if *size_bytes == 0
+                    || !matches!(offset.checked_add(*size_bytes), Some(end) if end <= desc.size_bytes)
+                {
                     return Err(AlError::invalid_input(
                         "rhi::cmd_translate",
                         format!("BindUniformBuffer out of range for buffer {}", buffer.0),
@@ -1144,7 +1151,9 @@ pub fn validate_and_lower_command_list(
                         format!("BindStorageBuffer unknown buffer {}", buffer.0),
                     )
                 })?;
-                if *size_bytes == 0 || offset.saturating_add(*size_bytes) > desc.size_bytes {
+                if *size_bytes == 0
+                    || !matches!(offset.checked_add(*size_bytes), Some(end) if end <= desc.size_bytes)
+                {
                     return Err(AlError::invalid_input(
                         "rhi::cmd_translate",
                         format!("BindStorageBuffer out of range for buffer {}", buffer.0),
@@ -1198,10 +1207,20 @@ pub fn validate_and_lower_command_list(
                     &mut coalesced_barrier_count,
                     &mut barrier_batches_emitted,
                 );
-                if *width <= 0.0 || *height <= 0.0 || *scissor_w == 0 || *scissor_h == 0 {
+                if !x.is_finite()
+                    || !y.is_finite()
+                    || !width.is_finite()
+                    || !height.is_finite()
+                    || !min_depth.is_finite()
+                    || !max_depth.is_finite()
+                    || *width <= 0.0
+                    || *height <= 0.0
+                    || *scissor_w == 0
+                    || *scissor_h == 0
+                {
                     return Err(AlError::invalid_input(
                         "rhi::cmd_translate",
-                        "SetViewportScissor dimensions must be positive",
+                        "SetViewportScissor parameters must be finite and dimensions must be positive",
                     ));
                 }
                 viewport_set = true;
@@ -1406,24 +1425,23 @@ pub fn validate_and_lower_command_list(
                     ));
                 }
                 let required_end = if *draw_count == 1 {
-                    offset.saturating_add(20)
+                    offset.checked_add(20)
                 } else {
-                    offset
-                        .saturating_add(
-                            u64::from(*draw_count - 1).saturating_mul(u64::from(*stride)),
-                        )
-                        .saturating_add(20)
+                    u64::from(*draw_count - 1)
+                        .checked_mul(u64::from(*stride))
+                        .and_then(|span| offset.checked_add(span))
+                        .and_then(|end| end.checked_add(20))
                 };
-                if required_end > ind_desc.size_bytes {
+                if !matches!(required_end, Some(end) if end <= ind_desc.size_bytes) {
                     return Err(AlError::invalid_input(
                         "rhi::cmd_translate",
                         format!(
-                            "DrawIndexedIndirect range end {required_end} exceeds buffer {} size {}",
+                            "DrawIndexedIndirect range exceeds buffer {} size {}",
                             indirect_buffer.0, ind_desc.size_bytes
                         ),
                     ));
                 }
-                draw_call_count += *draw_count as usize;
+                draw_call_count = draw_call_count.saturating_add(*draw_count as usize);
                 lowered_ops.push(LoweredCommand::DrawIndexedIndirect {
                     indirect_buffer: *indirect_buffer,
                     offset: *offset,
@@ -1509,12 +1527,12 @@ pub fn validate_and_lower_command_list(
                         format!("DispatchIndirect offset {offset} must be 4-byte aligned"),
                     ));
                 }
-                let required_end = offset.saturating_add(12);
-                if required_end > ind_desc.size_bytes {
+                let required_end = offset.checked_add(12);
+                if !matches!(required_end, Some(end) if end <= ind_desc.size_bytes) {
                     return Err(AlError::invalid_input(
                         "rhi::cmd_translate",
                         format!(
-                            "DispatchIndirect range end {required_end} exceeds buffer {} size {}",
+                            "DispatchIndirect range exceeds buffer {} size {}",
                             indirect_buffer.0, ind_desc.size_bytes
                         ),
                     ));
@@ -3317,7 +3335,7 @@ pub fn preclamp_indirect_draw_args_cpu(
 ) -> (Vec<DrawIndexedIndirectArgs>, IndirectPreClampReport) {
     let clamped_draw_count = raw_draw_count
         .min(bounds.max_draw_count)
-        .min(raw_args.len() as u32);
+        .min(u32::try_from(raw_args.len()).unwrap_or(u32::MAX));
     let mut out = Vec::with_capacity(clamped_draw_count as usize);
     let mut clamped_entries = 0u32;
     let mut passed_entries = 0u32;

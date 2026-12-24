@@ -276,7 +276,20 @@ impl GpuVaPageTable {
             flags.insert(PageFlags::HOST_SHARED);
         }
 
-        // Pre-pass: ensure zero overlap across the entire range before mutating any L2 table.
+        // Pre-pass: ensure offset_in_resource + range cannot overflow u64 (including page_offset
+        // during translate) and zero overlap across the entire range before mutating any L2 table.
+        if offset_in_resource.checked_add(size_bytes - 1).is_none() {
+            return Err(AlError::invalid_input(
+                "rhi::gpu_va",
+                "offset_in_resource overflow",
+            ));
+        }
+        if flags.is_dirty() && !flags.is_host_shared() {
+            return Err(AlError::invalid_input(
+                "rhi::gpu_va",
+                "DIRTY flag requires HostMappedDynamic or HOST_SHARED mapping",
+            ));
+        }
         for page_idx in 0..page_count {
             let page_va = base_va + (page_idx << GPU_PAGE_SHIFT);
             let (l1_idx, l2_idx, _) = Self::split_va(page_va).ok_or_else(|| {
@@ -391,7 +404,7 @@ impl GpuVaPageTable {
             mapping,
             page_base_va: gpu_va & !GPU_PAGE_MASK,
             page_offset,
-            resource_offset: mapping.offset_in_resource + page_offset,
+            resource_offset: mapping.offset_in_resource.saturating_add(page_offset),
         })
     }
 

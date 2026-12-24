@@ -1142,7 +1142,7 @@ pub fn build_m6_animated_scene_mesh(
     orbit_x: f32,
     orbit_z: f32,
 ) -> (Vec<Vertex3d>, Vec<u16>, Vec<Vertex3d>, Vec<u16>, u32, u32) {
-    let aspect = (width as f32) / (height as f32);
+    let aspect = (width.max(1) as f32) / (height.max(1) as f32);
     let cam_vp = build_camera_view_proj(aspect);
 
     let make_main_vert = |world_pos: [f32; 3], rgb: [f32; 3], shadow_bias: f32| -> Vertex3d {
@@ -1287,9 +1287,13 @@ pub fn reference_m5_render_graph_scene_rgba8(
     let shf = shadow_size as f32;
 
     for tri in shadow_indices.chunks_exact(3) {
-        let v0 = shadow_verts[usize::from(tri[0])];
-        let v1 = shadow_verts[usize::from(tri[1])];
-        let v2 = shadow_verts[usize::from(tri[2])];
+        let (Some(&v0), Some(&v1), Some(&v2)) = (
+            shadow_verts.get(usize::from(tri[0])),
+            shadow_verts.get(usize::from(tri[1])),
+            shadow_verts.get(usize::from(tri[2])),
+        ) else {
+            continue;
+        };
         let inv_w0 = 1.0 / v0.clip_pos[3];
         let inv_w1 = 1.0 / v1.clip_pos[3];
         let inv_w2 = 1.0 / v2.clip_pos[3];
@@ -1371,9 +1375,13 @@ pub fn reference_m5_render_graph_scene_rgba8(
 
     for (tri_idx, tri) in main_indices.chunks_exact(3).enumerate() {
         let tri_is_ground = tri_idx < ground_tris;
-        let v0 = main_verts[usize::from(tri[0])];
-        let v1 = main_verts[usize::from(tri[1])];
-        let v2 = main_verts[usize::from(tri[2])];
+        let (Some(&v0), Some(&v1), Some(&v2)) = (
+            main_verts.get(usize::from(tri[0])),
+            main_verts.get(usize::from(tri[1])),
+            main_verts.get(usize::from(tri[2])),
+        ) else {
+            continue;
+        };
 
         let inv_w0 = 1.0 / v0.clip_pos[3];
         let inv_w1 = 1.0 / v1.clip_pos[3];

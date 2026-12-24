@@ -65,7 +65,11 @@ impl MipStreamConfig {
             ));
         }
         let min_dim = self.base_width.min(self.base_height);
-        if (min_dim >> (self.mip_levels - 1)) == 0 {
+        if min_dim
+            .checked_shr(u32::from(self.mip_levels - 1))
+            .unwrap_or(0)
+            == 0
+        {
             return Err(AlError::invalid_input(
                 "rhi::mip_streamer",
                 "base dimensions too small for requested mip_levels",
@@ -78,9 +82,10 @@ impl MipStreamConfig {
 /// Computes the byte footprint of a single RGBA8 mip level.
 #[must_use]
 pub fn mip_level_bytes(base_width: u32, base_height: u32, mip_level: u8) -> u64 {
-    let w = (base_width >> mip_level).max(1) as u64;
-    let h = (base_height >> mip_level).max(1) as u64;
-    w * h * 4
+    let shift = u32::from(mip_level);
+    let w = base_width.checked_shr(shift).unwrap_or(0).max(1) as u64;
+    let h = base_height.checked_shr(shift).unwrap_or(0).max(1) as u64;
+    w.saturating_mul(h).saturating_mul(4)
 }
 
 /// Computes resident RGBA8 bytes for `[min_mip .. total_mips)` on one texture.
@@ -439,7 +444,9 @@ impl MipStreamManager {
     }
 
     fn compute_stats_snapshot(&self) -> MipStreamStats {
-        let full_res_bytes = self.full_res_bytes_per_tex * (self.slots.len() as u64);
+        let full_res_bytes = self
+            .full_res_bytes_per_tex
+            .saturating_mul(self.slots.len() as u64);
         let mut resident_bytes = 0u64;
         let mut mip0_resident_count = 0usize;
         let mut max_active_min_mip = 0u8;

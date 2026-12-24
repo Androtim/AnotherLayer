@@ -345,7 +345,7 @@ impl PsoCacheStats {
     /// Returns cache hit ratio in `[0.0, 1.0]` (`0.0` if no lookups have occurred).
     #[must_use]
     pub fn hit_ratio(&self) -> f64 {
-        let total = self.hits + self.misses;
+        let total = u128::from(self.hits) + u128::from(self.misses);
         if total == 0 {
             0.0
         } else {
@@ -591,7 +591,7 @@ impl DescriptorPoolRing {
     /// Selects the pool slot for `frame_index`, resetting its allocation counter when
     /// wrapping around past `frames_in_flight`. Returns `(slot_index, pool_handle, needs_reset)`.
     pub fn begin_frame(&mut self, frame_index: u64) -> (usize, u64, bool) {
-        let idx = (frame_index as usize) % self.slots.len();
+        let idx = (frame_index % (self.slots.len() as u64)) as usize;
         self.active_slot = idx;
         self.total_frames_begun += 1;
         let slot = &mut self.slots[idx];
@@ -607,8 +607,11 @@ impl DescriptorPoolRing {
     /// Reserves `count` descriptor sets from the active frame's pool slot.
     pub fn allocate_from_active(&mut self, count: u32) -> Result<u64, AlError> {
         let slot = &mut self.slots[self.active_slot];
-        let next = slot.sets_allocated.saturating_add(count);
-        if next > slot.max_sets {
+        let Some(next) = slot
+            .sets_allocated
+            .checked_add(count)
+            .filter(|&n| n <= slot.max_sets)
+        else {
             self.exhaustion_errors += 1;
             return Err(AlError::new(
                 ErrorKind::BudgetExhausted,
@@ -618,7 +621,7 @@ impl DescriptorPoolRing {
                     slot.slot_index, slot.sets_allocated, count, slot.max_sets
                 ),
             ));
-        }
+        };
         slot.sets_allocated = next;
         self.total_sets_allocated += u64::from(count);
         self.peak_sets_per_frame = self.peak_sets_per_frame.max(next);
@@ -897,7 +900,7 @@ impl AdaptiveDescriptorPoolManager {
     pub fn begin_frame(&mut self, frame_index: u64, completed_fence: u64) -> (usize, Vec<u64>) {
         let mut to_reset = Vec::new();
         self.reclaim_completed_fences(completed_fence, |h| to_reset.push(h));
-        let idx = (frame_index as usize) % self.buckets.len();
+        let idx = (frame_index % (self.buckets.len() as u64)) as usize;
         self.active_slot = idx;
         self.total_frames_begun += 1;
         let bucket = &mut self.buckets[idx];
@@ -918,7 +921,7 @@ impl AdaptiveDescriptorPoolManager {
     /// Records the timeline fence value submitted for `frame_index` so future calls to
     /// [`Self::reclaim_completed_fences`] or [`Self::begin_frame`] can safely reclaim its pools.
     pub fn mark_frame_submitted(&mut self, frame_index: u64, fence_value: u64) {
-        let idx = (frame_index as usize) % self.buckets.len();
+        let idx = (frame_index % (self.buckets.len() as u64)) as usize;
         self.buckets[idx].submitted_fence = Some(fence_value);
     }
 
@@ -944,8 +947,11 @@ impl AdaptiveDescriptorPoolManager {
 
         let slot = self.active_slot;
         let max_total = self.config.max_total_sets_per_frame;
-        let projected_total = self.buckets[slot].active_sets.saturating_add(set_count);
-        if projected_total > max_total {
+        if !self.buckets[slot]
+            .active_sets
+            .checked_add(set_count)
+            .is_some_and(|t| t <= max_total)
+        {
             self.cap_rejections += 1;
             return Err(AlError::new(
                 ErrorKind::BudgetExhausted,
@@ -962,7 +968,10 @@ impl AdaptiveDescriptorPoolManager {
             let (handle, has_room) = {
                 let chunk = &self.buckets[slot].chunks[i];
                 let room = !chunk.exhausted
-                    && chunk.sets_allocated.saturating_add(set_count) <= chunk.capacity_sets;
+                    && chunk
+                        .sets_allocated
+                        .checked_add(set_count)
+                        .is_some_and(|n| n <= chunk.capacity_sets);
                 (chunk.pool_handle, room)
             };
             if !has_room {

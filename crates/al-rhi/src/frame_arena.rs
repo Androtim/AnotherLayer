@@ -17,6 +17,9 @@ use std::time::Instant;
 /// Number of frames-in-flight slots in [`FrameArena`].
 pub const FRAME_ARENA_SLOTS: usize = 3;
 
+/// Upper bound on guest resource IDs indexed directly into [`FrameSlotArena`] state tables.
+pub const MAX_ARENA_RESOURCE_ID: usize = 65_536;
+
 const SLOT_FREE: u8 = 0;
 const SLOT_ACQUIRED: u8 = 1;
 
@@ -528,6 +531,15 @@ pub fn translate_guest_commands_into_slot(
         .max()
         .unwrap_or(0);
 
+    if max_buf_id >= MAX_ARENA_RESOURCE_ID || max_img_id >= MAX_ARENA_RESOURCE_ID {
+        return Err(AlError::invalid_input(
+            "rhi::frame_arena",
+            format!(
+                "guest resource id exceeds frame arena limit {MAX_ARENA_RESOURCE_ID} (max_buf_id={max_buf_id}, max_img_id={max_img_id})"
+            ),
+        ));
+    }
+
     let buf_len = max_buf_id.saturating_add(1);
     let img_len = max_img_id.saturating_add(1);
     let b_cap = slot.buffer_states.capacity();
@@ -575,12 +587,18 @@ pub fn translate_guest_commands_into_slot(
                         continue;
                     }
                     // Coalesce consecutive barriers targeting the same resource.
-                    if let Some(prev) = slot
+                    if let Some(pos) = slot
                         .pending_barriers
-                        .iter_mut()
-                        .find(|p| p.target == b.target)
+                        .iter()
+                        .position(|p| p.target == b.target)
                     {
-                        prev.after = b.after;
+                        if slot.pending_barriers[pos].before == b.after
+                            && b.after != GuestResourceState::StorageReadWrite
+                        {
+                            slot.pending_barriers.remove(pos);
+                        } else {
+                            slot.pending_barriers[pos].after = b.after;
+                        }
                     } else {
                         slot.push_pending_barrier(GuestBarrier {
                             target: b.target,
