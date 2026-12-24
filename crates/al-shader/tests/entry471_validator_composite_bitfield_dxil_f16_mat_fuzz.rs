@@ -58,8 +58,9 @@ const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
 const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
 const OP_IMAGE_QUERY_LOD: u16 = 105;
 const OP_U_CONVERT: u16 = 113;
-const OP_S_CONVERT: u16 = 114;
 const OP_F_CONVERT: u16 = 115;
+const OP_I_ADD: u16 = 128;
+const OP_I_MUL: u16 = 132;
 const OP_VECTOR_TIMES_MATRIX: u16 = 144;
 const OP_MATRIX_TIMES_VECTOR: u16 = 145;
 const OP_MATRIX_TIMES_MATRIX: u16 = 146;
@@ -81,6 +82,8 @@ const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 
 // GLSL.std.450 opcodes
 const GLSL_DETERMINANT: u32 = 33;
+const GLSL_U_MAX: u32 = 41;
+const GLSL_S_MAX: u32 = 42;
 
 // LLVM 3.7 bitcode constants
 const BLOCKINFO_BLOCK_ID: u32 = 0;
@@ -194,6 +197,92 @@ fn has_float_width(words: &[u32], width: u32) -> bool {
     iter_spv(words)
         .into_iter()
         .any(|(op, ops)| op == OP_TYPE_FLOAT && ops.len() >= 2 && ops[1] == width)
+}
+
+fn run_external_spirv_val(label: &str, words: &[u32]) {
+    let val_bin = std::env::var("SPIRV_VAL_BIN")
+        .ok()
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            #[cfg(windows)]
+            {
+                let p = std::path::PathBuf::from(
+                    r"D:\AnotherLayer-cache\wsl-test-apps\w110_701\apps\spirv-tools\spirv-val.exe",
+                );
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            let candidates: &[&str] = if cfg!(windows) {
+                &["spirv-val.exe", "spirv-val"]
+            } else {
+                &["spirv-val"]
+            };
+            for bin in candidates {
+                if let Ok(out) = std::process::Command::new(bin).arg("--version").output() {
+                    if out.status.success() {
+                        return Some(std::path::PathBuf::from(bin));
+                    }
+                }
+            }
+            None
+        });
+    let Some(val_bin) = val_bin else {
+        return;
+    };
+    let tmp_dir = std::env::temp_dir().join("al_shader_entry471_val");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let spv_path = tmp_dir.join(format!("{label}.spv"));
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    std::fs::write(&spv_path, &bytes).expect("write temp spv");
+    let out = std::process::Command::new(&val_bin)
+        .arg("--target-env")
+        .arg("vulkan1.3")
+        .arg(&spv_path)
+        .output()
+        .expect("run spirv-val");
+    let _ = std::fs::remove_file(&spv_path);
+    assert!(
+        out.status.success(),
+        "spirv-val failed on {label}:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn has_native_16bit_int_ops(words: &[u32]) -> bool {
+    let mut int16_tys = BTreeSet::new();
+    for (op, ops) in iter_spv(words) {
+        if op == OP_TYPE_INT && ops.len() >= 2 && ops[1] == 16 {
+            int16_tys.insert(ops[0]);
+        }
+    }
+    let mut has_smax = false;
+    let mut has_umax = false;
+    let mut has_imul = false;
+    let mut has_iadd = false;
+    for (op, ops) in iter_spv(words) {
+        if let Some(&res_ty) = ops.first() {
+            if int16_tys.contains(&res_ty) {
+                if op == OP_EXT_INST && ops.len() >= 4 {
+                    if ops[3] == GLSL_S_MAX {
+                        has_smax = true;
+                    } else if ops[3] == GLSL_U_MAX {
+                        has_umax = true;
+                    }
+                } else if op == OP_I_MUL {
+                    has_imul = true;
+                } else if op == OP_I_ADD {
+                    has_iadd = true;
+                }
+            }
+        }
+    }
+    has_smax && has_umax && has_imul && has_iadd
 }
 
 fn has_int_width(words: &[u32], width: u32) -> bool {
@@ -1022,7 +1111,8 @@ fn entry471_dxil_sm66_f16_i16_math_and_buffer_loads() {
         6,
         "e471_dxil_f16_i16_cs",
     );
-    for words in [&cs_pre, &cs_opt] {
+    for (tag, words) in [("cs_pre", &cs_pre), ("cs_opt", &cs_opt)] {
+        run_external_spirv_val(tag, words);
         let caps = collect_caps(words);
         assert!(caps.contains(&CAP_FLOAT16), "cs missing Float16 cap");
         assert!(caps.contains(&CAP_INT16), "cs missing Int16 cap");
@@ -1036,9 +1126,11 @@ fn entry471_dxil_sm66_f16_i16_math_and_buffer_loads() {
             count_op(words, OP_U_CONVERT) >= 1,
             "cs missing OpUConvert for 16-bit load"
         );
+        // Entry #801 upgraded DXOP_IMAX/UMAX/IMAD to emit native 16-bit GLSL SMax/UMax
+        // and OpIMul/OpIAdd directly on i16/u16 instead of widening to 32-bit via OpSConvert.
         assert!(
-            count_op(words, OP_S_CONVERT) >= 1,
-            "cs missing OpSConvert for i16 math"
+            has_native_16bit_int_ops(words),
+            "{tag}: cs missing native 16-bit SMax/UMax/IMul/IAdd for i16 math"
         );
     }
 
@@ -1049,7 +1141,8 @@ fn entry471_dxil_sm66_f16_i16_math_and_buffer_loads() {
         6,
         "e471_dxil_f16_i16_ps",
     );
-    for words in [&ps_pre, &ps_opt] {
+    for (tag, words) in [("ps_pre", &ps_pre), ("ps_opt", &ps_opt)] {
+        run_external_spirv_val(tag, words);
         let caps = collect_caps(words);
         assert!(caps.contains(&CAP_FLOAT16), "ps missing Float16 cap");
         assert!(caps.contains(&CAP_INT16), "ps missing Int16 cap");
