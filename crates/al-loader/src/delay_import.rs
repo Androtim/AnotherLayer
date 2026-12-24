@@ -205,6 +205,12 @@ pub fn parse_delay_imports(
             ));
         }
         let dll_name = read_section_c_string(bytes, sections, name_rva, "DLL name")?;
+        if dll_name.is_empty() {
+            return Err(AlError::parse(
+                "pe64.delay_import",
+                "delay-import descriptor has empty DLL name",
+            ));
+        }
         charge_import_name_bytes(&mut total_name_bytes, dll_name.len(), "pe64.delay_import")?;
         let canonical_dll_name = canonical_module_name(&dll_name);
 
@@ -356,6 +362,12 @@ fn parse_delay_int_table64(
                 )
             })?;
             let name = read_c_string(&bytes[..bounded_end], name_off)?;
+            if name.is_empty() {
+                return Err(AlError::parse(
+                    "pe64.delay_import",
+                    "delay-import hint/name entry has empty symbol name",
+                ));
+            }
             charge_import_name_bytes(total_name_bytes, name.len(), "pe64.delay_import")?;
             charge_import_symbol_budget(total_symbols, "pe64.delay_import")?;
             symbols.push(ImportSymbol::ByName { hint, name });
@@ -447,6 +459,12 @@ pub fn patch_delay_slot_in_image(
     module_handle: u64,
     resolved_address: u64,
 ) -> Result<DelayImportResolution, AlError> {
+    if descriptor.iat_rva == 0 {
+        return Err(AlError::invalid_input(
+            "pe64.delay_import",
+            "delay-import descriptor has null iat_rva",
+        ));
+    }
     let slot_offset = slot_index
         .checked_mul(8)
         .and_then(|b| u32::try_from(b).ok())

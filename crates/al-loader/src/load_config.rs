@@ -25,6 +25,9 @@ pub const MIN_LOAD_CONFIG64_SIZE: usize = 72;
 /// Safety cap on `IMAGE_LOAD_CONFIG_DIRECTORY64.Size` (4 KiB).
 pub const MAX_LOAD_CONFIG64_SIZE: usize = 4096;
 
+/// Safety cap on entry counts for LoadConfig handler/GuardCF tables (1M entries).
+pub const MAX_LOAD_CONFIG_TABLE_ENTRIES: u64 = 1_048_576;
+
 /// Default MSVC `/GS` 64-bit security cookie sentinel value placed in `.data` prior to
 /// CRT initialization (`__security_init_cookie`).
 pub const DEFAULT_SECURITY_COOKIE_64: u64 = 0x0000_2B99_2DDF_A232_u64;
@@ -229,6 +232,23 @@ impl LoadConfig64 {
             Some(va) if va != 0 => va.checked_sub(image_base),
             _ => None,
         }
+    }
+
+    /// Converts an absolute VA from LoadConfig to a 32-bit RVA relative to `image_base`.
+    ///
+    /// Returns `None` when `va == 0`, `va < image_base`, or the delta exceeds `u32::MAX`.
+    #[must_use]
+    pub fn va_to_rva(va: u64, image_base: u64) -> Option<u32> {
+        if va == 0 {
+            return None;
+        }
+        u32::try_from(va.checked_sub(image_base)?).ok()
+    }
+
+    /// Converts `dynamic_value_reloc_table` from an absolute VA to a 32-bit RVA.
+    #[must_use]
+    pub fn dynamic_value_reloc_table_rva(&self, image_base: u64) -> Option<u32> {
+        Self::va_to_rva(self.dynamic_value_reloc_table?, image_base)
     }
 
     /// Returns [`GuardFlags`] when `guard_flags` was covered by `size`.
@@ -468,7 +488,7 @@ fn parse_load_config_slice(tail: &[u8], dir: DataDirectory) -> Result<LoadConfig
         None
     };
 
-    Ok(LoadConfig64 {
+    let cfg = LoadConfig64 {
         size,
         time_date_stamp: read_u32(buf, 4)?,
         major_version: read_u16(buf, 8)?,
@@ -519,7 +539,76 @@ fn parse_load_config_slice(tail: &[u8], dir: DataDirectory) -> Result<LoadConfig
         cast_guard_os_determined_failure_mode: read_opt_u64(buf, 304)?,
         guard_memcpy_function_pointer: read_opt_u64(buf, 312)?,
         uma_function_pointers: read_opt_u64(buf, 320)?,
-    })
+    };
+
+    let cf_stride = cfg
+        .parsed_guard_flags()
+        .map_or(4u64, |flags| flags.cf_function_table_stride() as u64);
+    validate_load_config_table(
+        cfg.se_handler_table,
+        cfg.se_handler_count,
+        4,
+        "SEHandlerTable",
+    )?;
+    validate_load_config_table(
+        cfg.guard_cf_function_table,
+        cfg.guard_cf_function_count,
+        cf_stride,
+        "GuardCFFunctionTable",
+    )?;
+    validate_load_config_table(
+        cfg.guard_address_taken_iat_entry_table,
+        cfg.guard_address_taken_iat_entry_count,
+        cf_stride,
+        "GuardAddressTakenIatEntryTable",
+    )?;
+    validate_load_config_table(
+        cfg.guard_long_jump_target_table,
+        cfg.guard_long_jump_target_count,
+        cf_stride,
+        "GuardLongJumpTargetTable",
+    )?;
+    validate_load_config_table(
+        cfg.guard_eh_continuation_table,
+        cfg.guard_eh_continuation_count,
+        cf_stride,
+        "GuardEHContinuationTable",
+    )?;
+
+    Ok(cfg)
+}
+
+fn validate_load_config_table(
+    table_va: Option<u64>,
+    count: Option<u64>,
+    entry_stride: u64,
+    label: &str,
+) -> Result<(), LoaderError> {
+    let Some(count) = count else {
+        return Ok(());
+    };
+    if count == 0 {
+        return Ok(());
+    }
+    if matches!(table_va, Some(0) | None) {
+        return Err(AlError::parse(
+            "pe64::load_config",
+            format!("{label} has non-zero count ({count}) with null table VA"),
+        ));
+    }
+    if count > MAX_LOAD_CONFIG_TABLE_ENTRIES {
+        return Err(AlError::parse(
+            "pe64::load_config",
+            format!("{label} count ({count}) exceeds safety cap ({MAX_LOAD_CONFIG_TABLE_ENTRIES})"),
+        ));
+    }
+    if count.checked_mul(entry_stride).is_none() {
+        return Err(AlError::parse(
+            "pe64::load_config",
+            format!("{label} byte span overflows u64"),
+        ));
+    }
+    Ok(())
 }
 
 fn read_opt_u16(buf: &[u8], offset: usize) -> Result<Option<u16>, LoaderError> {

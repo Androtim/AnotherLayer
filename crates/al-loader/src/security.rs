@@ -67,6 +67,96 @@ impl WinCertificate {
     pub const fn is_authenticode_pkcs7(&self) -> bool {
         self.certificate_type == WIN_CERT_TYPE_PKCS_SIGNED_DATA
     }
+
+    /// Validates that a `WIN_CERT_TYPE_PKCS_SIGNED_DATA` payload begins with a bounded
+    /// ASN.1 DER `SEQUENCE` envelope whose declared length fits within `payload_range`.
+    pub fn validate_pkcs7_der_bounds(&self, pe_bytes: &[u8]) -> Result<usize, AlError> {
+        let payload = self.payload(pe_bytes).ok_or_else(|| {
+            AlError::parse(
+                "pe64::security",
+                "WIN_CERTIFICATE payload range out of PE file bounds",
+            )
+        })?;
+        validate_pkcs7_der_envelope(payload)
+    }
+}
+
+/// Validates that `payload` begins with a canonical, bounded ASN.1 DER `SEQUENCE` (tag `0x30`)
+/// using definite-length encoding whose total encoded byte length fits within `payload.len()`.
+///
+/// Returns the total DER envelope length in bytes on success.
+pub fn validate_pkcs7_der_envelope(payload: &[u8]) -> Result<usize, AlError> {
+    if payload.len() < 2 {
+        return Err(AlError::parse(
+            "pe64::security",
+            "PKCS#7 DER payload shorter than 2-byte tag+length header",
+        ));
+    }
+    if payload[0] != 0x30 {
+        return Err(AlError::parse(
+            "pe64::security",
+            format!(
+                "PKCS#7 DER payload must begin with SEQUENCE tag 0x30, got 0x{:02x}",
+                payload[0]
+            ),
+        ));
+    }
+    let first_len = payload[1];
+    let (hdr_len, content_len) = if (first_len & 0x80) == 0 {
+        (2usize, usize::from(first_len))
+    } else {
+        let num_octets = usize::from(first_len & 0x7F);
+        if num_octets == 0 {
+            return Err(AlError::parse(
+                "pe64::security",
+                "PKCS#7 DER indefinite-length encoding is not allowed",
+            ));
+        }
+        if num_octets > 4 {
+            return Err(AlError::parse(
+                "pe64::security",
+                format!("PKCS#7 DER length uses {num_octets} octets (maximum 4)"),
+            ));
+        }
+        let hdr_len = 2usize + num_octets;
+        if payload.len() < hdr_len {
+            return Err(AlError::parse(
+                "pe64::security",
+                "truncated PKCS#7 DER long-form length",
+            ));
+        }
+        if payload[2] == 0 {
+            return Err(AlError::parse(
+                "pe64::security",
+                "non-canonical PKCS#7 DER length with leading zero octet",
+            ));
+        }
+        let mut len = 0usize;
+        for &b in &payload[2..hdr_len] {
+            len = (len << 8) | usize::from(b);
+        }
+        if len < 0x80 {
+            return Err(AlError::parse(
+                "pe64::security",
+                "non-canonical PKCS#7 DER long-form length below 128",
+            ));
+        }
+        (hdr_len, len)
+    };
+
+    let total_len = hdr_len
+        .checked_add(content_len)
+        .ok_or_else(|| AlError::parse("pe64::security", "PKCS#7 DER length overflow"))?;
+    if total_len > payload.len() {
+        return Err(AlError::parse(
+            "pe64::security",
+            format!(
+                "PKCS#7 DER envelope ({total_len} bytes) exceeds WIN_CERTIFICATE payload ({} bytes)",
+                payload.len()
+            ),
+        ));
+    }
+    Ok(total_len)
 }
 
 /// Validates `DataDirectory[4]` (`IMAGE_DIRECTORY_ENTRY_SECURITY`) as a raw file-offset span
@@ -133,6 +223,23 @@ pub fn validate_security_directory_bounds(
                 bytes.len()
             ),
         ));
+    }
+
+    for sec in &pe.sections {
+        if sec.pointer_to_raw_data == 0 || sec.size_of_raw_data == 0 {
+            continue;
+        }
+        let sec_start = sec.pointer_to_raw_data as usize;
+        let sec_end = sec_start.saturating_add(sec.size_of_raw_data as usize);
+        if offset < sec_end && sec_start < end {
+            return Err(AlError::parse(
+                "pe64::security",
+                format!(
+                    "security directory span 0x{offset:x}..0x{end:x} overlaps section {} raw data (0x{sec_start:x}..0x{sec_end:x})",
+                    sec.name
+                ),
+            ));
+        }
     }
 
     Ok(Some((offset, end)))

@@ -203,6 +203,12 @@ pub fn parse_tls_directory(
     {
         0
     } else {
+        if directory.start_address_of_raw_data == 0 {
+            return Err(AlError::parse(
+                "pe64::tls",
+                "TLS StartAddressOfRawData is null while EndAddressOfRawData is non-zero",
+            ));
+        }
         if directory.end_address_of_raw_data < directory.start_address_of_raw_data {
             return Err(AlError::parse(
                 "pe64::tls",
@@ -233,13 +239,24 @@ pub fn parse_tls_directory(
                     "TLS raw template extends past SizeOfImage",
                 ));
             }
-            let mapped = pe.sections.iter().any(|s| {
-                start_rva >= s.virtual_address && (start_rva - s.virtual_address) < s.mapped_span()
-            });
-            if !mapped {
+            let sec = pe
+                .sections
+                .iter()
+                .find(|s| {
+                    start_rva >= s.virtual_address
+                        && (start_rva - s.virtual_address) < s.mapped_span()
+                })
+                .ok_or_else(|| {
+                    AlError::parse(
+                        "pe64::tls",
+                        format!("TLS raw template start RVA 0x{start_rva:08x} unmapped"),
+                    )
+                })?;
+            let delta = u64::from(start_rva - sec.virtual_address);
+            if delta.saturating_add(template_len_u64) > u64::from(sec.mapped_span()) {
                 return Err(AlError::parse(
                     "pe64::tls",
-                    format!("TLS raw template start RVA 0x{start_rva:08x} unmapped"),
+                    "TLS raw template extends past containing section virtual bounds",
                 ));
             }
         }
@@ -419,6 +436,12 @@ pub fn parse_static_tls(
     {
         Vec::new()
     } else {
+        if directory.start_address_of_raw_data == 0 {
+            return Err(AlError::parse(
+                "pe64::tls",
+                "TLS StartAddressOfRawData is null while EndAddressOfRawData is non-zero",
+            ));
+        }
         if directory.end_address_of_raw_data < directory.start_address_of_raw_data {
             return Err(AlError::parse(
                 "pe64::tls",
@@ -466,6 +489,12 @@ pub fn parse_static_tls(
                 })?;
             // Spec: PE/COFF `.tls` virtual tail beyond `SizeOfRawData` is zero-initialized.
             let delta = start_rva - sec.virtual_address;
+            if u64::from(delta).saturating_add(template_len_u64) > u64::from(sec.mapped_span()) {
+                return Err(AlError::parse(
+                    "pe64::tls",
+                    "TLS raw template extends past containing section virtual bounds",
+                ));
+            }
             let raw_slice = if sec.pointer_to_raw_data != 0 && delta < sec.size_of_raw_data {
                 let avail_raw = (sec.size_of_raw_data - delta) as usize;
                 let copy_len = template_len.min(avail_raw);
@@ -633,6 +662,12 @@ pub fn parse_static_tls_from_mapped(
     {
         Vec::new()
     } else {
+        if directory.start_address_of_raw_data == 0 {
+            return Err(AlError::parse(
+                "pe64::tls",
+                "TLS StartAddressOfRawData is null while EndAddressOfRawData is non-zero",
+            ));
+        }
         if directory.end_address_of_raw_data < directory.start_address_of_raw_data {
             return Err(AlError::parse(
                 "pe64::tls",
@@ -710,7 +745,10 @@ pub fn parse_static_tls_from_mapped(
                 break;
             }
             let cb_rva = va_to_mapped_rva(cb_va)?;
-            callback_vas.push(actual_base.wrapping_add(u64::from(cb_rva)));
+            let resolved_va = actual_base
+                .checked_add(u64::from(cb_rva))
+                .ok_or_else(|| AlError::parse("pe64::tls", "TLS callback VA overflow"))?;
+            callback_vas.push(resolved_va);
             callback_rvas.push(cb_rva);
             cb_off = cb_end;
         }

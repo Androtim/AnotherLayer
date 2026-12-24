@@ -265,6 +265,76 @@ pub fn apply_base_relocations(
         return Ok(report);
     }
 
+    // Pre-validate every relocation entry before mutating `mapped_image` so an
+    // out-of-bounds RVA, unsupported relocation type, or 32-bit delta overflow
+    // never leaves a half-patched image buffer.
+    for block in &table.blocks {
+        for entry in &block.entries {
+            let rva = entry.rva as usize;
+            let width = match entry.kind {
+                RelocationType::Absolute => continue,
+                RelocationType::High => {
+                    let _ = i32::try_from(delta_i64).map_err(|_| {
+                        AlError::invalid_input(
+                            "pe64::reloc",
+                            format!(
+                                "16-bit HIGH relocation delta 0x{delta_u64:016x} overflows signed 32-bit range"
+                            ),
+                        )
+                    })?;
+                    2usize
+                }
+                RelocationType::Low => 2usize,
+                RelocationType::HighAdj(_) => {
+                    let _ = i32::try_from(delta_i64).map_err(|_| {
+                        AlError::invalid_input(
+                            "pe64::reloc",
+                            format!(
+                                "HIGHADJ relocation delta 0x{delta_u64:016x} overflows signed 32-bit range"
+                            ),
+                        )
+                    })?;
+                    2usize
+                }
+                RelocationType::HighLow => {
+                    let _ = i32::try_from(delta_i64).map_err(|_| {
+                        AlError::invalid_input(
+                            "pe64::reloc",
+                            format!(
+                                "32-bit HIGHLOW relocation delta 0x{delta_u64:016x} overflows signed 32-bit range"
+                            ),
+                        )
+                    })?;
+                    4usize
+                }
+                RelocationType::Dir64 => 8usize,
+                RelocationType::Unknown(code) => {
+                    return Err(AlError::new(
+                        al_core::ErrorKind::Unsupported,
+                        "pe64::reloc",
+                        format!(
+                            "unsupported relocation type {code} at RVA 0x{:08x}",
+                            entry.rva
+                        ),
+                    ));
+                }
+            };
+            let end = rva
+                .checked_add(width)
+                .ok_or_else(|| AlError::parse("pe64::reloc", "relocation RVA overflow"))?;
+            if end > mapped_image.len() {
+                return Err(AlError::parse(
+                    "pe64::reloc",
+                    format!(
+                        "relocation RVA 0x{:08x} (+{width} bytes) out of mapped image bounds ({})",
+                        entry.rva,
+                        mapped_image.len()
+                    ),
+                ));
+            }
+        }
+    }
+
     for block in &table.blocks {
         for entry in &block.entries {
             let rva = entry.rva as usize;

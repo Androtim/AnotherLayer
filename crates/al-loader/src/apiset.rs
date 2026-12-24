@@ -430,6 +430,12 @@ pub fn parse_apiset_v6_schema(bytes: &[u8]) -> Result<ApiSetV6Schema, AlError> {
         ));
     }
 
+    if count > 0 && entry_offset < API_SET_V6_HEADER_SIZE {
+        return Err(AlError::parse(
+            "pe64::apiset",
+            "API-Set v6 entry table overlaps header",
+        ));
+    }
     let entry_table_bytes = count
         .checked_mul(API_SET_V6_ENTRY_SIZE)
         .ok_or_else(|| AlError::parse("pe64::apiset", "API-Set v6 entry table size overflow"))?;
@@ -445,6 +451,12 @@ pub fn parse_apiset_v6_schema(bytes: &[u8]) -> Result<ApiSetV6Schema, AlError> {
 
     // Validate optional hash table bounds when hash_offset is non-zero.
     if hash_offset != 0 {
+        if count > 0 && hash_offset < API_SET_V6_HEADER_SIZE {
+            return Err(AlError::parse(
+                "pe64::apiset",
+                "API-Set v6 hash table overlaps header",
+            ));
+        }
         let hash_bytes = count
             .checked_mul(8)
             .ok_or_else(|| AlError::parse("pe64::apiset", "API-Set v6 hash table size overflow"))?;
@@ -511,6 +523,12 @@ pub fn parse_apiset_v6_schema(bytes: &[u8]) -> Result<ApiSetV6Schema, AlError> {
             ));
         }
 
+        if value_count > 0 && value_offset < API_SET_V6_HEADER_SIZE {
+            return Err(AlError::parse(
+                "pe64::apiset",
+                format!("API-Set v6 entry #{idx} value table overlaps header"),
+            ));
+        }
         let val_table_bytes = value_count
             .checked_mul(API_SET_V6_VALUE_SIZE)
             .ok_or_else(|| {
@@ -607,7 +625,14 @@ fn read_apiset_utf16le(
     })?;
     let mut units = Vec::with_capacity(byte_len / 2);
     for chunk in raw.chunks_exact(2) {
-        units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if unit == 0 {
+            return Err(AlError::parse(
+                "pe64::apiset",
+                format!("API-Set v6 {what} contains interior NUL code unit"),
+            ));
+        }
+        units.push(unit);
     }
     String::from_utf16(&units).map_err(|_| {
         AlError::parse(

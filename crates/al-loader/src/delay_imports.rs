@@ -428,6 +428,12 @@ fn parse_delay_imports_with_backing(
 
         let dll_name =
             backing.read_c_string_rva(name_rva, MAX_DELAY_NAME_BYTES, "delay-import DLL name")?;
+        if dll_name.is_empty() {
+            return Err(AlError::parse(
+                "pe64::delay_imports",
+                "delay-import descriptor has empty DLL name",
+            ));
+        }
         charge_delay_name_bytes(&mut total_name_bytes, dll_name.len())?;
 
         let entries = if int_rva != 0 {
@@ -609,6 +615,12 @@ fn parse_delay_int_entries64(
                 MAX_DELAY_NAME_BYTES,
                 "delay-import symbol name",
             )?;
+            if name.is_empty() {
+                return Err(AlError::parse(
+                    "pe64::delay_imports",
+                    "delay-import Hint/Name entry has empty symbol name",
+                ));
+            }
             charge_delay_name_bytes(total_name_bytes, name.len())?;
             ImportSymbol::ByName { hint, name }
         };
@@ -616,9 +628,16 @@ fn parse_delay_int_entries64(
         let entry_iat_rva = if iat_rva == 0 {
             0
         } else {
-            iat_rva.checked_add(byte_off).ok_or_else(|| {
+            let slot_rva = iat_rva.checked_add(byte_off).ok_or_else(|| {
                 AlError::parse("pe64::delay_imports", "delay-import IAT slot RVA overflow")
-            })?
+            })?;
+            if slot_rva.checked_add(8).is_none() {
+                return Err(AlError::parse(
+                    "pe64::delay_imports",
+                    "delay-import IAT slot 8-byte span overflows u32",
+                ));
+            }
+            slot_rva
         };
 
         charge_delay_entry_budget(total_entries)?;
