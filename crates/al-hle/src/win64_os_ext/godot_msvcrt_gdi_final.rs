@@ -243,7 +243,7 @@ pub fn set_runtime_hooks(hooks: Option<&'static GodotMsvcrtGdiFinalRuntimeHooks>
         .unwrap_or_else(std::sync::PoisonError::into_inner) = hooks;
 }
 
-fn active_hooks() -> Option<&'static GodotMsvcrtGdiFinalRuntimeHooks> {
+pub(crate) fn active_hooks() -> Option<&'static GodotMsvcrtGdiFinalRuntimeHooks> {
     *ACTIVE_RUNTIME_HOOKS
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

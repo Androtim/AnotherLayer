@@ -128,7 +128,7 @@ pub fn set_runtime_crt_hooks(hooks: Option<&'static CrtRuntimeHooks>) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = hooks;
 }
 
-fn active_hooks() -> Option<&'static CrtRuntimeHooks> {
+pub(crate) fn active_hooks() -> Option<&'static CrtRuntimeHooks> {
     *ACTIVE_RUNTIME_HOOKS
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -265,6 +265,69 @@ impl CrtGdiSandboxState {
         } else {
             false
         }
+    }
+
+    pub(crate) fn read_local_stream(&self, stream: *mut c_void, dst: &mut [u8]) -> Option<usize> {
+        let mut streams = self
+            .streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let st = streams.get_mut(&(stream as usize))?;
+        let mut copied = 0usize;
+        while copied < dst.len() {
+            if let Some(b) = st.unget_buf.pop() {
+                dst[copied] = b;
+                copied += 1;
+            } else {
+                break;
+            }
+        }
+        if copied < dst.len() {
+            match st.file.read(&mut dst[copied..]) {
+                Ok(0) => st.eof = true,
+                Ok(n) => {
+                    st.cursor = st.cursor.saturating_add(n as u64);
+                    st.eof = false;
+                    copied += n;
+                }
+                Err(_) => {
+                    st.err = true;
+                }
+            }
+        }
+        Some(copied)
+    }
+
+    pub(crate) fn write_local_stream(&self, stream: *mut c_void, src: &[u8]) -> Option<usize> {
+        let mut streams = self
+            .streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let st = streams.get_mut(&(stream as usize))?;
+        st.unget_buf.clear();
+        match std::io::Write::write_all(&mut st.file, src) {
+            Ok(()) => {
+                st.cursor = st.cursor.saturating_add(src.len() as u64);
+                st.err = false;
+                Some(src.len())
+            }
+            Err(_) => {
+                st.err = true;
+                Some(0)
+            }
+        }
+    }
+
+    pub(crate) fn close_local_stream(&self, stream: *mut c_void) -> Option<i32> {
+        self.streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(stream as usize))
+            .map(|_| 0)
+    }
+
+    pub(crate) fn set_local_errno(&self, code: i32) {
+        self.set_errno(code);
     }
 
     /// Number of currently live standalone GDI DCs.
