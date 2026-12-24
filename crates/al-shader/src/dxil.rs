@@ -6627,90 +6627,406 @@ impl<'a> DxilSpirvCtx<'a> {
                             self.bitcast_to(spv_ty, res_b, self.t_bool)
                         }
                         DXOP_BFREV => {
-                            let (x, _) =
-                                self.resolve_val_scalar(arg0, func_values, Some(self.t_u32));
-                            let id = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_BIT_REVERSE,
-                                &[self.t_u32, id, x],
-                            );
-                            self.bitcast_to(spv_ty, id, self.t_u32)
+                            if self.type_bit_width(spv_ty) == 64 {
+                                let t_u64 = self.ensure_u64_type();
+                                let (x64, _) =
+                                    self.resolve_val_scalar(arg0, func_values, Some(t_u64));
+                                let c32 = self.const_u64_global(32);
+                                let lo32 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_U_CONVERT,
+                                    &[self.t_u32, lo32, x64],
+                                );
+                                let hi64 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_SHIFT_RIGHT_LOGICAL,
+                                    &[t_u64, hi64, x64, c32],
+                                );
+                                let hi32 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_U_CONVERT,
+                                    &[self.t_u32, hi32, hi64],
+                                );
+                                let rev_lo = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_BIT_REVERSE,
+                                    &[self.t_u32, rev_lo, lo32],
+                                );
+                                let rev_hi = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_BIT_REVERSE,
+                                    &[self.t_u32, rev_hi, hi32],
+                                );
+                                let rev_lo64 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_U_CONVERT,
+                                    &[t_u64, rev_lo64, rev_lo],
+                                );
+                                let rev_hi64 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_U_CONVERT,
+                                    &[t_u64, rev_hi64, rev_hi],
+                                );
+                                let shifted = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_SHIFT_LEFT_LOGICAL,
+                                    &[t_u64, shifted, rev_lo64, c32],
+                                );
+                                let combined = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_BITWISE_OR,
+                                    &[t_u64, combined, shifted, rev_hi64],
+                                );
+                                self.bitcast_to(spv_ty, combined, t_u64)
+                            } else {
+                                let (x, _) =
+                                    self.resolve_val_scalar(arg0, func_values, Some(self.t_u32));
+                                let id = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_BIT_REVERSE,
+                                    &[self.t_u32, id, x],
+                                );
+                                self.bitcast_to(spv_ty, id, self.t_u32)
+                            }
                         }
                         DXOP_COUNTBITS => {
-                            let (x, _) =
-                                self.resolve_val_scalar(arg0, func_values, Some(self.t_u32));
-                            let id = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_BIT_COUNT,
-                                &[self.t_u32, id, x],
-                            );
-                            self.bitcast_to(spv_ty, id, self.t_u32)
+                            let (raw_x, raw_ty) = self.resolve_val_scalar(arg0, func_values, None);
+                            if self.type_bit_width(raw_ty) == 64 {
+                                let t_u64 = self.ensure_u64_type();
+                                let x64 = self.bitcast_to(t_u64, raw_x, raw_ty);
+                                let c32 = self.const_u64_global(32);
+                                let lo32 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_U_CONVERT,
+                                    &[self.t_u32, lo32, x64],
+                                );
+                                let hi64 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_SHIFT_RIGHT_LOGICAL,
+                                    &[t_u64, hi64, x64, c32],
+                                );
+                                let hi32 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_U_CONVERT,
+                                    &[self.t_u32, hi32, hi64],
+                                );
+                                let cnt_lo = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_BIT_COUNT,
+                                    &[self.t_u32, cnt_lo, lo32],
+                                );
+                                let cnt_hi = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_BIT_COUNT,
+                                    &[self.t_u32, cnt_hi, hi32],
+                                );
+                                let sum = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_ADD,
+                                    &[self.t_u32, sum, cnt_lo, cnt_hi],
+                                );
+                                self.bitcast_to(spv_ty, sum, self.t_u32)
+                            } else {
+                                let x = self.bitcast_to(self.t_u32, raw_x, raw_ty);
+                                let id = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_BIT_COUNT,
+                                    &[self.t_u32, id, x],
+                                );
+                                self.bitcast_to(spv_ty, id, self.t_u32)
+                            }
                         }
                         DXOP_FIRSTBIT_LO => {
-                            let (x, _) =
-                                self.resolve_val_scalar(arg0, func_values, Some(self.t_i32));
-                            let r = self.glsl_ext(self.t_i32, GLSL_FIND_I_LSB, &[x]);
-                            self.bitcast_to(spv_ty, r, self.t_i32)
+                            let (raw_x, raw_ty) = self.resolve_val_scalar(arg0, func_values, None);
+                            if self.type_bit_width(raw_ty) == 64 {
+                                let t_u64 = self.ensure_u64_type();
+                                let x64 = self.bitcast_to(t_u64, raw_x, raw_ty);
+                                let c32_64 = self.const_u64_global(32);
+                                let lo_u = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_U_CONVERT,
+                                    &[self.t_u32, lo_u, x64],
+                                );
+                                let hi64 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_SHIFT_RIGHT_LOGICAL,
+                                    &[t_u64, hi64, x64, c32_64],
+                                );
+                                let hi_u = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_U_CONVERT,
+                                    &[self.t_u32, hi_u, hi64],
+                                );
+                                let lo_i = self.bitcast_to(self.t_i32, lo_u, self.t_u32);
+                                let hi_i = self.bitcast_to(self.t_i32, hi_u, self.t_u32);
+                                let lsb_lo = self.glsl_ext(self.t_i32, GLSL_FIND_I_LSB, &[lo_i]);
+                                let lsb_hi = self.glsl_ext(self.t_i32, GLSL_FIND_I_LSB, &[hi_i]);
+                                let c0 = self.const_u32(0);
+                                let c32 = self.const_i32_global(32);
+                                let c_neg1 = self.const_i32_global(u32::MAX);
+                                let hi_plus_32 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_ADD,
+                                    &[self.t_i32, hi_plus_32, lsb_hi, c32],
+                                );
+                                let hi_nz = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_NOT_EQUAL,
+                                    &[self.t_bool, hi_nz, hi_u, c0],
+                                );
+                                let lo_nz = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_NOT_EQUAL,
+                                    &[self.t_bool, lo_nz, lo_u, c0],
+                                );
+                                let hi_or_neg1 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_SELECT,
+                                    &[self.t_i32, hi_or_neg1, hi_nz, hi_plus_32, c_neg1],
+                                );
+                                let sel = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_SELECT,
+                                    &[self.t_i32, sel, lo_nz, lsb_lo, hi_or_neg1],
+                                );
+                                self.bitcast_to(spv_ty, sel, self.t_i32)
+                            } else {
+                                let x = self.bitcast_to(self.t_i32, raw_x, raw_ty);
+                                let r = self.glsl_ext(self.t_i32, GLSL_FIND_I_LSB, &[x]);
+                                self.bitcast_to(spv_ty, r, self.t_i32)
+                            }
                         }
                         DXOP_FIRSTBIT_HI => {
-                            let (x, _) =
-                                self.resolve_val_scalar(arg0, func_values, Some(self.t_u32));
-                            // DXIL `firstbitHi(x)` counts leading zero bits from the MSB (31 - findUMsb(x)),
-                            // and returns -1 (0xFFFFFFFF) when x == 0.
-                            let msb = self.glsl_ext(self.t_u32, GLSL_FIND_U_MSB, &[x]);
-                            let c0 = self.const_u32(0);
-                            let c31 = self.const_u32(31);
-                            let c_neg1 = self.const_u32(u32::MAX);
-                            let inv = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_I_SUB,
-                                &[self.t_u32, inv, c31, msb],
-                            );
-                            let is_zero = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_I_EQUAL,
-                                &[self.t_bool, is_zero, x, c0],
-                            );
-                            let sel = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_SELECT,
-                                &[self.t_u32, sel, is_zero, c_neg1, inv],
-                            );
-                            self.bitcast_to(spv_ty, sel, self.t_u32)
+                            let (raw_x, raw_ty) = self.resolve_val_scalar(arg0, func_values, None);
+                            if self.type_bit_width(raw_ty) == 64 {
+                                let t_u64 = self.ensure_u64_type();
+                                let x64 = self.bitcast_to(t_u64, raw_x, raw_ty);
+                                let c32_64 = self.const_u64_global(32);
+                                let lo_u = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_U_CONVERT,
+                                    &[self.t_u32, lo_u, x64],
+                                );
+                                let hi64 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_SHIFT_RIGHT_LOGICAL,
+                                    &[t_u64, hi64, x64, c32_64],
+                                );
+                                let hi_u = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_U_CONVERT,
+                                    &[self.t_u32, hi_u, hi64],
+                                );
+                                let msb_hi = self.glsl_ext(self.t_u32, GLSL_FIND_U_MSB, &[hi_u]);
+                                let msb_lo = self.glsl_ext(self.t_u32, GLSL_FIND_U_MSB, &[lo_u]);
+                                let c0 = self.const_u32(0);
+                                let c31 = self.const_u32(31);
+                                let c63 = self.const_u32(63);
+                                let c_neg1 = self.const_u32(u32::MAX);
+                                let res_hi = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_SUB,
+                                    &[self.t_u32, res_hi, c31, msb_hi],
+                                );
+                                let res_lo = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_SUB,
+                                    &[self.t_u32, res_lo, c63, msb_lo],
+                                );
+                                let hi_nz = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_NOT_EQUAL,
+                                    &[self.t_bool, hi_nz, hi_u, c0],
+                                );
+                                let lo_nz = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_NOT_EQUAL,
+                                    &[self.t_bool, lo_nz, lo_u, c0],
+                                );
+                                let lo_or_neg1 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_SELECT,
+                                    &[self.t_u32, lo_or_neg1, lo_nz, res_lo, c_neg1],
+                                );
+                                let sel = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_SELECT,
+                                    &[self.t_u32, sel, hi_nz, res_hi, lo_or_neg1],
+                                );
+                                self.bitcast_to(spv_ty, sel, self.t_u32)
+                            } else {
+                                let x = self.bitcast_to(self.t_u32, raw_x, raw_ty);
+                                // DXIL `firstbitHi(x)` counts leading zero bits from the MSB (31 - findUMsb(x)),
+                                // and returns -1 (0xFFFFFFFF) when x == 0.
+                                let msb = self.glsl_ext(self.t_u32, GLSL_FIND_U_MSB, &[x]);
+                                let c0 = self.const_u32(0);
+                                let c31 = self.const_u32(31);
+                                let c_neg1 = self.const_u32(u32::MAX);
+                                let inv = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_SUB,
+                                    &[self.t_u32, inv, c31, msb],
+                                );
+                                let is_zero = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_EQUAL,
+                                    &[self.t_bool, is_zero, x, c0],
+                                );
+                                let sel = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_SELECT,
+                                    &[self.t_u32, sel, is_zero, c_neg1, inv],
+                                );
+                                self.bitcast_to(spv_ty, sel, self.t_u32)
+                            }
                         }
                         DXOP_FIRSTBIT_SHI => {
-                            let (x, _) =
-                                self.resolve_val_scalar(arg0, func_values, Some(self.t_i32));
-                            // DXIL `firstbitSHi(x)` returns (31 - findSMsb(x)) for x not in {0, -1},
-                            // and -1 when x == 0 or x == -1 (where GLSL `FindSMsb` returns -1).
-                            let msb = self.glsl_ext(self.t_i32, GLSL_FIND_S_MSB, &[x]);
-                            let c0 = self.const_i32_global(0);
-                            let c31 = self.const_i32_global(31);
-                            let c_neg1 = self.const_i32_global(u32::MAX);
-                            let inv = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_I_SUB,
-                                &[self.t_i32, inv, c31, msb],
-                            );
-                            let is_none = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_S_LESS_THAN,
-                                &[self.t_bool, is_none, msb, c0],
-                            );
-                            let sel = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_SELECT,
-                                &[self.t_i32, sel, is_none, c_neg1, inv],
-                            );
-                            self.bitcast_to(spv_ty, sel, self.t_i32)
+                            let (raw_x, raw_ty) = self.resolve_val_scalar(arg0, func_values, None);
+                            if self.type_bit_width(raw_ty) == 64 {
+                                let t_i64 = self.ensure_i64_type();
+                                let t_u64 = self.ensure_u64_type();
+                                let x_i64 = self.bitcast_to(t_i64, raw_x, raw_ty);
+                                let c63_i64 = self.const_i64_global(63);
+                                let sign_mask = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_SHIFT_RIGHT_ARITHMETIC,
+                                    &[t_i64, sign_mask, x_i64, c63_i64],
+                                );
+                                let norm_i64 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_BITWISE_XOR,
+                                    &[t_i64, norm_i64, x_i64, sign_mask],
+                                );
+                                let norm_u64 = self.bitcast_to(t_u64, norm_i64, t_i64);
+                                let c32_64 = self.const_u64_global(32);
+                                let lo_u = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_U_CONVERT,
+                                    &[self.t_u32, lo_u, norm_u64],
+                                );
+                                let hi64 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_SHIFT_RIGHT_LOGICAL,
+                                    &[t_u64, hi64, norm_u64, c32_64],
+                                );
+                                let hi_u = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_U_CONVERT,
+                                    &[self.t_u32, hi_u, hi64],
+                                );
+                                let msb_hi = self.glsl_ext(self.t_u32, GLSL_FIND_U_MSB, &[hi_u]);
+                                let msb_lo = self.glsl_ext(self.t_u32, GLSL_FIND_U_MSB, &[lo_u]);
+                                let c0 = self.const_u32(0);
+                                let c31 = self.const_u32(31);
+                                let c63 = self.const_u32(63);
+                                let c_neg1 = self.const_u32(u32::MAX);
+                                let res_hi = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_SUB,
+                                    &[self.t_u32, res_hi, c31, msb_hi],
+                                );
+                                let res_lo = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_SUB,
+                                    &[self.t_u32, res_lo, c63, msb_lo],
+                                );
+                                let hi_nz = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_NOT_EQUAL,
+                                    &[self.t_bool, hi_nz, hi_u, c0],
+                                );
+                                let lo_nz = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_NOT_EQUAL,
+                                    &[self.t_bool, lo_nz, lo_u, c0],
+                                );
+                                let lo_or_neg1 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_SELECT,
+                                    &[self.t_u32, lo_or_neg1, lo_nz, res_lo, c_neg1],
+                                );
+                                let sel = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_SELECT,
+                                    &[self.t_u32, sel, hi_nz, res_hi, lo_or_neg1],
+                                );
+                                self.bitcast_to(spv_ty, sel, self.t_u32)
+                            } else {
+                                let x = self.bitcast_to(self.t_i32, raw_x, raw_ty);
+                                // DXIL `firstbitSHi(x)` returns (31 - findSMsb(x)) for x not in {0, -1},
+                                // and -1 when x == 0 or x == -1 (where GLSL `FindSMsb` returns -1).
+                                let msb = self.glsl_ext(self.t_i32, GLSL_FIND_S_MSB, &[x]);
+                                let c0 = self.const_i32_global(0);
+                                let c31 = self.const_i32_global(31);
+                                let c_neg1 = self.const_i32_global(u32::MAX);
+                                let inv = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_SUB,
+                                    &[self.t_i32, inv, c31, msb],
+                                );
+                                let is_none = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_S_LESS_THAN,
+                                    &[self.t_bool, is_none, msb, c0],
+                                );
+                                let sel = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_SELECT,
+                                    &[self.t_i32, sel, is_none, c_neg1, inv],
+                                );
+                                self.bitcast_to(spv_ty, sel, self.t_i32)
+                            }
                         }
                         DXOP_DERIV_COARSE_X | DXOP_DERIV_COARSE_Y | DXOP_DERIV_FINE_X
                         | DXOP_DERIV_FINE_Y => {
@@ -6935,43 +7251,48 @@ impl<'a> DxilSpirvCtx<'a> {
                                 self.bitcast_to(spv_ty, r, op_ty)
                             }
                             DXOP_IMAX | DXOP_IMIN => {
-                                let (x, _) =
-                                    self.resolve_val_scalar(a, func_values, Some(self.t_i32));
-                                let (y, _) =
-                                    self.resolve_val_scalar(b, func_values, Some(self.t_i32));
+                                let op_ty = match self.type_bit_width(spv_ty) {
+                                    64 => self.ensure_i64_type(),
+                                    16 => self.ensure_i16_type(),
+                                    _ => self.t_i32,
+                                };
+                                let (x, _) = self.resolve_val_scalar(a, func_values, Some(op_ty));
+                                let (y, _) = self.resolve_val_scalar(b, func_values, Some(op_ty));
                                 let g = if opcode == DXOP_IMAX {
                                     GLSL_S_MAX
                                 } else {
                                     GLSL_S_MIN
                                 };
-                                let r = self.glsl_ext(self.t_i32, g, &[x, y]);
-                                self.bitcast_to(spv_ty, r, self.t_i32)
+                                let r = self.glsl_ext(op_ty, g, &[x, y]);
+                                self.bitcast_to(spv_ty, r, op_ty)
                             }
                             DXOP_UMAX | DXOP_UMIN => {
-                                let (x, _) =
-                                    self.resolve_val_scalar(a, func_values, Some(self.t_u32));
-                                let (y, _) =
-                                    self.resolve_val_scalar(b, func_values, Some(self.t_u32));
+                                let op_ty = match self.type_bit_width(spv_ty) {
+                                    64 => self.ensure_u64_type(),
+                                    16 => self.ensure_u16_type(),
+                                    _ => self.t_u32,
+                                };
+                                let (x, _) = self.resolve_val_scalar(a, func_values, Some(op_ty));
+                                let (y, _) = self.resolve_val_scalar(b, func_values, Some(op_ty));
                                 let g = if opcode == DXOP_UMAX {
                                     GLSL_U_MAX
                                 } else {
                                     GLSL_U_MIN
                                 };
-                                let r = self.glsl_ext(self.t_u32, g, &[x, y]);
-                                self.bitcast_to(spv_ty, r, self.t_u32)
+                                let r = self.glsl_ext(op_ty, g, &[x, y]);
+                                self.bitcast_to(spv_ty, r, op_ty)
                             }
                             _ => {
-                                let (x, _) =
-                                    self.resolve_val_scalar(a, func_values, Some(self.t_u32));
-                                let (y, _) =
-                                    self.resolve_val_scalar(b, func_values, Some(self.t_u32));
+                                let op_ty = match self.type_bit_width(spv_ty) {
+                                    64 => self.ensure_u64_type(),
+                                    16 => self.ensure_u16_type(),
+                                    _ => self.t_u32,
+                                };
+                                let (x, _) = self.resolve_val_scalar(a, func_values, Some(op_ty));
+                                let (y, _) = self.resolve_val_scalar(b, func_values, Some(op_ty));
                                 let id = self.spv.alloc();
-                                SpvEmitter::inst(
-                                    &mut self.spv.body,
-                                    OP_U_DIV,
-                                    &[self.t_u32, id, x, y],
-                                );
-                                self.bitcast_to(spv_ty, id, self.t_u32)
+                                SpvEmitter::inst(&mut self.spv.body, OP_U_DIV, &[op_ty, id, x, y]);
+                                self.bitcast_to(spv_ty, id, op_ty)
                             }
                         };
                         self.body_ops += 1;
@@ -7069,22 +7390,19 @@ impl<'a> DxilSpirvCtx<'a> {
                             self.bitcast_to(spv_ty, acc, self.t_u32)
                         }
                         DXOP_IMAD | DXOP_UMAD => {
-                            let (va, _) = self.resolve_val_scalar(a, func_values, Some(self.t_u32));
-                            let (vb, _) = self.resolve_val_scalar(b, func_values, Some(self.t_u32));
-                            let (vc, _) = self.resolve_val_scalar(c, func_values, Some(self.t_u32));
+                            let op_ty = match self.type_bit_width(spv_ty) {
+                                64 => self.ensure_u64_type(),
+                                16 => self.ensure_u16_type(),
+                                _ => self.t_u32,
+                            };
+                            let (va, _) = self.resolve_val_scalar(a, func_values, Some(op_ty));
+                            let (vb, _) = self.resolve_val_scalar(b, func_values, Some(op_ty));
+                            let (vc, _) = self.resolve_val_scalar(c, func_values, Some(op_ty));
                             let mul = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_I_MUL,
-                                &[self.t_u32, mul, va, vb],
-                            );
+                            SpvEmitter::inst(&mut self.spv.body, OP_I_MUL, &[op_ty, mul, va, vb]);
                             let add = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_I_ADD,
-                                &[self.t_u32, add, mul, vc],
-                            );
-                            self.bitcast_to(spv_ty, add, self.t_u32)
+                            SpvEmitter::inst(&mut self.spv.body, OP_I_ADD, &[op_ty, add, mul, vc]);
+                            self.bitcast_to(spv_ty, add, op_ty)
                         }
                         _ => {
                             let op_ty = if opcode == DXOP_IBFE {
