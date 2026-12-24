@@ -4779,6 +4779,15 @@ impl<'a> DxilSpirvCtx<'a> {
         }
     }
 
+    fn typed_buffer_component_mask(eff_stride_words: u32, elem_bits: u32) -> u32 {
+        let comps = match elem_bits {
+            16 => eff_stride_words.saturating_mul(2).clamp(1, 4),
+            64 => (eff_stride_words / 2).clamp(1, 4),
+            _ => eff_stride_words.clamp(1, 4),
+        };
+        (1u32 << comps) - 1
+    }
+
     fn buffer_byte_offset(&mut self, is_raw: bool, stride_words: u32, idx: u32, off: u32) -> u32 {
         if is_raw {
             idx
@@ -9802,6 +9811,12 @@ impl<'a> DxilSpirvCtx<'a> {
                         } else {
                             stride_words
                         };
+                        let load_mask = if is_typed {
+                            load_mask
+                                & Self::typed_buffer_component_mask(eff_stride_words, elem_bits)
+                        } else {
+                            load_mask
+                        };
                         let ptr_u32 = self.ptr_type(SC_STORAGE_BUFFER, self.t_u32);
                         let c0 = self.const_u32(0);
                         if elem_bits == 16 {
@@ -10173,6 +10188,11 @@ impl<'a> DxilSpirvCtx<'a> {
                             stride_words.max(2)
                         } else {
                             stride_words
+                        };
+                        let mask = if is_typed {
+                            mask & Self::typed_buffer_component_mask(eff_stride_words, elem_bits)
+                        } else {
+                            mask
                         };
                         let ptr_u32 = self.ptr_type(SC_STORAGE_BUFFER, self.t_u32);
                         let c0 = self.const_u32(0);
