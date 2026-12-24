@@ -414,7 +414,7 @@ mod tests {
             );
             let ok = hle_sym_get_sym_from_addr_64(
                 ptr::null_mut(),
-                0x14000_1000,
+                0x0001_4000_1000,
                 &mut disp,
                 sym.as_mut_ptr().cast(),
             );
