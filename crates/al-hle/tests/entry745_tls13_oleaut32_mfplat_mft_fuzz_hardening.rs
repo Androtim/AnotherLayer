@@ -32,10 +32,9 @@ use al_hle::oleaut32_com::{
     hle_set_error_info, system_time_to_variant_time_impl, variant_time_to_dos_date_time_impl,
     variant_time_to_system_time_impl, OleAut32State, SafeArray, SafeArrayBound, SystemTime,
     Variant, DISP_E_BADVARTYPE, DISP_E_TYPEMISMATCH, FADF_VARIANT, MAX_BSTR_BYTES,
-    MAX_SAFEARRAY_ELEMENTS,
-    NORM_IGNORECASE, VARIANT_ALPHABOOL, VT_ARRAY, VT_BOOL, VT_BSTR, VT_BYREF, VT_CY, VT_DATE,
-    VT_DECIMAL, VT_EMPTY, VT_I1, VT_I2, VT_I4, VT_I8, VT_NULL, VT_R4, VT_R8, VT_UI1, VT_UI2,
-    VT_UI4, VT_UI8, VT_VARIANT,
+    MAX_SAFEARRAY_ELEMENTS, NORM_IGNORECASE, VARIANT_ALPHABOOL, VT_ARRAY, VT_BOOL, VT_BSTR,
+    VT_BYREF, VT_CY, VT_DATE, VT_DECIMAL, VT_EMPTY, VT_I1, VT_I2, VT_I4, VT_I8, VT_NULL, VT_R4,
+    VT_R8, VT_UI1, VT_UI2, VT_UI4, VT_UI8, VT_VARIANT,
 };
 use al_hle::tls13::{
     extract_x509_spki_key, frame_plaintext_record, hkdf_expand_label, match_dns_name_rfc6125,
