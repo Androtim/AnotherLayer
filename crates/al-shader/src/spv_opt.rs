@@ -5936,7 +5936,7 @@ fn hoist_invariant_ops_to_lcd(m: &mut SpvModule, tbl: &ModuleTables, f_idx: usiz
     }
 
     type HoistKey = (u16, u32, Vec<u32>);
-    let mut groups: HashMap<HoistKey, Vec<(usize, usize, u32)>> = HashMap::new();
+    let mut groups: BTreeMap<HoistKey, Vec<(usize, usize, u32)>> = BTreeMap::new();
 
     for &bi in &cfg.rpo_order {
         for (ii, inst) in m.functions[f_idx].blocks[bi].insts.iter().enumerate() {
@@ -5976,12 +5976,24 @@ fn hoist_invariant_ops_to_lcd(m: &mut SpvModule, tbl: &ModuleTables, f_idx: usiz
     let mut changed = false;
 
     let mut sorted_groups: Vec<_> = groups.into_iter().collect();
-    sorted_groups.sort_by_key(|((op, _, _), _)| match *op {
-        OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN => 0u8,
-        OP_LOAD => 1u8,
-        OP_COMPOSITE_CONSTRUCT => 2u8,
-        _ => 3u8,
-    });
+    sorted_groups.sort_by(
+        |((op_a, ty_a, args_a), occs_a), ((op_b, ty_b, args_b), occs_b)| {
+            let rank = |op: u16| match op {
+                OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN => 0u8,
+                OP_LOAD => 1u8,
+                OP_COMPOSITE_CONSTRUCT => 2u8,
+                _ => 3u8,
+            };
+            let first_a = occs_a.first().map(|&(bi, ii, _)| (bi, ii));
+            let first_b = occs_b.first().map(|&(bi, ii, _)| (bi, ii));
+            rank(*op_a)
+                .cmp(&rank(*op_b))
+                .then_with(|| first_a.cmp(&first_b))
+                .then_with(|| op_a.cmp(op_b))
+                .then_with(|| ty_a.cmp(ty_b))
+                .then_with(|| args_a.cmp(args_b))
+        },
+    );
 
     for ((_op, _ty, args), occs) in sorted_groups {
         if occs.len() < 2 {
