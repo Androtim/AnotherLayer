@@ -13761,6 +13761,10 @@ fn entry717_win32_file_apis_report_error_path_not_found_and_drive_root_find_firs
 
 #[test]
 fn entry717_begin_paint_populates_rc_paint_and_set_window_pos_updates_dialog_controls() {
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
     struct ActiveEnvGuard;
     impl Drop for ActiveEnvGuard {
         fn drop(&mut self) {
