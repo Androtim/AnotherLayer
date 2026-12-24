@@ -469,6 +469,10 @@ hcb12_abi_fn!(pub hle_get_tzname(
     0
 });
 
+pub(crate) fn current_terminate_handler() -> *const c_void {
+    TERMINATE_HANDLER.load(Ordering::Acquire) as *const c_void
+}
+
 hcb12_abi_fn!(pub hle_set_terminate(func: *const c_void) -> *const c_void {
     TERMINATE_HANDLER.swap(func as usize, Ordering::AcqRel) as *const c_void
 });
