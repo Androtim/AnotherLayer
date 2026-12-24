@@ -265,6 +265,9 @@ impl InputRuntime {
         owner: &mut Option<u64>,
         motor: impl FnOnce() -> Option<Box<dyn crate::evdev_output::Motor>>,
     ) -> u32 {
+        if index >= XINPUT_MAX_SLOTS {
+            return 0;
+        }
         let mut slots = self
             .slots
             .lock()
@@ -421,8 +424,17 @@ impl InputRuntime {
     /// Creates a live `IGameInput` singleton/instance handle (`GameInput.dll` ordinal `#1` /
     /// `GameInputCreate`), returning a valid non-zero handle.
     pub fn game_input_create(&self, recorder: &FlightRecorder) -> u64 {
-        let handle = self.next_gameinput_handle.fetch_add(1, Ordering::Relaxed);
-        let count = self.created_instances.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut handle = self.next_gameinput_handle.fetch_add(1, Ordering::Relaxed);
+        if handle == 0 {
+            handle = self.next_gameinput_handle.fetch_add(1, Ordering::Relaxed);
+            if handle == 0 {
+                handle = 1;
+            }
+        }
+        let count = self
+            .created_instances
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
 
         recorder.record_hle_call(
             GAMEINPUT_DLL,

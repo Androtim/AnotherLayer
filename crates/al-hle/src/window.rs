@@ -4,7 +4,9 @@
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-createwindowexa
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-peekmessagea
 
-use al_core::{AlError, FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue};
+use al_core::{
+    AlError, ErrorKind, FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue,
+};
 use al_rhi::{SwapchainBridge, SwapchainState};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,6 +21,25 @@ pub use raw_mouse::WM_INPUT;
 use raw_mouse::{system_input, RawMouse};
 
 const USER32_DLL: &str = "user32.dll";
+const MAX_LIVE_WINDOWS: usize = 512;
+const MAX_TOTAL_WINDOW_ENTRIES: usize = 1_024;
+const MAX_WINDOW_CLASS_NAME_BYTES: usize = 256;
+const MAX_WINDOW_TITLE_BYTES: usize = 4_096;
+const MAX_WINDOW_EXTENT: u32 = 16_384;
+const MAX_WINDOW_MESSAGES: usize = 4_096;
+const MAX_INTERNAL_WINDOW_MESSAGES: usize = MAX_WINDOW_MESSAGES + 64;
+const MAX_PENDING_RESIZES: usize = 64;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
 
 /// Sentinel coordinate/dimension used by Win32 `CreateWindowEx*` (`CW_USEDEFAULT`).
 pub const CW_USEDEFAULT: i32 = i32::MIN;
@@ -166,6 +187,15 @@ impl Messages {
     }
 
     fn push_back(&mut self, message: WindowMessage) {
+        if self.0.len() >= MAX_INTERNAL_WINDOW_MESSAGES {
+            if let Some(pos) = self.0.iter().position(|(_, m)| {
+                !system_input(m.message, m.lparam) && !(0x100..=0x109).contains(&m.message)
+            }) {
+                self.0.remove(pos);
+            } else {
+                return;
+            }
+        }
         self.0.push_back((Self::next_order(), message));
     }
 
@@ -214,6 +244,9 @@ impl WindowEntry {
     // Spec: https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-size
     fn queue_size(&mut self, width: u32, height: u32, time_ms: u32, maximized: bool) {
         const SIZE_MAXIMIZED: u64 = 2;
+        if self.pending_resizes.len() >= MAX_PENDING_RESIZES {
+            self.pending_resizes.pop_front();
+        }
         self.pending_resizes.push_back((width, height));
         self.messages.push_back(WindowMessage {
             hwnd: self.hwnd,
@@ -325,7 +358,9 @@ impl WindowQueues {
     fn clear_keys(&mut self, hwnd: u64) {
         // Keep the order when retiring a snapshot. Older packets from a
         // different HWND must not resurrect this thread's previous state.
-        let win = &self.entries[&hwnd];
+        let Some(win) = self.entries.get(&hwnd) else {
+            return;
+        };
         let owner = win.owner;
         if !self.sync_keys.contains_key(&owner) {
             return;
@@ -421,19 +456,20 @@ impl WindowRuntime {
         let class_name = if desc.class_name.trim().is_empty() {
             "AlWindowClass".to_owned()
         } else {
-            desc.class_name
+            truncate_utf8_bytes(&desc.class_name, MAX_WINDOW_CLASS_NAME_BYTES).to_owned()
         };
+        let title = truncate_utf8_bytes(&desc.title, MAX_WINDOW_TITLE_BYTES).to_owned();
         let x = if desc.x == CW_USEDEFAULT { 0 } else { desc.x };
         let y = if desc.y == CW_USEDEFAULT { 0 } else { desc.y };
         let width = if desc.width == CW_USEDEFAULT {
             1280
         } else {
-            desc.width.max(0) as u32
+            desc.width.clamp(0, MAX_WINDOW_EXTENT as i32) as u32
         };
         let height = if desc.height == CW_USEDEFAULT {
             720
         } else {
-            desc.height.max(0) as u32
+            desc.height.clamp(0, MAX_WINDOW_EXTENT as i32) as u32
         };
         // `WS_VISIBLE` is bit 0x1000_0000.
         let initial_visible = (desc.style & 0x1000_0000) != 0;
@@ -474,7 +510,7 @@ impl WindowRuntime {
             owner: std::thread::current().id(),
             hwnd,
             class_name: class_name.clone(),
-            title: desc.title.clone(),
+            title: title.clone(),
             x,
             y,
             width,
@@ -497,6 +533,32 @@ impl WindowRuntime {
 
         {
             let mut windows = self.queues();
+            let live_count = windows.entries.values().filter(|w| !w.destroyed).count();
+            if live_count >= MAX_LIVE_WINDOWS {
+                return Err(AlError::new(
+                    ErrorKind::BudgetExhausted,
+                    "hle::window",
+                    "active window limit reached",
+                ));
+            }
+            if windows.entries.len() >= MAX_TOTAL_WINDOW_ENTRIES {
+                let stale: Vec<u64> = windows
+                    .entries
+                    .iter()
+                    .filter(|(_, w)| w.destroyed && w.messages.0.is_empty())
+                    .map(|(&id, _)| id)
+                    .collect();
+                for id in stale {
+                    windows.entries.remove(&id);
+                }
+                if windows.entries.len() >= MAX_TOTAL_WINDOW_ENTRIES {
+                    if let Some((&oldest_destroyed, _)) =
+                        windows.entries.iter().find(|(_, w)| w.destroyed)
+                    {
+                        windows.entries.remove(&oldest_destroyed);
+                    }
+                }
+            }
             windows.entries.insert(hwnd, entry);
         }
 
@@ -514,7 +576,7 @@ impl WindowRuntime {
         let mut fields = BTreeMap::new();
         fields.insert("hwnd".to_owned(), TelemetryValue::U64(hwnd));
         fields.insert("class".to_owned(), TelemetryValue::Str(class_name));
-        fields.insert("title".to_owned(), TelemetryValue::Str(desc.title));
+        fields.insert("title".to_owned(), TelemetryValue::Str(title));
         fields.insert("width".to_owned(), TelemetryValue::U64(u64::from(width)));
         fields.insert("height".to_owned(), TelemetryValue::U64(u64::from(height)));
         fields.insert("visible".to_owned(), TelemetryValue::Bool(initial_visible));
@@ -618,8 +680,8 @@ impl WindowRuntime {
                 win.minimized = false;
             }
             if let Some((width, height)) = normal_size {
-                win.width = width;
-                win.height = height;
+                win.width = width.min(MAX_WINDOW_EXTENT);
+                win.height = height.min(MAX_WINDOW_EXTENT);
                 win.pending_placement = true;
             }
             win.visible = new_visible;
@@ -684,6 +746,8 @@ impl WindowRuntime {
         if !self.accepts_raw_input() {
             return false;
         }
+        let width = width.min(MAX_WINDOW_EXTENT);
+        let height = height.min(MAX_WINDOW_EXTENT);
         let mut windows = self.queues();
         let Some(win) = windows.entries.get_mut(&hwnd).filter(|win| !win.destroyed) else {
             return false;
@@ -708,6 +772,8 @@ impl WindowRuntime {
         height: u32,
         recorder: &FlightRecorder,
     ) -> Result<Option<SwapchainState>, AlError> {
+        let width = width.min(MAX_WINDOW_EXTENT);
+        let height = height.min(MAX_WINDOW_EXTENT);
         let now_ms = self.elapsed_ms();
         {
             let mut windows = self.queues();
@@ -932,7 +998,7 @@ impl WindowRuntime {
                             }
                         }
                     } else if remove {
-                        win.queued_keys -= 1;
+                        win.queued_keys = win.queued_keys.saturating_sub(1);
                     }
                 }
                 Some(msg)
@@ -960,6 +1026,9 @@ impl WindowRuntime {
         let Some(win) = windows.entries.get_mut(&hwnd).filter(|w| !w.destroyed) else {
             return false;
         };
+        if win.messages.0.len() >= MAX_WINDOW_MESSAGES {
+            return false;
+        }
         if (0x100..=0x109).contains(&message) {
             if win.queued_keys >= keyboard::KEY_LIMIT {
                 return false;
@@ -1051,6 +1120,8 @@ impl WindowRuntime {
                     .cancel_accent(win.guest_tid, hwnd);
             }
             win.keyboard = Default::default();
+            win.queued_keys = 0;
+            win.pending_resizes.clear();
             win.destroyed = true;
             win.visible = false;
             win.messages.push_back(WindowMessage {

@@ -4,6 +4,13 @@
 
 use super::*;
 
+const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
+const DXGI_MAX_SWAP_CHAIN_BUFFERS: u32 = 16;
+const MAX_DXGI_SWAPCHAINS: usize = 64;
+const MAX_WINDOW_ASSOCIATIONS: usize = 256;
+const MAX_BUDGET_NOTIFICATIONS: usize = 256;
+const MAX_REF_PNG_FINGERPRINT_BYTES: u64 = 64 * 1024 * 1024;
+
 // ---- IDXGIFactory4 ----
 
 pub(super) fn active_adapter_luid(obj: &GuestComObject) -> [u8; 8] {
@@ -210,6 +217,9 @@ pub(super) unsafe fn create_swapchain_common(
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if st.swapchains.len() >= MAX_DXGI_SWAPCHAINS {
+        return E_OUTOFMEMORY;
+    }
     let sc_id = st.next_id;
     st.next_id += 1;
     let mut bb_ids = Vec::with_capacity(count as usize);
@@ -408,6 +418,9 @@ pub(super) unsafe fn dxgi_factory_create_swapchain_for_hwnd_impl(
     let desc = ptr::read_unaligned(p_desc);
     let fullscreen = if !p_fs_desc.is_null() {
         if !is_valid_ptr(p_fs_desc) {
+            if is_valid_mut_ptr(pp_swapchain) {
+                *pp_swapchain = ptr::null_mut();
+            }
             return E_INVALIDARG;
         }
         ptr::read_unaligned(p_fs_desc.cast::<DxgiSwapChainFullscreenDesc>()).windowed == 0
@@ -521,6 +534,11 @@ pub(super) unsafe fn dxgi_factory_make_window_association_impl(
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if st.window_associations.len() >= MAX_WINDOW_ASSOCIATIONS
+        && !st.window_associations.contains_key(&hwnd)
+    {
+        return E_OUTOFMEMORY;
+    }
     st.window_associations.insert(hwnd, flags);
     st.last_window_association = Some((hwnd, flags));
     drop(st);
@@ -1042,7 +1060,10 @@ pub(super) unsafe fn dxgi_adapter3_set_video_memory_reservation_impl(
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    st.vram_reservations[segment_group as usize] = reservation;
+    let Some(slot) = st.vram_reservations.get_mut(segment_group as usize) else {
+        return E_INVALIDARG;
+    };
+    *slot = reservation;
     drop(st);
     obj.bridge.recorder.record_hle_call(
         "dxgi.dll",
@@ -1204,7 +1225,7 @@ pub(super) unsafe fn dxgi_adapter3_register_budget_notification_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if h_event.is_null() {
+    if h_event.is_null() || (h_event as usize) == usize::MAX {
         return E_INVALIDARG;
     }
     let mut st = obj
@@ -1212,6 +1233,9 @@ pub(super) unsafe fn dxgi_adapter3_register_budget_notification_impl(
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if st.budget_change_events.len() >= MAX_BUDGET_NOTIFICATIONS {
+        return E_OUTOFMEMORY;
+    }
     let cookie = st.next_budget_cookie.max(1);
     st.next_budget_cookie = cookie.wrapping_add(1).max(1);
     st.budget_change_events
@@ -1255,10 +1279,14 @@ pub(super) unsafe fn dxgi_factory_get_parent_impl(
     _riid: *const Guid,
     pp_parent: *mut *mut GuestComObject,
 ) -> i32 {
-    if pp_parent.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_parent) {
+        return if pp_parent.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
-    *pp_parent = ptr::null_mut();
+    ptr::write_unaligned(pp_parent, ptr::null_mut());
     E_NOINTERFACE
 }
 
@@ -1267,20 +1295,27 @@ pub(super) unsafe fn dxgi_adapter_get_parent_impl(
     riid: *const Guid,
     pp_parent: *mut *mut GuestComObject,
 ) -> i32 {
-    if pp_parent.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_parent) {
+        return if pp_parent.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
-    *pp_parent = ptr::null_mut();
+    ptr::write_unaligned(pp_parent, ptr::null_mut());
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if riid.is_null() {
+    if !is_valid_ptr(riid) {
         return E_INVALIDARG;
     }
     let iid = ptr::read_unaligned(riid);
     if supports_iid(ComObjectKind::DxgiFactory4, &iid) {
         let id = obj.bridge.alloc_next_id();
-        *pp_parent = obj.bridge.alloc_com(ComObjectKind::DxgiFactory4, id);
+        ptr::write_unaligned(
+            pp_parent,
+            obj.bridge.alloc_com(ComObjectKind::DxgiFactory4, id),
+        );
         obj.bridge.recorder.record_hle_call(
             "dxgi.dll",
             "IDXGIAdapter::GetParent",
@@ -1296,19 +1331,23 @@ pub(super) unsafe fn dxgi_output_get_parent_impl(
     riid: *const Guid,
     pp_parent: *mut *mut GuestComObject,
 ) -> i32 {
-    if pp_parent.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_parent) {
+        return if pp_parent.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
-    *pp_parent = ptr::null_mut();
+    ptr::write_unaligned(pp_parent, ptr::null_mut());
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if riid.is_null() {
+    if !is_valid_ptr(riid) {
         return E_INVALIDARG;
     }
     let iid = ptr::read_unaligned(riid);
     if supports_iid(ComObjectKind::DxgiAdapter3, &iid) {
-        *pp_parent = obj.bridge.alloc_dxgi_adapter(1);
+        ptr::write_unaligned(pp_parent, obj.bridge.alloc_dxgi_adapter(1));
         obj.bridge.recorder.record_hle_call(
             "dxgi.dll",
             "IDXGIOutput::GetParent",
@@ -1324,20 +1363,27 @@ pub(super) unsafe fn dxgi_swapchain_get_parent_impl(
     riid: *const Guid,
     pp_parent: *mut *mut GuestComObject,
 ) -> i32 {
-    if pp_parent.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_parent) {
+        return if pp_parent.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
-    *pp_parent = ptr::null_mut();
+    ptr::write_unaligned(pp_parent, ptr::null_mut());
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if riid.is_null() {
+    if !is_valid_ptr(riid) {
         return E_INVALIDARG;
     }
     let iid = ptr::read_unaligned(riid);
     if supports_iid(ComObjectKind::DxgiFactory4, &iid) {
         let id = obj.bridge.alloc_next_id();
-        *pp_parent = obj.bridge.alloc_com(ComObjectKind::DxgiFactory4, id);
+        ptr::write_unaligned(
+            pp_parent,
+            obj.bridge.alloc_com(ComObjectKind::DxgiFactory4, id),
+        );
         obj.bridge.recorder.record_hle_call(
             "dxgi.dll",
             "IDXGISwapChain::GetParent",
@@ -1827,14 +1873,17 @@ pub(super) unsafe fn dxgi_swapchain_get_fullscreen_state_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    let fullscreen = obj
+    let Some(fullscreen) = obj
         .bridge
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .swapchains
         .get(&obj.id)
-        .is_some_and(|sc| sc.fullscreen);
+        .map(|sc| sc.fullscreen)
+    else {
+        return E_INVALIDARG;
+    };
     if !p_fullscreen.is_null() {
         if !is_valid_mut_ptr(p_fullscreen) {
             return E_INVALIDARG;
@@ -1873,14 +1922,17 @@ pub(super) unsafe fn dxgi_swapchain_get_fullscreen_desc_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    let fullscreen = obj
+    let Some(fullscreen) = obj
         .bridge
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .swapchains
         .get(&obj.id)
-        .is_some_and(|sc| sc.fullscreen);
+        .map(|sc| sc.fullscreen)
+    else {
+        return E_INVALIDARG;
+    };
     ptr::write_unaligned(
         p_desc,
         DxgiSwapChainFullscreenDesc {
@@ -1926,7 +1978,10 @@ pub(super) unsafe fn dxgi_swapchain_resize_buffers_impl(
         (w, h, Some((cw, ch))) => (if w == 0 { cw } else { w }, if h == 0 { ch } else { h }),
         (w, h, None) => (w, h),
     };
-    if target_w > MAX_SWAPCHAIN_DIM || target_h > MAX_SWAPCHAIN_DIM || new_format > MAX_DXGI_FORMAT
+    if target_w > MAX_SWAPCHAIN_DIM
+        || target_h > MAX_SWAPCHAIN_DIM
+        || new_format > MAX_DXGI_FORMAT
+        || buffer_count > DXGI_MAX_SWAP_CHAIN_BUFFERS
     {
         return E_INVALIDARG;
     }
@@ -2137,20 +2192,27 @@ pub(super) unsafe fn dxgi_swapchain_get_last_present_count_impl(
     this: *mut GuestComObject,
     p_count: *mut u32,
 ) -> i32 {
-    if p_count.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(p_count) {
+        return if p_count.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    let count = obj
+    let Some(count) = obj
         .bridge
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .swapchains
         .get(&obj.id)
-        .map_or(0, |s| s.present_count as u32);
+        .map(|s| s.present_count as u32)
+    else {
+        return E_INVALIDARG;
+    };
     ptr::write_unaligned(p_count, count);
     S_OK
 }
@@ -2159,20 +2221,27 @@ pub(super) unsafe fn dxgi_swapchain_get_hwnd_impl(
     this: *mut GuestComObject,
     p_hwnd: *mut u64,
 ) -> i32 {
-    if p_hwnd.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(p_hwnd) {
+        return if p_hwnd.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    let hwnd = obj
+    let Some(hwnd) = obj
         .bridge
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .swapchains
         .get(&obj.id)
-        .map_or(0, |s| s.hwnd);
+        .map(|s| s.hwnd)
+    else {
+        return E_INVALIDARG;
+    };
     ptr::write_unaligned(p_hwnd, hwnd);
     S_OK
 }
@@ -2181,21 +2250,25 @@ pub(super) unsafe fn dxgi_swapchain_set_bg_color_impl(
     this: *mut GuestComObject,
     p_color: *const [f32; 4],
 ) -> i32 {
-    if p_color.is_null() {
+    if !is_valid_ptr(p_color) {
         return E_INVALIDARG;
     }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
     let color = ptr::read_unaligned(p_color);
+    if !color.iter().all(|c| c.is_finite()) {
+        return E_INVALIDARG;
+    }
     let mut st = obj
         .bridge
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(sc) = st.swapchains.get_mut(&obj.id) {
-        sc.bg_color = color;
-    }
+    let Some(sc) = st.swapchains.get_mut(&obj.id) else {
+        return E_INVALIDARG;
+    };
+    sc.bg_color = color;
     S_OK
 }
 
@@ -2203,20 +2276,27 @@ pub(super) unsafe fn dxgi_swapchain_get_bg_color_impl(
     this: *mut GuestComObject,
     p_color: *mut [f32; 4],
 ) -> i32 {
-    if p_color.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(p_color) {
+        return if p_color.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    let color = obj
+    let Some(color) = obj
         .bridge
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .swapchains
         .get(&obj.id)
-        .map_or([0.0, 0.0, 0.0, 1.0], |s| s.bg_color);
+        .map(|s| s.bg_color)
+    else {
+        return E_INVALIDARG;
+    };
     ptr::write_unaligned(p_color, color);
     S_OK
 }
@@ -2225,21 +2305,25 @@ pub(super) unsafe fn dxgi_swapchain_set_matrix_transform_impl(
     this: *mut GuestComObject,
     p_matrix: *const [f32; 6],
 ) -> i32 {
-    if p_matrix.is_null() {
+    if !is_valid_ptr(p_matrix) {
         return E_INVALIDARG;
     }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
     let matrix = ptr::read_unaligned(p_matrix);
+    if !matrix.iter().all(|m| m.is_finite()) {
+        return E_INVALIDARG;
+    }
     let mut st = obj
         .bridge
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(sc) = st.swapchains.get_mut(&obj.id) {
-        sc.matrix_transform = matrix;
-    }
+    let Some(sc) = st.swapchains.get_mut(&obj.id) else {
+        return E_INVALIDARG;
+    };
+    sc.matrix_transform = matrix;
     S_OK
 }
 
@@ -2247,20 +2331,27 @@ pub(super) unsafe fn dxgi_swapchain_get_matrix_transform_impl(
     this: *mut GuestComObject,
     p_matrix: *mut [f32; 6],
 ) -> i32 {
-    if p_matrix.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(p_matrix) {
+        return if p_matrix.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    let matrix = obj
+    let Some(matrix) = obj
         .bridge
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .swapchains
         .get(&obj.id)
-        .map_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], |s| s.matrix_transform);
+        .map(|s| s.matrix_transform)
+    else {
+        return E_INVALIDARG;
+    };
     ptr::write_unaligned(p_matrix, matrix);
     S_OK
 }
@@ -2318,7 +2409,10 @@ pub(super) unsafe fn dxgi_swapchain_get_frame_latency_waitable_object_impl(
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(Some(ev)) = st.swapchains.get(&obj.id).map(|s| s.waitable_event) {
+        let Some(sc) = st.swapchains.get(&obj.id) else {
+            return ptr::null_mut();
+        };
+        if let Some(ev) = sc.waitable_event {
             #[cfg(windows)]
             return duplicate_current_process_handle(ev);
             #[cfg(not(windows))]
@@ -2359,17 +2453,17 @@ pub(super) unsafe fn dxgi_swapchain_get_frame_latency_waitable_object_impl(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let stored = if let Some(sc) = st.swapchains.get_mut(&obj.id) {
         if let Some(existing) = sc.waitable_event {
-            existing
+            Some(existing)
         } else {
             sc.waitable_event = Some(new_ev);
-            new_ev
+            Some(new_ev)
         }
     } else {
-        new_ev
+        None
     };
     #[cfg(windows)]
     {
-        if stored != new_ev && new_ev != 0 {
+        if stored != Some(new_ev) && new_ev != 0 {
             #[link(name = "kernel32")]
             unsafe extern "system" {
                 fn CloseHandle(h_object: *mut c_void) -> i32;
@@ -2378,11 +2472,11 @@ pub(super) unsafe fn dxgi_swapchain_get_frame_latency_waitable_object_impl(
                 let _ = CloseHandle(new_ev as usize as *mut c_void);
             }
         }
-        duplicate_current_process_handle(stored)
+        stored.map_or(ptr::null_mut(), duplicate_current_process_handle)
     }
     #[cfg(not(windows))]
     {
-        stored as usize as *mut c_void
+        stored.map_or(ptr::null_mut(), |h| h as usize as *mut c_void)
     }
 }
 
@@ -2467,7 +2561,7 @@ pub(super) fn capture_frame_from_env() -> Option<u64> {
 
 pub(super) fn capture_ref_png_file_fingerprint(path: &Path) -> Option<RefPngFileFingerprint> {
     let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() {
+    if !meta.is_file() || meta.len() > MAX_REF_PNG_FINGERPRINT_BYTES {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
@@ -2501,6 +2595,15 @@ pub(super) fn write_rgba8_png_file(
     w: u32,
     h: u32,
 ) -> std::io::Result<()> {
+    let expected_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4));
+    if w == 0 || h == 0 || expected_len != Some(rgba.len()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "RGBA8 PNG dimensions do not match pixel buffer length",
+        ));
+    }
     let mut opaque = rgba.to_vec();
     for px in opaque.chunks_exact_mut(4) {
         px[3] = 255;
@@ -2561,14 +2664,21 @@ pub(super) unsafe fn dxgi_swapchain_get_containing_output_impl(
     this: *mut GuestComObject,
     pp_output: *mut *mut GuestComObject,
 ) -> i32 {
-    if pp_output.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_output) {
+        return if pp_output.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
-    *pp_output = ptr::null_mut();
+    ptr::write_unaligned(pp_output, ptr::null_mut());
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    *pp_output = obj.bridge.alloc_com(ComObjectKind::DxgiOutput6, 1);
+    ptr::write_unaligned(
+        pp_output,
+        obj.bridge.alloc_com(ComObjectKind::DxgiOutput6, 1),
+    );
     S_OK
 }
 
@@ -2588,8 +2698,12 @@ pub(super) unsafe fn dxgi_swapchain_check_color_space_support_impl(
     color_space: u32,
     p_support: *mut u32,
 ) -> i32 {
-    if p_support.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(p_support) {
+        return if p_support.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;

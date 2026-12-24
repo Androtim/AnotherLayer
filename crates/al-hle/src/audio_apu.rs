@@ -30,6 +30,28 @@ pub const AUDIO_MIXER_SAMPLE_RATE_HZ: u32 = 48_000;
 pub const AUDIO_MIXER_CHANNELS: usize = 2;
 /// Default stereo ring buffer capacity in frames (~85.3 ms at 48 kHz).
 pub const DEFAULT_MIXER_RING_FRAMES: usize = 4096;
+/// Maximum stereo ring buffer capacity in frames (~5.46 s at 48 kHz, ~2 MiB).
+pub const MAX_MIXER_RING_FRAMES: usize = 262_144;
+/// Maximum frames mixed in a single `AudioMixerEngine::mix_frames` quantum.
+pub const MAX_MIX_QUANTUM_FRAMES: usize = 65_536;
+/// Maximum simultaneous active voices registered in `AudioMixerEngine`.
+pub const MAX_MIXER_VOICES: usize = 256;
+/// Maximum PCM samples allowed per registered mixer voice (~60 s stereo at 48 kHz).
+pub const MAX_MIXER_VOICE_SAMPLES: usize = 48_000 * 60 * 2;
+/// Maximum pending samples buffered before flushing to an `AudioSink`.
+const MAX_PENDING_SINK_SAMPLES: usize = MAX_MIXER_RING_FRAMES * AUDIO_MIXER_CHANNELS;
+/// Maximum APU heap alignment supported by `ApuAlloc` (16 MiB).
+pub const MAX_APU_ALIGNMENT: u32 = 16 * 1024 * 1024;
+/// Maximum simultaneous live allocations tracked in the APU virtual heap.
+pub const MAX_APU_ALLOCATIONS: usize = 16_384;
+/// Maximum shape context pools per ACP HAL instance.
+pub const MAX_ACP_SHAPE_POOLS: usize = 1_024;
+/// Maximum queued completion results per XAPU connection.
+pub const MAX_XAPU_PENDING_RESULTS: usize = 4_096;
+/// Maximum concurrent CHAD DSP sessions.
+pub const MAX_XDSP_SESSIONS: usize = 256;
+/// Maximum streams permitted per CHAD DSP session.
+pub const MAX_XDSP_STREAMS: u32 = 1_024;
 /// Linear headroom threshold before the C1 smooth soft-clipping knee engages.
 pub const SOFT_LIMITER_KNEE: f32 = 0.85;
 
@@ -179,10 +201,11 @@ pub struct StereoPcmRingBuffer {
 }
 
 impl StereoPcmRingBuffer {
-    /// Creates a bounded stereo `f32` ring buffer holding `capacity_frames` stereo frames.
+    /// Creates a bounded stereo `f32` ring buffer holding `capacity_frames` stereo frames
+    /// (clamped to `[1, MAX_MIXER_RING_FRAMES]`).
     #[must_use]
     pub fn new(capacity_frames: usize) -> Self {
-        let cap = capacity_frames.max(1);
+        let cap = capacity_frames.clamp(1, MAX_MIXER_RING_FRAMES);
         let total_samples = cap.saturating_mul(AUDIO_MIXER_CHANNELS);
         let zero_bits = 0.0f32.to_bits();
         let slots: Vec<AtomicU32> = (0..total_samples)
@@ -319,11 +342,24 @@ impl AudioMixerEngine {
 
     /// Registers an audio voice for additive stereo mixing.
     pub fn submit_voice(&mut self, desc: MixerVoiceDesc) -> Result<MixerVoiceHandle, AlError> {
+        if self.voices.len() >= MAX_MIXER_VOICES {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::audio_mixer",
+                "active mixer voice limit reached",
+            ));
+        }
         match &desc.pcm {
             MixerVoicePcm::Mono(samples) if samples.is_empty() => {
                 return Err(AlError::invalid_input(
                     "hle::audio_mixer",
                     "mono voice PCM buffer must not be empty",
+                ));
+            }
+            MixerVoicePcm::Mono(samples) if samples.len() > MAX_MIXER_VOICE_SAMPLES => {
+                return Err(AlError::invalid_input(
+                    "hle::audio_mixer",
+                    "mono voice PCM buffer exceeds maximum allowed sample count",
                 ));
             }
             MixerVoicePcm::StereoInterleaved(samples)
@@ -334,10 +370,18 @@ impl AudioMixerEngine {
                     "stereo voice PCM buffer must be non-empty and even-length",
                 ));
             }
+            MixerVoicePcm::StereoInterleaved(samples)
+                if samples.len() > MAX_MIXER_VOICE_SAMPLES =>
+            {
+                return Err(AlError::invalid_input(
+                    "hle::audio_mixer",
+                    "stereo voice PCM buffer exceeds maximum allowed sample count",
+                ));
+            }
             _ => {}
         }
         let handle = MixerVoiceHandle(self.next_voice_id);
-        self.next_voice_id += 1;
+        self.next_voice_id = self.next_voice_id.wrapping_add(1).max(1);
         let gain = if desc.gain.is_finite() {
             desc.gain.max(0.0)
         } else {
@@ -396,6 +440,7 @@ impl AudioMixerEngine {
         frame_count: usize,
         recorder: Option<&FlightRecorder>,
     ) -> MixerRenderStats {
+        let frame_count = frame_count.min(MAX_MIX_QUANTUM_FRAMES);
         let mut mix_buf = vec![0.0f32; frame_count * AUDIO_MIXER_CHANNELS];
         let active_voices_before = self.voices.len();
 
@@ -577,8 +622,21 @@ impl AudioMixerEngine {
         if avail > 0 {
             let mut scratch = vec![0.0f32; avail * AUDIO_MIXER_CHANNELS];
             let popped = self.read_output_frames(&mut scratch);
-            self.pending_sink_samples
-                .extend(&scratch[..popped * AUDIO_MIXER_CHANNELS]);
+            let popped_samples = popped.saturating_mul(AUDIO_MIXER_CHANNELS);
+            let total_after = self
+                .pending_sink_samples
+                .len()
+                .saturating_add(popped_samples);
+            if total_after > MAX_PENDING_SINK_SAMPLES {
+                let drop_samples = (total_after - MAX_PENDING_SINK_SAMPLES)
+                    .min(self.pending_sink_samples.len())
+                    & !1usize;
+                self.pending_sink_samples.drain(..drop_samples);
+            }
+            let room =
+                MAX_PENDING_SINK_SAMPLES.saturating_sub(self.pending_sink_samples.len()) & !1usize;
+            let to_copy = popped_samples.min(room);
+            self.pending_sink_samples.extend(&scratch[..to_copy]);
         }
         if self.pending_sink_samples.is_empty() {
             return Ok(0);
@@ -591,9 +649,11 @@ impl AudioMixerEngine {
                 format!("AudioSink write failed: {err}"),
             )
         })?;
-        let accepted_samples = accepted_frames * AUDIO_MIXER_CHANNELS;
+        let max_frames = self.pending_sink_samples.len() / AUDIO_MIXER_CHANNELS;
+        let clamped_frames = accepted_frames.min(max_frames);
+        let accepted_samples = clamped_frames * AUDIO_MIXER_CHANNELS;
         self.pending_sink_samples.drain(..accepted_samples);
-        Ok(accepted_frames)
+        Ok(clamped_frames)
     }
 
     /// Returns a reference to the underlying lock-free `StereoPcmRingBuffer`.
@@ -746,9 +806,37 @@ impl AudioApuRuntime {
                 "ApuAlloc size must be > 0",
             ));
         }
-        let align = alignment.max(64).next_power_of_two();
-        let aligned_size = align_up_u32(size, align);
-        if heap.used_bytes.saturating_add(aligned_size) > heap.max_size {
+        if alignment > MAX_APU_ALIGNMENT {
+            return Err(AlError::invalid_input(
+                "hle::audio_apu",
+                format!("ApuAlloc alignment {alignment} exceeds maximum {MAX_APU_ALIGNMENT}"),
+            ));
+        }
+        if heap.allocations.len() >= MAX_APU_ALLOCATIONS {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::audio_apu",
+                "ApuAlloc live allocation table limit reached",
+            ));
+        }
+        let align = alignment
+            .max(64)
+            .checked_next_power_of_two()
+            .ok_or_else(|| {
+                AlError::invalid_input("hle::audio_apu", "ApuAlloc alignment overflow")
+            })?;
+        let aligned_size = checked_align_up_u32(size, align).ok_or_else(|| {
+            AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::audio_apu",
+                "ApuAlloc aligned size overflow",
+            )
+        })?;
+        if heap
+            .used_bytes
+            .checked_add(aligned_size)
+            .map_or(true, |u| u > heap.max_size)
+        {
             return Err(AlError::new(
                 ErrorKind::BudgetExhausted,
                 "hle::audio_apu",
@@ -756,10 +844,37 @@ impl AudioApuRuntime {
             ));
         }
 
-        let va = align_up_u64(heap.next_va, u64::from(align));
-        let apu = align_up_u32(heap.next_apu, align);
-        heap.next_va = va.saturating_add(u64::from(aligned_size.max(4096)));
-        heap.next_apu = apu.saturating_add(aligned_size.max(4096));
+        let va = checked_align_up_u64(heap.next_va, u64::from(align)).ok_or_else(|| {
+            AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::audio_apu",
+                "ApuAlloc virtual address space exhausted",
+            )
+        })?;
+        let apu = checked_align_up_u32(heap.next_apu, align).ok_or_else(|| {
+            AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::audio_apu",
+                "ApuAlloc APU address space exhausted",
+            )
+        })?;
+        let advance = aligned_size.max(4096);
+        let next_va = va.checked_add(u64::from(advance)).ok_or_else(|| {
+            AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::audio_apu",
+                "ApuAlloc virtual address space exhausted",
+            )
+        })?;
+        let next_apu = apu.checked_add(advance).ok_or_else(|| {
+            AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::audio_apu",
+                "ApuAlloc APU address space exhausted",
+            )
+        })?;
+        heap.next_va = next_va;
+        heap.next_apu = next_apu;
         heap.used_bytes = heap.used_bytes.saturating_add(aligned_size);
 
         let alloc = ApuAllocation {
@@ -907,12 +1022,20 @@ impl AudioApuRuntime {
                 format!("unknown AcpHalHandle {}", handle.0),
             )
         })?;
+        if inst.shape_pools.len() >= MAX_ACP_SHAPE_POOLS {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::audio_apu",
+                "AcpHalAllocateShapeContexts pool limit reached",
+            ));
+        }
         let pool_id = inst.next_pool_id;
-        inst.next_pool_id += 1;
+        inst.next_pool_id = inst.next_pool_id.wrapping_add(1).max(1);
+        let pool_offset = (pool_id as u32).saturating_mul(0x10000);
         let pool = AcpShapeContextPool {
             pool_id,
             count,
-            base_apu_addr: 0x2000_0000u32.saturating_add((pool_id as u32) * 0x10000),
+            base_apu_addr: 0x2000_0000u32.saturating_add(pool_offset),
         };
         inst.shape_pools.insert(pool_id, pool);
         recorder.record_hle_call(
@@ -974,7 +1097,14 @@ impl AudioApuRuntime {
                 format!("unknown XApuConnectionHandle {}", handle.0),
             )
         })?;
-        conn.enqueued_total += 1;
+        if conn.results.len() >= MAX_XAPU_PENDING_RESULTS {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::audio_apu",
+                "XApu result queue is full",
+            ));
+        }
+        conn.enqueued_total = conn.enqueued_total.saturating_add(1);
         conn.results.push_back(XApuResult {
             command_id: cmd.command_id,
             opcode: cmd.opcode,
@@ -1040,10 +1170,19 @@ impl AudioApuRuntime {
         max_streams: u32,
         recorder: &FlightRecorder,
     ) -> Result<XDspConnectionHandle, AlError> {
-        if max_streams == 0 {
+        if max_streams == 0 || max_streams > MAX_XDSP_STREAMS {
             return Err(AlError::invalid_input(
                 "hle::audio_apu",
-                "XDspConnectWithMaximumStreamLimit requires max_streams > 0",
+                format!(
+                    "XDspConnectWithMaximumStreamLimit requires 1..={MAX_XDSP_STREAMS} streams"
+                ),
+            ));
+        }
+        if self.xdsp_sessions.len() >= MAX_XDSP_SESSIONS {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::audio_apu",
+                "XDsp session limit reached",
             ));
         }
         let handle = XDspConnectionHandle(self.alloc_id());
@@ -1161,28 +1300,28 @@ impl AudioApuRuntime {
 }
 
 #[must_use]
-const fn align_up_u32(val: u32, align: u32) -> u32 {
+const fn checked_align_up_u32(val: u32, align: u32) -> Option<u32> {
     if align <= 1 {
-        return val;
+        return Some(val);
     }
     let rem = val % align;
     if rem == 0 {
-        val
+        Some(val)
     } else {
-        val.saturating_add(align - rem)
+        val.checked_add(align - rem)
     }
 }
 
 #[must_use]
-const fn align_up_u64(val: u64, align: u64) -> u64 {
+const fn checked_align_up_u64(val: u64, align: u64) -> Option<u64> {
     if align <= 1 {
-        return val;
+        return Some(val);
     }
     let rem = val % align;
     if rem == 0 {
-        val
+        Some(val)
     } else {
-        val.saturating_add(align - rem)
+        val.checked_add(align - rem)
     }
 }
 

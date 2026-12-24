@@ -295,6 +295,29 @@ struct RegisteredPdataModule {
 }
 
 const MAX_DEBUG_STRING_LOG: usize = 256;
+const MAX_DEBUG_STRING_BYTES: usize = 4_096;
+const MAX_COMMAND_LINE_BYTES: usize = 32_768;
+const MAX_SANDBOX_ENV_VARS: usize = 1_024;
+const MAX_SANDBOX_ENV_KEY_BYTES: usize = 256;
+const MAX_SANDBOX_ENV_VAL_BYTES: usize = 32_768;
+const MAX_PDATA_MODULES: usize = 512;
+const MAX_PDATA_FUNCTIONS_PER_MODULE: usize = 131_072;
+const MAX_STORAGE_PROVIDERS: usize = 256;
+const MAX_STORAGE_CONTAINERS: usize = 1_024;
+const MAX_STORAGE_SEGMENT_LEN: usize = 128;
+const MAX_STORAGE_BLOB_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STORAGE_BLOBS_PER_CONTAINER: usize = 4_096;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
 
 /// Thread-safe system services runtime: monotonic high-res timers, kernel waitable
 /// Event/Semaphore forwarding, local user profile ID, and sandboxed container storage.
@@ -456,7 +479,8 @@ impl SysServicesRuntime {
         } else {
             "OutputDebugStringA"
         };
-        let sanitized = message.trim_end_matches('\0').to_owned();
+        let sanitized =
+            truncate_utf8_bytes(message.trim_end_matches('\0'), MAX_DEBUG_STRING_BYTES).to_owned();
         {
             let mut log = self
                 .debug_strings
@@ -493,10 +517,12 @@ impl SysServicesRuntime {
 
     /// Updates the sandboxed guest command line returned by `GetCommandLineA`/`W`.
     pub fn set_command_line(&self, cmd: impl Into<String>) {
+        let raw = cmd.into();
+        let bounded = truncate_utf8_bytes(&raw, MAX_COMMAND_LINE_BYTES).to_owned();
         *self
             .command_line
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = cmd.into();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = bounded;
     }
 
     /// `GetCommandLineA` / `GetCommandLineW` returning the sandboxed guest command line.
@@ -515,10 +541,21 @@ impl SysServicesRuntime {
 
     /// Inserts or overrides a variable inside the isolated guest environment map.
     pub fn set_sandbox_env_var(&self, name: impl AsRef<str>, value: impl Into<String>) {
-        self.sandbox_env
+        let key_trimmed = name.as_ref().trim();
+        if key_trimmed.is_empty() || key_trimmed.len() > MAX_SANDBOX_ENV_KEY_BYTES {
+            return;
+        }
+        let key = key_trimmed.to_ascii_uppercase();
+        let raw_val = value.into();
+        let val = truncate_utf8_bytes(&raw_val, MAX_SANDBOX_ENV_VAL_BYTES).to_owned();
+        let mut env = self
+            .sandbox_env
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(name.as_ref().trim().to_ascii_uppercase(), value.into());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if env.len() >= MAX_SANDBOX_ENV_VARS && !env.contains_key(&key) {
+            return;
+        }
+        env.insert(key, val);
     }
 
     /// Reads an environment variable from the isolated guest environment map without
@@ -578,6 +615,12 @@ impl SysServicesRuntime {
         size_of_image: u64,
         mut functions: Vec<RuntimeFunction>,
     ) {
+        if size_of_image == 0 {
+            return;
+        }
+        if functions.len() > MAX_PDATA_FUNCTIONS_PER_MODULE {
+            functions.truncate(MAX_PDATA_FUNCTIONS_PER_MODULE);
+        }
         normalize_runtime_functions(&mut functions);
         let image_end = image_base.saturating_add(size_of_image);
         let mut guard = self
@@ -585,6 +628,9 @@ impl SysServicesRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.retain(|m| m.image_base != image_base);
+        if guard.len() >= MAX_PDATA_MODULES {
+            guard.remove(0);
+        }
         guard.push(RegisteredPdataModule {
             image_base,
             image_end,
@@ -775,11 +821,20 @@ impl SysServicesRuntime {
         let user_seg = format!("user_{user_id:016x}");
         let provider_dir = ensure_jailed_subdir(&root, &[&user_seg, safe_scid])?;
 
-        let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        self.providers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
+        let id = {
+            let mut providers = self
+                .providers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if providers.len() >= MAX_STORAGE_PROVIDERS {
+                return Err(AlError::new(
+                    ErrorKind::BudgetExhausted,
+                    "hle::sys_services",
+                    "storage provider handle limit reached",
+                ));
+            }
+            let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
+            providers.insert(
                 id,
                 StorageProviderState {
                     user_id,
@@ -787,6 +842,8 @@ impl SysServicesRuntime {
                     provider_dir,
                 },
             );
+            id
+        };
 
         recorder.record_hle_call(
             XGAMERUNTIME_DLL,
@@ -833,11 +890,20 @@ impl SysServicesRuntime {
         let container_dir = ensure_jailed_subdir(&root, &[])
             .and_then(|_| ensure_jailed_child(&root, &prov_dir, safe_container))?;
 
-        let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        self.containers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
+        let id = {
+            let mut containers = self
+                .containers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if containers.len() >= MAX_STORAGE_CONTAINERS {
+                return Err(AlError::new(
+                    ErrorKind::BudgetExhausted,
+                    "hle::sys_services",
+                    "storage container handle limit reached",
+                ));
+            }
+            let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
+            containers.insert(
                 id,
                 StorageContainerState {
                     provider,
@@ -845,6 +911,8 @@ impl SysServicesRuntime {
                     container_dir,
                 },
             );
+            id
+        };
 
         recorder.record_hle_call(
             XGAMERUNTIME_DLL,
@@ -862,6 +930,17 @@ impl SysServicesRuntime {
         data: &[u8],
         recorder: &FlightRecorder,
     ) -> Result<usize, AlError> {
+        if data.len() > MAX_STORAGE_BLOB_BYTES {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::sys_services",
+                format!(
+                    "storage blob size {} exceeds limit {}",
+                    data.len(),
+                    MAX_STORAGE_BLOB_BYTES
+                ),
+            ));
+        }
         let (root, c_dir) = self.resolve_container_dir(container)?;
         let safe_blob = validate_safe_segment(blob_name, "blob")?;
         let target = resolve_jailed_file_path(&root, &c_dir, safe_blob, false)?;
@@ -890,6 +969,20 @@ impl SysServicesRuntime {
         let (root, c_dir) = self.resolve_container_dir(container)?;
         let safe_blob = validate_safe_segment(blob_name, "blob")?;
         let target = resolve_jailed_file_path(&root, &c_dir, safe_blob, true)?;
+        let meta = fs::metadata(&target).map_err(|err| {
+            AlError::new(
+                ErrorKind::InvalidInput,
+                "hle::sys_services",
+                format!("failed to inspect storage blob `{safe_blob}`: {err}"),
+            )
+        })?;
+        if meta.len() > MAX_STORAGE_BLOB_BYTES as u64 {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::sys_services",
+                format!("storage blob `{safe_blob}` exceeds maximum readable size"),
+            ));
+        }
         let bytes = fs::read(&target).map_err(|err| {
             AlError::new(
                 ErrorKind::InvalidInput,
@@ -961,6 +1054,9 @@ impl SysServicesRuntime {
         })?;
         let mut names = Vec::new();
         for entry in entries.filter_map(Result::ok) {
+            if names.len() >= MAX_STORAGE_BLOBS_PER_CONTAINER {
+                break;
+            }
             if entry.file_type().is_ok_and(|ft| ft.is_file()) {
                 if let Some(name) = entry.file_name().to_str() {
                     names.push(name.to_owned());
@@ -1068,8 +1164,44 @@ impl SysServicesRuntime {
     }
 }
 
+fn is_windows_reserved_device_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn validate_safe_segment<'a>(segment: &'a str, label: &str) -> Result<&'a str, AlError> {
-    if segment.is_empty() || segment == "." || segment == ".." {
+    if segment.is_empty()
+        || segment.len() > MAX_STORAGE_SEGMENT_LEN
+        || segment == "."
+        || segment == ".."
+        || segment.ends_with('.')
+        || segment.ends_with(' ')
+        || is_windows_reserved_device_name(segment)
+    {
         return Err(AlError::new(
             ErrorKind::PolicyViolation,
             "hle::sys_services",

@@ -30,8 +30,63 @@ const COM_MAGIC: u32 = 0x4149_434F; // "AICO"
 const S_OK: i32 = 0;
 const E_FAIL: i32 = -2147467259i32; // 0x80004005
 const E_INVALIDARG: i32 = -2147024809i32; // 0x80070057
+const E_OUTOFMEMORY: i32 = -2147024882i32; // 0x8007000E
 const E_NOTIMPL: i32 = -2147467263i32; // 0x80004001
 const E_POINTER: i32 = -2147467261i32; // 0x80004003
+
+const MAX_GUEST_USER_ADDR: usize = 0x0000_7FFF_FFFF_FFFF;
+const MAX_SOURCE_VOICES: usize = 256;
+const MAX_GAME_INPUT_READINGS: usize = 4_096;
+const MAX_SOURCE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RESAMPLED_FRAMES: usize = 48_000 * 10;
+const MAX_PENDING_VOICE_SAMPLES: usize = MAX_RESAMPLED_FRAMES * 2;
+const MIN_VOICE_SAMPLE_RATE: u32 = 8_000;
+const MAX_VOICE_SAMPLE_RATE: u32 = 384_000;
+
+#[inline]
+fn is_valid_guest_addr(addr: usize) -> bool {
+    (0x10000..=MAX_GUEST_USER_ADDR).contains(&addr)
+}
+
+#[inline]
+fn is_valid_ptr<T>(ptr: *const T) -> bool {
+    is_valid_guest_addr(ptr as usize)
+}
+
+#[inline]
+fn is_valid_mut_ptr<T>(ptr: *mut T) -> bool {
+    is_valid_guest_addr(ptr as usize)
+}
+
+#[inline]
+fn saturating_add_ref(ref_count: &AtomicU32) -> u32 {
+    let mut cur = ref_count.load(Ordering::Relaxed);
+    loop {
+        if cur == u32::MAX {
+            return u32::MAX;
+        }
+        let next = cur + 1;
+        match ref_count.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[inline]
+fn checked_sub_ref(ref_count: &AtomicU32) -> Option<u32> {
+    let mut cur = ref_count.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return None;
+        }
+        let next = cur - 1;
+        match ref_count.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(next),
+            Err(actual) => cur = actual,
+        }
+    }
+}
 
 /// `GameInputKind::GameInputKindGamepad` (`0x00040000`).
 pub const GAMEINPUT_KIND_GAMEPAD: u32 = 0x0004_0000;
@@ -528,28 +583,31 @@ impl AudioInputComBridge {
     }
 
     fn release_com_ptr(&self, raw: *mut AudioInputComObject) -> u32 {
-        if raw.is_null() {
+        if !is_valid_mut_ptr(raw) || !raw.is_aligned() {
             return 0;
         }
-        // SAFETY: Validated against `COM_MAGIC` before decrementing atomic refcount.
+        // SAFETY: Validated canonical, aligned, and matched against `COM_MAGIC`.
         let obj = unsafe { &*raw };
         if obj.magic != COM_MAGIC {
             return 0;
         }
-        let prev = obj.ref_count.fetch_sub(1, Ordering::AcqRel);
-        let remaining = prev.saturating_sub(1);
-        if remaining == 0 {
-            let kind = obj.kind;
-            let handle_id = obj.handle_id;
-            self.cleanup_handle(kind, handle_id, raw as usize);
-            // SAFETY: Last reference reached 0; remove from pointer table and reclaim box.
-            unsafe {
-                drop(Box::from_raw(raw));
+        match checked_sub_ref(&obj.ref_count) {
+            Some(0) => {
+                let kind = obj.kind;
+                let handle_id = obj.handle_id;
+                self.cleanup_handle(kind, handle_id, raw as usize);
+                // SAFETY: Last reference reached 0; clear magic and reclaim box.
+                unsafe {
+                    (*raw).magic = 0;
+                    drop(Box::from_raw(raw));
+                }
+                self.live_com_objects.fetch_sub(1, Ordering::AcqRel);
+                self.total_com_released.fetch_add(1, Ordering::AcqRel);
+                0
             }
-            self.live_com_objects.fetch_sub(1, Ordering::AcqRel);
-            self.total_com_released.fetch_add(1, Ordering::AcqRel);
+            Some(remaining) => remaining,
+            None => 0,
         }
-        remaining
     }
 
     fn cleanup_handle(&self, kind: AudioInputComKind, id: u64, addr: usize) {
@@ -617,12 +675,12 @@ impl AudioInputComBridge {
         let channels = if input_channels == 0 {
             2
         } else {
-            input_channels
+            input_channels.clamp(1, 8)
         };
         let sample_rate = if input_sample_rate == 0 {
             AUDIO_MIXER_SAMPLE_RATE_HZ
         } else {
-            input_sample_rate
+            input_sample_rate.clamp(MIN_VOICE_SAMPLE_RATE, MAX_VOICE_SAMPLE_RATE)
         };
         g.mastering_voices.insert(
             id,
@@ -656,7 +714,9 @@ impl AudioInputComBridge {
         let sample_rate = if format.samples_per_sec == 0 {
             AUDIO_MIXER_SAMPLE_RATE_HZ
         } else {
-            format.samples_per_sec
+            format
+                .samples_per_sec
+                .clamp(MIN_VOICE_SAMPLE_RATE, MAX_VOICE_SAMPLE_RATE)
         };
         if channels > 2 {
             return Err(AlError::new(
@@ -679,6 +739,13 @@ impl AudioInputComBridge {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.source_voices.len() >= MAX_SOURCE_VOICES {
+            return Err(AlError::new(
+                al_core::ErrorKind::BudgetExhausted,
+                "hle::audio_input_com",
+                "XAudio2 source voice limit reached",
+            ));
+        }
         let id = g.next_id;
         g.next_id += 1;
         g.source_voices.insert(
@@ -773,22 +840,25 @@ impl AudioInputComBridge {
         };
         match kind {
             AudioInputComKind::XAudio2MasteringVoice => {
-                if let Some(m) = g.mastering_voices.get_mut(&id) {
+                if let Some(m) = g.mastering_voices.get_mut(&id).filter(|m| !m.destroyed) {
                     m.volume = vol;
                     return S_OK;
                 }
             }
             AudioInputComKind::XAudio2SourceVoice => {
-                let mixer_handle = if let Some(s) = g.source_voices.get_mut(&id) {
-                    s.volume = vol;
-                    s.mixer_handle
-                } else {
-                    None
-                };
+                let mut found = false;
+                let mixer_handle =
+                    if let Some(s) = g.source_voices.get_mut(&id).filter(|s| !s.destroyed) {
+                        found = true;
+                        s.volume = vol;
+                        s.mixer_handle
+                    } else {
+                        None
+                    };
                 if let Some(mh) = mixer_handle {
                     let _ = g.mixer.set_voice_gain_pan(mh, vol, 0.0);
                 }
-                if g.source_voices.contains_key(&id) {
+                if found {
                     return S_OK;
                 }
             }
@@ -849,6 +919,13 @@ impl AudioInputComBridge {
         raw_bytes: &[u8],
         context: u64,
     ) -> Result<(), AlError> {
+        if raw_bytes.len() > MAX_SOURCE_BUFFER_BYTES {
+            return Err(AlError::new(
+                al_core::ErrorKind::BudgetExhausted,
+                "hle::audio_input_com",
+                "XAudio2 source buffer exceeds maximum allowed size",
+            ));
+        }
         let mut g = self
             .state
             .lock()
@@ -857,6 +934,12 @@ impl AudioInputComBridge {
             let sv = g.source_voices.get(&id).ok_or_else(|| {
                 AlError::invalid_input("hle::audio_input_com", "unknown source voice id")
             })?;
+            if sv.destroyed {
+                return Err(AlError::invalid_input(
+                    "hle::audio_input_com",
+                    "cannot submit buffer to destroyed source voice",
+                ));
+            }
             (
                 sv.channels,
                 sv.sample_rate,
@@ -877,8 +960,17 @@ impl AudioInputComBridge {
         )?;
         let frame_count = stereo_48k.len() / 2;
         if let Some(sv) = g.source_voices.get_mut(&id) {
-            sv.buffers_submitted += 1;
-            sv.buffers_queued += 1;
+            if sv.pending_stereo_48k.len().saturating_add(stereo_48k.len())
+                > MAX_PENDING_VOICE_SAMPLES
+            {
+                return Err(AlError::new(
+                    al_core::ErrorKind::BudgetExhausted,
+                    "hle::audio_input_com",
+                    "XAudio2 source voice pending sample queue full",
+                ));
+            }
+            sv.buffers_submitted = sv.buffers_submitted.saturating_add(1);
+            sv.buffers_queued = sv.buffers_queued.saturating_add(1);
             sv.last_context = context;
             sv.pending_stereo_48k.extend_from_slice(&stereo_48k);
         }
@@ -901,7 +993,7 @@ impl AudioInputComBridge {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(sv) = g.source_voices.get_mut(&id) {
+        if let Some(sv) = g.source_voices.get_mut(&id).filter(|sv| !sv.destroyed) {
             sv.started = true;
             sv.buffers_queued = 0;
         } else {
@@ -917,7 +1009,7 @@ impl AudioInputComBridge {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(sv) = g.source_voices.get_mut(&id) {
+        if let Some(sv) = g.source_voices.get_mut(&id).filter(|sv| !sv.destroyed) {
             sv.started = false;
             S_OK
         } else {
@@ -931,7 +1023,7 @@ impl AudioInputComBridge {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(sv) = g.source_voices.get_mut(&id) {
+        if let Some(sv) = g.source_voices.get_mut(&id).filter(|sv| !sv.destroyed) {
             sv.buffers_queued = 0;
             sv.pending_stereo_48k.clear();
             if let Some(mh) = sv.mixer_handle.take() {
@@ -965,7 +1057,7 @@ impl AudioInputComBridge {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(sv) = g.source_voices.get_mut(&id) {
+        if let Some(sv) = g.source_voices.get_mut(&id).filter(|sv| !sv.destroyed) {
             sv.freq_ratio = if ratio.is_finite() {
                 ratio.clamp(0.125, 4.0)
             } else {
@@ -1115,6 +1207,9 @@ impl AudioInputComBridge {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.readings.len() >= MAX_GAME_INPUT_READINGS {
+            return Err(E_OUTOFMEMORY);
+        }
         let id = g.next_id;
         g.next_id += 1;
         g.readings.insert(
@@ -1365,6 +1460,13 @@ fn decode_pcm_to_stereo_48k(
             "XAudio2 buffer has 0 complete frames",
         ));
     }
+    if in_frames > MAX_RESAMPLED_FRAMES {
+        return Err(AlError::new(
+            al_core::ErrorKind::BudgetExhausted,
+            "hle::audio_input_com",
+            "XAudio2 buffer frame count exceeds maximum allowed limit",
+        ));
+    }
     let mut stereo_src = Vec::with_capacity(in_frames * 2);
     for f in 0..in_frames {
         let l = samples[f * ch];
@@ -1373,15 +1475,29 @@ fn decode_pcm_to_stereo_48k(
         stereo_src.push(r);
     }
 
-    let eff_rate = (sample_rate.max(8000) as f64) * f64::from(freq_ratio.clamp(0.125, 4.0));
+    let safe_ratio = if freq_ratio.is_finite() {
+        freq_ratio.clamp(0.125, 4.0)
+    } else {
+        1.0
+    };
+    let eff_rate = (sample_rate.clamp(MIN_VOICE_SAMPLE_RATE, MAX_VOICE_SAMPLE_RATE) as f64)
+        * f64::from(safe_ratio);
     if (eff_rate - f64::from(AUDIO_MIXER_SAMPLE_RATE_HZ)).abs() < 1.0 {
         return Ok(stereo_src);
     }
 
     // Linear resampling into 48 kHz stereo output timeline.
-    let out_frames = ((in_frames as f64) * f64::from(AUDIO_MIXER_SAMPLE_RATE_HZ) / eff_rate)
+    let raw_out_frames = ((in_frames as f64) * f64::from(AUDIO_MIXER_SAMPLE_RATE_HZ) / eff_rate)
         .round()
-        .max(1.0) as usize;
+        .max(1.0);
+    if !raw_out_frames.is_finite() || raw_out_frames > MAX_RESAMPLED_FRAMES as f64 {
+        return Err(AlError::new(
+            al_core::ErrorKind::BudgetExhausted,
+            "hle::audio_input_com",
+            "resampled XAudio2 buffer exceeds maximum allowed frame count",
+        ));
+    }
+    let out_frames = raw_out_frames as usize;
     let mut out = Vec::with_capacity(out_frames * 2);
     let step = eff_rate / f64::from(AUDIO_MIXER_SAMPLE_RATE_HZ);
     for i in 0..out_frames {
@@ -1402,11 +1518,12 @@ fn decode_pcm_to_stereo_48k(
 unsafe fn as_com<'a>(
     this: *mut c_void,
 ) -> Option<(&'a AudioInputComObject, &'a AudioInputComBridge)> {
-    if this.is_null() {
+    let raw = this as *const AudioInputComObject;
+    if !is_valid_ptr(raw) || !raw.is_aligned() {
         return None;
     }
-    let obj = &*(this as *const AudioInputComObject);
-    if obj.magic != COM_MAGIC || obj.bridge.is_null() {
+    let obj = &*raw;
+    if obj.magic != COM_MAGIC || !is_valid_ptr(obj.bridge) || !obj.bridge.is_aligned() {
         return None;
     }
     Some((obj, &*obj.bridge))
@@ -1424,22 +1541,26 @@ unsafe extern "win64" fn com_query_interface(
     _riid: *const c_void,
     ppv: *mut *mut c_void,
 ) -> i32 {
-    if ppv.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(ppv) {
+        return if ppv.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     if let Some((obj, _)) = as_com(this) {
-        obj.ref_count.fetch_add(1, Ordering::AcqRel);
-        *ppv = this;
+        let _ = saturating_add_ref(&obj.ref_count);
+        ptr::write_unaligned(ppv, this);
         S_OK
     } else {
-        *ppv = ptr::null_mut();
+        ptr::write_unaligned(ppv, ptr::null_mut());
         E_POINTER
     }
 }
 
 unsafe extern "win64" fn com_add_ref(this: *mut c_void) -> u32 {
     if let Some((obj, _)) = as_com(this) {
-        obj.ref_count.fetch_add(1, Ordering::AcqRel) + 1
+        saturating_add_ref(&obj.ref_count)
     } else {
         0
     }
@@ -1471,11 +1592,20 @@ unsafe extern "win64" fn xa2_create_source_voice(
     _p_send_list: *const c_void,
     _p_effect_chain: *const c_void,
 ) -> i32 {
-    if pp_source_voice.is_null() || p_source_format.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_source_voice) || !is_valid_ptr(p_source_format) {
+        if is_valid_mut_ptr(pp_source_voice) {
+            ptr::write_unaligned(pp_source_voice, ptr::null_mut());
+        }
+        return if pp_source_voice.is_null() || p_source_format.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
-    *pp_source_voice = ptr::null_mut();
-    let Some((obj, bridge)) = as_com(this) else {
+    ptr::write_unaligned(pp_source_voice, ptr::null_mut());
+    let Some((obj, bridge)) =
+        as_com(this).filter(|(o, _)| o.kind == AudioInputComKind::XAudio2Engine)
+    else {
         return E_INVALIDARG;
     };
     let fmt = ptr::read_unaligned(p_source_format);
@@ -1484,7 +1614,7 @@ unsafe extern "win64" fn xa2_create_source_voice(
     };
     let arc = arc_bridge_from_ptr(obj.bridge);
     let voice = arc.alloc_com_object(AudioInputComKind::XAudio2SourceVoice, id);
-    *pp_source_voice = voice as *mut c_void;
+    ptr::write_unaligned(pp_source_voice, voice as *mut c_void);
     S_OK
 }
 
@@ -1498,8 +1628,8 @@ unsafe extern "win64" fn xa2_create_submix_voice_unimpl(
     _s: *const c_void,
     _e: *const c_void,
 ) -> i32 {
-    if !pp.is_null() {
-        *pp = ptr::null_mut();
+    if !pp.is_null() && is_valid_mut_ptr(pp) {
+        ptr::write_unaligned(pp, ptr::null_mut());
     }
     E_NOTIMPL
 }
@@ -1514,18 +1644,24 @@ unsafe extern "win64" fn xa2_create_mastering_voice(
     _p_effect_chain: *const c_void,
     _stream_category: u32,
 ) -> i32 {
-    if pp_mastering_voice.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_mastering_voice) {
+        return if pp_mastering_voice.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
-    *pp_mastering_voice = ptr::null_mut();
-    let Some((obj, bridge)) = as_com(this) else {
+    ptr::write_unaligned(pp_mastering_voice, ptr::null_mut());
+    let Some((obj, bridge)) =
+        as_com(this).filter(|(o, _)| o.kind == AudioInputComKind::XAudio2Engine)
+    else {
         return E_INVALIDARG;
     };
     let id =
         bridge.xaudio2_create_mastering_voice(obj.handle_id, input_channels, input_sample_rate);
     let arc = arc_bridge_from_ptr(obj.bridge);
     let voice = arc.alloc_com_object(AudioInputComKind::XAudio2MasteringVoice, id);
-    *pp_mastering_voice = voice as *mut c_void;
+    ptr::write_unaligned(pp_mastering_voice, voice as *mut c_void);
     S_OK
 }
 
@@ -1553,7 +1689,7 @@ unsafe extern "win64" fn xa2_get_perf_data(_this: *mut c_void, _p_perf: *mut c_v
 // `IXAudio2Voice` slots (NOTE: NO `IUnknown` prefix on XAudio2 voices per Microsoft SDK ABI!)
 
 unsafe extern "win64" fn voice_get_details(this: *mut c_void, p_details: *mut XAudio2VoiceDetails) {
-    if p_details.is_null() {
+    if !is_valid_mut_ptr(p_details) {
         return;
     }
     if let Some((obj, bridge)) = as_com(this) {
@@ -1608,7 +1744,7 @@ unsafe extern "win64" fn voice_set_volume(
 }
 
 unsafe extern "win64" fn voice_get_volume(this: *mut c_void, p_volume: *mut f32) {
-    if p_volume.is_null() {
+    if !is_valid_mut_ptr(p_volume) {
         return;
     }
     if let Some((obj, bridge)) = as_com(this) {
@@ -1624,15 +1760,21 @@ unsafe extern "win64" fn voice_destroy_voice(this: *mut c_void) {
 }
 
 unsafe extern "win64" fn mv_get_channel_mask(_this: *mut c_void, p_channel_mask: *mut u32) -> i32 {
-    if p_channel_mask.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(p_channel_mask) {
+        return if p_channel_mask.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     ptr::write_unaligned(p_channel_mask, SPEAKER_STEREO_MASK);
     S_OK
 }
 
 unsafe extern "win64" fn sv_start(this: *mut c_void, _flags: u32, _operation_set: u32) -> i32 {
-    if let Some((obj, bridge)) = as_com(this) {
+    if let Some((obj, bridge)) =
+        as_com(this).filter(|(o, _)| o.kind == AudioInputComKind::XAudio2SourceVoice)
+    {
         bridge.source_voice_start(obj.handle_id)
     } else {
         E_INVALIDARG
@@ -1640,7 +1782,9 @@ unsafe extern "win64" fn sv_start(this: *mut c_void, _flags: u32, _operation_set
 }
 
 unsafe extern "win64" fn sv_stop(this: *mut c_void, _flags: u32, _operation_set: u32) -> i32 {
-    if let Some((obj, bridge)) = as_com(this) {
+    if let Some((obj, bridge)) =
+        as_com(this).filter(|(o, _)| o.kind == AudioInputComKind::XAudio2SourceVoice)
+    {
         bridge.source_voice_stop(obj.handle_id)
     } else {
         E_INVALIDARG
@@ -1652,20 +1796,31 @@ unsafe extern "win64" fn sv_submit_source_buffer(
     p_buffer: *const XAudio2Buffer,
     _p_buffer_wma: *const c_void,
 ) -> i32 {
-    if p_buffer.is_null() {
-        return E_POINTER;
+    if !is_valid_ptr(p_buffer) {
+        return if p_buffer.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
-    let Some((obj, bridge)) = as_com(this) else {
+    let Some((obj, bridge)) =
+        as_com(this).filter(|(o, _)| o.kind == AudioInputComKind::XAudio2SourceVoice)
+    else {
         return E_INVALIDARG;
     };
     let buf = ptr::read_unaligned(p_buffer);
-    if buf.p_audio_data < 0x10000 || buf.audio_bytes == 0 || buf.audio_bytes > 16 * 1024 * 1024 {
+    let data_addr = usize::try_from(buf.p_audio_data).unwrap_or(0);
+    let data_len = buf.audio_bytes as usize;
+    if !is_valid_guest_addr(data_addr)
+        || data_len == 0
+        || data_len > MAX_SOURCE_BUFFER_BYTES
+        || data_addr
+            .checked_add(data_len)
+            .map_or(true, |end| end > MAX_GUEST_USER_ADDR)
+    {
         return E_INVALIDARG;
     }
-    let bytes = std::slice::from_raw_parts(
-        buf.p_audio_data as usize as *const u8,
-        buf.audio_bytes as usize,
-    );
+    let bytes = std::slice::from_raw_parts(data_addr as *const u8, data_len);
     if bridge
         .source_voice_submit_bytes(obj.handle_id, bytes, buf.p_context)
         .is_ok()
@@ -1697,7 +1852,7 @@ unsafe extern "win64" fn sv_get_state(
     p_voice_state: *mut XAudio2VoiceState,
     _flags: u32,
 ) {
-    if p_voice_state.is_null() {
+    if !is_valid_mut_ptr(p_voice_state) {
         return;
     }
     if let Some((obj, bridge)) = as_com(this) {
@@ -1711,7 +1866,9 @@ unsafe extern "win64" fn sv_set_frequency_ratio(
     ratio: f32,
     _operation_set: u32,
 ) -> i32 {
-    if let Some((obj, bridge)) = as_com(this) {
+    if let Some((obj, bridge)) =
+        as_com(this).filter(|(o, _)| o.kind == AudioInputComKind::XAudio2SourceVoice)
+    {
         bridge.source_voice_set_frequency_ratio(obj.handle_id, ratio)
     } else {
         E_INVALIDARG
@@ -1719,7 +1876,7 @@ unsafe extern "win64" fn sv_set_frequency_ratio(
 }
 
 unsafe extern "win64" fn sv_get_frequency_ratio(this: *mut c_void, p_ratio: *mut f32) {
-    if p_ratio.is_null() {
+    if !is_valid_mut_ptr(p_ratio) {
         return;
     }
     if let Some((obj, bridge)) = as_com(this) {
@@ -1753,18 +1910,23 @@ unsafe extern "win64" fn gi_get_current_reading(
     _device: *mut c_void,
     pp_reading: *mut *mut c_void,
 ) -> i32 {
-    if pp_reading.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_reading) {
+        return if pp_reading.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
-    *pp_reading = ptr::null_mut();
-    let Some((obj, bridge)) = as_com(this) else {
+    ptr::write_unaligned(pp_reading, ptr::null_mut());
+    let Some((obj, bridge)) = as_com(this).filter(|(o, _)| o.kind == AudioInputComKind::GameInput)
+    else {
         return E_INVALIDARG;
     };
     let _ = bridge;
     let arc = arc_bridge_from_ptr(obj.bridge);
     match arc.alloc_game_input_reading_com(input_kind) {
         Ok(reading_ptr) => {
-            *pp_reading = reading_ptr as *mut c_void;
+            ptr::write_unaligned(pp_reading, reading_ptr as *mut c_void);
             S_OK
         }
         Err(hr) => hr,
@@ -1813,8 +1975,8 @@ unsafe extern "win64" fn gi_stub_false(_this: *mut c_void) -> u8 {
 }
 
 unsafe extern "win64" fn gir_get_device(_this: *mut c_void, p_device: *mut *mut c_void) {
-    if !p_device.is_null() {
-        *p_device = ptr::null_mut();
+    if is_valid_mut_ptr(p_device) {
+        ptr::write_unaligned(p_device, ptr::null_mut());
     }
 }
 
@@ -1838,10 +2000,12 @@ unsafe extern "win64" fn gir_get_gamepad_state(
     this: *mut c_void,
     p_state: *mut GameInputGamepadState,
 ) -> u8 {
-    if p_state.is_null() {
+    if !is_valid_mut_ptr(p_state) {
         return 0;
     }
-    let Some((obj, bridge)) = as_com(this) else {
+    let Some((obj, bridge)) =
+        as_com(this).filter(|(o, _)| o.kind == AudioInputComKind::GameInputReading)
+    else {
         return 0;
     };
     if let Some(st) = bridge.reading_get_gamepad_state(obj.handle_id) {

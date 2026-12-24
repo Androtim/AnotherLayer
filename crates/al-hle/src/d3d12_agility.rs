@@ -76,6 +76,58 @@ pub const IID_ID3D12_VERSIONED_ROOT_SIGNATURE_DESERIALIZER: Guid = Guid::new(
 
 const SDK_CONFIG_MAGIC: u64 = 0x414C_5344_4B43_0001;
 const DESERIALIZER_MAGIC: u64 = 0x414C_5253_4445_0002;
+const MAX_GUEST_USER_ADDR: usize = 0x0000_7FFF_FFFF_FFFF;
+const MAX_AGILITY_SDK_PATH_BYTES: usize = 1_024;
+const MAX_EXPERIMENTAL_FEATURES: u32 = 64;
+const MAX_DXBC_CHUNKS: usize = 64;
+const MAX_ROOT_SIG_PARAMS: usize = 128;
+const MAX_ROOT_SIG_RANGES: usize = 128;
+const MAX_ROOT_SIG_SAMPLERS: usize = 128;
+
+#[inline]
+fn is_valid_guest_addr(addr: usize) -> bool {
+    (0x10000..=MAX_GUEST_USER_ADDR).contains(&addr)
+}
+
+#[inline]
+fn is_valid_ptr<T>(ptr: *const T) -> bool {
+    is_valid_guest_addr(ptr as usize)
+}
+
+#[inline]
+fn is_valid_mut_ptr<T>(ptr: *mut T) -> bool {
+    is_valid_guest_addr(ptr as usize)
+}
+
+#[inline]
+fn saturating_add_ref(ref_count: &AtomicU32) -> u32 {
+    let mut cur = ref_count.load(Ordering::Relaxed);
+    loop {
+        if cur == u32::MAX {
+            return u32::MAX;
+        }
+        let next = cur + 1;
+        match ref_count.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[inline]
+fn checked_sub_ref(ref_count: &AtomicU32) -> Option<u32> {
+    let mut cur = ref_count.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return None;
+        }
+        let next = cur - 1;
+        match ref_count.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(next),
+            Err(actual) => cur = actual,
+        }
+    }
+}
 
 static CONFIGURED_SDK_STATE: OnceLock<Mutex<Option<(u32, String)>>> = OnceLock::new();
 
@@ -137,7 +189,7 @@ macro_rules! agility_com_fn {
 }
 
 unsafe fn read_guid_safe(ptr: *const Guid) -> Option<Guid> {
-    if ptr.is_null() || (ptr as usize) < 0x10000 {
+    if !is_valid_ptr(ptr) {
         return None;
     }
     // SAFETY: Caller supplies a valid 16-byte GUID pointer.
@@ -145,7 +197,7 @@ unsafe fn read_guid_safe(ptr: *const Guid) -> Option<Guid> {
 }
 
 unsafe fn read_cstr_safe(ptr: *const u8, max_len: usize) -> Option<String> {
-    if ptr.is_null() || (ptr as usize) < 0x10000 {
+    if !is_valid_ptr(ptr) {
         return None;
     }
     let mut bytes = Vec::new();
@@ -170,10 +222,10 @@ struct SdkConfigComObject {
 }
 
 unsafe fn valid_sdk_config<'a>(ptr: *mut SdkConfigComObject) -> Option<&'a SdkConfigComObject> {
-    if ptr.is_null() || (ptr as usize) < 0x10000 {
+    if !is_valid_mut_ptr(ptr) || !ptr.is_aligned() {
         return None;
     }
-    // SAFETY: `ptr` is non-null and verified against the magic tag before returning.
+    // SAFETY: `ptr` is non-null, canonical, aligned, and verified against the magic tag.
     let obj = unsafe { &*ptr };
     if obj.magic == SDK_CONFIG_MAGIC {
         Some(obj)
@@ -187,11 +239,15 @@ unsafe fn sdk_config_qi_impl(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> i32 {
-    if ppv.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(ppv) {
+        return if ppv.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
-    // SAFETY: `ppv` was verified non-null.
-    unsafe { *ppv = ptr::null_mut() };
+    // SAFETY: `ppv` was verified non-null and canonical.
+    unsafe { ptr::write_unaligned(ppv, ptr::null_mut()) };
     let Some(obj) = (unsafe { valid_sdk_config(this) }) else {
         return E_INVALIDARG;
     };
@@ -202,9 +258,9 @@ unsafe fn sdk_config_qi_impl(
         || iid == IID_ID3D12_SDK_CONFIGURATION
         || iid == IID_ID3D12_SDK_CONFIGURATION1
     {
-        obj.ref_count.fetch_add(1, Ordering::Relaxed);
+        let _ = saturating_add_ref(&obj.ref_count);
         // SAFETY: `ppv` is valid for writing a pointer.
-        unsafe { *ppv = this.cast::<c_void>() };
+        unsafe { ptr::write_unaligned(ppv, this.cast::<c_void>()) };
         S_OK
     } else {
         E_NOINTERFACE
@@ -215,22 +271,24 @@ unsafe fn sdk_config_add_ref_impl(this: *mut SdkConfigComObject) -> u32 {
     let Some(obj) = (unsafe { valid_sdk_config(this) }) else {
         return 0;
     };
-    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+    saturating_add_ref(&obj.ref_count)
 }
 
 unsafe fn sdk_config_release_impl(this: *mut SdkConfigComObject) -> u32 {
     let Some(obj) = (unsafe { valid_sdk_config(this) }) else {
         return 0;
     };
-    let prev = obj.ref_count.fetch_sub(1, Ordering::AcqRel);
-    if prev <= 1 {
-        // SAFETY: Refcount reached zero; `this` was allocated via `Box::into_raw`.
-        unsafe {
-            drop(Box::from_raw(this));
+    match checked_sub_ref(&obj.ref_count) {
+        Some(0) => {
+            // SAFETY: Refcount reached zero; `this` was allocated via `Box::into_raw`.
+            unsafe {
+                (*this).magic = 0;
+                drop(Box::from_raw(this));
+            }
+            0
         }
-        0
-    } else {
-        prev - 1
+        Some(remaining) => remaining,
+        None => 0,
     }
 }
 
@@ -242,7 +300,17 @@ unsafe fn sdk_config_set_sdk_version_impl(
     if unsafe { valid_sdk_config(this) }.is_none() {
         return E_INVALIDARG;
     }
-    let path = unsafe { read_cstr_safe(sdk_path, 4096) }.unwrap_or_default();
+    if sdk_version == 0 {
+        return E_INVALIDARG;
+    }
+    let path = if sdk_path.is_null() {
+        String::new()
+    } else {
+        let Some(p) = (unsafe { read_cstr_safe(sdk_path, MAX_AGILITY_SDK_PATH_BYTES) }) else {
+            return E_INVALIDARG;
+        };
+        p
+    };
     *sdk_state_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((sdk_version, path));
@@ -257,8 +325,11 @@ unsafe fn sdk_config_create_device_factory_impl(
     ppv_factory: *mut *mut c_void,
 ) -> i32 {
     if !ppv_factory.is_null() {
-        // SAFETY: Caller passed a writable pointer slot.
-        unsafe { *ppv_factory = ptr::null_mut() };
+        if !is_valid_mut_ptr(ppv_factory) {
+            return E_INVALIDARG;
+        }
+        // SAFETY: Caller passed a writable canonical pointer slot.
+        unsafe { ptr::write_unaligned(ppv_factory, ptr::null_mut()) };
     }
     // Returning E_NOINTERFACE signals engines to fall back to `D3D12CreateDevice`.
     E_NOINTERFACE
@@ -504,15 +575,18 @@ fn decode_dxbc_rts0_payload(container: &[u8]) -> Option<DecodedRootSig> {
         return None;
     }
     let num_chunks = read_u32_le(container, 28)? as usize;
+    if num_chunks > MAX_DXBC_CHUNKS {
+        return None;
+    }
     let mut rts_payload: Option<&[u8]> = None;
-    for i in 0..num_chunks.min(64) {
+    for i in 0..num_chunks {
         let chunk_off = read_u32_le(container, 32 + i * 4)? as usize;
         if chunk_off.checked_add(8)? > container.len() {
             return None;
         }
         if &container[chunk_off..chunk_off + 4] == b"RTS0" {
-            let sz = read_u32_le(container, chunk_off + 4)? as usize;
-            let start = chunk_off + 8;
+            let sz = read_u32_le(container, chunk_off.checked_add(4)?)? as usize;
+            let start = chunk_off.checked_add(8)?;
             let end = start.checked_add(sz)?;
             rts_payload = container.get(start..end);
             break;
@@ -526,22 +600,31 @@ fn decode_dxbc_rts0_payload(container: &[u8]) -> Option<DecodedRootSig> {
     if version != D3D_ROOT_SIGNATURE_VERSION_1_0 && version != D3D_ROOT_SIGNATURE_VERSION_1_1 {
         return None;
     }
-    let num_params = read_u32_le(r, 4)?.min(128) as usize;
+    let num_params = read_u32_le(r, 4)? as usize;
+    if num_params > MAX_ROOT_SIG_PARAMS {
+        return None;
+    }
     let params_off = read_u32_le(r, 8)? as usize;
-    let num_samplers = read_u32_le(r, 12)?.min(128) as usize;
+    let num_samplers = read_u32_le(r, 12)? as usize;
+    if num_samplers > MAX_ROOT_SIG_SAMPLERS {
+        return None;
+    }
     let samplers_off = read_u32_le(r, 16)? as usize;
     let flags = read_u32_le(r, 20)?;
 
     let mut params = Vec::with_capacity(num_params);
     for i in 0..num_params {
-        let p_off = params_off.checked_add(i * 12)?;
+        let p_off = params_off.checked_add(i.checked_mul(12)?)?;
         let kind = read_u32_le(r, p_off)?;
-        let visibility = read_u32_le(r, p_off + 4)?;
-        let payload_off = read_u32_le(r, p_off + 8)? as usize;
+        let visibility = read_u32_le(r, p_off.checked_add(4)?)?;
+        let payload_off = read_u32_le(r, p_off.checked_add(8)?)? as usize;
         match kind {
             0 => {
-                let nr = read_u32_le(r, payload_off)?.min(128) as usize;
-                let ro = read_u32_le(r, payload_off + 4)? as usize;
+                let nr = read_u32_le(r, payload_off)? as usize;
+                if nr > MAX_ROOT_SIG_RANGES {
+                    return None;
+                }
+                let ro = read_u32_le(r, payload_off.checked_add(4)?)? as usize;
                 let stride = if version >= D3D_ROOT_SIGNATURE_VERSION_1_1 {
                     24usize
                 } else {
@@ -549,19 +632,19 @@ fn decode_dxbc_rts0_payload(container: &[u8]) -> Option<DecodedRootSig> {
                 };
                 let mut ranges = Vec::with_capacity(nr);
                 for j in 0..nr {
-                    let item_off = ro.checked_add(j * stride)?;
+                    let item_off = ro.checked_add(j.checked_mul(stride)?)?;
                     let range_type = read_u32_le(r, item_off)?;
-                    let num_descriptors = read_u32_le(r, item_off + 4)?;
-                    let base_shader_register = read_u32_le(r, item_off + 8)?;
-                    let register_space = read_u32_le(r, item_off + 12)?;
+                    let num_descriptors = read_u32_le(r, item_off.checked_add(4)?)?;
+                    let base_shader_register = read_u32_le(r, item_off.checked_add(8)?)?;
+                    let register_space = read_u32_le(r, item_off.checked_add(12)?)?;
                     let (range_flags, offset_in_table) =
                         if version >= D3D_ROOT_SIGNATURE_VERSION_1_1 {
                             (
-                                read_u32_le(r, item_off + 16)?,
-                                read_u32_le(r, item_off + 20)?,
+                                read_u32_le(r, item_off.checked_add(16)?)?,
+                                read_u32_le(r, item_off.checked_add(20)?)?,
                             )
                         } else {
-                            (0, read_u32_le(r, item_off + 16)?)
+                            (0, read_u32_le(r, item_off.checked_add(16)?)?)
                         };
                     ranges.push(D3d12DescriptorRange1 {
                         range_type,
@@ -576,8 +659,8 @@ fn decode_dxbc_rts0_payload(container: &[u8]) -> Option<DecodedRootSig> {
             }
             1 => {
                 let shader_reg = read_u32_le(r, payload_off)?;
-                let reg_space = read_u32_le(r, payload_off + 4)?;
-                let num_32bit_values = read_u32_le(r, payload_off + 8)?;
+                let reg_space = read_u32_le(r, payload_off.checked_add(4)?)?;
+                let num_32bit_values = read_u32_le(r, payload_off.checked_add(8)?)?;
                 params.push(DecodedParam::Constants {
                     shader_reg,
                     reg_space,
@@ -587,9 +670,9 @@ fn decode_dxbc_rts0_payload(container: &[u8]) -> Option<DecodedRootSig> {
             }
             2..=4 => {
                 let shader_reg = read_u32_le(r, payload_off)?;
-                let reg_space = read_u32_le(r, payload_off + 4)?;
+                let reg_space = read_u32_le(r, payload_off.checked_add(4)?)?;
                 let desc_flags = if version >= D3D_ROOT_SIGNATURE_VERSION_1_1 {
-                    read_u32_le(r, payload_off + 8)?
+                    read_u32_le(r, payload_off.checked_add(8)?)?
                 } else {
                     0
                 };
@@ -607,8 +690,8 @@ fn decode_dxbc_rts0_payload(container: &[u8]) -> Option<DecodedRootSig> {
 
     let mut static_samplers = Vec::with_capacity(num_samplers);
     for i in 0..num_samplers {
-        let s_off = samplers_off.checked_add(i * 52)?;
-        if s_off + 52 > r.len() {
+        let s_off = samplers_off.checked_add(i.checked_mul(52)?)?;
+        if s_off.checked_add(52)? > r.len() {
             return None;
         }
         static_samplers.push(D3d12StaticSamplerDesc {
@@ -668,7 +751,10 @@ fn decode_alrs_payload(bytes: &[u8]) -> Option<DecodedRootSig> {
         D3D_ROOT_SIGNATURE_VERSION_1_0,
         D3D_ROOT_SIGNATURE_VERSION_1_1,
     );
-    let num_params = next_u32(&mut pos)?.min(128) as usize;
+    let num_params = next_u32(&mut pos)? as usize;
+    if num_params > MAX_ROOT_SIG_PARAMS {
+        return None;
+    }
     let mut params = Vec::with_capacity(num_params);
     for _ in 0..num_params {
         let kind = next_u32(&mut pos)?;
@@ -679,7 +765,10 @@ fn decode_alrs_payload(bytes: &[u8]) -> Option<DecodedRootSig> {
         };
         match kind {
             0 => {
-                let nr = next_u32(&mut pos)?.min(128) as usize;
+                let nr = next_u32(&mut pos)? as usize;
+                if nr > MAX_ROOT_SIG_RANGES {
+                    return None;
+                }
                 let mut ranges = Vec::with_capacity(nr);
                 for _ in 0..nr {
                     ranges.push(D3d12DescriptorRange1 {
@@ -714,11 +803,14 @@ fn decode_alrs_payload(bytes: &[u8]) -> Option<DecodedRootSig> {
         }
     }
     let mut static_samplers = Vec::new();
-    if pos + 4 <= bytes.len() {
-        let ns = next_u32(&mut pos)?.min(128) as usize;
+    if pos.checked_add(4).is_some_and(|end| end <= bytes.len()) {
+        let ns = next_u32(&mut pos)? as usize;
+        if ns > MAX_ROOT_SIG_SAMPLERS {
+            return None;
+        }
         static_samplers.reserve(ns);
         for _ in 0..ns {
-            if pos + 44 > bytes.len() {
+            if pos.checked_add(44).map_or(true, |end| end > bytes.len()) {
                 break;
             }
             static_samplers.push(D3d12StaticSamplerDesc {
@@ -958,10 +1050,10 @@ impl RootSigDeserializerComObject {
 unsafe fn valid_deserializer<'a>(
     ptr: *mut RootSigDeserializerComObject,
 ) -> Option<&'a RootSigDeserializerComObject> {
-    if ptr.is_null() || (ptr as usize) < 0x10000 {
+    if !is_valid_mut_ptr(ptr) || !ptr.is_aligned() {
         return None;
     }
-    // SAFETY: Caller passed a valid COM pointer or null; verified by magic tag.
+    // SAFETY: Caller passed a valid canonical aligned COM pointer; verified by magic tag.
     let obj = unsafe { &*ptr };
     if obj.magic == DESERIALIZER_MAGIC {
         Some(obj)
@@ -975,11 +1067,15 @@ unsafe fn deserializer_qi_impl(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> i32 {
-    if ppv.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(ppv) {
+        return if ppv.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
-    // SAFETY: `ppv` is non-null.
-    unsafe { *ppv = ptr::null_mut() };
+    // SAFETY: `ppv` is non-null and canonical.
+    unsafe { ptr::write_unaligned(ppv, ptr::null_mut()) };
     let Some(obj) = (unsafe { valid_deserializer(this) }) else {
         return E_INVALIDARG;
     };
@@ -992,9 +1088,9 @@ unsafe fn deserializer_qi_impl(
         || (obj.kind == DeserializerKind::Versioned
             && iid == IID_ID3D12_VERSIONED_ROOT_SIGNATURE_DESERIALIZER);
     if matches_iface {
-        obj.ref_count.fetch_add(1, Ordering::Relaxed);
+        let _ = saturating_add_ref(&obj.ref_count);
         // SAFETY: `ppv` is writable.
-        unsafe { *ppv = this.cast::<c_void>() };
+        unsafe { ptr::write_unaligned(ppv, this.cast::<c_void>()) };
         S_OK
     } else {
         E_NOINTERFACE
@@ -1005,22 +1101,24 @@ unsafe fn deserializer_add_ref_impl(this: *mut RootSigDeserializerComObject) -> 
     let Some(obj) = (unsafe { valid_deserializer(this) }) else {
         return 0;
     };
-    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+    saturating_add_ref(&obj.ref_count)
 }
 
 unsafe fn deserializer_release_impl(this: *mut RootSigDeserializerComObject) -> u32 {
     let Some(obj) = (unsafe { valid_deserializer(this) }) else {
         return 0;
     };
-    let prev = obj.ref_count.fetch_sub(1, Ordering::AcqRel);
-    if prev <= 1 {
-        // SAFETY: Refcount reached zero; `this` was allocated via `Box::into_raw`.
-        unsafe {
-            drop(Box::from_raw(this));
+    match checked_sub_ref(&obj.ref_count) {
+        Some(0) => {
+            // SAFETY: Refcount reached zero; `this` was allocated via `Box::into_raw`.
+            unsafe {
+                (*this).magic = 0;
+                drop(Box::from_raw(this));
+            }
+            0
         }
-        0
-    } else {
-        prev - 1
+        Some(remaining) => remaining,
+        None => 0,
     }
 }
 
@@ -1038,23 +1136,27 @@ unsafe fn deserializer_get_desc_at_version_impl(
     convert_to_version: u32,
     pp_desc: *mut *const D3d12VersionedRootSignatureDesc,
 ) -> i32 {
-    if pp_desc.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_desc) {
+        return if pp_desc.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
-    // SAFETY: `pp_desc` is non-null.
-    unsafe { *pp_desc = ptr::null() };
+    // SAFETY: `pp_desc` is non-null and canonical.
+    unsafe { ptr::write_unaligned(pp_desc, ptr::null()) };
     let Some(obj) = (unsafe { valid_deserializer(this) }) else {
         return E_INVALIDARG;
     };
     match convert_to_version {
         D3D_ROOT_SIGNATURE_VERSION_1_0 => {
             // SAFETY: `pp_desc` is valid for writing.
-            unsafe { *pp_desc = ptr::from_ref(&*obj.versioned_v1_0) };
+            unsafe { ptr::write_unaligned(pp_desc, ptr::from_ref(&*obj.versioned_v1_0)) };
             S_OK
         }
         D3D_ROOT_SIGNATURE_VERSION_1_1 => {
             // SAFETY: `pp_desc` is valid for writing.
-            unsafe { *pp_desc = ptr::from_ref(&*obj.versioned_v1_1) };
+            unsafe { ptr::write_unaligned(pp_desc, ptr::from_ref(&*obj.versioned_v1_1)) };
             S_OK
         }
         _ => E_INVALIDARG,
@@ -1104,11 +1206,15 @@ agility_abi_fn!(
         riid: *const Guid,
         ppv_debug: *mut *mut c_void,
     ) -> i32 {
-        if ppv_debug.is_null() {
-            return E_POINTER;
+        if !is_valid_mut_ptr(ppv_debug) {
+            return if ppv_debug.is_null() {
+                E_POINTER
+            } else {
+                E_INVALIDARG
+            };
         }
-        // SAFETY: `ppv_debug` was checked non-null.
-        unsafe { *ppv_debug = ptr::null_mut() };
+        // SAFETY: `ppv_debug` was checked non-null and canonical.
+        unsafe { ptr::write_unaligned(ppv_debug, ptr::null_mut()) };
         let (Some(clsid), Some(iid)) = (
             unsafe { read_guid_safe(rclsid) },
             unsafe { read_guid_safe(riid) },
@@ -1126,8 +1232,8 @@ agility_abi_fn!(
                     magic: SDK_CONFIG_MAGIC,
                     ref_count: AtomicU32::new(1),
                 }));
-                // SAFETY: `ppv_debug` is non-null.
-                unsafe { *ppv_debug = obj.cast::<c_void>() };
+                // SAFETY: `ppv_debug` is non-null and canonical.
+                unsafe { ptr::write_unaligned(ppv_debug, obj.cast::<c_void>()) };
                 return S_OK;
             }
             return E_NOINTERFACE;
@@ -1143,11 +1249,15 @@ agility_abi_fn!(
 
 agility_abi_fn!(
     pub hle_d3d12_get_debug_interface(_riid: *const Guid, ppv_debug: *mut *mut c_void) -> i32 {
-        if ppv_debug.is_null() {
-            return E_POINTER;
+        if !is_valid_mut_ptr(ppv_debug) {
+            return if ppv_debug.is_null() {
+                E_POINTER
+            } else {
+                E_INVALIDARG
+            };
         }
-        // SAFETY: `ppv_debug` is non-null.
-        unsafe { *ppv_debug = ptr::null_mut() };
+        // SAFETY: `ppv_debug` is non-null and canonical.
+        unsafe { ptr::write_unaligned(ppv_debug, ptr::null_mut()) };
         E_NOINTERFACE
     }
 );
@@ -1156,10 +1266,22 @@ agility_abi_fn!(
     pub hle_d3d12_enable_experimental_features(
         num_features: u32,
         p_iids: *const Guid,
-        _p_config_structs: *const c_void,
-        _p_config_struct_sizes: *const u32,
+        p_config_structs: *const c_void,
+        p_config_struct_sizes: *const u32,
     ) -> i32 {
-        if num_features > 0 && (p_iids.is_null() || (p_iids as usize) < 0x10000) {
+        if num_features > MAX_EXPERIMENTAL_FEATURES {
+            return E_INVALIDARG;
+        }
+        if num_features > 0 && !is_valid_ptr(p_iids) {
+            return E_INVALIDARG;
+        }
+        if !p_config_structs.is_null() && !is_valid_ptr(p_config_structs) {
+            return E_INVALIDARG;
+        }
+        if !p_config_struct_sizes.is_null() && !is_valid_ptr(p_config_struct_sizes) {
+            return E_INVALIDARG;
+        }
+        if !p_config_structs.is_null() && p_config_struct_sizes.is_null() {
             return E_INVALIDARG;
         }
         S_OK
@@ -1173,12 +1295,16 @@ fn create_deserializer_common(
     pp_deserializer: *mut *mut c_void,
     kind: DeserializerKind,
 ) -> i32 {
-    if pp_deserializer.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_deserializer) {
+        return if pp_deserializer.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
-    // SAFETY: `pp_deserializer` is non-null.
-    unsafe { *pp_deserializer = ptr::null_mut() };
-    if p_src_data.is_null() || (p_src_data as usize) < 0x10000 || src_data_size == 0 {
+    // SAFETY: `pp_deserializer` is non-null and canonical.
+    unsafe { ptr::write_unaligned(pp_deserializer, ptr::null_mut()) };
+    if !is_valid_ptr(p_src_data) || src_data_size == 0 {
         return E_INVALIDARG;
     }
     let Some(iid) = (unsafe { read_guid_safe(riid_ptr) }) else {
@@ -1194,14 +1320,20 @@ fn create_deserializer_common(
     if src_data_size > 16 * 1024 * 1024 {
         return E_INVALIDARG;
     }
-    // SAFETY: `p_src_data` is non-null and bounded to `src_data_size`.
+    if (p_src_data as usize)
+        .checked_add(src_data_size)
+        .map_or(true, |end| end > MAX_GUEST_USER_ADDR)
+    {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `p_src_data` is non-null, canonical, and bounded to `src_data_size`.
     let bytes = unsafe { std::slice::from_raw_parts(p_src_data, src_data_size) };
     let Some(decoded) = decode_root_signature_bytes(bytes) else {
         return E_INVALIDARG;
     };
     let obj = RootSigDeserializerComObject::from_decoded(decoded, kind);
-    // SAFETY: `pp_deserializer` is non-null.
-    unsafe { *pp_deserializer = obj.cast::<c_void>() };
+    // SAFETY: `pp_deserializer` is non-null and canonical.
+    unsafe { ptr::write_unaligned(pp_deserializer, obj.cast::<c_void>()) };
     S_OK
 }
 
