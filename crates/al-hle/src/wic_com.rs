@@ -45,6 +45,7 @@ pub const S_FALSE: i32 = 1;
 pub const HRESULT_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
 pub const HRESULT_ACCESS_DENIED: i32 = 0x8007_0005u32 as i32;
 
+pub const WINCODEC_ERR_ALREADYLOCKED: i32 = 0x8898_2F03u32 as i32;
 pub const WINCODEC_ERR_WRONGSTATE: i32 = 0x8898_2F04u32 as i32;
 pub const WINCODEC_ERR_PALETTEUNAVAILABLE: i32 = 0x8898_2F45u32 as i32;
 pub const WINCODEC_ERR_CODECNOTHUMBNAIL: i32 = 0x8898_2F44u32 as i32;
@@ -629,43 +630,136 @@ impl ExtImage {
         let scale_x = sw as f64 / dw as f64;
         let scale_y = sh as f64 / dh as f64;
         if mode == WIC_BITMAP_INTERPOLATION_MODE_FANT && (dw < sw || dh < sh) {
-            for y in 0..dh {
-                let y0 = y as f64 * scale_y;
-                let y1 = (y + 1) as f64 * scale_y;
-                let iy0 = y0.floor() as usize;
-                let iy1 = (y1.ceil() as usize).min(sh);
-                for x in 0..dw {
-                    let x0 = x as f64 * scale_x;
-                    let x1 = (x + 1) as f64 * scale_x;
-                    let ix0 = x0.floor() as usize;
-                    let ix1 = (x1.ceil() as usize).min(sw);
-                    let mut acc = [0.0f64; 4];
-                    let mut wsum = 0.0f64;
-                    for sy in iy0..iy1 {
-                        let wy = ((sy + 1) as f64).min(y1) - (sy as f64).max(y0);
-                        if wy <= 0.0 {
-                            continue;
-                        }
-                        for sx in ix0..ix1 {
-                            let wx = ((sx + 1) as f64).min(x1) - (sx as f64).max(x0);
-                            if wx <= 0.0 {
-                                continue;
-                            }
-                            let w = wx * wy;
-                            let off = (sy * sw + sx) * bpp;
-                            for (c, acc_c) in acc.iter_mut().enumerate().take(channels) {
-                                *acc_c += read_ch(off, c) * w;
-                            }
-                            wsum += w;
-                        }
-                    }
-                    let dst_off = (y * dw + x) * bpp;
-                    if wsum > 0.0 {
-                        for (c, &acc_c) in acc.iter().enumerate().take(channels) {
-                            write_ch(&mut out, dst_off, c, acc_c / wsum);
-                        }
-                    }
+            let read_ch_buf = |buf: &[u8], off: usize, c: usize| -> f64 {
+                if is_float {
+                    f32::from_le_bytes([
+                        buf[off + c * 4],
+                        buf[off + c * 4 + 1],
+                        buf[off + c * 4 + 2],
+                        buf[off + c * 4 + 3],
+                    ]) as f64
+                } else {
+                    u16::from_le_bytes([buf[off + c * 2], buf[off + c * 2 + 1]]) as f64
                 }
+            };
+            let pass_h =
+                |src: &[u8], cur_sw: usize, cur_h: usize, cur_dw: usize, dst: &mut [u8]| {
+                    if cur_dw == cur_sw {
+                        dst.copy_from_slice(src);
+                        return;
+                    }
+                    let sx_ratio = cur_sw as f64 / cur_dw as f64;
+                    for y in 0..cur_h {
+                        let row_src = y * cur_sw;
+                        let row_dst = y * cur_dw;
+                        if cur_dw < cur_sw {
+                            for x in 0..cur_dw {
+                                let x0 = x as f64 * sx_ratio;
+                                let x1 = (x + 1) as f64 * sx_ratio;
+                                let ix0 = x0.floor() as usize;
+                                let ix1 = (x1.ceil() as usize).min(cur_sw);
+                                let mut acc = [0.0f64; 4];
+                                let mut wsum = 0.0f64;
+                                for sx in ix0..ix1 {
+                                    let wx = ((sx + 1) as f64).min(x1) - (sx as f64).max(x0);
+                                    if wx <= 0.0 {
+                                        continue;
+                                    }
+                                    let off = (row_src + sx) * bpp;
+                                    for (c, acc_c) in acc.iter_mut().enumerate().take(channels) {
+                                        *acc_c += read_ch_buf(src, off, c) * wx;
+                                    }
+                                    wsum += wx;
+                                }
+                                let dst_off = (row_dst + x) * bpp;
+                                if wsum > 0.0 {
+                                    for (c, &acc_c) in acc.iter().enumerate().take(channels) {
+                                        write_ch(dst, dst_off, c, acc_c / wsum);
+                                    }
+                                }
+                            }
+                        } else {
+                            for x in 0..cur_dw {
+                                let fx = ((x as f64 + 0.5) * sx_ratio - 0.5)
+                                    .clamp(0.0, (cur_sw - 1) as f64);
+                                let x0 = fx.floor() as usize;
+                                let x1 = (x0 + 1).min(cur_sw - 1);
+                                let wx = fx - x0 as f64;
+                                let o0 = (row_src + x0) * bpp;
+                                let o1 = (row_src + x1) * bpp;
+                                let dst_off = (row_dst + x) * bpp;
+                                for c in 0..channels {
+                                    let v = read_ch_buf(src, o0, c) * (1.0 - wx)
+                                        + read_ch_buf(src, o1, c) * wx;
+                                    write_ch(dst, dst_off, c, v);
+                                }
+                            }
+                        }
+                    }
+                };
+            let pass_v =
+                |src: &[u8], cur_w: usize, cur_sh: usize, cur_dh: usize, dst: &mut [u8]| {
+                    if cur_dh == cur_sh {
+                        dst.copy_from_slice(src);
+                        return;
+                    }
+                    let sy_ratio = cur_sh as f64 / cur_dh as f64;
+                    if cur_dh < cur_sh {
+                        for y in 0..cur_dh {
+                            let y0 = y as f64 * sy_ratio;
+                            let y1 = (y + 1) as f64 * sy_ratio;
+                            let iy0 = y0.floor() as usize;
+                            let iy1 = (y1.ceil() as usize).min(cur_sh);
+                            for x in 0..cur_w {
+                                let mut acc = [0.0f64; 4];
+                                let mut wsum = 0.0f64;
+                                for sy in iy0..iy1 {
+                                    let wy = ((sy + 1) as f64).min(y1) - (sy as f64).max(y0);
+                                    if wy <= 0.0 {
+                                        continue;
+                                    }
+                                    let off = (sy * cur_w + x) * bpp;
+                                    for (c, acc_c) in acc.iter_mut().enumerate().take(channels) {
+                                        *acc_c += read_ch_buf(src, off, c) * wy;
+                                    }
+                                    wsum += wy;
+                                }
+                                let dst_off = (y * cur_w + x) * bpp;
+                                if wsum > 0.0 {
+                                    for (c, &acc_c) in acc.iter().enumerate().take(channels) {
+                                        write_ch(dst, dst_off, c, acc_c / wsum);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for y in 0..cur_dh {
+                            let fy =
+                                ((y as f64 + 0.5) * sy_ratio - 0.5).clamp(0.0, (cur_sh - 1) as f64);
+                            let y0 = fy.floor() as usize;
+                            let y1 = (y0 + 1).min(cur_sh - 1);
+                            let wy = fy - y0 as f64;
+                            for x in 0..cur_w {
+                                let o0 = (y0 * cur_w + x) * bpp;
+                                let o1 = (y1 * cur_w + x) * bpp;
+                                let dst_off = (y * cur_w + x) * bpp;
+                                for c in 0..channels {
+                                    let v = read_ch_buf(src, o0, c) * (1.0 - wy)
+                                        + read_ch_buf(src, o1, c) * wy;
+                                    write_ch(dst, dst_off, c, v);
+                                }
+                            }
+                        }
+                    }
+                };
+            if (dw as u64) * (sh as u64) <= (sw as u64) * (dh as u64) {
+                let mut mid = vec![0u8; dw * sh * bpp];
+                pass_h(&self.pixels, sw, sh, dw, &mut mid);
+                pass_v(&mid, dw, sh, dh, &mut out);
+            } else {
+                let mut mid = vec![0u8; sw * dh * bpp];
+                pass_v(&self.pixels, sw, sh, dh, &mut mid);
+                pass_h(&mid, sw, dh, dw, &mut out);
             }
         } else {
             for y in 0..dh {
@@ -732,6 +826,11 @@ impl ExtImage {
         if (options & !WIC_BITMAP_TRANSFORM_VALID_MASK) != 0 {
             return Err(E_INVALIDARG);
         }
+        let bpp = self.format.bytes_per_pixel();
+        let expected_src = validate_image_dims(self.width, self.height, bpp)?;
+        if self.pixels.len() < expected_src {
+            return Err(WINCODEC_ERR_BADIMAGE);
+        }
         let rot = options & WIC_BITMAP_TRANSFORM_ROTATE_270;
         let flip_h = (options & WIC_BITMAP_TRANSFORM_FLIP_HORIZONTAL) != 0;
         let flip_v = (options & WIC_BITMAP_TRANSFORM_FLIP_VERTICAL) != 0;
@@ -748,11 +847,6 @@ impl ExtImage {
             };
         let dw = dst_w as usize;
         let dh = dst_h as usize;
-        let bpp = self.format.bytes_per_pixel();
-        let expected_src = validate_image_dims(self.width, self.height, bpp)?;
-        if self.pixels.len() < expected_src {
-            return Err(WINCODEC_ERR_BADIMAGE);
-        }
         let total = validate_image_dims(dst_w, dst_h, bpp)?;
         let mut out = vec![0u8; total];
         for sy in 0..sh {
@@ -1331,50 +1425,134 @@ impl DecodedImage {
                 }
             }
         } else if mode == 3 && (dw < sw || dh < sh) {
-            // Fant box-area averaging for downscaling
-            let scale_x = sw as f64 / dw as f64;
-            let scale_y = sh as f64 / dh as f64;
-            for y in 0..dh {
-                let y0 = y as f64 * scale_y;
-                let y1 = (y + 1) as f64 * scale_y;
-                let iy0 = y0.floor() as usize;
-                let iy1 = (y1.ceil() as usize).min(sh);
-                for x in 0..dw {
-                    let x0 = x as f64 * scale_x;
-                    let x1 = (x + 1) as f64 * scale_x;
-                    let ix0 = x0.floor() as usize;
-                    let ix1 = (x1.ceil() as usize).min(sw);
-                    let mut acc = [0.0f64; 4];
-                    let mut wsum = 0.0f64;
-                    for sy in iy0..iy1 {
-                        let wy = ((sy + 1) as f64).min(y1) - (sy as f64).max(y0);
-                        if wy <= 0.0 {
-                            continue;
-                        }
-                        for sx in ix0..ix1 {
-                            let wx = ((sx + 1) as f64).min(x1) - (sx as f64).max(x0);
-                            if wx <= 0.0 {
-                                continue;
+            // Separable 2-pass Fant box-area averaging for downscaling (with linear upscale on
+            // the other axis when scaling anisotropically, preventing O(max(sw,dw)*max(sh,dh)) DoS).
+            let pass_h =
+                |src: &[u8], cur_sw: usize, cur_h: usize, cur_dw: usize, dst: &mut [u8]| {
+                    if cur_dw == cur_sw {
+                        dst.copy_from_slice(src);
+                        return;
+                    }
+                    let sx_ratio = cur_sw as f64 / cur_dw as f64;
+                    for y in 0..cur_h {
+                        let row_src = y * cur_sw;
+                        let row_dst = y * cur_dw;
+                        if cur_dw < cur_sw {
+                            for x in 0..cur_dw {
+                                let x0 = x as f64 * sx_ratio;
+                                let x1 = (x + 1) as f64 * sx_ratio;
+                                let ix0 = x0.floor() as usize;
+                                let ix1 = (x1.ceil() as usize).min(cur_sw);
+                                let mut acc = [0.0f64; 4];
+                                let mut wsum = 0.0f64;
+                                for sx in ix0..ix1 {
+                                    let wx = ((sx + 1) as f64).min(x1) - (sx as f64).max(x0);
+                                    if wx <= 0.0 {
+                                        continue;
+                                    }
+                                    let off = (row_src + sx) * bpp;
+                                    for (acc_c, &src_c) in
+                                        acc[..bpp].iter_mut().zip(&src[off..off + bpp])
+                                    {
+                                        *acc_c += src_c as f64 * wx;
+                                    }
+                                    wsum += wx;
+                                }
+                                let dst_off = (row_dst + x) * bpp;
+                                if wsum > 0.0 {
+                                    for (dst_c, &acc_c) in
+                                        dst[dst_off..dst_off + bpp].iter_mut().zip(&acc[..bpp])
+                                    {
+                                        *dst_c = (acc_c / wsum).round().clamp(0.0, 255.0) as u8;
+                                    }
+                                }
                             }
-                            let w = wx * wy;
-                            let off = (sy * sw + sx) * bpp;
-                            for (acc_c, &src_c) in
-                                acc[..bpp].iter_mut().zip(&self.pixels[off..off + bpp])
-                            {
-                                *acc_c += src_c as f64 * w;
+                        } else {
+                            for x in 0..cur_dw {
+                                let fx = ((x as f64 + 0.5) * sx_ratio - 0.5)
+                                    .clamp(0.0, (cur_sw - 1) as f64);
+                                let x0 = fx.floor() as usize;
+                                let x1 = (x0 + 1).min(cur_sw - 1);
+                                let wx = fx - x0 as f64;
+                                let o0 = (row_src + x0) * bpp;
+                                let o1 = (row_src + x1) * bpp;
+                                let dst_off = (row_dst + x) * bpp;
+                                for c in 0..bpp {
+                                    let v =
+                                        src[o0 + c] as f64 * (1.0 - wx) + src[o1 + c] as f64 * wx;
+                                    dst[dst_off + c] = v.round().clamp(0.0, 255.0) as u8;
+                                }
                             }
-                            wsum += w;
                         }
                     }
-                    let dst_off = (y * dw + x) * bpp;
-                    if wsum > 0.0 {
-                        for (dst_c, &acc_c) in
-                            out[dst_off..dst_off + bpp].iter_mut().zip(&acc[..bpp])
-                        {
-                            *dst_c = (acc_c / wsum).round().clamp(0.0, 255.0) as u8;
+                };
+            let pass_v =
+                |src: &[u8], cur_w: usize, cur_sh: usize, cur_dh: usize, dst: &mut [u8]| {
+                    if cur_dh == cur_sh {
+                        dst.copy_from_slice(src);
+                        return;
+                    }
+                    let sy_ratio = cur_sh as f64 / cur_dh as f64;
+                    if cur_dh < cur_sh {
+                        for y in 0..cur_dh {
+                            let y0 = y as f64 * sy_ratio;
+                            let y1 = (y + 1) as f64 * sy_ratio;
+                            let iy0 = y0.floor() as usize;
+                            let iy1 = (y1.ceil() as usize).min(cur_sh);
+                            for x in 0..cur_w {
+                                let mut acc = [0.0f64; 4];
+                                let mut wsum = 0.0f64;
+                                for sy in iy0..iy1 {
+                                    let wy = ((sy + 1) as f64).min(y1) - (sy as f64).max(y0);
+                                    if wy <= 0.0 {
+                                        continue;
+                                    }
+                                    let off = (sy * cur_w + x) * bpp;
+                                    for (acc_c, &src_c) in
+                                        acc[..bpp].iter_mut().zip(&src[off..off + bpp])
+                                    {
+                                        *acc_c += src_c as f64 * wy;
+                                    }
+                                    wsum += wy;
+                                }
+                                let dst_off = (y * cur_w + x) * bpp;
+                                if wsum > 0.0 {
+                                    for (dst_c, &acc_c) in
+                                        dst[dst_off..dst_off + bpp].iter_mut().zip(&acc[..bpp])
+                                    {
+                                        *dst_c = (acc_c / wsum).round().clamp(0.0, 255.0) as u8;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for y in 0..cur_dh {
+                            let fy =
+                                ((y as f64 + 0.5) * sy_ratio - 0.5).clamp(0.0, (cur_sh - 1) as f64);
+                            let y0 = fy.floor() as usize;
+                            let y1 = (y0 + 1).min(cur_sh - 1);
+                            let wy = fy - y0 as f64;
+                            for x in 0..cur_w {
+                                let o0 = (y0 * cur_w + x) * bpp;
+                                let o1 = (y1 * cur_w + x) * bpp;
+                                let dst_off = (y * cur_w + x) * bpp;
+                                for c in 0..bpp {
+                                    let v =
+                                        src[o0 + c] as f64 * (1.0 - wy) + src[o1 + c] as f64 * wy;
+                                    dst[dst_off + c] = v.round().clamp(0.0, 255.0) as u8;
+                                }
+                            }
                         }
                     }
-                }
+                };
+            if (dw as u64) * (sh as u64) <= (sw as u64) * (dh as u64) {
+                let mut mid = vec![0u8; dw * sh * bpp];
+                pass_h(&self.pixels, sw, sh, dw, &mut mid);
+                pass_v(&mid, dw, sh, dh, &mut out);
+            } else {
+                let mut mid = vec![0u8; sw * dh * bpp];
+                pass_v(&self.pixels, sw, sh, dh, &mut mid);
+                pass_h(&mid, sw, dh, dw, &mut out);
             }
         } else {
             // Bilinear interpolation (Linear, Cubic, HighQualityCubic, or Fant upscale)
@@ -1450,6 +1628,11 @@ impl DecodedImage {
         if (options & !WIC_BITMAP_TRANSFORM_VALID_MASK) != 0 {
             return Err(E_INVALIDARG);
         }
+        let bpp = self.format.bytes_per_pixel();
+        let expected_src = validate_image_dims(self.width, self.height, bpp)?;
+        if self.pixels.len() < expected_src {
+            return Err(WINCODEC_ERR_BADIMAGE);
+        }
         let rot = options & WIC_BITMAP_TRANSFORM_ROTATE_270;
         let flip_h = (options & WIC_BITMAP_TRANSFORM_FLIP_HORIZONTAL) != 0;
         let flip_v = (options & WIC_BITMAP_TRANSFORM_FLIP_VERTICAL) != 0;
@@ -1468,11 +1651,6 @@ impl DecodedImage {
             };
         let dw = dst_w as usize;
         let dh = dst_h as usize;
-        let bpp = self.format.bytes_per_pixel();
-        let expected_src = validate_image_dims(self.width, self.height, bpp)?;
-        if self.pixels.len() < expected_src {
-            return Err(WINCODEC_ERR_BADIMAGE);
-        }
         let total = validate_image_dims(dst_w, dst_h, bpp)?;
         let mut out = vec![0u8; total];
 
@@ -2671,8 +2849,8 @@ impl Drop for SendStreamPtr {
         if is_valid_guest_ptr(self.0) {
             type FnRelease = unsafe extern "win64" fn(*mut c_void) -> u32;
             let vtbl = unsafe { *self.0.cast::<*const *const c_void>() };
-            if is_valid_guest_ptr(vtbl) {
-                let rel: FnRelease = unsafe { std::mem::transmute_copy(&*vtbl.add(2)) };
+            if let Some(rel_ptr) = unsafe { read_guest_vtable_slot(vtbl, 2) } {
+                let rel: FnRelease = unsafe { std::mem::transmute_copy(&rel_ptr) };
                 let _ = unsafe { rel(self.0) };
             }
         }
@@ -2694,6 +2872,7 @@ struct FrameEncodeInner {
 struct EncoderInner {
     stream: Option<SendStreamPtr>,
     frame: Option<Arc<Mutex<FrameEncodeInner>>>,
+    committing: bool,
     committed: bool,
 }
 
@@ -2756,6 +2935,8 @@ struct WicBitmapInner {
     image: WicBuffer,
     dpi_x: f64,
     dpi_y: f64,
+    active_read_locks: u32,
+    active_write_locks: u32,
 }
 
 struct WicBitmapState {
@@ -2769,6 +2950,8 @@ impl WicBitmapState {
                 image,
                 dpi_x: 96.0,
                 dpi_y: 96.0,
+                active_read_locks: 0,
+                active_write_locks: 0,
             }),
         }
     }
@@ -2788,7 +2971,19 @@ struct WicBitmapLockState {
 
 impl Drop for WicBitmapLockState {
     fn drop(&mut self) {
-        if (self.flags & WIC_BITMAP_LOCK_WRITE) == 0 {
+        let is_write = (self.flags & WIC_BITMAP_LOCK_WRITE) != 0;
+        let is_read = (self.flags & WIC_BITMAP_LOCK_READ) != 0;
+        let mut parent = self
+            .parent
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if is_write {
+            parent.active_write_locks = parent.active_write_locks.saturating_sub(1);
+        } else if is_read {
+            parent.active_read_locks = parent.active_read_locks.saturating_sub(1);
+        }
+        if !is_write {
             return;
         }
         let staging = self
@@ -2798,11 +2993,6 @@ impl Drop for WicBitmapLockState {
         let bpp = self.format.bytes_per_pixel();
         let copy_row_bytes = (self.width as usize).saturating_mul(bpp);
         let lock_stride = self.stride as usize;
-        let mut parent = self
-            .parent
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (dst_w, dst_pixels) = match &mut parent.image {
             WicBuffer::Base(img) => {
                 if WicExtPixelFormat::Base(img.format) != self.format {
@@ -3011,23 +3201,47 @@ unsafe extern "win64" fn wic_add_ref(this: *mut WicComObject) -> u32 {
     saturating_inc_ref(&obj.ref_count)
 }
 
+#[inline]
+unsafe fn read_guest_vtable_slot(vtbl: *const *const c_void, slot: usize) -> Option<*const c_void> {
+    if !is_valid_guest_ptr(vtbl) {
+        return None;
+    }
+    let fn_ptr = unsafe { ptr::read_unaligned(vtbl.add(slot)) };
+    is_valid_guest_ptr(fn_ptr).then_some(fn_ptr)
+}
+
 unsafe extern "win64" fn wic_release(this: *mut WicComObject) -> u32 {
     let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
         return 0;
     };
-    let prev = obj.ref_count.fetch_sub(1, Ordering::AcqRel);
-    if prev <= 1 {
-        if let Some(tr) = &obj.tracker {
-            tr.unregister(this);
+    loop {
+        let cur = obj.ref_count.load(Ordering::Acquire);
+        if cur == 0 {
+            return 0;
         }
-        unsafe {
-            let mut boxed = Box::from_raw(this);
-            boxed.magic = 0;
-            drop(boxed);
+        if cur == u32::MAX {
+            return u32::MAX;
         }
-        0
-    } else {
-        prev - 1
+        match obj
+            .ref_count
+            .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                if cur == 1 {
+                    if let Some(tr) = &obj.tracker {
+                        tr.unregister(this);
+                    }
+                    unsafe {
+                        let mut boxed = Box::from_raw(this);
+                        boxed.magic = 0;
+                        drop(boxed);
+                    }
+                    return 0;
+                }
+                return cur - 1;
+            }
+            Err(_) => continue,
+        }
     }
 }
 
@@ -3041,14 +3255,16 @@ unsafe fn read_all_from_istream(stream: *mut c_void) -> Result<Vec<u8>, i32> {
     type FnStreamSeek = unsafe extern "win64" fn(*mut c_void, i64, u32, *mut u64) -> i32;
 
     let vtbl = unsafe { *stream.cast::<*const *const c_void>() };
-    if !is_valid_guest_ptr(vtbl) {
+    let Some(read_ptr) = (unsafe { read_guest_vtable_slot(vtbl, 3) }) else {
         return Err(E_INVALIDARG);
-    }
-    let read_fn: FnStreamRead = unsafe { std::mem::transmute_copy(&*vtbl.add(3)) };
-    let seek_fn: FnStreamSeek = unsafe { std::mem::transmute_copy(&*vtbl.add(5)) };
+    };
+    let read_fn: FnStreamRead = unsafe { std::mem::transmute_copy(&read_ptr) };
 
-    // Best-effort seek to start (ignore if stream is non-seekable).
-    let _ = unsafe { seek_fn(stream, 0, 0, ptr::null_mut()) };
+    // Best-effort seek to start (ignore if stream is non-seekable or lacks Seek slot).
+    if let Some(seek_ptr) = unsafe { read_guest_vtable_slot(vtbl, 5) } {
+        let seek_fn: FnStreamSeek = unsafe { std::mem::transmute_copy(&seek_ptr) };
+        let _ = unsafe { seek_fn(stream, 0, 0, ptr::null_mut()) };
+    }
 
     let mut data = Vec::new();
     let mut chunk = vec![0u8; 65_536];
@@ -3078,10 +3294,10 @@ unsafe fn write_all_to_istream(stream: *mut c_void, data: &[u8]) -> Result<(), i
     }
     type FnStreamWrite = unsafe extern "win64" fn(*mut c_void, *const u8, u32, *mut u32) -> i32;
     let vtbl = unsafe { *stream.cast::<*const *const c_void>() };
-    if !is_valid_guest_ptr(vtbl) {
+    let Some(write_ptr) = (unsafe { read_guest_vtable_slot(vtbl, 4) }) else {
         return Err(E_INVALIDARG);
-    }
-    let write_fn: FnStreamWrite = unsafe { std::mem::transmute_copy(&*vtbl.add(4)) };
+    };
+    let write_fn: FnStreamWrite = unsafe { std::mem::transmute_copy(&write_ptr) };
     let mut off = 0usize;
     while off < data.len() {
         let chunk = (data.len() - off).min(u32::MAX as usize) as u32;
@@ -3114,12 +3330,16 @@ unsafe fn read_bitmap_source(source: *mut c_void) -> Result<WicBuffer, i32> {
         unsafe extern "win64" fn(*mut c_void, *const WicRect, u32, u32, *mut u8) -> i32;
 
     let vtbl = unsafe { *source.cast::<*const *const c_void>() };
-    if !is_valid_guest_ptr(vtbl) {
+    let (Some(get_size_ptr), Some(get_fmt_ptr), Some(copy_pixels_ptr)) = (
+        unsafe { read_guest_vtable_slot(vtbl, 3) },
+        unsafe { read_guest_vtable_slot(vtbl, 4) },
+        unsafe { read_guest_vtable_slot(vtbl, 7) },
+    ) else {
         return Err(E_INVALIDARG);
-    }
-    let get_size: FnGetSize = unsafe { std::mem::transmute_copy(&*vtbl.add(3)) };
-    let get_fmt: FnGetPixelFormat = unsafe { std::mem::transmute_copy(&*vtbl.add(4)) };
-    let copy_pixels: FnCopyPixels = unsafe { std::mem::transmute_copy(&*vtbl.add(7)) };
+    };
+    let get_size: FnGetSize = unsafe { std::mem::transmute_copy(&get_size_ptr) };
+    let get_fmt: FnGetPixelFormat = unsafe { std::mem::transmute_copy(&get_fmt_ptr) };
+    let copy_pixels: FnCopyPixels = unsafe { std::mem::transmute_copy(&copy_pixels_ptr) };
 
     let mut width = 0u32;
     let mut height = 0u32;
@@ -3379,6 +3599,7 @@ unsafe extern "win64" fn wic_factory_create_encoder(
         inner: Mutex::new(EncoderInner {
             stream: None,
             frame: None,
+            committing: false,
             committed: false,
         }),
         tracker: Arc::clone(&fac.tracker),
@@ -3998,10 +4219,14 @@ unsafe extern "win64" fn wic_converter_initialize(
         Ok(img) => img,
         Err(hr) => return hr,
     };
-    *conv
+    let mut guard = conv
         .converted
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((converted, src_dx, src_dy));
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.is_some() {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
+    *guard = Some((converted, src_dx, src_dy));
     S_OK
 }
 
@@ -4073,10 +4298,14 @@ unsafe extern "win64" fn wic_scaler_initialize(
         Ok(img) => img,
         Err(hr) => return hr,
     };
-    *scaler
+    let mut guard = scaler
         .scaled
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((scaled, src_dx, src_dy));
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.is_some() {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
+    *guard = Some((scaled, src_dx, src_dy));
     S_OK
 }
 
@@ -4123,10 +4352,14 @@ unsafe extern "win64" fn wic_clipper_initialize(
         Ok(img) => img,
         Err(hr) => return hr,
     };
-    *clipper
+    let mut guard = clipper
         .clipped
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((clipped, src_dx, src_dy));
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.is_some() {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
+    *guard = Some((clipped, src_dx, src_dy));
     S_OK
 }
 
@@ -4172,9 +4405,14 @@ unsafe extern "win64" fn wic_flip_rotator_initialize(
         Ok(img) => img,
         Err(hr) => return hr,
     };
-    *fr.transformed
+    let mut guard = fr
+        .transformed
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((transformed, src_dx, src_dy));
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.is_some() {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
+    *guard = Some((transformed, src_dx, src_dy));
     S_OK
 }
 
@@ -4197,11 +4435,19 @@ unsafe extern "win64" fn wic_bitmap_lock(
     if flags == 0 || (flags & !valid_flags) != 0 {
         return E_INVALIDARG;
     }
+    let is_write = (flags & WIC_BITMAP_LOCK_WRITE) != 0;
     let (x, y, width, height, format, stride, staging) = {
-        let inner = bmp
+        let mut inner = bmp
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if is_write {
+            if inner.active_write_locks > 0 || inner.active_read_locks > 0 {
+                return WINCODEC_ERR_ALREADYLOCKED;
+            }
+        } else if inner.active_write_locks > 0 {
+            return WINCODEC_ERR_ALREADYLOCKED;
+        }
         let img = &inner.image;
         let img_w = img.width();
         let img_h = img.height();
@@ -4256,6 +4502,11 @@ unsafe extern "win64" fn wic_bitmap_lock(
                 buf[dst_off..dst_off + lock_stride_usize]
                     .copy_from_slice(&src_pixels[src_off..src_off + lock_stride_usize]);
             }
+        }
+        if is_write {
+            inner.active_write_locks = inner.active_write_locks.saturating_add(1);
+        } else {
+            inner.active_read_locks = inner.active_read_locks.saturating_add(1);
         }
         (rx, ry, rw, rh, img_fmt, lock_stride, buf)
     };
@@ -4387,6 +4638,30 @@ unsafe extern "win64" fn wic_bitmap_set_resolution(
     S_OK
 }
 
+unsafe extern "win64" fn wic_frame_encode_set_resolution(
+    this: *mut WicComObject,
+    dpi_x: f64,
+    dpi_y: f64,
+) -> i32 {
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::FrameEncode(frame_state) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    if !dpi_x.is_finite() || !dpi_y.is_finite() || dpi_x <= 0.0 || dpi_y <= 0.0 {
+        return E_INVALIDARG;
+    }
+    let inner = frame_state
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !inner.initialized || inner.committed {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
+    S_OK
+}
+
 // ---- `IWICBitmapEncoder` & `IWICBitmapFrameEncode` Methods ----
 
 unsafe extern "win64" fn wic_encoder_initialize(
@@ -4412,10 +4687,10 @@ unsafe extern "win64" fn wic_encoder_initialize(
     }
     type FnAddRef = unsafe extern "win64" fn(*mut c_void) -> u32;
     let vtbl = unsafe { *p_istream.cast::<*const *const c_void>() };
-    if !is_valid_guest_ptr(vtbl) {
+    let Some(add_ref_ptr) = (unsafe { read_guest_vtable_slot(vtbl, 1) }) else {
         return E_INVALIDARG;
-    }
-    let add_ref: FnAddRef = unsafe { std::mem::transmute_copy(&*vtbl.add(1)) };
+    };
+    let add_ref: FnAddRef = unsafe { std::mem::transmute_copy(&add_ref_ptr) };
     let _ = unsafe { add_ref(p_istream) };
     inner.stream = Some(SendStreamPtr(p_istream));
     S_OK
@@ -4496,20 +4771,23 @@ unsafe extern "win64" fn wic_encoder_commit(this: *mut WicComObject) -> i32 {
         return E_NOINTERFACE;
     };
     let (stream_ptr, frame_arc) = {
-        let inner = enc
+        let mut inner = enc
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(ref stm) = inner.stream else {
             return WINCODEC_ERR_WRONGSTATE;
         };
-        if inner.committed {
+        if inner.committed || inner.committing {
             return WINCODEC_ERR_WRONGSTATE;
         }
         let Some(ref frame) = inner.frame else {
             return WINCODEC_ERR_FRAMEMISSING;
         };
-        (stm.0, Arc::clone(frame))
+        let stream_ptr = stm.0;
+        let frame_arc = Arc::clone(frame);
+        inner.committing = true;
+        (stream_ptr, frame_arc)
     };
 
     let image = {
@@ -4517,9 +4795,17 @@ unsafe extern "win64" fn wic_encoder_commit(this: *mut WicComObject) -> i32 {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !frame.committed || frame.width == 0 || frame.height == 0 {
+            enc.inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .committing = false;
             return WINCODEC_ERR_WRONGSTATE;
         }
         let Some(format) = frame.format else {
+            enc.inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .committing = false;
             return WINCODEC_ERR_WRONGSTATE;
         };
         DecodedImage {
@@ -4533,18 +4819,25 @@ unsafe extern "win64" fn wic_encoder_commit(this: *mut WicComObject) -> i32 {
 
     let encoded = match crate::wic_encode::encode_image_bytes(&enc.container, &image) {
         Ok(bytes) => bytes,
-        Err(hr) => return hr,
+        Err(hr) => {
+            enc.inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .committing = false;
+            return hr;
+        }
     };
-    if let Err(hr) = unsafe { write_all_to_istream(stream_ptr, &encoded) } {
-        return hr;
-    }
-
+    let write_res = unsafe { write_all_to_istream(stream_ptr, &encoded) };
     let mut inner = enc
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    inner.committing = false;
     inner.committed = true;
-    S_OK
+    match write_res {
+        Ok(()) => S_OK,
+        Err(hr) => hr,
+    }
 }
 
 unsafe extern "win64" fn wic_frame_encode_initialize(
@@ -4662,7 +4955,6 @@ unsafe extern "win64" fn wic_frame_encode_write_pixels(
             WicPixelFormat::Rgba32
         }
     });
-    inner.format = Some(fmt);
     let bpp = fmt.bytes_per_pixel();
     let row_bytes = (inner.width as usize) * bpp;
     let src_stride = cb_stride as usize;
@@ -4687,6 +4979,7 @@ unsafe extern "win64" fn wic_frame_encode_write_pixels(
         Ok(b) => b,
         Err(hr) => return hr,
     };
+    inner.format = Some(fmt);
     if inner.pixels.len() != total_bytes {
         inner.pixels.resize(total_bytes, 0);
     }
@@ -4745,12 +5038,13 @@ unsafe extern "win64" fn wic_frame_encode_write_source(
     if !inner.initialized || inner.committed || inner.lines_written > 0 {
         return WINCODEC_ERR_WRONGSTATE;
     }
-    if inner.width == 0 && inner.height == 0 {
-        inner.width = src_img.width();
-        inner.height = src_img.height();
+    let (target_w, target_h) = if inner.width == 0 && inner.height == 0 {
+        (src_img.width(), src_img.height())
     } else if inner.width != src_img.width() || inner.height != src_img.height() {
         return E_INVALIDARG;
-    }
+    } else {
+        (inner.width, inner.height)
+    };
     let converted = match inner.format {
         Some(target_fmt) => src_img.to_decoded_image(target_fmt),
         None => src_img.into_decoded_image(),
@@ -4759,6 +5053,8 @@ unsafe extern "win64" fn wic_frame_encode_write_source(
         Ok(img) => img,
         Err(hr) => return hr,
     };
+    inner.width = target_w;
+    inner.height = target_h;
     inner.format = Some(converted.format);
     inner.pixels = converted.pixels;
     inner.lines_written = inner.height;
@@ -4912,6 +5208,9 @@ unsafe extern "win64" fn wic_stream_write(
     if !inner.initialized {
         return WINCODEC_ERR_WRONGSTATE;
     }
+    if cb == 0 {
+        return S_OK;
+    }
     let end = match inner.pos.checked_add(cb as usize) {
         Some(e) if e <= WIC_MAX_INPUT_BYTES => e,
         _ => return E_OUTOFMEMORY,
@@ -4919,13 +5218,11 @@ unsafe extern "win64" fn wic_stream_write(
     if end > inner.data.len() {
         inner.data.resize(end, 0);
     }
-    if cb > 0 {
-        let src = unsafe { std::slice::from_raw_parts(pv, cb as usize) };
-        let pos = inner.pos;
-        inner.data[pos..end].copy_from_slice(src);
-        inner.pos = end;
-        inner.dirty = true;
-    }
+    let src = unsafe { std::slice::from_raw_parts(pv, cb as usize) };
+    let pos = inner.pos;
+    inner.data[pos..end].copy_from_slice(src);
+    inner.pos = end;
+    inner.dirty = true;
     if is_valid_guest_mut_ptr(pcb_written) {
         unsafe { ptr::write_unaligned(pcb_written, cb) };
     }
@@ -5140,6 +5437,15 @@ unsafe extern "win64" fn wic_stream_init_from_istream(
     let WicPayload::Stream(st) = &obj.payload else {
         return E_NOINTERFACE;
     };
+    {
+        let inner = st
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.initialized {
+            return WINCODEC_ERR_WRONGSTATE;
+        }
+    }
     let data = match unsafe { read_all_from_istream(p_istream) } {
         Ok(d) => d,
         Err(hr) => return hr,
@@ -5148,9 +5454,14 @@ unsafe extern "win64" fn wic_stream_init_from_istream(
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if inner.initialized {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
     inner.data = data;
     inner.pos = 0;
     inner.initialized = true;
+    inner.write_path = None;
+    inner.dirty = false;
     S_OK
 }
 
@@ -5168,6 +5479,15 @@ unsafe extern "win64" fn wic_stream_init_from_filename(
     let WicPayload::Stream(st) = &obj.payload else {
         return E_NOINTERFACE;
     };
+    {
+        let inner = st
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.initialized {
+            return WINCODEC_ERR_WRONGSTATE;
+        }
+    }
     let Some(path) = (unsafe { read_wstr_bounded(wz_filename, 4096) }) else {
         return E_INVALIDARG;
     };
@@ -5208,6 +5528,9 @@ unsafe extern "win64" fn wic_stream_init_from_filename(
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.initialized {
+            return WINCODEC_ERR_WRONGSTATE;
+        }
         inner.data = data;
         inner.pos = 0;
         inner.initialized = true;
@@ -5223,6 +5546,9 @@ unsafe extern "win64" fn wic_stream_init_from_filename(
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if inner.initialized {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
     inner.data = data;
     inner.pos = 0;
     inner.initialized = true;
@@ -5248,6 +5574,15 @@ unsafe extern "win64" fn wic_stream_init_from_memory(
     if cb_buffer_size > 0 && !is_valid_guest_ptr(pb_buffer) {
         return E_INVALIDARG;
     }
+    {
+        let inner = st
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.initialized {
+            return WINCODEC_ERR_WRONGSTATE;
+        }
+    }
     let data = if cb_buffer_size == 0 {
         Vec::new()
     } else {
@@ -5257,9 +5592,14 @@ unsafe extern "win64" fn wic_stream_init_from_memory(
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if inner.initialized {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
     inner.data = data;
     inner.pos = 0;
     inner.initialized = true;
+    inner.write_path = None;
+    inner.dirty = false;
     S_OK
 }
 
@@ -5275,6 +5615,15 @@ unsafe extern "win64" fn wic_stream_init_from_istream_region(
     let WicPayload::Stream(st) = &obj.payload else {
         return E_NOINTERFACE;
     };
+    {
+        let inner = st
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.initialized {
+            return WINCODEC_ERR_WRONGSTATE;
+        }
+    }
     let all = match unsafe { read_all_from_istream(p_istream) } {
         Ok(d) => d,
         Err(hr) => return hr,
@@ -5287,9 +5636,14 @@ unsafe extern "win64" fn wic_stream_init_from_istream_region(
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if inner.initialized {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
     inner.data = all[start..end].to_vec();
     inner.pos = 0;
     inner.initialized = true;
+    inner.write_path = None;
+    inner.dirty = false;
     S_OK
 }
 
@@ -5509,20 +5863,20 @@ fn frame_encode_vtable() -> *const *const c_void {
     static VTABLE: OnceLock<[usize; 14]> = OnceLock::new();
     let table = VTABLE.get_or_init(|| {
         [
-            wic_query_interface as *const () as usize,         // 0
-            wic_add_ref as *const () as usize,                 // 1
-            wic_release as *const () as usize,                 // 2
-            wic_frame_encode_initialize as *const () as usize, // 3 Initialize
-            wic_frame_encode_set_size as *const () as usize,   // 4 SetSize
-            wic_bitmap_set_resolution as *const () as usize,   // 5 SetResolution
+            wic_query_interface as *const () as usize,             // 0
+            wic_add_ref as *const () as usize,                     // 1
+            wic_release as *const () as usize,                     // 2
+            wic_frame_encode_initialize as *const () as usize,     // 3 Initialize
+            wic_frame_encode_set_size as *const () as usize,       // 4 SetSize
+            wic_frame_encode_set_resolution as *const () as usize, // 5 SetResolution
             wic_frame_encode_set_pixel_format as *const () as usize, // 6 SetPixelFormat
-            wic_encoder_set_color_contexts as *const () as usize, // 7 SetColorContexts
-            wic_bitmap_set_palette as *const () as usize,      // 8 SetPalette
+            wic_encoder_set_color_contexts as *const () as usize,  // 7 SetColorContexts
+            wic_bitmap_set_palette as *const () as usize,          // 8 SetPalette
             wic_encoder_set_source_not_impl as *const () as usize, // 9 SetThumbnail
-            wic_frame_encode_write_pixels as *const () as usize, // 10 WritePixels
-            wic_frame_encode_write_source as *const () as usize, // 11 WriteSource
-            wic_frame_encode_commit as *const () as usize,     // 12 Commit
-            wic_factory_not_impl_1 as *const () as usize,      // 13 GetMetadataQueryWriter
+            wic_frame_encode_write_pixels as *const () as usize,   // 10 WritePixels
+            wic_frame_encode_write_source as *const () as usize,   // 11 WriteSource
+            wic_frame_encode_commit as *const () as usize,         // 12 Commit
+            wic_factory_not_impl_1 as *const () as usize,          // 13 GetMetadataQueryWriter
         ]
     });
     table.as_ptr().cast()

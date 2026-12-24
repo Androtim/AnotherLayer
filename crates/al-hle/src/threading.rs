@@ -680,6 +680,7 @@ pub struct FiberRecord {
 #[derive(Debug, Default)]
 struct InitOnceInner {
     in_progress: bool,
+    async_in_progress: bool,
     completed: bool,
     context: u64,
 }
@@ -725,6 +726,7 @@ pub struct ThreadingRuntime {
     addr_wait_shards: Vec<Mutex<BTreeMap<u64, VecDeque<Arc<WaiterNode>>>>>,
     sync_objects: Mutex<BTreeMap<u64, SyncObject>>,
     named_mutexes: Mutex<BTreeMap<String, Weak<WinMutexState>>>,
+    all_mutexes: Mutex<Vec<Weak<WinMutexState>>>,
     any_signal: Arc<(Mutex<u64>, Condvar)>,
     timer_scheduler: TimerScheduler,
     exiting: AtomicBool,
@@ -763,11 +765,30 @@ impl ThreadingRuntime {
             addr_wait_shards,
             sync_objects: Mutex::new(BTreeMap::new()),
             named_mutexes: Mutex::new(BTreeMap::new()),
+            all_mutexes: Mutex::new(Vec::new()),
             any_signal: Arc::new((Mutex::new(0), Condvar::new())),
             timer_scheduler: TimerScheduler::new(),
             exiting: AtomicBool::new(false),
             exit_cv: (Mutex::new(false), Condvar::new()),
         }
+    }
+
+    fn alloc_sync_handle(&self) -> u64 {
+        loop {
+            let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
+            if id != 0 && id != u64::MAX && id != u64::MAX - 1 {
+                return id;
+            }
+        }
+    }
+
+    fn track_mutex_weak(&self, mtx: &Arc<WinMutexState>) {
+        let mut all = self
+            .all_mutexes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        all.retain(|w| w.strong_count() > 0);
+        all.push(Arc::downgrade(mtx));
     }
 
     /// Signals process-wide exit so any guest thread parked in waits, sleeps,
@@ -1174,10 +1195,7 @@ impl ThreadingRuntime {
             .thread_current_fiber
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let os_tid = thread::current().id();
-        if active_map.get(&os_tid).copied() == Some(fiber_id) {
-            active_map.remove(&os_tid);
-        }
+        active_map.retain(|_, &mut active_id| active_id != fiber_id);
         let removed = self
             .fibers
             .lock()
@@ -1830,28 +1848,50 @@ impl ThreadingRuntime {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let is_async = (flags & INIT_ONCE_ASYNC) != 0;
         let result = loop {
             if guard.completed {
-                break InitOnceBeginResult {
+                break Ok(InitOnceBeginResult {
                     succeeded: true,
                     pending: false,
                     context: guard.context,
-                };
+                });
             }
-            if (flags & INIT_ONCE_ASYNC) != 0 || !guard.in_progress {
+            if is_async {
+                if guard.in_progress && !guard.async_in_progress {
+                    break Err(AlError::invalid_input(
+                        "hle::threading",
+                        "InitOnceBeginInitialize cannot mix INIT_ONCE_ASYNC with synchronous initialization",
+                    ));
+                }
                 guard.in_progress = true;
-                break InitOnceBeginResult {
+                guard.async_in_progress = true;
+                break Ok(InitOnceBeginResult {
                     succeeded: true,
                     pending: true,
                     context: 0,
-                };
+                });
+            }
+            if guard.async_in_progress {
+                break Err(AlError::invalid_input(
+                    "hle::threading",
+                    "InitOnceBeginInitialize cannot mix synchronous init with pending INIT_ONCE_ASYNC",
+                ));
+            }
+            if !guard.in_progress {
+                guard.in_progress = true;
+                break Ok(InitOnceBeginResult {
+                    succeeded: true,
+                    pending: true,
+                    context: 0,
+                });
             }
             if self.exiting.load(Ordering::Acquire) {
-                break InitOnceBeginResult {
+                break Ok(InitOnceBeginResult {
                     succeeded: false,
                     pending: false,
                     context: 0,
-                };
+                });
             }
             guard = state
                 .cv
@@ -1864,7 +1904,7 @@ impl ThreadingRuntime {
             "InitOnceBeginInitialize",
             HleCallDisposition::Handled,
         );
-        Ok(result)
+        result
     }
 
     /// `InitOnceComplete` shim completing or failing a pending one-time initialization.
@@ -1894,7 +1934,11 @@ impl ThreadingRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let ok = if (flags & INIT_ONCE_INIT_FAILED) != 0 {
-            if (flags & INIT_ONCE_ASYNC) != 0 || !guard.in_progress || guard.completed {
+            if (flags & INIT_ONCE_ASYNC) != 0
+                || !guard.in_progress
+                || guard.async_in_progress
+                || guard.completed
+            {
                 false
             } else {
                 guard.in_progress = false;
@@ -1906,6 +1950,7 @@ impl ThreadingRuntime {
         } else {
             guard.completed = true;
             guard.in_progress = false;
+            guard.async_in_progress = false;
             guard.context = context;
             state.cv.notify_all();
             true
@@ -2178,7 +2223,7 @@ impl ThreadingRuntime {
             recorder.record_hle_call("KERNEL32.dll", "CreateEventW", HleCallDisposition::Handled);
             return 0;
         }
-        let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        let id = self.alloc_sync_handle();
         let ev = Arc::new(EventState {
             inner: Mutex::new(EventInner {
                 manual_reset,
@@ -2258,7 +2303,7 @@ impl ThreadingRuntime {
             );
             return 0;
         }
-        let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        let id = self.alloc_sync_handle();
         let manual_reset = (flags & CREATE_WAITABLE_TIMER_MANUAL_RESET) != 0;
         let high_resolution = (flags & CREATE_WAITABLE_TIMER_HIGH_RESOLUTION) != 0;
         let timer = Arc::new(TimerState {
@@ -2437,7 +2482,7 @@ impl ThreadingRuntime {
                 format!("CreateSemaphoreW active handle limit ({MAX_SYNC_OBJECTS}) reached"),
             ));
         }
-        let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        let id = self.alloc_sync_handle();
         let sem = Arc::new(SemaphoreState {
             inner: Mutex::new(SemaphoreInner {
                 count: initial_count,
@@ -2577,11 +2622,21 @@ impl ThreadingRuntime {
             (created, false)
         };
 
-        let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        self.sync_objects
+        if !already_exists {
+            self.track_mutex_weak(&mtx);
+        }
+        let mut map = self
+            .sync_objects
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, SyncObject::Mutex(mtx));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= MAX_SYNC_OBJECTS {
+            drop(map);
+            recorder.record_hle_call("KERNEL32.dll", "CreateMutexW", HleCallDisposition::Handled);
+            return (0, false);
+        }
+        let id = self.alloc_sync_handle();
+        map.insert(id, SyncObject::Mutex(mtx));
+        drop(map);
         recorder.record_hle_call("KERNEL32.dll", "CreateMutexW", HleCallDisposition::Handled);
         (id, already_exists)
     }
@@ -2591,12 +2646,13 @@ impl ThreadingRuntime {
         let existing = if name.is_empty() {
             None
         } else {
+            let key = truncate_utf8_bytes(name, MAX_MUTEX_NAME_BYTES);
             let mut named = self
                 .named_mutexes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             named.retain(|_, weak| weak.strong_count() > 0);
-            named.get(name).and_then(Weak::upgrade)
+            named.get(&key).and_then(Weak::upgrade)
         };
         recorder.record_hle_call("KERNEL32.dll", "OpenMutexW", HleCallDisposition::Handled);
         let mtx = existing?;
@@ -2607,7 +2663,7 @@ impl ThreadingRuntime {
         if map.len() >= MAX_SYNC_OBJECTS {
             return None;
         }
-        let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        let id = self.alloc_sync_handle();
         map.insert(id, SyncObject::Mutex(mtx));
         Some(id)
     }
@@ -2679,7 +2735,7 @@ impl ThreadingRuntime {
                 format!("CreateThread active handle limit ({MAX_SYNC_OBJECTS}) reached"),
             ));
         }
-        let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        let handle = self.alloc_sync_handle();
         let win_tid = self.next_win_tid.fetch_add(1, Ordering::Relaxed);
         let state = Arc::new(ThreadState {
             win_tid,
@@ -2690,6 +2746,37 @@ impl ThreadingRuntime {
             }),
             cv: Condvar::new(),
         });
+
+        struct ThreadExitGuard {
+            runtime: Arc<ThreadingRuntime>,
+            state: Arc<ThreadState>,
+            win_tid: u32,
+            exit_code: u32,
+        }
+
+        impl Drop for ThreadExitGuard {
+            fn drop(&mut self) {
+                let os_tid = thread::current().id();
+                cleanup_thread_tls_fls(os_tid, &self.runtime.tls, &self.runtime.fls);
+                self.runtime
+                    .tid_map
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&os_tid);
+                self.runtime.abandon_owned_mutexes(self.win_tid);
+                {
+                    let mut g = self
+                        .state
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.completed = true;
+                    g.exit_code = self.exit_code;
+                }
+                self.state.cv.notify_all();
+                self.runtime.notify_any_signal();
+            }
+        }
 
         let runtime_ref = Arc::clone(self);
         let state_ref = Arc::clone(&state);
@@ -2704,19 +2791,13 @@ impl ThreadingRuntime {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     map.insert(thread::current().id(), win_tid);
                 }
-                let exit_code = entry();
-                cleanup_thread_tls_fls(thread::current().id(), &runtime_ref.tls, &runtime_ref.fls);
-                runtime_ref.abandon_owned_mutexes(win_tid);
-                {
-                    let mut g = state_ref
-                        .inner
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    g.completed = true;
-                    g.exit_code = exit_code;
-                }
-                state_ref.cv.notify_all();
-                runtime_ref.notify_any_signal();
+                let mut guard = ThreadExitGuard {
+                    runtime: runtime_ref,
+                    state: state_ref,
+                    win_tid,
+                    exit_code: 0xE000_0001,
+                };
+                guard.exit_code = entry();
             })
             .map_err(|err| {
                 AlError::new(
@@ -2793,28 +2874,28 @@ impl ThreadingRuntime {
                 cv: Condvar::new(),
             })
         };
-        let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        self.sync_objects
+        let mut map = self
+            .sync_objects
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(handle, SyncObject::Thread(state));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= MAX_SYNC_OBJECTS {
+            return None;
+        }
+        let handle = self.alloc_sync_handle();
+        map.insert(handle, SyncObject::Thread(state));
         Some(handle)
     }
 
-    /// Spec: Win32 `CreateMutex` / `WaitForSingleObject` — when a thread terminates while
+    /// Spec: Win32 `CreateMutex` / `WaitForSingleObject` - when a thread terminates while
     /// owning a mutex, the mutex becomes abandoned and wakes waiters with `WAIT_ABANDONED`.
     fn abandon_owned_mutexes(&self, exiting_tid: u32) {
         let mutexes: Vec<Arc<WinMutexState>> = {
-            let map = self
-                .sync_objects
+            let mut all = self
+                .all_mutexes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.values()
-                .filter_map(|obj| match obj {
-                    SyncObject::Mutex(m) => Some(Arc::clone(m)),
-                    _ => None,
-                })
-                .collect()
+            all.retain(|w| w.strong_count() > 0);
+            all.iter().filter_map(Weak::upgrade).collect()
         };
         let mut any_abandoned = false;
         for mtx in mutexes {
@@ -3093,6 +3174,22 @@ impl ThreadingRuntime {
             out
         };
 
+        if wait_all {
+            for i in 0..objs.len() {
+                let addr_i = Self::sync_obj_addr(&objs[i]);
+                for obj_j in &objs[(i + 1)..] {
+                    if Self::sync_obj_addr(obj_j) == addr_i {
+                        recorder.record_hle_call(
+                            "KERNEL32.dll",
+                            "WaitForMultipleObjects",
+                            HleCallDisposition::Handled,
+                        );
+                        return WAIT_FAILED;
+                    }
+                }
+            }
+        }
+
         let caller_tid = self.current_win_tid_silent();
         let deadline = if timeout_ms == INFINITE {
             None
@@ -3272,7 +3369,7 @@ impl ThreadingRuntime {
             return None;
         }
         let cloned = map.get(&handle).cloned()?;
-        let dup = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        let dup = self.alloc_sync_handle();
         map.insert(dup, cloned);
         drop(map);
         recorder.record_hle_call(

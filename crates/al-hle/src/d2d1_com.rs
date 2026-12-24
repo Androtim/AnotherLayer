@@ -37,7 +37,10 @@ const D2D1_MAX_GLYPHS_PER_RUN: usize = 4096;
 const D2D1_MAX_TEXT_LEN: usize = 65_536;
 const D2D1_MAX_GEOMETRY_DEPTH: usize = 32;
 const D2D1_MAX_GEOMETRY_FIGURES: usize = 4096;
+const D2D1_MAX_GEOMETRY_NODES: usize = 16_384;
 const D2D1_MAX_PATH_POINTS: usize = 65_536;
+const D2D1_MAX_CLIP_DEPTH: usize = 64;
+const D2D1_MAX_HWND_FRAMES: usize = 64;
 const D2D1_MAX_LAYER_DEPTH: usize = 32;
 const D2D1_MAX_LAYER_DIM: u32 = 4096;
 const D2D1_MAX_LAYER_BYTES: usize = 64 * 1024 * 1024;
@@ -468,14 +471,25 @@ impl D2d1Matrix3x2F {
             return None;
         }
         let inv = 1.0 / det;
-        Some(Self {
+        let out = Self {
             m11: self.m22 * inv,
             m12: -self.m12 * inv,
             m21: -self.m21 * inv,
             m22: self.m11 * inv,
             dx: (self.m21 * self.dy - self.m22 * self.dx) * inv,
             dy: (self.m12 * self.dx - self.m11 * self.dy) * inv,
-        })
+        };
+        if out.m11.is_finite()
+            && out.m12.is_finite()
+            && out.m21.is_finite()
+            && out.m22.is_finite()
+            && out.dx.is_finite()
+            && out.dy.is_finite()
+        {
+            Some(out)
+        } else {
+            None
+        }
     }
 
     #[must_use]
@@ -1014,7 +1028,12 @@ impl PixelSurface {
             return (0, 0, 0.0);
         }
         let fx = if matches!(mode, D2D1_EXTEND_MODE_WRAP | D2D1_EXTEND_MODE_MIRROR) {
-            coord - 0.5
+            let period = if mode == D2D1_EXTEND_MODE_MIRROR {
+                f64::from(size) * 2.0
+            } else {
+                f64::from(size)
+            };
+            ((f64::from(coord) - 0.5).rem_euclid(period)) as f32
         } else {
             (coord - 0.5).clamp(0.0, (size - 1) as f32)
         };
@@ -1022,7 +1041,7 @@ impl PixelSurface {
         let i0 = fl as i64;
         let t = (fx - fl).clamp(0.0, 1.0);
         let p0 = Self::wrap_coord_i(i0, size, mode);
-        let p1 = Self::wrap_coord_i(i0 + 1, size, mode);
+        let p1 = Self::wrap_coord_i(i0.saturating_add(1), size, mode);
         (p0, p1, t)
     }
 
@@ -1159,6 +1178,7 @@ enum GeometryKind {
 #[derive(Debug)]
 struct GeometryData {
     factory: Arc<D2d1FactoryState>,
+    depth: usize,
     kind: GeometryKind,
 }
 
@@ -1310,7 +1330,8 @@ fn flatten_arc(p0: D2d1Point2F, arc: &D2d1ArcSegment, out: &mut Vec<D2d1Point2F>
 
 fn flatten_geometry(geo: &GeometryData, transform: &D2d1Matrix3x2F) -> (u32, Vec<PathFigure>) {
     let mut figs = Vec::new();
-    let mode = flatten_geometry_inner(geo, transform, 0, &mut figs);
+    let mut node_budget = D2D1_MAX_GEOMETRY_NODES;
+    let mode = flatten_geometry_inner(geo, transform, 0, &mut node_budget, &mut figs);
     (mode, figs)
 }
 
@@ -1318,11 +1339,16 @@ fn flatten_geometry_inner(
     geo: &GeometryData,
     transform: &D2d1Matrix3x2F,
     depth: usize,
+    node_budget: &mut usize,
     figs_out: &mut Vec<PathFigure>,
 ) -> u32 {
-    if depth >= D2D1_MAX_GEOMETRY_DEPTH || figs_out.len() >= D2D1_MAX_GEOMETRY_FIGURES {
+    if depth >= D2D1_MAX_GEOMETRY_DEPTH
+        || figs_out.len() >= D2D1_MAX_GEOMETRY_FIGURES
+        || *node_budget == 0
+    {
         return D2D1_FILL_MODE_ALTERNATE;
     }
+    *node_budget -= 1;
     match &geo.kind {
         GeometryKind::Rectangle(r) => {
             let pts = [
@@ -1403,10 +1429,10 @@ fn flatten_geometry_inner(
         }
         GeometryKind::Group { fill_mode, sources } => {
             for s in sources {
-                if figs_out.len() >= D2D1_MAX_GEOMETRY_FIGURES {
+                if figs_out.len() >= D2D1_MAX_GEOMETRY_FIGURES || *node_budget == 0 {
                     break;
                 }
-                let _ = flatten_geometry_inner(s, transform, depth + 1, figs_out);
+                let _ = flatten_geometry_inner(s, transform, depth + 1, node_budget, figs_out);
             }
             *fill_mode
         }
@@ -1415,7 +1441,7 @@ fn flatten_geometry_inner(
             transform: inner,
         } => {
             let combined = inner.multiply(transform);
-            flatten_geometry_inner(source, &combined, depth + 1, figs_out)
+            flatten_geometry_inner(source, &combined, depth + 1, node_budget, figs_out)
         }
         GeometryKind::Path(path) => {
             let guard = path
@@ -2318,6 +2344,7 @@ struct LayerFrame {
     opacity_brush: Option<BrushSnapshot>,
     inv_world_to_device: D2d1Matrix3x2F,
     saved_clip_len: usize,
+    saved_clip_overflow: usize,
 }
 
 #[derive(Debug)]
@@ -2334,6 +2361,7 @@ struct RenderTargetState {
     tag1: u64,
     tag2: u64,
     clip_stack: Vec<(u32, u32, u32, u32)>,
+    clip_overflow_depth: usize,
     layer_stack: Vec<LayerFrame>,
     layer_overflow_depth: usize,
     in_draw: bool,
@@ -2590,10 +2618,15 @@ fn publish_hwnd_frame(hwnd: u64, frame: D2d1HwndFrame) {
     *last_hwnd_frame_slot()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(frame.clone());
-    hwnd_frames()
+    let mut frames = hwnd_frames()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(hwnd, frame);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !frames.contains_key(&hwnd) && frames.len() >= D2D1_MAX_HWND_FRAMES {
+        if let Some(evict_key) = frames.keys().next().copied() {
+            frames.remove(&evict_key);
+        }
+    }
+    frames.insert(hwnd, frame);
 }
 
 /// Returns a snapshot of the most recent Direct2D `ID2D1HwndRenderTarget` frame published by any window.
@@ -3063,7 +3096,7 @@ fn alloc_d2d1_com(payload: D2d1Payload) -> *mut D2d1ComObject {
 }
 
 unsafe fn valid_d2d1_obj<'a>(ptr: *mut c_void) -> Option<&'a D2d1ComObject> {
-    if !is_valid_mut_ptr(ptr) {
+    if !is_valid_mut_ptr(ptr) || (ptr as usize) % std::mem::align_of::<D2d1ComObject>() != 0 {
         return None;
     }
     let obj = unsafe { &*ptr.cast::<D2d1ComObject>() };
@@ -5329,8 +5362,9 @@ unsafe fn sink_add_beziers_impl(this: *mut c_void, beziers: *const D2d1BezierSeg
             return;
         }
         if let Some(fig) = g.active_figure.as_mut() {
+            let max_segs = (count as usize).min(D2D1_MAX_PATH_POINTS);
             let mut added = 0u32;
-            for i in 0..count as usize {
+            for i in 0..max_segs {
                 if fig.points.len() >= D2D1_MAX_PATH_POINTS {
                     break;
                 }
@@ -5419,8 +5453,9 @@ unsafe fn sink_add_qbeziers_impl(
             return;
         }
         if let Some(fig) = g.active_figure.as_mut() {
+            let max_segs = (count as usize).min(D2D1_MAX_PATH_POINTS);
             let mut added = 0u32;
-            for i in 0..count as usize {
+            for i in 0..max_segs {
                 if fig.points.len() >= D2D1_MAX_PATH_POINTS {
                     break;
                 }
@@ -5845,6 +5880,7 @@ unsafe fn rt_create_compatible_rt_impl(
             tag1: 0,
             tag2: 0,
             clip_stack: Vec::new(),
+            clip_overflow_depth: 0,
             layer_stack: Vec::new(),
             layer_overflow_depth: 0,
             in_draw: false,
@@ -5998,11 +6034,14 @@ unsafe fn rt_draw_rect_impl(
     let Some(inv) = m.invert() else { return };
     let antialiased = g.antialias_mode == 0;
     let wpp = world_per_device_pixel(&inv);
-    let pad = hw
-        * style
-            .as_ref()
-            .map_or(1.0, |s| s.props.miter_limit.clamp(1.0, 16.0))
-        + 2.0;
+    let pad =
+        hw * style.as_ref().map_or(1.0, |s| {
+            if s.props.miter_limit.is_finite() {
+                s.props.miter_limit.clamp(1.0, 16.0)
+            } else {
+                1.0
+            }
+        }) + 2.0;
     let expanded = D2d1RectF {
         left: r.left - pad,
         top: r.top - pad,
@@ -6390,11 +6429,14 @@ unsafe fn rt_draw_geometry_impl(
     let style = snapshot_stroke_style(stroke_style);
     let (_, world_figs) = flatten_geometry(&geo, &D2d1Matrix3x2F::identity());
     let mut bounds = figures_bounds(&world_figs);
-    let pad = hw
-        * style
-            .as_ref()
-            .map_or(1.0, |s| s.props.miter_limit.clamp(1.0, 16.0))
-        + 2.0;
+    let pad =
+        hw * style.as_ref().map_or(1.0, |s| {
+            if s.props.miter_limit.is_finite() {
+                s.props.miter_limit.clamp(1.0, 16.0)
+            } else {
+                1.0
+            }
+        }) + 2.0;
     bounds.left -= pad;
     bounds.top -= pad;
     bounds.right += pad;
@@ -7003,13 +7045,16 @@ unsafe fn rt_draw_text_impl(
     };
     let lr = unsafe { ptr::read_unaligned(layout_rect) };
     let capped_len = (string_len as usize).min(D2D1_MAX_TEXT_LEN);
-    let text_utf16 = unsafe { std::slice::from_raw_parts(string, capped_len) };
+    let mut text_utf16 = Vec::with_capacity(capped_len);
+    for i in 0..capped_len {
+        text_utf16.push(unsafe { ptr::read_unaligned(string.add(i)) });
+    }
     let max_w = (lr.right - lr.left).max(0.0);
     let max_h = (lr.bottom - lr.top).max(0.0);
     let Some(layout) = (unsafe {
         crate::dwrite_com::layout_text_format_runs(
             text_format,
-            text_utf16,
+            &text_utf16,
             lr.left,
             lr.top,
             max_w,
@@ -7380,6 +7425,7 @@ unsafe fn rt_push_layer_impl(this: *mut c_void, params_ptr: *const c_void, layer
     };
 
     let saved_clip_len = g.clip_stack.len();
+    let saved_clip_overflow = g.clip_overflow_depth;
     g.layer_stack.push(LayerFrame {
         bounds: if layer_surface.is_some() {
             bounds
@@ -7394,6 +7440,7 @@ unsafe fn rt_push_layer_impl(this: *mut c_void, params_ptr: *const c_void, layer
         opacity_brush,
         inv_world_to_device,
         saved_clip_len,
+        saved_clip_overflow,
     });
 }
 
@@ -7413,6 +7460,7 @@ unsafe fn rt_pop_layer_impl(this: *mut c_void) {
             return;
         };
         g.clip_stack.truncate(frame.saved_clip_len);
+        g.clip_overflow_depth = frame.saved_clip_overflow;
         (frame, g.active_surface())
     };
 
@@ -7552,6 +7600,10 @@ unsafe fn rt_push_clip_impl(this: *mut c_void, clip_rect: *const D2d1RectF, _aa:
         let mut g = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.clip_stack.len() >= D2D1_MAX_CLIP_DEPTH {
+            g.clip_overflow_depth = g.clip_overflow_depth.saturating_add(1);
+            return;
+        }
         let bounds = g.transformed_clip_bounds(&rc);
         g.clip_stack.push(bounds);
     }
@@ -7562,6 +7614,10 @@ unsafe fn rt_pop_clip_impl(this: *mut c_void) {
         let mut g = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.clip_overflow_depth > 0 {
+            g.clip_overflow_depth -= 1;
+            return;
+        }
         let min_len = g.layer_stack.last().map_or(0, |l| l.saved_clip_len);
         if g.clip_stack.len() > min_len {
             g.clip_stack.pop();
@@ -7906,6 +7962,7 @@ unsafe fn fac_create_rect_geo_impl(
     };
     let obj = alloc_d2d1_com(D2d1Payload::Geometry(Arc::new(GeometryData {
         factory,
+        depth: 0,
         kind: GeometryKind::Rectangle(unsafe { ptr::read_unaligned(rect) }),
     })));
     unsafe { ptr::write_unaligned(pp_geo, obj.cast()) };
@@ -7929,6 +7986,7 @@ unsafe fn fac_create_rrect_geo_impl(
     };
     let obj = alloc_d2d1_com(D2d1Payload::Geometry(Arc::new(GeometryData {
         factory,
+        depth: 0,
         kind: GeometryKind::RoundedRectangle(unsafe { ptr::read_unaligned(rr) }),
     })));
     unsafe { ptr::write_unaligned(pp_geo, obj.cast()) };
@@ -7952,6 +8010,7 @@ unsafe fn fac_create_ellipse_geo_impl(
     };
     let obj = alloc_d2d1_com(D2d1Payload::Geometry(Arc::new(GeometryData {
         factory,
+        depth: 0,
         kind: GeometryKind::Ellipse(unsafe { ptr::read_unaligned(ellipse) }),
     })));
     unsafe { ptr::write_unaligned(pp_geo, obj.cast()) };
@@ -7979,15 +8038,26 @@ unsafe fn fac_create_geo_group_impl(
         return E_INVALIDARG;
     };
     let mut sources = Vec::with_capacity(count as usize);
+    let mut max_child_depth = 0usize;
     for i in 0..count as usize {
         let gp = unsafe { ptr::read_unaligned(geos.add(i)) };
         let Some(g) = geometry_data(gp) else {
             return E_INVALIDARG;
         };
+        max_child_depth = max_child_depth.max(g.depth);
         sources.push(g);
+    }
+    let next_depth = if sources.is_empty() {
+        0
+    } else {
+        max_child_depth.saturating_add(1)
+    };
+    if next_depth > D2D1_MAX_GEOMETRY_DEPTH {
+        return E_INVALIDARG;
     }
     let obj = alloc_d2d1_com(D2d1Payload::Geometry(Arc::new(GeometryData {
         factory,
+        depth: next_depth,
         kind: GeometryKind::Group { fill_mode, sources },
     })));
     unsafe { ptr::write_unaligned(pp_geo, obj.cast()) };
@@ -8013,8 +8083,13 @@ unsafe fn fac_create_xform_geo_impl(
     let Some(source) = geometry_data(source_ptr) else {
         return E_INVALIDARG;
     };
+    let next_depth = source.depth.saturating_add(1);
+    if next_depth > D2D1_MAX_GEOMETRY_DEPTH {
+        return E_INVALIDARG;
+    }
     let obj = alloc_d2d1_com(D2d1Payload::Geometry(Arc::new(GeometryData {
         factory,
+        depth: next_depth,
         kind: GeometryKind::Transformed {
             source,
             transform: unsafe { ptr::read_unaligned(transform_ptr) },
@@ -8034,6 +8109,7 @@ unsafe fn fac_create_path_geo_impl(this: *mut c_void, pp_geo: *mut *mut c_void) 
     };
     let obj = alloc_d2d1_com(D2d1Payload::Geometry(Arc::new(GeometryData {
         factory,
+        depth: 0,
         kind: GeometryKind::Path(Arc::new(Mutex::new(PathGeometryState::default()))),
     })));
     unsafe { ptr::write_unaligned(pp_geo, obj.cast()) };
@@ -8158,6 +8234,7 @@ unsafe fn fac_create_wic_rt_impl(
             tag1: 0,
             tag2: 0,
             clip_stack: Vec::new(),
+            clip_overflow_depth: 0,
             layer_stack: Vec::new(),
             layer_overflow_depth: 0,
             in_draw: false,
@@ -8213,6 +8290,7 @@ unsafe fn fac_create_hwnd_rt_impl(
             tag1: 0,
             tag2: 0,
             clip_stack: Vec::new(),
+            clip_overflow_depth: 0,
             layer_stack: Vec::new(),
             layer_overflow_depth: 0,
             in_draw: false,
@@ -8274,6 +8352,7 @@ unsafe fn fac_create_dxgi_rt_impl(
             tag1: 0,
             tag2: 0,
             clip_stack: Vec::new(),
+            clip_overflow_depth: 0,
             layer_stack: Vec::new(),
             layer_overflow_depth: 0,
             in_draw: false,
@@ -8322,6 +8401,7 @@ unsafe fn fac_create_dc_rt_impl(
             tag1: 0,
             tag2: 0,
             clip_stack: Vec::new(),
+            clip_overflow_depth: 0,
             layer_stack: Vec::new(),
             layer_overflow_depth: 0,
             in_draw: false,
@@ -11173,6 +11253,7 @@ mod tests {
         });
         let mut cur = Arc::new(GeometryData {
             factory: Arc::clone(&factory),
+            depth: 0,
             kind: GeometryKind::Rectangle(D2d1RectF {
                 left: 0.0,
                 top: 0.0,
@@ -11180,9 +11261,10 @@ mod tests {
                 bottom: 10.0,
             }),
         });
-        for _ in 0..80 {
+        for i in 0..80 {
             cur = Arc::new(GeometryData {
                 factory: Arc::clone(&factory),
+                depth: i + 1,
                 kind: GeometryKind::Transformed {
                     source: cur,
                     transform: D2d1Matrix3x2F::identity(),
@@ -11217,6 +11299,7 @@ mod tests {
             tag1: 0,
             tag2: 0,
             clip_stack: Vec::new(),
+            clip_overflow_depth: 0,
             layer_stack: Vec::new(),
             layer_overflow_depth: 0,
             in_draw: false,

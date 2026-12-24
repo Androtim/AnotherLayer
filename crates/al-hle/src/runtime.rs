@@ -73,10 +73,14 @@ use std::time::{Duration, Instant};
 
 /// Maximum alignment permitted for `XMemAlloc` (1 GiB).
 pub const MAX_XMEM_ALIGNMENT: u64 = 1u64 << 30;
+/// Canonical user-mode 48-bit VA base for `XMemAlloc` reservations.
+const XMEM_VA_BASE: u64 = 0x0000_0100_0000_0000;
 /// Canonical user-mode 48-bit VA ceiling for `XMemAlloc` reservations.
 pub const MAX_XMEM_VA: u64 = 0x0000_7FFF_FFFF_0000;
 /// Maximum simultaneous `XMemAlloc` table entries.
 pub const MAX_XMEM_ALLOCATIONS: usize = 65_536;
+/// Maximum simultaneous `XTaskQueue` handles tracked by `HleRuntimeContext`.
+pub const MAX_TASK_QUEUES: usize = 1_024;
 /// Maximum pending work items per `XTaskQueue`.
 pub const MAX_PENDING_TASKS_PER_QUEUE: usize = 4_096;
 /// Maximum simultaneous tracked `XAsyncBlock` entries.
@@ -127,7 +131,7 @@ pub fn validate_sandbox_guest_path(path: &str) -> Result<(), AlError> {
             ),
         ));
     }
-    if path.bytes().any(|b| b < 0x20) {
+    if path.bytes().any(|b| b < 0x20 || b == 0x7F) {
         return Err(AlError::new(
             ErrorKind::PolicyViolation,
             "hle::runtime",
@@ -148,16 +152,16 @@ pub fn validate_sandbox_guest_path(path: &str) -> Result<(), AlError> {
         ));
     }
     let normalized = path.replace('\\', "/");
-    if normalized.starts_with("//") {
+    if normalized.starts_with("//") || normalized.starts_with("/??/") {
         return Err(AlError::new(
             ErrorKind::PolicyViolation,
             "hle::runtime",
-            "mixed-slash UNC path rejected",
+            "mixed-slash UNC or NT device namespace path rejected",
         ));
     }
     let bytes = normalized.as_bytes();
     let rest = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        if bytes.len() > 2 && bytes[2] != b'/' {
+        if bytes.len() == 2 || bytes[2] != b'/' {
             return Err(AlError::new(
                 ErrorKind::PolicyViolation,
                 "hle::runtime",
@@ -279,6 +283,7 @@ struct XTaskQueueState {
 struct XAsyncBlockState {
     status: XAsyncStatus,
     result_payload: Vec<u8>,
+    consumed: bool,
 }
 
 type SharedAsyncBlock = Arc<(Mutex<XAsyncBlockState>, Condvar)>;
@@ -415,7 +420,7 @@ impl HleRuntimeContext {
         Ok(Self {
             config,
             vram_ctrl,
-            next_va: 0x0000_0100_0000_0000,
+            next_va: XMEM_VA_BASE,
             allocations: BTreeMap::new(),
             allocated_bytes: 0,
             next_handle_id,
@@ -643,6 +648,12 @@ impl HleRuntimeContext {
             ));
         };
         self.allocated_bytes = self.allocated_bytes.saturating_sub(entry.size);
+        let span = entry.size.max(4096);
+        if self.allocations.is_empty() {
+            self.next_va = XMEM_VA_BASE;
+        } else if addr.saturating_add(span) == self.next_va {
+            self.next_va = addr;
+        }
         recorder.record_memory_free(TelemetryMemoryClass::HostMappedDynamic, entry.size);
         recorder.record_hle_call("xgameruntime.dll", "XMemFree", HleCallDisposition::Handled);
         let mut fields = BTreeMap::new();
@@ -669,7 +680,7 @@ impl HleRuntimeContext {
         let budget_snap = match rhi_device {
             Some(dev) => dev.query_memory_budget()?,
             None => MemoryBudgetSnapshot {
-                used_bytes: self.allocated_bytes,
+                used_bytes: 0,
                 budget_bytes: self.config.fallback_host_budget_bytes,
                 external_process_bytes: 0,
                 timestamp_ns: self
@@ -806,8 +817,37 @@ impl HleRuntimeContext {
 
     // ---- XAsync & XTaskQueue State Machine ----
 
-    /// Creates a stateful `XTaskQueue` handle.
+    fn reclaim_consumed_async_blocks_locked(
+        blocks: &mut BTreeMap<XAsyncBlockId, SharedAsyncBlock>,
+    ) {
+        blocks.retain(|_, block| {
+            let g = block
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            !g.consumed
+        });
+    }
+
+    /// Creates a stateful `XTaskQueue` handle (capped at `MAX_TASK_QUEUES`).
     pub fn xtask_queue_create(&mut self, recorder: &FlightRecorder) -> XTaskQueueHandle {
+        if self.task_queues.len() >= MAX_TASK_QUEUES {
+            if let Some(evict_key) = self
+                .task_queues
+                .iter()
+                .find(|(_, q)| q.pending.is_empty())
+                .map(|(k, _)| *k)
+            {
+                self.task_queues.remove(&evict_key);
+            } else {
+                recorder.record_hle_call(
+                    "xgameruntime.dll",
+                    "XTaskQueueCreate",
+                    HleCallDisposition::Handled,
+                );
+                return XTaskQueueHandle(0);
+            }
+        }
         let handle = XTaskQueueHandle(self.alloc_id());
         self.task_queues.insert(handle, XTaskQueueState::default());
         recorder.record_hle_call(
@@ -859,31 +899,32 @@ impl HleRuntimeContext {
                 format!("XTaskQueue pending limit ({MAX_PENDING_TASKS_PER_QUEUE}) reached"),
             ));
         }
-        if self
-            .async_blocks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
-            >= MAX_ASYNC_BLOCKS
-        {
-            return Err(AlError::new(
-                ErrorKind::BudgetExhausted,
-                "hle::xasync_begin",
-                format!("XAsyncBlock table limit ({MAX_ASYNC_BLOCKS}) reached"),
-            ));
-        }
         let id = XAsyncBlockId(self.alloc_id());
         let block = Arc::new((
             Mutex::new(XAsyncBlockState {
                 status: XAsyncStatus::Pending,
                 result_payload: Vec::new(),
+                consumed: false,
             }),
             Condvar::new(),
         ));
-        self.async_blocks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, block);
+        {
+            let mut blocks = self
+                .async_blocks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if blocks.len() >= MAX_ASYNC_BLOCKS {
+                Self::reclaim_consumed_async_blocks_locked(&mut blocks);
+            }
+            if blocks.len() >= MAX_ASYNC_BLOCKS {
+                return Err(AlError::new(
+                    ErrorKind::BudgetExhausted,
+                    "hle::xasync_begin",
+                    format!("XAsyncBlock table limit ({MAX_ASYNC_BLOCKS}) reached"),
+                ));
+            }
+            blocks.insert(id, block);
+        }
         if let Some(q) = self.task_queues.get_mut(&queue) {
             q.pending.push_back(XTaskWorkItem {
                 async_id: Some(id),
@@ -937,31 +978,32 @@ impl HleRuntimeContext {
                 format!("XAsyncBegin file read length {len} exceeds {MAX_XASYNC_PAYLOAD_BYTES} byte limit"),
             ));
         }
-        if self
-            .async_blocks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
-            >= MAX_ASYNC_BLOCKS
-        {
-            return Err(AlError::new(
-                ErrorKind::BudgetExhausted,
-                "hle::xasync_begin_file_read",
-                format!("XAsyncBlock table limit ({MAX_ASYNC_BLOCKS}) reached"),
-            ));
-        }
         let id = XAsyncBlockId(self.alloc_id());
         let block = Arc::new((
             Mutex::new(XAsyncBlockState {
                 status: XAsyncStatus::Pending,
                 result_payload: Vec::new(),
+                consumed: false,
             }),
             Condvar::new(),
         ));
-        self.async_blocks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, Arc::clone(&block));
+        {
+            let mut blocks = self
+                .async_blocks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if blocks.len() >= MAX_ASYNC_BLOCKS {
+                Self::reclaim_consumed_async_blocks_locked(&mut blocks);
+            }
+            if blocks.len() >= MAX_ASYNC_BLOCKS {
+                return Err(AlError::new(
+                    ErrorKind::BudgetExhausted,
+                    "hle::xasync_begin_file_read",
+                    format!("XAsyncBlock table limit ({MAX_ASYNC_BLOCKS}) reached"),
+                ));
+            }
+            blocks.insert(id, Arc::clone(&block));
+        }
 
         let vfs_ref = Arc::clone(&self.vfs);
         let rec_ref = recorder.clone();
@@ -1024,42 +1066,73 @@ impl HleRuntimeContext {
                 format!("invalid XTaskQueueHandle {}", queue.0),
             ));
         }
-        if self
-            .async_blocks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
-            >= MAX_ASYNC_BLOCKS
-        {
-            return Err(AlError::new(
-                ErrorKind::BudgetExhausted,
-                "hle::xtask_queue_submit_callback",
-                format!("XAsyncBlock table limit ({MAX_ASYNC_BLOCKS}) reached"),
-            ));
-        }
         let id = XAsyncBlockId(self.alloc_id());
         let block = Arc::new((
             Mutex::new(XAsyncBlockState {
                 status: XAsyncStatus::Pending,
                 result_payload: Vec::new(),
+                consumed: false,
             }),
             Condvar::new(),
         ));
-        self.async_blocks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, Arc::clone(&block));
+        {
+            let mut blocks = self
+                .async_blocks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if blocks.len() >= MAX_ASYNC_BLOCKS {
+                Self::reclaim_consumed_async_blocks_locked(&mut blocks);
+            }
+            if blocks.len() >= MAX_ASYNC_BLOCKS {
+                return Err(AlError::new(
+                    ErrorKind::BudgetExhausted,
+                    "hle::xtask_queue_submit_callback",
+                    format!("XAsyncBlock table limit ({MAX_ASYNC_BLOCKS}) reached"),
+                ));
+            }
+            blocks.insert(id, Arc::clone(&block));
+        }
 
         self.async_pool.submit(Box::new(move || {
+            struct CallbackCompletionGuard {
+                block: SharedAsyncBlock,
+                completed: bool,
+            }
+            impl Drop for CallbackCompletionGuard {
+                fn drop(&mut self) {
+                    if !self.completed {
+                        let (lock, cv) = &*self.block;
+                        let mut g = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        g.result_payload.clear();
+                        // E_FAIL (0x80004005)
+                        g.status = XAsyncStatus::Completed(0x8000_4005u32 as i32);
+                        drop(g);
+                        cv.notify_all();
+                    }
+                }
+            }
+            let mut guard = CallbackCompletionGuard {
+                block,
+                completed: false,
+            };
             let payload = callback();
-            let (lock, cv) = &*block;
+            let (lock, cv) = &*guard.block;
             {
                 let mut g = lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                g.result_payload = payload;
-                g.status = XAsyncStatus::Completed(0);
+                if payload.len() > MAX_XASYNC_PAYLOAD_BYTES {
+                    g.result_payload.clear();
+                    // E_OUTOFMEMORY (0x8007000E)
+                    g.status = XAsyncStatus::Completed(0x8007_000Eu32 as i32);
+                } else {
+                    g.result_payload = payload;
+                    g.status = XAsyncStatus::Completed(0);
+                }
             }
+            guard.completed = true;
             cv.notify_all();
         }));
 
@@ -1233,7 +1306,7 @@ impl HleRuntimeContext {
         recorder: &FlightRecorder,
     ) -> Result<Vec<u8>, AlError> {
         let block = self.lookup_async_block(id)?;
-        let g = block
+        let mut g = block
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1244,6 +1317,7 @@ impl HleRuntimeContext {
                 format!("XAsyncBlock {} has not completed", id.0),
             ));
         }
+        g.consumed = true;
         recorder.record_hle_call(
             "xgameruntime.dll",
             "XAsyncGetResult",
@@ -1515,10 +1589,15 @@ impl HleRuntimeContext {
 
     // ---- DirectStorage Minimal Queue-Creation & Status Shims ----
 
-    /// Acquires a DirectStorage factory handle (`DStorageGetFactory`).
+    /// Acquires the process-wide DirectStorage factory handle (`DStorageGetFactory`).
     pub fn dstorage_get_factory(&mut self, recorder: &FlightRecorder) -> DStorageFactoryHandle {
-        let handle = DStorageFactoryHandle(self.alloc_id());
-        self.dstorage_factories.insert(handle, true);
+        let handle = if let Some(&existing) = self.dstorage_factories.keys().next() {
+            existing
+        } else {
+            let created = DStorageFactoryHandle(self.alloc_id());
+            self.dstorage_factories.insert(created, true);
+            created
+        };
         recorder.record_hle_call(
             "dstorage.dll",
             "DStorageGetFactory",
@@ -2240,6 +2319,16 @@ impl HleDispatchTable {
                         "XTaskQueueSubmitCallback requires HleCallArgs::TaskQueueSubmitCallback",
                     ));
                 };
+                if payload.len() > MAX_XASYNC_PAYLOAD_BYTES {
+                    return Err(AlError::new(
+                        ErrorKind::BudgetExhausted,
+                        "hle::dispatch",
+                        format!(
+                            "XTaskQueueSubmitCallback payload {} exceeds {MAX_XASYNC_PAYLOAD_BYTES} byte limit",
+                            payload.len()
+                        ),
+                    ));
+                }
                 let id = ctx.xtask_queue_submit_callback(
                     queue,
                     label,
