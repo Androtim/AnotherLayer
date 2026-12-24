@@ -741,4 +741,290 @@ mod entry327_wave_rawbuf_tests {
             "expected ImageGatherExtended capability for dynamic RawGather offset"
         );
     }
+
+    #[test]
+    fn entry841_sm67_quad_vote_and_writable_msaa_uav() {
+        let mut values = Vec::new();
+        let op_create = push_c_u32(&mut values, DXOP_CREATE_HANDLE);
+        let op_tid = push_c_u32(&mut values, DXOP_THREAD_ID);
+        let op_quad_vote = push_c_u32(&mut values, DXOP_QUAD_VOTE);
+        let op_tex_load = push_c_u32(&mut values, DXOP_TEXTURE_LOAD);
+        let op_tex_store_sample = push_c_u32(&mut values, DXOP_TEXTURE_STORE_SAMPLE);
+
+        let c0 = push_c_u32(&mut values, 0);
+        let c1 = push_c_u32(&mut values, 1);
+        let c2 = push_c_u32(&mut values, 2);
+        let c_mask = push_c_u32(&mut values, 0xF);
+        let cb_false = push_c_u32(&mut values, 0);
+        let undef_i = push_undef(&mut values, 2);
+
+        let h_uav_ms = push_inst_val(&mut values, 4);
+        let h_uav_ms_arr = push_inst_val(&mut values, 4);
+        let tid_x = push_inst_val(&mut values, 2);
+        let cond_val = push_inst_val(&mut values, 1);
+        let q_any = push_inst_val(&mut values, 1);
+        let q_all = push_inst_val(&mut values, 1);
+        let q_sel = push_inst_val(&mut values, 3);
+        let ld_ms = push_inst_val(&mut values, 5);
+        let ld_ms_arr = push_inst_val(&mut values, 5);
+        let r0 = push_inst_val(&mut values, 3);
+        let r1 = push_inst_val(&mut values, 3);
+        let r2 = push_inst_val(&mut values, 3);
+        let cf_one = push_c_f32(&mut values, 1.0);
+        let cf_zero = push_c_f32(&mut values, 0.0);
+
+        let resources = vec![
+            // u0: RWTexture2DMS<float4> (shape=3, elem_type=9 f32)
+            DxilResDesc {
+                range_id: 0,
+                class: DxilResClass::Uav,
+                space: 0,
+                reg: 0,
+                range_size: 1,
+                shape: 3,
+                elem_type: 9,
+                stride_bytes: 0,
+                global_val_id: None,
+            },
+            // u1: RWTexture2DMSArray<float4> (shape=8, elem_type=9 f32)
+            DxilResDesc {
+                range_id: 1,
+                class: DxilResClass::Uav,
+                space: 0,
+                reg: 1,
+                range_size: 1,
+                shape: 8,
+                elem_type: 9,
+                stride_bytes: 0,
+                global_val_id: None,
+            },
+        ];
+
+        let blk = vec![
+            mk_call(
+                Some(h_uav_ms),
+                4,
+                "dx.op.createHandle",
+                vec![op_create, c1, c0, c0, cb_false],
+            ),
+            mk_call(
+                Some(h_uav_ms_arr),
+                4,
+                "dx.op.createHandle",
+                vec![op_create, c1, c1, c1, cb_false],
+            ),
+            mk_call(Some(tid_x), 2, "dx.op.threadId.i32", vec![op_tid, c0]),
+            IrInstruction::Cmp {
+                res_id: cond_val,
+                ty: 1,
+                pred: 33, // ICMP_NE
+                lhs: tid_x,
+                rhs: c0,
+            },
+            // SM6.7 QuadAny (kind = 0) & QuadAll (kind = 1)
+            mk_call(
+                Some(q_any),
+                1,
+                "dx.op.quadVote",
+                vec![op_quad_vote, cond_val, c0],
+            ),
+            mk_call(
+                Some(q_all),
+                1,
+                "dx.op.quadVote",
+                vec![op_quad_vote, q_any, c1],
+            ),
+            IrInstruction::Select {
+                res_id: q_sel,
+                ty: 3,
+                cond: q_all,
+                t_val: cf_one,
+                f_val: cf_zero,
+            },
+            // SM6.7 Writable MSAA UAV load on RWTexture2DMS (sample = 1)
+            mk_call(
+                Some(ld_ms),
+                5,
+                "dx.op.textureLoad.f32",
+                vec![
+                    op_tex_load,
+                    h_uav_ms,
+                    c1,
+                    tid_x,
+                    c0,
+                    undef_i,
+                    undef_i,
+                    undef_i,
+                    undef_i,
+                ],
+            ),
+            // SM6.7 Writable MSAA UAV load on RWTexture2DMSArray (sample = 2, slice = 1)
+            mk_call(
+                Some(ld_ms_arr),
+                5,
+                "dx.op.textureLoad.f32",
+                vec![
+                    op_tex_load,
+                    h_uav_ms_arr,
+                    c2,
+                    tid_x,
+                    c0,
+                    c1,
+                    undef_i,
+                    undef_i,
+                    undef_i,
+                ],
+            ),
+            IrInstruction::ExtractVal {
+                res_id: r0,
+                ty: 3,
+                agg: ld_ms,
+                indices: vec![0],
+            },
+            IrInstruction::ExtractVal {
+                res_id: r1,
+                ty: 3,
+                agg: ld_ms_arr,
+                indices: vec![0],
+            },
+            IrInstruction::BinOp {
+                res_id: r2,
+                ty: 3,
+                op: 0, // FAdd
+                lhs: r0,
+                rhs: q_sel,
+            },
+            // SM6.7 TextureStoreSample on RWTexture2DMS (sample = 2)
+            mk_call(
+                None,
+                0,
+                "dx.op.textureStoreSample.f32",
+                vec![
+                    op_tex_store_sample,
+                    h_uav_ms,
+                    tid_x,
+                    c0,
+                    undef_i,
+                    r2,
+                    r1,
+                    q_sel,
+                    cf_one,
+                    c_mask,
+                    c2,
+                ],
+            ),
+            // SM6.7 TextureStoreSample on RWTexture2DMSArray (slice = 1, sample = 1)
+            mk_call(
+                None,
+                0,
+                "dx.op.textureStoreSample.f32",
+                vec![
+                    op_tex_store_sample,
+                    h_uav_ms_arr,
+                    tid_x,
+                    c0,
+                    c1,
+                    r1,
+                    r2,
+                    q_sel,
+                    cf_one,
+                    c_mask,
+                    c1,
+                ],
+            ),
+            IrInstruction::Ret { val: None },
+        ];
+
+        let mut module = mk_test_module(ShaderStage::Compute, resources, values, vec![blk]);
+        let func = module.entry_function.take().unwrap();
+        let mut ctx = DxilSpirvCtx::new(&module);
+        ctx.lower_function(&func)
+            .expect("lower SM6.7 QuadVote + Writable MSAA UAVs");
+        let words = ctx.spv.finish();
+        validate_spirv(&words).expect("valid raw SPIR-V for SM6.7 QuadVote + Writable MSAA UAVs");
+        let (opt_words, _) = crate::spv_opt::optimize_spirv_with_stats(words.clone())
+            .expect("optimize SM6.7 QuadVote + Writable MSAA UAVs");
+        validate_spirv(&opt_words)
+            .expect("valid opt SPIR-V for SM6.7 QuadVote + Writable MSAA UAVs");
+        let (opt_words2, _) = crate::spv_opt::optimize_spirv_with_stats(opt_words.clone())
+            .expect("optimize pass 2 SM6.7 QuadVote + Writable MSAA UAVs");
+        assert_eq!(opt_words, opt_words2, "spv_opt must be idempotent");
+
+        // Validate against external Khronos spirv-val if installed
+        let spv_val = std::env::var("SPIRV_VAL_BIN")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let known = std::path::PathBuf::from(
+                    r"D:\AnotherLayer-cache\wsl-test-apps\w110_701\apps\spirv-tools\spirv-val.exe",
+                );
+                known.is_file().then_some(known)
+            });
+        if let Some(val_bin) = spv_val {
+            for (tag, spv) in [("pre", &words), ("post", &opt_words)] {
+                let mut spv_path = std::env::temp_dir();
+                spv_path.push(format!(
+                    "al_entry841_sm67_{}_{}.spv",
+                    std::process::id(),
+                    tag
+                ));
+                let mut bytes = Vec::with_capacity(spv.len() * 4);
+                for &w in spv {
+                    bytes.extend_from_slice(&w.to_le_bytes());
+                }
+                std::fs::write(&spv_path, &bytes).expect("write temp spv");
+                let out = std::process::Command::new(&val_bin)
+                    .arg("--target-env")
+                    .arg("vulkan1.3")
+                    .arg(&spv_path)
+                    .output()
+                    .expect("run spirv-val");
+                let _ = std::fs::remove_file(&spv_path);
+                assert!(
+                    out.status.success(),
+                    "spirv-val failed for SM6.7 QuadVote + Writable MSAA UAV ({tag}):\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+
+        let insts = decode_spv_insts(&opt_words);
+        assert!(
+            insts.iter().any(|(op, ops)| {
+                *op == OP_CAPABILITY && ops.first() == Some(&CAP_STORAGE_IMAGE_MULTISAMPLE)
+            }),
+            "expected StorageImageMultisample capability for RWTexture2DMS"
+        );
+        assert!(
+            insts
+                .iter()
+                .any(|(op, ops)| *op == OP_CAPABILITY && ops.first() == Some(&CAP_IMAGE_MS_ARRAY)),
+            "expected ImageMSArray capability for RWTexture2DMSArray"
+        );
+        assert!(
+            insts.iter().any(|(op, ops)| {
+                *op == OP_CAPABILITY && ops.first() == Some(&CAP_GROUP_NON_UNIFORM_QUAD)
+            }),
+            "expected GroupNonUniformQuad capability for SM6.7 QuadVote"
+        );
+        assert!(
+            insts.iter().any(|(op, ops)| {
+                *op == OP_IMAGE_READ && ops.get(4) == Some(&IMAGE_OPERAND_SAMPLE)
+            }),
+            "expected OpImageRead with Sample operand for RWTexture2DMS"
+        );
+        assert!(
+            insts.iter().any(|(op, ops)| {
+                *op == OP_IMAGE_WRITE && ops.get(3) == Some(&IMAGE_OPERAND_SAMPLE)
+            }),
+            "expected OpImageWrite with Sample operand for SM6.7 TextureStoreSample"
+        );
+        assert!(
+            insts
+                .iter()
+                .any(|(op, _)| *op == OP_GROUP_NON_UNIFORM_QUAD_SWAP),
+            "expected OpGroupNonUniformQuadSwap for SM6.7 QuadVote"
+        );
+    }
 }

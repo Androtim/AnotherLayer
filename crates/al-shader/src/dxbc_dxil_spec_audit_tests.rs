@@ -593,6 +593,7 @@ const EXPECTED_DXIL_OPCODES: &[(&str, u32, &str)] = &[
     ("DXOP_SAMPLE_CMP_LEVEL", 224, "SampleCmpLevel"),
     ("DXOP_TEXTURE_LOAD", 66, "TextureLoad"),
     ("DXOP_TEXTURE_STORE", 67, "TextureStore"),
+    ("DXOP_TEXTURE_STORE_SAMPLE", 225, "TextureStoreSample"),
     ("DXOP_BUFFER_LOAD", 68, "BufferLoad"),
     ("DXOP_BUFFER_STORE", 69, "BufferStore"),
     ("DXOP_BUFFER_UPDATE_COUNTER", 70, "BufferUpdateCounter"),

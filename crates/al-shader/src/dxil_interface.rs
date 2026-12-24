@@ -377,7 +377,8 @@ impl<'a> DxilSpirvCtx<'a> {
                                 }
                             }
                         }
-                    } else if op_scan == DXOP_TEXTURE_STORE {
+                    } else if op_scan == DXOP_TEXTURE_STORE || op_scan == DXOP_TEXTURE_STORE_SAMPLE
+                    {
                         uses_tex_store = true;
                     } else if op_scan == DXOP_DISPATCH_MESH {
                         if let Some(&p_arg) = args.get(4) {

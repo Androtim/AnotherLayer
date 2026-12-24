@@ -1421,6 +1421,9 @@ impl<'a> DxilSpirvCtx<'a> {
         if ms == 1 && arrayed == 1 {
             self.spv.cap(CAP_IMAGE_MS_ARRAY);
         }
+        if is_uav && ms == 1 {
+            self.spv.cap(CAP_STORAGE_IMAGE_MULTISAMPLE);
+        }
         if is_uav && img_fmt == 0 {
             self.spv.cap(CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT);
             self.spv.cap(CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
@@ -8271,15 +8274,33 @@ impl<'a> DxilSpirvCtx<'a> {
                         let res_vec4_ty = self.vector_type(img_comp_ty, 4);
                         let res_vec = self.spv.alloc();
                         if is_uav {
+                            let ms_sample = if matches!(shape, 3 | 8) {
+                                Some(if self.is_undef_val(mip_arg, func_values) {
+                                    self.const_i32_global(0)
+                                } else {
+                                    self.resolve_val_scalar(mip_arg, func_values, Some(self.t_i32))
+                                        .0
+                                })
+                            } else {
+                                None
+                            };
                             if is_sparse {
                                 self.spv.cap(CAP_SPARSE_RESIDENCY);
                                 let t_sparse = self.sparse_res_struct_type(res_vec4_ty);
                                 let sp_res = self.spv.alloc();
-                                SpvEmitter::inst(
-                                    &mut self.spv.body,
-                                    OP_IMAGE_SPARSE_READ,
-                                    &[t_sparse, sp_res, img, coord],
-                                );
+                                if let Some(samp) = ms_sample {
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_IMAGE_SPARSE_READ,
+                                        &[t_sparse, sp_res, img, coord, IMAGE_OPERAND_SAMPLE, samp],
+                                    );
+                                } else {
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_IMAGE_SPARSE_READ,
+                                        &[t_sparse, sp_res, img, coord],
+                                    );
+                                }
                                 let st = self.spv.alloc();
                                 SpvEmitter::inst(
                                     &mut self.spv.body,
@@ -8292,6 +8313,12 @@ impl<'a> DxilSpirvCtx<'a> {
                                     &[res_vec4_ty, res_vec, sp_res, 1],
                                 );
                                 sparse_status_id = Some(st);
+                            } else if let Some(samp) = ms_sample {
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_IMAGE_READ,
+                                    &[res_vec4_ty, res_vec, img, coord, IMAGE_OPERAND_SAMPLE, samp],
+                                );
                             } else {
                                 SpvEmitter::inst(
                                     &mut self.spv.body,
@@ -12005,8 +12032,13 @@ impl<'a> DxilSpirvCtx<'a> {
                 SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[cont_lbl]);
                 self.body_ops += 1;
             }
-            DXOP_TEXTURE_STORE => {
+            DXOP_TEXTURE_STORE | DXOP_TEXTURE_STORE_SAMPLE => {
                 let handle_val = args.get(1).copied().unwrap_or(0);
+                let sample_arg = if opcode == DXOP_TEXTURE_STORE_SAMPLE {
+                    args.get(10).copied()
+                } else {
+                    None
+                };
                 match self.lookup_val(handle_val, func_values) {
                     Some(DxilLoweredVal::Handle { space, reg, .. }) => {
                         if let Some(&(img_var, shape, elem_type, t_simg)) =
@@ -12038,11 +12070,25 @@ impl<'a> DxilSpirvCtx<'a> {
                             );
                             let img = self.spv.alloc();
                             SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[t_simg, img, img_var]);
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_IMAGE_WRITE,
-                                &[img, coord, texel],
-                            );
+                            if matches!(shape, 3 | 8) || sample_arg.is_some() {
+                                let samp = match sample_arg {
+                                    Some(sa) if !self.is_undef_val(sa, func_values) => {
+                                        self.resolve_val_scalar(sa, func_values, Some(self.t_i32)).0
+                                    }
+                                    _ => self.const_i32_global(0),
+                                };
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_IMAGE_WRITE,
+                                    &[img, coord, texel, IMAGE_OPERAND_SAMPLE, samp],
+                                );
+                            } else {
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_IMAGE_WRITE,
+                                    &[img, coord, texel],
+                                );
+                            }
                             self.body_ops += 1;
                         }
                     }
@@ -14331,6 +14377,8 @@ fn infer_dxop_from_name(name: &str) -> u32 {
         DXOP_CREATE_HANDLE_FOR_LIB
     } else if name.starts_with("dx.op.createHandle") {
         DXOP_CREATE_HANDLE
+    } else if name.starts_with("dx.op.textureStoreSample") {
+        DXOP_TEXTURE_STORE_SAMPLE
     } else if name.starts_with("dx.op.textureStore") {
         DXOP_TEXTURE_STORE
     } else if name.starts_with("dx.op.dispatchRaysIndex") {
@@ -14481,6 +14529,8 @@ fn infer_dxop_from_name(name: &str) -> u32 {
         DXOP_SAMPLE
     } else if name.starts_with("dx.op.textureLoad") {
         DXOP_TEXTURE_LOAD
+    } else if name.starts_with("dx.op.textureStoreSample") {
+        DXOP_TEXTURE_STORE_SAMPLE
     } else if name.starts_with("dx.op.textureStore") {
         DXOP_TEXTURE_STORE
     } else if name.starts_with("dx.op.getDimensions") {
@@ -15071,6 +15121,7 @@ pub(crate) fn spec_audit_dxop_table() -> Vec<(&'static str, u32)> {
         ("DXOP_SAMPLE_CMP_LEVEL", DXOP_SAMPLE_CMP_LEVEL),
         ("DXOP_TEXTURE_LOAD", DXOP_TEXTURE_LOAD),
         ("DXOP_TEXTURE_STORE", DXOP_TEXTURE_STORE),
+        ("DXOP_TEXTURE_STORE_SAMPLE", DXOP_TEXTURE_STORE_SAMPLE),
         ("DXOP_BUFFER_LOAD", DXOP_BUFFER_LOAD),
         ("DXOP_BUFFER_STORE", DXOP_BUFFER_STORE),
         ("DXOP_BUFFER_UPDATE_COUNTER", DXOP_BUFFER_UPDATE_COUNTER),

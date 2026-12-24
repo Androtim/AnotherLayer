@@ -299,6 +299,7 @@ pub(super) const DXOP_IS_HELPER_LANE: u32 = 221;
 pub(super) const DXOP_QUAD_VOTE: u32 = 222;
 pub(super) const DXOP_TEXTURE_GATHER_RAW: u32 = 223;
 pub(super) const DXOP_SAMPLE_CMP_LEVEL: u32 = 224;
+pub(super) const DXOP_TEXTURE_STORE_SAMPLE: u32 = 225;
 // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DXIL/DxilConstants.h (DXR 1.1 RayQuery)
 pub(super) const DXOP_ALLOCATE_RAY_QUERY: u32 = 178;
 pub(super) const DXOP_RAY_QUERY_TRACE_RAY_INLINE: u32 = 179;
@@ -625,6 +626,7 @@ pub(super) const IMAGE_FORMAT_R64UI: u32 = 40;
 pub(super) const IMAGE_FORMAT_R64I: u32 = 41;
 pub(super) const CAP_INT16: u32 = 22;
 pub(super) const CAP_IMAGE_GATHER_EXTENDED: u32 = 25;
+pub(super) const CAP_STORAGE_IMAGE_MULTISAMPLE: u32 = 27;
 pub(super) const CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 28;
 pub(super) const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
 pub(super) const CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 30;

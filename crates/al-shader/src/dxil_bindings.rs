@@ -1272,7 +1272,7 @@ pub(super) fn detect_bindless_usage_in_func(entry: Option<&ParsedFunction>) -> B
                             }
                         }
                     }
-                    DXOP_TEXTURE_STORE => {
+                    DXOP_TEXTURE_STORE | DXOP_TEXTURE_STORE_SAMPLE => {
                         if let Some(&tex_arg) = args.get(1) {
                             if let Some(&(false, nu, _, raw_kind)) = heap_handles.get(&tex_arg) {
                                 info.uses_storage_img = true;
