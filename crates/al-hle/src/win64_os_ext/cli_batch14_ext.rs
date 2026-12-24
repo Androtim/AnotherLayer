@@ -260,10 +260,7 @@ impl CliBatch14State {
     }
 
     fn resolve_vfs_host_path(&self, raw_path: &str) -> Option<PathBuf> {
-        let trimmed = raw_path
-            .trim()
-            .trim_start_matches(r"\\?\")
-            .trim_start_matches(r"\\.\");
+        let trimmed = super::human_cpp_batch18::unwrap_local_path_or_none(raw_path)?;
         if let Some(vfs) = self
             .attached_vfs
             .read()

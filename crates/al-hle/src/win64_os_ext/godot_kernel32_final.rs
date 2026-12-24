@@ -2574,18 +2574,7 @@ impl GodotKernel32FinalState {
 
 #[must_use]
 pub fn strip_dos_device_prefix(raw: &str) -> &str {
-    if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        let bytes = rest.as_bytes();
-        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            return rest;
-        }
-    } else if let Some(rest) = raw.strip_prefix(r"\??\") {
-        let bytes = rest.as_bytes();
-        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            return rest;
-        }
-    }
-    raw
+    super::human_cpp_batch18::unwrap_local_path_or_none(raw).unwrap_or(raw)
 }
 
 fn resolve_guest_in_vfs(vfs: &VfsRouter, raw: &str) -> Result<(PathBuf, PathBuf), ()> {

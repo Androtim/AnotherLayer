@@ -1213,7 +1213,11 @@ impl GodotBatch3State {
             self.set_last_error(ERROR_ACCESS_DENIED);
             return 0;
         };
-        let src_stripped = strip_dos_device_prefix(&src_raw);
+        let Some(src_stripped) = super::human_cpp_batch18::unwrap_local_path_or_none(&src_raw)
+        else {
+            self.set_last_error(ERROR_ACCESS_DENIED);
+            return 0;
+        };
         let Ok((_, src_host)) = vfs.resolve_guest_path(src_stripped) else {
             self.set_last_error(ERROR_ACCESS_DENIED);
             return 0;
@@ -1248,7 +1252,11 @@ impl GodotBatch3State {
             self.set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         }
-        let dst_stripped = strip_dos_device_prefix(&dst_raw);
+        let Some(dst_stripped) = super::human_cpp_batch18::unwrap_local_path_or_none(&dst_raw)
+        else {
+            self.set_last_error(ERROR_ACCESS_DENIED);
+            return 0;
+        };
         let Ok((_, dst_host)) = vfs.resolve_guest_path(dst_stripped) else {
             self.set_last_error(ERROR_ACCESS_DENIED);
             return 0;
@@ -2217,28 +2225,8 @@ impl GodotBatch3State {
 
 // ---- Helper functions ----
 
-fn strip_dos_device_prefix(raw: &str) -> &str {
-    let bytes = raw.as_bytes();
-    if (raw.starts_with(r"\\?\") || raw.starts_with(r"\??\"))
-        && bytes.len() >= 6
-        && bytes[4].is_ascii_alphabetic()
-        && bytes[5] == b':'
-    {
-        &raw[4..]
-    } else {
-        raw
-    }
-}
-
 fn has_unsafe_path_escape(path: &str) -> bool {
-    let norm = path.replace('\\', "/");
-    if let Some(after) = norm.strip_prefix("//") {
-        // Reject UNC shares (`//server/share`) while permitting `//?/C:/...`.
-        if !after.starts_with("?/") {
-            return true;
-        }
-    }
-    norm.split('/').any(|seg| seg == "..")
+    super::human_cpp_batch18::is_unsafe_win32_path(path)
 }
 
 fn format_final_path_for_win32(host_path: &std::path::Path, vol_mode: u32) -> String {

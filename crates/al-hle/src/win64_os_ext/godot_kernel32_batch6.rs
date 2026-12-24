@@ -1669,20 +1669,11 @@ fn query_host_file_times(host_path: &Path) -> Option<(u64, u64, u64)> {
 
 #[must_use]
 pub fn has_traversal_or_unc(raw: &str) -> bool {
-    let norm = raw.replace('\\', "/");
-    if let Some(after) = norm.strip_prefix("//") {
-        if !after.starts_with("?/") {
-            return true;
-        }
-    }
-    norm.split('/').any(|seg| seg == "..")
+    super::human_cpp_batch18::is_unsafe_win32_path(raw)
 }
 
 fn strip_dos_device_prefix(raw: &str) -> &str {
-    raw.strip_prefix(r"\\?\")
-        .or_else(|| raw.strip_prefix("//?/"))
-        .or_else(|| raw.strip_prefix(r"\??\"))
-        .unwrap_or(raw)
+    super::human_cpp_batch18::unwrap_local_path_or_none(raw).unwrap_or(raw)
 }
 
 #[must_use]
