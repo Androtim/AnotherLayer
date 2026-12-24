@@ -2088,8 +2088,11 @@ impl<'a> DxilSpirvCtx<'a> {
         let mut uses_barycentrics = false;
         if self.module.stage == ShaderStage::Fragment {
             for inp in &self.module.inputs {
-                if inp.sys_val_kind == 10
-                    || inp.semantic_name.eq_ignore_ascii_case("SV_SAMPLEINDEX")
+                let is_prim_id = inp.semantic_name.eq_ignore_ascii_case("SV_PRIMITIVEID");
+                if !is_prim_id
+                    && (inp.sys_val_kind == 10
+                        || inp.sys_val_kind == 12
+                        || inp.semantic_name.eq_ignore_ascii_case("SV_SAMPLEINDEX"))
                 {
                     uses_sample_id = true;
                     uses_sample_rate_shading = true;
@@ -3439,6 +3442,9 @@ impl<'a> DxilSpirvCtx<'a> {
             );
             self.spv
                 .dec(v, DEC_BUILTIN, &[BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID]);
+            if self.module.stage == ShaderStage::Fragment {
+                self.spv.dec(v, DEC_FLAT, &[]);
+            }
             self.in_subgroup_local_id = Some(v);
             iface_vars.push(v);
         }
@@ -3451,6 +3457,9 @@ impl<'a> DxilSpirvCtx<'a> {
                 &[ptr_in_u32, v, SC_INPUT],
             );
             self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_SUBGROUP_SIZE]);
+            if self.module.stage == ShaderStage::Fragment {
+                self.spv.dec(v, DEC_FLAT, &[]);
+            }
             self.in_subgroup_size = Some(v);
             iface_vars.push(v);
         }
@@ -3801,7 +3810,11 @@ impl<'a> DxilSpirvCtx<'a> {
         } else if is_tess {
             self.in_cp_arr_len
         } else {
-            if uses_prim_id
+            let ps_sig_uses_pid = self.module.stage == ShaderStage::Fragment
+                && self.module.inputs.iter().any(|s| {
+                    s.sys_val_kind == 7 || s.semantic_name.eq_ignore_ascii_case("SV_PRIMITIVEID")
+                });
+            if (uses_prim_id || ps_sig_uses_pid)
                 && self.module.stage == ShaderStage::Fragment
                 && self.in_primitive_id.is_none()
             {
@@ -3835,8 +3848,12 @@ impl<'a> DxilSpirvCtx<'a> {
                 inp.sys_val_kind == 8 || inp.semantic_name.eq_ignore_ascii_case("SV_INSTANCEID");
             let is_front_face =
                 inp.sys_val_kind == 9 || inp.semantic_name.eq_ignore_ascii_case("SV_ISFRONTFACE");
-            let is_sample_index =
-                inp.sys_val_kind == 10 || inp.semantic_name.eq_ignore_ascii_case("SV_SAMPLEINDEX");
+            let is_prim_id =
+                inp.sys_val_kind == 7 || inp.semantic_name.eq_ignore_ascii_case("SV_PRIMITIVEID");
+            let is_sample_index = !is_prim_id
+                && (inp.sys_val_kind == 10
+                    || inp.sys_val_kind == 12
+                    || inp.semantic_name.eq_ignore_ascii_case("SV_SAMPLEINDEX"));
             let is_coverage =
                 inp.sys_val_kind == 66 || inp.semantic_name.eq_ignore_ascii_case("SV_COVERAGE");
             let is_bary =
@@ -3903,6 +3920,8 @@ impl<'a> DxilSpirvCtx<'a> {
                     self.in_front_facing = Some(v);
                     iface_vars.push(v);
                 }
+            } else if self.module.stage == ShaderStage::Fragment && is_prim_id {
+                // Already declared as `self.in_primitive_id` above.
             } else if self.module.stage == ShaderStage::Fragment && is_sample_index {
                 // Already declared as `self.in_sample_id` above.
             } else if self.module.stage == ShaderStage::Fragment && is_coverage {
@@ -7693,10 +7712,12 @@ impl<'a> DxilSpirvCtx<'a> {
                         s.sys_val_kind == 9
                             || s.semantic_name.eq_ignore_ascii_case("SV_ISFRONTFACE")
                     });
-                    let is_sample_index = sig.is_some_and(|s| {
-                        s.sys_val_kind == 10
-                            || s.semantic_name.eq_ignore_ascii_case("SV_SAMPLEINDEX")
-                    });
+                    let is_sample_index = !is_prim_id_sig
+                        && sig.is_some_and(|s| {
+                            s.sys_val_kind == 10
+                                || s.sys_val_kind == 12
+                                || s.semantic_name.eq_ignore_ascii_case("SV_SAMPLEINDEX")
+                        });
                     let is_coverage = sig.is_some_and(|s| {
                         s.sys_val_kind == 66 || s.semantic_name.eq_ignore_ascii_case("SV_COVERAGE")
                     });

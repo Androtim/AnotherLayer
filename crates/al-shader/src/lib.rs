@@ -27,20 +27,21 @@ pub use async_pool::{
     ShaderCompileRequest, ShaderSubmitOutcome,
 };
 pub use cache::{
-    compress_lz_bytes, crc32_ieee, decompress_lz_bytes, CachedShaderArtifact, LocalShaderCache,
-    ShaderCacheBytesKeyInput, ShaderCacheKeyInput, ShaderCacheStats, ALSC_CODEC_LZ, ALSC_CODEC_RAW,
-    DEFAULT_COMPILER_VERSION, MAX_ALSC_FILE_BYTES, MAX_ALZ1_DECOMPRESSED_BYTES, SHADER_CACHE_MAGIC,
-    SHADER_CACHE_VERSION,
+    compress_lz_bytes, crc32_ieee, decompress_lz_bytes, CachedShaderArtifact, DecodedAlscEntry,
+    LocalShaderCache, ShaderCacheBytesKeyInput, ShaderCacheKeyInput, ShaderCacheStats,
+    ALSC_CODEC_LZ, ALSC_CODEC_RAW, DEFAULT_COMPILER_VERSION, MAX_ALSC_FILE_BYTES,
+    MAX_ALZ1_DECOMPRESSED_BYTES, SHADER_CACHE_MAGIC, SHADER_CACHE_VERSION,
 };
 pub use dxbc::{
     build_dxbc_container, build_m8_3d_pixel_dxbc, build_m8_3d_vertex_dxbc,
     build_m8_compute_mad_dxbc, compile_dxbc_to_spirv, encode_dxbc_rdef_chunk,
     encode_dxbc_signature_chunk, lower_dxbc_to_spirv, parse_dxbc_container,
-    parse_dxil_rdat_subobjects, parse_rdat_subobjects_payload, parse_sm5_program,
-    CompiledDxbcShader, DxbcBindingKind, DxbcChunk, DxbcConstantBufferDesc, DxbcContainer,
-    DxbcProgramStage, DxbcResourceBindingDesc, DxbcSignatureElement, DxbcSpirvBinding,
-    DxilHeaderInfo, DxilRdatSubobject, DxilRdatSubobjectKind, Sm5Instruction, Sm5Opcode,
-    Sm5Operand, Sm5Program, Sm5RegType, DXBC_MAGIC, DXIL_LLVM_BITCODE_MAGIC, DXIL_PROGRAM_MAGIC,
+    parse_dxil_rdat_subobjects, parse_rdat_subobjects_payload, parse_rdef_payload,
+    parse_sm5_program, CompiledDxbcShader, DxbcBindingKind, DxbcChunk, DxbcConstantBufferDesc,
+    DxbcContainer, DxbcProgramStage, DxbcResourceBindingDesc, DxbcSignatureElement,
+    DxbcSpirvBinding, DxilHeaderInfo, DxilRdatSubobject, DxilRdatSubobjectKind, Sm5Instruction,
+    Sm5Opcode, Sm5Operand, Sm5Program, Sm5RegType, DXBC_MAGIC, DXIL_LLVM_BITCODE_MAGIC,
+    DXIL_PROGRAM_MAGIC,
 };
 pub use dxil::{
     build_m10_dxil_raytracing_lib_dxbc, build_m8_dxil_compute_dxbc, build_m8_dxil_pixel_dxbc,

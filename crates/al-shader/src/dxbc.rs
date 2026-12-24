@@ -2623,13 +2623,25 @@ fn parse_signature_chunk(
     Ok(out)
 }
 
-type ParsedRdefData = (
+pub type ParsedRdefData = (
     Vec<DxbcConstantBufferDesc>,
     Vec<DxbcResourceBindingDesc>,
     Option<String>,
 );
 
+/// Parses a raw DXBC `RDEF` (Resource Definition / reflection) chunk payload with strict bounds
+/// and cumulative string-budget enforcement.
+pub fn parse_rdef_payload(payload: &[u8]) -> Result<ParsedRdefData, AlError> {
+    parse_rdef_chunk(payload)
+}
+
 fn parse_rdef_chunk(payload: &[u8]) -> Result<ParsedRdefData, AlError> {
+    if payload.len() > MAX_CONTAINER_BYTES {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            format!("RDEF chunk exceeds 16 MiB cap ({} bytes)", payload.len()),
+        ));
+    }
     if payload.len() < 28 {
         return Err(AlError::parse(
             "shader::dxbc",
@@ -2662,7 +2674,7 @@ fn parse_rdef_chunk(payload: &[u8]) -> Result<ParsedRdefData, AlError> {
         None
     };
 
-    let mut total_name_bytes = 0usize;
+    let mut total_name_bytes = creator.as_ref().map_or(0, String::len);
     let mut cbs = Vec::with_capacity(cb_count.min(256));
     if cb_count > 0 {
         if cb_count > MAX_RDEF_ENTRIES {

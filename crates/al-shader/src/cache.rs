@@ -15,7 +15,7 @@ use al_core::{
 };
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -140,7 +140,7 @@ impl LocalShaderCache {
         *self
             .stats
             .lock()
-            .expect("shader cache stats mutex poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Computes the deterministic SHA-256 key digest and lowercase hex string for `input`.
@@ -305,7 +305,7 @@ impl LocalShaderCache {
                         let mut st = self
                             .stats
                             .lock()
-                            .expect("shader cache stats mutex poisoned");
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         st.cache_hits += 1;
                         st.last_load_us = load_us;
                         st.compile_time_saved_us =
@@ -409,7 +409,7 @@ impl LocalShaderCache {
                         let mut st = self
                             .stats
                             .lock()
-                            .expect("shader cache stats mutex poisoned");
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         st.corrupt_evictions += 1;
                         *st
                     };
@@ -518,7 +518,7 @@ impl LocalShaderCache {
             let mut st = self
                 .stats
                 .lock()
-                .expect("shader cache stats mutex poisoned");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.cache_misses += 1;
             st.last_compile_us = compile_us;
             if written.on_disk_bytes > 0 {
@@ -609,11 +609,47 @@ impl LocalShaderCache {
         })
     }
 
+    /// Encodes a SPIR-V module into an `ALSC` v2 binary payload (header + raw/LZ77 payload +
+    /// CRC32 + trailing SHA-256) in memory.
+    #[must_use]
+    pub fn encode_alsc_entry_bytes(
+        key_digest: &[u8; 32],
+        rdna2_insn_count: u32,
+        compile_us: u64,
+        spirv_words: &[u32],
+    ) -> Vec<u8> {
+        Self::encode_entry_payload(key_digest, rdna2_insn_count, compile_us, spirv_words).1
+    }
+
+    /// Verifies and decodes an in-memory `ALSC` v2 binary payload against `expected_key`,
+    /// enforcing file/decompressed size caps, SHA-256 integrity, dual CRC32 checks, LZ77 bounds,
+    /// and structural SPIR-V validation.
+    pub fn decode_verified_alsc_bytes(
+        bytes: &[u8],
+        expected_key: &[u8; 32],
+    ) -> Result<DecodedAlscEntry, String> {
+        let entry = Self::parse_verified_entry_bytes(bytes, expected_key)?;
+        Ok(DecodedAlscEntry {
+            rdna2_insn_count: entry.rdna2_insn_count,
+            compile_us: entry.compile_us,
+            spirv_words: entry.spirv_words,
+            validation: entry.validation,
+            raw_spirv_bytes: entry.raw_spirv_bytes,
+            compressed_payload_bytes: entry.compressed_payload_bytes,
+            on_disk_bytes: entry.on_disk_bytes,
+            compression_codec: entry.compression_codec,
+            uncompressed_crc32: entry.uncompressed_crc32,
+        })
+    }
+
     fn read_verified_entry(
         entry_path: &Path,
         expected_key: &[u8; 32],
     ) -> Result<VerifiedAlscEntry, String> {
         let meta = fs::metadata(entry_path).map_err(|e| format!("metadata error: {e}"))?;
+        if !meta.is_file() {
+            return Err("read error: cache entry path is not a regular file".to_owned());
+        }
         if meta.len() > MAX_ALSC_FILE_BYTES {
             return Err(format!(
                 "cache entry size {} exceeds {} byte safety cap",
@@ -621,7 +657,26 @@ impl LocalShaderCache {
                 MAX_ALSC_FILE_BYTES
             ));
         }
-        let bytes = fs::read(entry_path).map_err(|e| format!("read error: {e}"))?;
+        // Bounded read prevents TOCTOU growth past MAX_ALSC_FILE_BYTES between metadata and read.
+        let file = fs::File::open(entry_path).map_err(|e| format!("read error: {e}"))?;
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+        file.take(MAX_ALSC_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("read error: {e}"))?;
+        Self::parse_verified_entry_bytes(&bytes, expected_key)
+    }
+
+    fn parse_verified_entry_bytes(
+        bytes: &[u8],
+        expected_key: &[u8; 32],
+    ) -> Result<VerifiedAlscEntry, String> {
+        if bytes.len() as u64 > MAX_ALSC_FILE_BYTES {
+            return Err(format!(
+                "cache entry size {} exceeds {} byte safety cap",
+                bytes.len(),
+                MAX_ALSC_FILE_BYTES
+            ));
+        }
         if bytes.len() < HEADER_BYTES + TRAILER_BYTES + 1 {
             return Err(format!("truncated cache entry ({} bytes)", bytes.len()));
         }
@@ -857,6 +912,20 @@ impl LocalShaderCache {
 
         Ok(())
     }
+}
+
+/// Verified in-memory representation of a decoded `ALSC` v2 binary cache entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedAlscEntry {
+    pub rdna2_insn_count: usize,
+    pub compile_us: u64,
+    pub spirv_words: Vec<u32>,
+    pub validation: SpirvValidationReport,
+    pub raw_spirv_bytes: usize,
+    pub compressed_payload_bytes: usize,
+    pub on_disk_bytes: usize,
+    pub compression_codec: u32,
+    pub uncompressed_crc32: u32,
 }
 
 struct VerifiedAlscEntry {
