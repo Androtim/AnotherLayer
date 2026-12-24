@@ -240,6 +240,7 @@ fn ir_inst_def_id(inst: &IrInstruction) -> Option<usize> {
         | IrInstruction::InsertVal { res_id, .. }
         | IrInstruction::ExtractElt { res_id, .. }
         | IrInstruction::InsertElt { res_id, .. }
+        | IrInstruction::ShuffleVec { res_id, .. }
         | IrInstruction::Load { res_id, .. }
         | IrInstruction::AtomicRmw { res_id, .. }
         | IrInstruction::AtomicCmpXchg { res_id, .. }
@@ -286,6 +287,11 @@ fn ir_inst_operand_ids(inst: &IrInstruction, out: &mut Vec<usize>) {
             out.push(*vec);
             out.push(*elt);
             out.push(*idx);
+        }
+        IrInstruction::ShuffleVec { v1, v2, mask, .. } => {
+            out.push(*v1);
+            out.push(*v2);
+            out.push(*mask);
         }
         IrInstruction::Store { ptr, val } | IrInstruction::AtomicRmw { ptr, val, .. } => {
             out.push(*ptr);
@@ -2028,6 +2034,20 @@ impl<'a> DxilSpirvCtx<'a> {
             }
         }
         let ty = want_ty.unwrap_or(self.t_f32);
+        if ty == self.t_v2f32
+            || ty == self.t_v3f32
+            || ty == self.t_v4f32
+            || ty == self.t_v3u32
+            || ty == self.t_v4u32
+        {
+            let null_id = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.types_globals,
+                OP_CONSTANT_NULL,
+                &[ty, null_id],
+            );
+            return (null_id, ty);
+        }
         let cu = self.const_u32(0);
         (self.bitcast_to(ty, cu, self.t_u32), ty)
     }
@@ -4948,6 +4968,16 @@ impl<'a> DxilSpirvCtx<'a> {
                     OP_EXECUTION_MODE,
                     &[main_id, EXEC_MODE_ORIGIN_UPPER_LEFT],
                 );
+                if (self.module.shader_flags & 0x8) != 0
+                    && self.out_depth_var.is_none()
+                    && self.out_stencil_ref.is_none()
+                {
+                    SpvEmitter::inst(
+                        &mut self.spv.exec_modes,
+                        OP_EXECUTION_MODE,
+                        &[main_id, EXEC_MODE_EARLY_FRAGMENT_TESTS],
+                    );
+                }
                 if self.out_depth_var.is_some() {
                     SpvEmitter::inst(
                         &mut self.spv.exec_modes,
@@ -6638,6 +6668,90 @@ impl<'a> DxilSpirvCtx<'a> {
                 let mut ops = vec![spv_ty, out];
                 ops.extend_from_slice(&lanes);
                 SpvEmitter::inst(&mut self.spv.body, OP_COMPOSITE_CONSTRUCT, &ops);
+                self.val_map.insert(
+                    *res_id,
+                    DxilLoweredVal::Scalar {
+                        spv_id: out,
+                        spv_ty,
+                    },
+                );
+            }
+            IrInstruction::ShuffleVec {
+                res_id,
+                ty,
+                v1,
+                v2,
+                mask,
+            } => {
+                let spv_ty = self.ensure_llvm_ty_to_spv(*ty);
+                let out_len = match self.module.types.get(*ty) {
+                    Some(LlvmType::Vector { len, .. }) => (*len as usize).clamp(2, 4),
+                    _ => 4,
+                };
+                let src_llvm_ty = func_values.get(*v1).map(|v| v.ty).unwrap_or(*ty);
+                let src_spv_ty = self.ensure_llvm_ty_to_spv(src_llvm_ty);
+                let in_len = match self.module.types.get(src_llvm_ty) {
+                    Some(LlvmType::Vector { len, .. }) => (*len).clamp(2, 4),
+                    _ => out_len as u32,
+                };
+                let (v1_id, _) = self.resolve_val_scalar(*v1, func_values, Some(src_spv_ty));
+                let (v2_id, _) = self.resolve_val_scalar(*v2, func_values, Some(src_spv_ty));
+
+                let max_idx = in_len.saturating_mul(2);
+                let mut lanes: Vec<u32> = Vec::with_capacity(out_len);
+                if let Some(mv) = func_values.get(*mask) {
+                    if let LlvmValueKind::Constant { val, .. } = &mv.kind {
+                        match val {
+                            LlvmConstant::Data(ds) => {
+                                for &d in ds.iter().take(out_len) {
+                                    let idx = d as u32;
+                                    lanes.push(if idx < max_idx { idx } else { 0xFFFF_FFFF });
+                                }
+                            }
+                            LlvmConstant::Aggregate(ids) => {
+                                for &id in ids.iter().take(out_len) {
+                                    let idx = match func_values.get(id).map(|v| &v.kind) {
+                                        Some(LlvmValueKind::Constant {
+                                            val: LlvmConstant::Int(iv),
+                                            ..
+                                        }) => {
+                                            let u = *iv as u32;
+                                            if u < max_idx {
+                                                u
+                                            } else {
+                                                0xFFFF_FFFF
+                                            }
+                                        }
+                                        Some(LlvmValueKind::Constant {
+                                            val: LlvmConstant::Null,
+                                            ..
+                                        }) => 0,
+                                        _ => 0xFFFF_FFFF,
+                                    };
+                                    lanes.push(idx);
+                                }
+                            }
+                            LlvmConstant::Null => {
+                                lanes.resize(out_len, 0);
+                            }
+                            LlvmConstant::Undef => {
+                                lanes.resize(out_len, 0xFFFF_FFFF);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                while lanes.len() < out_len {
+                    lanes.push((lanes.len() as u32).min(max_idx.saturating_sub(1)));
+                }
+                let out = self.spv.alloc();
+                let mut ops = Vec::with_capacity(4 + lanes.len());
+                ops.push(spv_ty);
+                ops.push(out);
+                ops.push(v1_id);
+                ops.push(v2_id);
+                ops.extend_from_slice(&lanes);
+                SpvEmitter::inst(&mut self.spv.body, OP_VECTOR_SHUFFLE, &ops);
                 self.val_map.insert(
                     *res_id,
                     DxilLoweredVal::Scalar {

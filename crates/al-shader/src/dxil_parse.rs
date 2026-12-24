@@ -139,6 +139,13 @@ pub(super) enum IrInstruction {
         elt: usize,
         idx: usize,
     },
+    ShuffleVec {
+        res_id: usize,
+        ty: usize,
+        v1: usize,
+        v2: usize,
+        mask: usize,
+    },
     Alloca {
         res_id: usize,
         elem_ty: usize,
@@ -348,6 +355,7 @@ pub(super) struct ParsedDxilModule {
     pub(super) stage: ShaderStage,
     pub(super) sm_major: u8,
     pub(super) sm_minor: u8,
+    pub(super) shader_flags: u64,
     pub(super) workgroup_size: [u32; 3],
     pub(super) gs_state: Option<DxilGsState>,
     pub(super) hs_state: Option<DxilHsState>,
@@ -823,6 +831,7 @@ pub(super) struct ExtractedDxilMeta {
     pub(super) stage: ShaderStage,
     pub(super) sm_major: u8,
     pub(super) sm_minor: u8,
+    pub(super) shader_flags: u64,
     pub(super) workgroup_size: [u32; 3],
     pub(super) gs_state: Option<DxilGsState>,
     pub(super) hs_state: Option<DxilHsState>,
@@ -848,6 +857,7 @@ pub(super) fn extract_dxil_metadata(
 ) -> ExtractedDxilMeta {
     let mut stage = header_hint.map_or(ShaderStage::Fragment, |h| h.0);
     let mut sm_major = header_hint.map_or(6, |h| h.1);
+    let mut shader_flags = 0u64;
     let mut sm_minor = header_hint.map_or(0, |h| h.2);
 
     if let Some(sm_nodes) = named_metadata.get("dx.shaderModel") {
@@ -931,7 +941,12 @@ pub(super) fn extract_dxil_metadata(
                 let mut i = 0usize;
                 while i + 1 < props.len() {
                     let tag = md_as_int(metadata, values, props[i]);
-                    if tag == Some(4) {
+                    if tag == Some(0) {
+                        // DXIL kDxilShaderFlagsTag (64-bit bitmask; bit 3 = 0x8 is EarlyDepthStencil)
+                        if let Some(flags) = md_as_int(metadata, values, props[i + 1]) {
+                            shader_flags |= flags as u64;
+                        }
+                    } else if tag == Some(4) {
                         if let Some(nt) = md_as_node(metadata, props[i + 1]) {
                             let x = md_as_int(metadata, values, nt.first().copied().flatten())
                                 .unwrap_or(1)
@@ -1197,6 +1212,7 @@ pub(super) fn extract_dxil_metadata(
         stage,
         sm_major,
         sm_minor,
+        shader_flags,
         workgroup_size,
         gs_state,
         hs_state,
@@ -1911,7 +1927,7 @@ pub(super) fn parse_function_block(
                             use_relative,
                             &mut values,
                         )?;
-                        let _v2 = read_plain_val(
+                        let v2 = read_plain_val(
                             &rec.ops,
                             &mut c,
                             cur_val_id,
@@ -1919,10 +1935,44 @@ pub(super) fn parse_function_block(
                             v1_ty,
                             &mut values,
                         )?;
+                        let (mask, mask_ty) = read_val_type_pair(
+                            &rec.ops,
+                            &mut c,
+                            cur_val_id,
+                            use_relative,
+                            &mut values,
+                        )?;
+                        let res_ty = match (types.get(v1_ty).cloned(), types.get(mask_ty).cloned())
+                        {
+                            (
+                                Some(LlvmType::Vector { elem, .. }),
+                                Some(LlvmType::Vector { len: mask_len, .. }),
+                            ) => {
+                                if let Some(idx) = types.iter().position(|t| {
+                                    matches!(t, LlvmType::Vector { len, elem: e } if *len == mask_len && *e == elem)
+                                }) {
+                                    idx
+                                } else {
+                                    let idx = types.len();
+                                    types.push(LlvmType::Vector {
+                                        len: mask_len,
+                                        elem,
+                                    });
+                                    idx
+                                }
+                            }
+                            _ => v1_ty,
+                        };
                         let res_id = cur_val_id;
                         cur_val_id += 1;
-                        push_inst_value(&mut values, res_id, v1_ty)?;
-                        let _ = v1;
+                        push_inst_value(&mut values, res_id, res_ty)?;
+                        blocks[cur_bb].push(IrInstruction::ShuffleVec {
+                            res_id,
+                            ty: res_ty,
+                            v1,
+                            v2,
+                            mask,
+                        });
                     }
                     FUNC_CODE_INST_ALLOCA => {
                         let ty0 = *rec.ops.first().unwrap_or(&0) as usize;
@@ -2545,6 +2595,7 @@ pub(super) fn parse_dxil_module_for_entry(
         mut stage,
         sm_major,
         sm_minor,
+        shader_flags,
         workgroup_size,
         gs_state,
         hs_state,
@@ -2657,6 +2708,7 @@ pub(super) fn parse_dxil_module_for_entry(
             stage,
             sm_major,
             sm_minor,
+            shader_flags,
             workgroup_size,
             gs_state,
             hs_state,

@@ -2995,6 +2995,7 @@ mod tests {
                 stage: ShaderStage::Compute,
                 sm_major: 6,
                 sm_minor: 0,
+                shader_flags: 0,
                 workgroup_size: [1, 1, 1],
                 gs_state: None,
                 hs_state: None,
