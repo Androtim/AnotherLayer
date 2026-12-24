@@ -11,7 +11,10 @@ pub use abba::{
     MIN_ABBA_PAIRS,
 };
 use al_core::{AlError, FlightRecorder, TelemetrySnapshot};
-pub use frame_pacer::{FramePaceStats, FramePaceTarget, FramePacer, PacedFrameSample};
+pub use frame_pacer::{
+    FramePaceStats, FramePaceTarget, FramePacer, PacedFrameSample, DEFAULT_MAX_HISTORY_SAMPLES,
+    MAX_HISTORY_SAMPLES_CAP,
+};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -101,6 +104,9 @@ pub fn compute_frame_stats(frame_times_ms: &[f64]) -> Result<FrameStats, AlError
         || one_percent_low_fps <= 0.0
         || !point_one_percent_low_fps.is_finite()
         || point_one_percent_low_fps <= 0.0
+        || !std_dev_ms.is_finite()
+        || std_dev_ms < 0.0
+        || !stability_score.is_finite()
     {
         return Err(AlError::invalid_input(
             "al-bench",
@@ -322,13 +328,14 @@ impl BenchmarkReport {
         if width == 0 || height == 0 {
             return Err(AlError::parse("al-bench", "width and height must be > 0"));
         }
-        let qpc_utc_drift_ms = get_f64(obj, "qpc_utc_drift_ms")?;
-        if qpc_utc_drift_ms < 0.0 {
+        let raw_drift = get_f64(obj, "qpc_utc_drift_ms")?;
+        if raw_drift < 0.0 {
             return Err(AlError::parse(
                 "al-bench",
                 "qpc_utc_drift_ms must be >= 0.0",
             ));
         }
+        let qpc_utc_drift_ms = if raw_drift == 0.0 { 0.0 } else { raw_drift };
 
         let stats_obj = obj
             .get("stats")
@@ -517,6 +524,18 @@ pub fn assert_valid_orvia_knowledge_json(input: &str) -> Result<(), AlError> {
     Ok(())
 }
 
+/// Validates that `input` is a single syntactically valid RFC 8259 JSON value
+/// within bounded nesting depth, node count, and input size limits.
+pub fn validate_json_syntax(input: &str) -> Result<(), AlError> {
+    let mut parser = JsonParser::new(input);
+    let _ = parser.parse_value()?;
+    parser.skip_ws();
+    if !parser.is_eof() {
+        return Err(AlError::parse("al-bench", "trailing characters after JSON"));
+    }
+    Ok(())
+}
+
 fn escape_json(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -526,6 +545,9 @@ fn escape_json(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\x7f' => out.push_str("\\u007f"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
             c if (c as u32) < 0x20 => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
@@ -537,6 +559,7 @@ fn escape_json(s: &str) -> String {
 
 const MAX_JSON_DEPTH: usize = 128;
 const MAX_JSON_NODES: usize = 500_000;
+const MAX_JSON_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 enum JsonVal {
@@ -705,6 +728,12 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<JsonVal, AlError> {
+        if self.bytes.len() > MAX_JSON_INPUT_BYTES {
+            return Err(AlError::parse(
+                "al-bench",
+                "JSON input size exceeds maximum limit",
+            ));
+        }
         self.nodes = self.nodes.saturating_add(1);
         if self.nodes > MAX_JSON_NODES {
             return Err(AlError::parse(

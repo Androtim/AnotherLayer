@@ -91,11 +91,11 @@ impl AbbaConfig {
                 ),
             ));
         }
-        if self.benchmark_id.trim().is_empty()
-            || self.metric_name.trim().is_empty()
-            || self.metric_unit.trim().is_empty()
-            || self.label_a.trim().is_empty()
-            || self.label_b.trim().is_empty()
+        if !has_visible_content(&self.benchmark_id)
+            || !has_visible_content(&self.metric_name)
+            || !has_visible_content(&self.metric_unit)
+            || !has_visible_content(&self.label_a)
+            || !has_visible_content(&self.label_b)
         {
             return Err(AlError::invalid_input(
                 "al-bench::abba",
@@ -482,7 +482,7 @@ where
     FB: FnMut(usize, u8) -> Result<f64, AlError>,
 {
     config.validate()?;
-    let mut pairs = Vec::with_capacity(config.pairs_n);
+    let mut pairs = Vec::with_capacity(config.pairs_n.min(4096));
     for pair_idx in 0..config.pairs_n {
         let a1 = run_a(pair_idx, 0)?;
         let b1 = run_b(pair_idx, 0)?;
@@ -769,7 +769,7 @@ fn student_t_crit_95(df: usize) -> f64 {
 }
 
 fn compute_paired_mean_ci95(mean: f64, std_dev: f64, n: usize) -> ConfidenceInterval95 {
-    if n < 2 || std_dev == 0.0 || !std_dev.is_finite() {
+    if n < 2 || std_dev <= 0.0 || !std_dev.is_finite() {
         let clean = finite_or_zero(mean);
         return ConfidenceInterval95 {
             low: clean,
@@ -799,8 +799,12 @@ fn compute_welch_t(
     n_b: usize,
 ) -> (Option<f64>, f64) {
     let default_df = n_a.saturating_add(n_b).saturating_sub(2).max(1) as f64;
+    if n_a < 2 || n_b < 2 || !std_a.is_finite() || !std_b.is_finite() || std_a < 0.0 || std_b < 0.0
+    {
+        return (None, default_df);
+    }
     let scale = std_a.max(std_b);
-    if n_a < 2 || n_b < 2 || scale == 0.0 || !scale.is_finite() {
+    if scale <= 0.0 || !scale.is_finite() {
         return (None, default_df);
     }
     let sa = std_a / scale;
@@ -961,6 +965,10 @@ fn exact_median_sorted(sorted: &[f64]) -> f64 {
     } else {
         safe_midpoint(sorted[n / 2 - 1], sorted[n / 2])
     }
+}
+
+fn has_visible_content(s: &str) -> bool {
+    s.chars().any(|c| !c.is_whitespace() && !c.is_control())
 }
 
 fn sanitize_slug(raw: &str) -> String {

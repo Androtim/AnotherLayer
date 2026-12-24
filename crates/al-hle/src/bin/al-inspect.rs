@@ -42,6 +42,8 @@ const MAX_PRINTED_EXPORTS: usize = 32;
 const MAX_PRINTED_RESOURCE_TYPES: usize = 24;
 const MAX_PRINTED_DELAY_DLLS: usize = 32;
 const MAX_PRINTED_DELAY_SYMBOLS: usize = 5;
+const MAX_DISPLAY_TEXT_CHARS: usize = 256;
+const MAX_INSPECT_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
 const USAGE: &str = "Usage: al-inspect <pe64-file> [--exports] [--debug] [--resources] [--load-config] [--delay-imports] [--all-pe] [--json <summary.json>] [--jsonl <flight_log.jsonl>] [--orvia <record.json>]";
 
@@ -118,6 +120,37 @@ struct CliOptions {
     show_delay_imports: bool,
 }
 
+fn validate_output_path_arg(flag: &str, value: &str) -> Result<PathBuf, String> {
+    if value.trim().is_empty() || value.starts_with('-') || value.contains('\0') {
+        return Err(format!("{flag} requires a valid output path"));
+    }
+    Ok(PathBuf::from(value))
+}
+
+fn sanitize_display_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_DISPLAY_TEXT_CHARS));
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.chars().count() >= MAX_DISPLAY_TEXT_CHARS {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn sanitize_name_label(raw: &str) -> String {
+    let base = sanitize_label(raw);
+    let cleaned = sanitize_display_text(&base);
+    if cleaned.trim().is_empty() {
+        "unnamed".to_owned()
+    } else {
+        cleaned
+    }
+}
+
 fn parse_args() -> Result<CliOptions, String> {
     parse_args_from(env::args().skip(1))
 }
@@ -158,24 +191,36 @@ where
                 show_delay_imports = true;
             }
             "--json" => {
+                if json_out.is_some() {
+                    return Err("duplicate --json option".to_owned());
+                }
                 i += 1;
                 let p = args.get(i).ok_or("--json requires an output path")?;
-                json_out = Some(PathBuf::from(p));
+                json_out = Some(validate_output_path_arg("--json", p)?);
             }
             "--jsonl" => {
+                if jsonl_out.is_some() {
+                    return Err("duplicate --jsonl option".to_owned());
+                }
                 i += 1;
                 let p = args.get(i).ok_or("--jsonl requires an output path")?;
-                jsonl_out = Some(PathBuf::from(p));
+                jsonl_out = Some(validate_output_path_arg("--jsonl", p)?);
             }
             "--orvia" => {
+                if orvia_out.is_some() {
+                    return Err("duplicate --orvia option".to_owned());
+                }
                 i += 1;
                 let p = args.get(i).ok_or("--orvia requires an output path")?;
-                orvia_out = Some(PathBuf::from(p));
+                orvia_out = Some(validate_output_path_arg("--orvia", p)?);
             }
             arg if arg.starts_with('-') => {
                 return Err(format!("unknown option `{arg}`"));
             }
             path_arg => {
+                if path_arg.trim().is_empty() || path_arg.contains('\0') {
+                    return Err("invalid input PE64 file path".to_owned());
+                }
                 if input_path.is_some() {
                     return Err("only one input PE64 path may be specified".to_owned());
                 }
@@ -205,7 +250,14 @@ fn format_resource_type(res_type: &ResourceId) -> String {
             .iter()
             .find_map(|(known_id, label)| (*known_id == *id).then(|| format!("{label} (#{id})")))
             .unwrap_or_else(|| format!("#{id}")),
-        ResourceId::Name(name) => name.clone(),
+        ResourceId::Name(name) => {
+            let cleaned = sanitize_display_text(name);
+            if cleaned.is_empty() {
+                "<unnamed>".to_owned()
+            } else {
+                cleaned
+            }
+        }
     }
 }
 
@@ -220,7 +272,7 @@ fn append_exports_report(out: &mut String, bytes: &[u8], pe: &Pe64Image) -> Resu
     let dll_label = if dir.dll_name.is_empty() {
         "<unnamed>".to_owned()
     } else {
-        sanitize_label(&dir.dll_name)
+        sanitize_name_label(&dir.dll_name)
     };
     let forwarded_count = dir.forwarded_entries().count();
     let _ = writeln!(
@@ -234,14 +286,29 @@ fn append_exports_report(out: &mut String, bytes: &[u8], pe: &Pe64Image) -> Resu
 
     for entry in dir.entries.iter().take(MAX_PRINTED_EXPORTS) {
         let name_desc = match &entry.name {
-            Some(name) if entry.aliases.is_empty() => name.clone(),
-            Some(name) => format!("{name} (aliases: {})", entry.aliases.join(", ")),
+            Some(name) if entry.aliases.is_empty() => sanitize_display_text(name),
+            Some(name) => {
+                let safe_aliases: Vec<String> = entry
+                    .aliases
+                    .iter()
+                    .map(|a| sanitize_display_text(a))
+                    .collect();
+                format!(
+                    "{} (aliases: {})",
+                    sanitize_display_text(name),
+                    safe_aliases.join(", ")
+                )
+            }
             None => "<ordinal-only>".to_owned(),
         };
         let target_desc = match &entry.target {
             ExportTarget::LocalRva(rva) => format!("rva=0x{rva:08x}"),
             ExportTarget::Forwarded { dll, symbol } => {
-                format!("-> {}.{symbol}", sanitize_label(dll))
+                format!(
+                    "-> {}.{}",
+                    sanitize_name_label(dll),
+                    sanitize_display_text(&symbol.to_string())
+                )
             }
         };
         let _ = writeln!(out, "    #{} {name_desc} [{target_desc}]", entry.ordinal);
@@ -282,11 +349,11 @@ fn append_debug_report(out: &mut String, bytes: &[u8], pe: &Pe64Image) -> Result
         if let Some(rsds) = &entry.codeview {
             saw_codeview = true;
             // Privacy boundary: always print `telemetry_pdb_name()` (stripped basename), never `pdb_path`.
-            let pdb_name = rsds.telemetry_pdb_name();
+            let pdb_name = sanitize_display_text(rsds.telemetry_pdb_name());
             let pdb_label = if pdb_name.is_empty() {
                 "<empty>"
             } else {
-                pdb_name
+                pdb_name.as_str()
             };
             let _ = writeln!(
                 out,
@@ -457,7 +524,7 @@ fn format_security_cookie(bytes: &[u8], pe: &Pe64Image, lc: &LoadConfig64) -> St
                 .security_cookie_rva(pe.optional.image_base)
                 .and_then(|rva| u32::try_from(rva).ok())
                 .and_then(|rva| pe.rva_to_file_offset(rva))
-                .and_then(|off| bytes.get(off..off + 8))
+                .and_then(|off| off.checked_add(8).and_then(|end| bytes.get(off..end)))
                 .and_then(|slice| slice.try_into().ok())
                 .map(u64::from_le_bytes);
             match slot_value {
@@ -508,7 +575,7 @@ fn append_load_config_report(out: &mut String, bytes: &[u8], pe: &Pe64Image) -> 
 
 fn format_import_symbol(symbol: &ImportSymbol) -> String {
     match symbol {
-        ImportSymbol::ByName { name, .. } => name.clone(),
+        ImportSymbol::ByName { name, .. } => sanitize_display_text(name),
         ImportSymbol::ByOrdinal(ordinal) => format!("#{ordinal}"),
     }
 }
@@ -525,7 +592,9 @@ fn append_delay_imports_report(
         return Ok(());
     }
 
-    let total_symbols: usize = descriptors.iter().map(|d| d.entries.len()).sum();
+    let total_symbols: usize = descriptors
+        .iter()
+        .fold(0usize, |acc, d| acc.saturating_add(d.entries.len()));
     let _ = writeln!(
         out,
         "  Delay Imports: {} DLLs ({total_symbols} symbols)",
@@ -536,7 +605,7 @@ fn append_delay_imports_report(
         let dll_label = if desc.dll_name.is_empty() {
             "<unnamed>".to_owned()
         } else {
-            sanitize_label(&desc.dll_name)
+            sanitize_name_label(&desc.dll_name)
         };
         let mode = if desc.uses_rva() { "RVA" } else { "VA" };
         let sym_count = desc.entries.len();
@@ -579,6 +648,12 @@ fn inspect_pe_bytes(
     safe_name: &str,
     opts: &CliOptions,
 ) -> Result<(String, FlightRecorder), String> {
+    if (bytes.len() as u64) > MAX_INSPECT_FILE_BYTES {
+        return Err(format!(
+            "al-inspect: input exceeds maximum allowed size ({MAX_INSPECT_FILE_BYTES} bytes)"
+        ));
+    }
+    let safe_name = sanitize_name_label(safe_name);
     let pe =
         Pe64Image::parse(bytes).map_err(|err| format!("al-inspect: PE64 parse error: {err}"))?;
 
@@ -622,6 +697,14 @@ fn inspect_pe_bytes(
         pe.imports.len(),
         hle_audit.total_imports
     );
+    let covered_pct = {
+        let pct = hle_audit.covered_ratio() * 100.0;
+        if pct.is_finite() {
+            pct.clamp(0.0, 100.0)
+        } else {
+            0.0
+        }
+    };
     let _ = writeln!(
         out,
         "  HLE Coverage: native_forward={}  hle_implemented={}  hle_stubbed={}  unsupported={}  covered={:.1}%",
@@ -629,19 +712,19 @@ fn inspect_pe_bytes(
         hle_audit.hle_implemented,
         hle_audit.hle_stubbed,
         hle_audit.unsupported,
-        hle_audit.covered_ratio() * 100.0
+        covered_pct
     );
     for dll in hle_audit.per_dll.iter().filter(|d| d.unsupported > 0) {
         let _ = writeln!(
             out,
             "    [unsupported] {}: {} / {} (sample: {})",
-            dll.dll_name,
+            sanitize_name_label(&dll.dll_name),
             dll.unsupported,
             dll.total,
             dll.unsupported_symbols
                 .iter()
                 .take(5)
-                .cloned()
+                .map(|s| sanitize_display_text(s))
                 .collect::<Vec<_>>()
                 .join(", ")
         );
@@ -701,7 +784,14 @@ fn inspect_pe_bytes(
 }
 
 fn run_inspect_with_options(opts: &CliOptions) -> Result<String, String> {
-    let safe_name = sanitize_label(&opts.input_path.to_string_lossy());
+    let safe_name = sanitize_name_label(&opts.input_path.to_string_lossy());
+    let meta = fs::metadata(&opts.input_path)
+        .map_err(|err| format!("al-inspect: failed to stat `{safe_name}`: {err}"))?;
+    if meta.len() > MAX_INSPECT_FILE_BYTES {
+        return Err(format!(
+            "al-inspect: `{safe_name}` exceeds maximum allowed size ({MAX_INSPECT_FILE_BYTES} bytes)"
+        ));
+    }
     let bytes = fs::read(&opts.input_path)
         .map_err(|err| format!("al-inspect: failed to read `{safe_name}`: {err}"))?;
 
@@ -1870,5 +1960,174 @@ mod tests {
         assert!(!orvia_json.contains("al_inspect_entry103"));
 
         let _ = fs::remove_dir_all(&unique_dir);
+    }
+
+    #[test]
+    fn entry840_al_inspect_cli_and_control_char_sanitization_regressions() {
+        // Reject empty, flag-like, NUL, and duplicate output path flags.
+        for bad_args in [
+            vec!["bin.dll", "--json", ""],
+            vec!["bin.dll", "--json", "   "],
+            vec!["bin.dll", "--json", "--exports"],
+            vec!["bin.dll", "--json", "a\0b.json"],
+            vec!["bin.dll", "--jsonl", ""],
+            vec!["bin.dll", "--orvia", "--debug"],
+            vec!["bin.dll", "--json", "a.json", "--json", "b.json"],
+            vec!["bin.dll", "--jsonl", "a.jsonl", "--jsonl", "b.jsonl"],
+            vec!["bin.dll", "--orvia", "a.json", "--orvia", "b.json"],
+            vec!["   "],
+            vec!["bad\0file.dll"],
+        ] {
+            assert!(
+                parse_args_from(bad_args.clone()).is_err(),
+                "must reject {bad_args:?}"
+            );
+        }
+
+        // Control chars and path prefixes in safe_name are stripped cleanly.
+        let minimal_pe = build_synthetic_pe64(&[0u8; 16], None, None, None, None);
+        let (report, _) = inspect_pe_bytes(
+            &minimal_pe,
+            "C:\\Users\\PrivateDev\\\x1b[31msecret\x07.dll",
+            &base_opts(),
+        )
+        .expect("inspect succeeds");
+        assert!(report.contains("AnotherLayer PE64 Audit: [31msecret.dll"));
+        assert!(!report.contains("PrivateDev"));
+        assert!(!report.contains('\x1b'));
+        assert!(!report.contains('\x07'));
+
+        // Control-only name falls back to "unnamed".
+        let (unnamed_report, _) =
+            inspect_pe_bytes(&minimal_pe, "\x00\x01\x1b\r\n", &base_opts()).expect("unnamed ok");
+        assert!(unnamed_report.contains("AnotherLayer PE64 Audit: unnamed\n"));
+    }
+
+    #[test]
+    fn entry840_fuzz_1000_inspect_pe_bytes_and_cli_args() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+            fn next_usize(&mut self, bound: usize) -> usize {
+                if bound == 0 {
+                    0
+                } else {
+                    (self.next_u64() as usize) % bound
+                }
+            }
+        }
+
+        let (rich_pe, _, _) = build_rich_synthetic_pe(true);
+        let mut rng = SplitMix64(0x0840_1459_EC70_F022);
+        let flag_pool = [
+            "--exports",
+            "--debug",
+            "--resources",
+            "--load-config",
+            "--delay-imports",
+            "--all-pe",
+            "--json",
+            "--jsonl",
+            "--orvia",
+            "--bogus",
+            "-h",
+            "--help",
+            "",
+            "   ",
+            "bad\0.dll",
+            "valid.dll",
+            "out.json",
+        ];
+
+        let mut ok_pe_cases = 0usize;
+        for case_idx in 0..1_000usize {
+            // 1. Fuzz CLI argument parsing across 1,000 adversarial flag combinations.
+            let argc = rng.next_usize(9);
+            let mut cli_args = Vec::with_capacity(argc);
+            for _ in 0..argc {
+                cli_args.push(flag_pool[rng.next_usize(flag_pool.len())]);
+            }
+            let _ = parse_args_from(cli_args);
+
+            // 2. Fuzz inspect_pe_bytes across empty, random, truncated, and bit-flipped PE64 images.
+            let bytes: Vec<u8> = match case_idx % 5 {
+                0 => Vec::new(),
+                1 => {
+                    let len = rng.next_usize(512);
+                    (0..len).map(|_| (rng.next_u64() & 0xFF) as u8).collect()
+                }
+                2 => {
+                    let cut = rng.next_usize(rich_pe.len() + 1);
+                    rich_pe[..cut].to_vec()
+                }
+                3 => {
+                    let mut mutated = rich_pe.clone();
+                    let flips = 1 + rng.next_usize(24);
+                    for _ in 0..flips {
+                        let idx = rng.next_usize(mutated.len());
+                        mutated[idx] ^= ((rng.next_u64() & 0xFF) as u8).max(1);
+                    }
+                    mutated
+                }
+                _ => {
+                    let mut mutated = rich_pe.clone();
+                    let flips = 1 + rng.next_usize(6);
+                    for _ in 0..flips {
+                        // Target PE headers / data directories / section headers specifically.
+                        let idx = rng.next_usize(mutated.len().min(0x400));
+                        mutated[idx] = (rng.next_u64() & 0xFF) as u8;
+                    }
+                    mutated
+                }
+            };
+
+            let opts = CliOptions {
+                input_path: PathBuf::from("fuzz.dll"),
+                json_out: None,
+                jsonl_out: None,
+                orvia_out: None,
+                show_exports: (case_idx & 1) == 0,
+                show_debug: (case_idx & 2) == 0,
+                show_resources: (case_idx & 4) == 0,
+                show_load_config: (case_idx & 8) == 0,
+                show_delay_imports: (case_idx & 16) == 0,
+            };
+            let adv_name = match case_idx % 4 {
+                0 => "C:\\Users\\PrivateDev\\fuzz\x1b[31m.dll",
+                1 => "/home/secret/fuzz\x00\x07.exe",
+                2 => "\r\n\t\x7f",
+                _ => "normal_mod.dll",
+            };
+
+            if let Ok((report, recorder)) = inspect_pe_bytes(&bytes, adv_name, &opts) {
+                ok_pe_cases += 1;
+                assert!(report.starts_with("AnotherLayer PE64 Audit: "));
+                assert!(!report.contains("PrivateDev"));
+                assert!(!report.contains("/home/secret/"));
+                assert!(!report.contains("NaN"));
+                assert!(!report.contains("inf"));
+                assert!(
+                    !report
+                        .chars()
+                        .any(|c| c.is_control() && c != '\n' && c != '\t'),
+                    "case {case_idx} leaked control char in report"
+                );
+                let snap = recorder.snapshot(16);
+                let summary_json = snap.to_summary_json();
+                let orvia_json = snap.to_orvia_knowledge_record_json();
+                assert!(!summary_json.contains("PrivateDev"));
+                assert!(!orvia_json.contains("PrivateDev"));
+            }
+        }
+        assert!(
+            ok_pe_cases > 0,
+            "expected at least some mutated PE64 cases to parse and exercise full reporting"
+        );
     }
 }

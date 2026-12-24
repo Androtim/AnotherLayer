@@ -18,6 +18,12 @@ const MAX_SPIN_MARGIN_NS: u64 = 4_000_000; // 4.0 ms
 const OVERSHOOT_THRESHOLD_NS: u64 = 200_000; // 0.2 ms
 const MODAL_STALL_THRESHOLD_NS: u64 = 250_000_000; // 250 ms OS modal drag / focus stall
 
+/// Default bounded frametime history window size to prevent unbounded growth in long sessions.
+pub const DEFAULT_MAX_HISTORY_SAMPLES: usize = 65_536;
+
+/// Hard upper cap on configurable frametime history window size.
+pub const MAX_HISTORY_SAMPLES_CAP: usize = 1_000_000;
+
 /// Supported frame-rate pacing targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FramePaceTarget {
@@ -212,14 +218,22 @@ pub struct FramePacer {
     last_present: Instant,
     frame_index: u64,
     overshoot_frames: usize,
+    max_history_samples: usize,
     frame_times_ms: Vec<f64>,
     timer: os_timer::HighResSleepTimer,
 }
 
 impl FramePacer {
-    /// Creates a new `FramePacer` anchored at the current instant.
+    /// Creates a new `FramePacer` anchored at the current instant with the default bounded history cap.
     #[must_use]
     pub fn new(target: FramePaceTarget) -> Self {
+        Self::with_max_history(target, DEFAULT_MAX_HISTORY_SAMPLES)
+    }
+
+    /// Creates a new `FramePacer` with a bounded frametime history cap (clamped to `1..=MAX_HISTORY_SAMPLES_CAP`).
+    #[must_use]
+    pub fn with_max_history(target: FramePaceTarget, max_history_samples: usize) -> Self {
+        let cap = max_history_samples.clamp(1, MAX_HISTORY_SAMPLES_CAP);
         let now = Instant::now();
         Self {
             target,
@@ -229,9 +243,88 @@ impl FramePacer {
             last_present: now,
             frame_index: 0,
             overshoot_frames: 0,
-            frame_times_ms: Vec::with_capacity(256),
+            max_history_samples: cap,
+            frame_times_ms: Vec::with_capacity(cap.min(256)),
             timer: os_timer::HighResSleepTimer::new(),
         }
+    }
+
+    /// Updates the bounded history window cap (clamped to `1..=MAX_HISTORY_SAMPLES_CAP`)
+    /// and trims oldest samples if the current history exceeds the new cap.
+    pub fn set_max_history_samples(&mut self, max_history_samples: usize) {
+        self.max_history_samples = max_history_samples.clamp(1, MAX_HISTORY_SAMPLES_CAP);
+        if self.frame_times_ms.len() > self.max_history_samples {
+            let excess = self.frame_times_ms.len() - self.max_history_samples;
+            self.frame_times_ms.drain(..excess);
+        }
+    }
+
+    /// Returns the configured maximum number of frametime samples retained in history.
+    #[must_use]
+    pub const fn max_history_samples(&self) -> usize {
+        self.max_history_samples
+    }
+
+    /// Returns the total number of frames recorded since creation or the last reset.
+    #[must_use]
+    pub const fn frame_index(&self) -> u64 {
+        self.frame_index
+    }
+
+    /// Returns the saturating count of frames whose overshoot exceeded the pacing threshold.
+    #[must_use]
+    pub const fn overshoot_frames(&self) -> usize {
+        self.overshoot_frames
+    }
+
+    /// Returns the current closed-loop spin-tail margin in nanoseconds.
+    #[must_use]
+    pub const fn spin_margin_ns(&self) -> u64 {
+        self.spin_margin_ns
+    }
+
+    /// Computes a safe elapsed nanosecond delta between two monotonic `u64` timestamps,
+    /// clamping backward or equal timestamps to `0` without underflow.
+    #[must_use]
+    pub const fn safe_monotonic_delta_ns(prev_ns: u64, curr_ns: u64) -> u64 {
+        curr_ns.saturating_sub(prev_ns)
+    }
+
+    /// Updates the closed-loop spin-tail margin from a single wake observation and returns
+    /// the clamped margin in nanoseconds (`MIN_SPIN_MARGIN_NS..=MAX_SPIN_MARGIN_NS`).
+    pub fn adapt_spin_margin_from_wake(&mut self, slept_past_deadline: bool, delta_ns: u64) -> u64 {
+        if slept_past_deadline {
+            self.spin_margin_ns = self
+                .spin_margin_ns
+                .saturating_add(delta_ns.min(750_000))
+                .clamp(MIN_SPIN_MARGIN_NS, MAX_SPIN_MARGIN_NS);
+        } else if delta_ns > self.spin_margin_ns / 2 && self.spin_margin_ns > MIN_SPIN_MARGIN_NS {
+            self.spin_margin_ns = self
+                .spin_margin_ns
+                .saturating_sub(25_000)
+                .clamp(MIN_SPIN_MARGIN_NS, MAX_SPIN_MARGIN_NS);
+        }
+        self.spin_margin_ns
+    }
+
+    fn effective_modal_stall_threshold_ns(&self) -> u64 {
+        MODAL_STALL_THRESHOLD_NS.max(self.target.frame_period_ns().saturating_mul(4))
+    }
+
+    fn push_history_sample(&mut self, frametime_ms: f64) {
+        if !frametime_ms.is_finite() || frametime_ms <= 0.0 {
+            return;
+        }
+        let excess = self
+            .frame_times_ms
+            .len()
+            .saturating_add(1)
+            .saturating_sub(self.max_history_samples);
+        if excess > 0 {
+            let drain_len = excess.min(self.frame_times_ms.len());
+            self.frame_times_ms.drain(..drain_len);
+        }
+        self.frame_times_ms.push(frametime_ms);
     }
 
     /// Configures whether presentation is already hardware-paced (e.g. `PresentMode::Fifo` VSync).
@@ -300,35 +393,41 @@ impl FramePacer {
 
         let mut slept_ns = 0u64;
         if before_wait < target_deadline {
-            let remaining =
-                u64::try_from((target_deadline - before_wait).as_nanos()).unwrap_or(u64::MAX);
+            let remaining = u64::try_from(
+                target_deadline
+                    .saturating_duration_since(before_wait)
+                    .as_nanos(),
+            )
+            .unwrap_or(u64::MAX);
             if remaining > self.spin_margin_ns {
                 let sleep_dur = Duration::from_nanos(remaining - self.spin_margin_ns);
                 let sleep_start = Instant::now();
                 self.timer.sleep_coarse(sleep_dur);
                 let after_sleep = Instant::now();
-                slept_ns =
-                    u64::try_from((after_sleep - sleep_start).as_nanos()).unwrap_or(u64::MAX);
+                slept_ns = u64::try_from(
+                    after_sleep
+                        .saturating_duration_since(sleep_start)
+                        .as_nanos(),
+                )
+                .unwrap_or(u64::MAX);
 
                 // Closed-loop spin-margin adaptation based on actual sleep wake accuracy.
                 if after_sleep > target_deadline {
-                    let sleep_overshoot = u64::try_from((after_sleep - target_deadline).as_nanos())
-                        .unwrap_or(u64::MAX);
-                    self.spin_margin_ns = self
-                        .spin_margin_ns
-                        .saturating_add(sleep_overshoot.min(750_000))
-                        .min(MAX_SPIN_MARGIN_NS);
+                    let sleep_overshoot = u64::try_from(
+                        after_sleep
+                            .saturating_duration_since(target_deadline)
+                            .as_nanos(),
+                    )
+                    .unwrap_or(u64::MAX);
+                    let _ = self.adapt_spin_margin_from_wake(true, sleep_overshoot);
                 } else {
-                    let headroom = u64::try_from((target_deadline - after_sleep).as_nanos())
-                        .unwrap_or(u64::MAX);
-                    if headroom > self.spin_margin_ns / 2
-                        && self.spin_margin_ns > MIN_SPIN_MARGIN_NS
-                    {
-                        self.spin_margin_ns = self
-                            .spin_margin_ns
-                            .saturating_sub(25_000)
-                            .max(MIN_SPIN_MARGIN_NS);
-                    }
+                    let headroom = u64::try_from(
+                        target_deadline
+                            .saturating_duration_since(after_sleep)
+                            .as_nanos(),
+                    )
+                    .unwrap_or(u64::MAX);
+                    let _ = self.adapt_spin_margin_from_wake(false, headroom);
                 }
             }
         }
@@ -350,27 +449,19 @@ impl FramePacer {
         self.record_present_at(present, slept_ns, spun_ns, overshoot_ns, target_deadline)
     }
 
-    fn record_present_at(
+    /// Deterministically records a frame from a raw monotonic nanosecond delta (`frametime_ns`),
+    /// applying the same modal-stall filter, bounded history cap, and saturating counters as
+    /// [`FramePacer::pace_frame`] without sleeping.
+    pub fn record_frame_delta_ns(
         &mut self,
-        present: Instant,
+        frametime_ns: u64,
         slept_ns: u64,
         spun_ns: u64,
         overshoot_ns: u64,
-        target_deadline: Instant,
     ) -> PacedFrameSample {
-        let frametime_ns = u64::try_from(
-            present
-                .saturating_duration_since(self.last_present)
-                .as_nanos(),
-        )
-        .unwrap_or(u64::MAX);
         let frametime_ms = (frametime_ns.max(1) as f64) / 1_000_000.0;
-
-        if frametime_ns > MODAL_STALL_THRESHOLD_NS {
-            // Ignore OS modal window-drag / focus stalls (> 250 ms) so they do not poison
-            // 0.1% Low telemetry or leave the target clock permanently behind.
-            self.frame_anchor = present;
-            self.last_present = present;
+        let stall_threshold_ns = self.effective_modal_stall_threshold_ns();
+        if frametime_ns > stall_threshold_ns {
             let sample = PacedFrameSample {
                 frame_index: self.frame_index,
                 frametime_ms,
@@ -385,6 +476,43 @@ impl FramePacer {
 
         if !self.hardware_paced && overshoot_ns > OVERSHOOT_THRESHOLD_NS {
             self.overshoot_frames = self.overshoot_frames.saturating_add(1);
+        }
+        self.push_history_sample(frametime_ms);
+
+        let sample = PacedFrameSample {
+            frame_index: self.frame_index,
+            frametime_ms,
+            slept_us: slept_ns / 1_000,
+            spun_us: spun_ns / 1_000,
+            overshoot_us: overshoot_ns / 1_000,
+            spin_margin_us: self.spin_margin_ns / 1_000,
+        };
+        self.frame_index = self.frame_index.saturating_add(1);
+        sample
+    }
+
+    fn record_present_at(
+        &mut self,
+        present: Instant,
+        slept_ns: u64,
+        spun_ns: u64,
+        overshoot_ns: u64,
+        target_deadline: Instant,
+    ) -> PacedFrameSample {
+        let frametime_ns = u64::try_from(
+            present
+                .saturating_duration_since(self.last_present)
+                .as_nanos(),
+        )
+        .unwrap_or(u64::MAX);
+        let stall_threshold_ns = self.effective_modal_stall_threshold_ns();
+
+        if frametime_ns > stall_threshold_ns {
+            // Ignore OS modal window-drag / focus stalls so they do not poison
+            // 0.1% Low telemetry or leave the target clock permanently behind.
+            self.frame_anchor = present;
+            self.last_present = present;
+            return self.record_frame_delta_ns(frametime_ns, slept_ns, spun_ns, 0);
         }
 
         if self.hardware_paced {
@@ -402,18 +530,7 @@ impl FramePacer {
             };
         }
         self.last_present = present;
-        self.frame_times_ms.push(frametime_ms);
-
-        let sample = PacedFrameSample {
-            frame_index: self.frame_index,
-            frametime_ms,
-            slept_us: slept_ns / 1_000,
-            spun_us: spun_ns / 1_000,
-            overshoot_us: overshoot_ns / 1_000,
-            spin_margin_us: self.spin_margin_ns / 1_000,
-        };
-        self.frame_index = self.frame_index.saturating_add(1);
-        sample
+        self.record_frame_delta_ns(frametime_ns, slept_ns, spun_ns, overshoot_ns)
     }
 
     /// Computes summary pacing statistics (`avg_fps`, `p1_low_fps`, `p01_low_fps`, `jitter_pct`).
@@ -484,7 +601,7 @@ impl FramePacer {
     /// Helper for explicit sleep-free deterministic unit checks on any platform.
     #[allow(dead_code)]
     fn push_synthetic_sample_for_test(&mut self, frametime_ms: f64) {
-        self.frame_times_ms.push(frametime_ms);
+        self.push_history_sample(frametime_ms);
         self.frame_index = self.frame_index.saturating_add(1);
     }
 

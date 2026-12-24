@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+const MAX_LIVE_SECONDS: u64 = 86_400;
+
 const USAGE: &str = "Usage: al-evdev-probe [--live <seconds> [--device /dev/input/eventN]]
        al-evdev-probe --keyboard --device /dev/input/eventN --live <seconds>
        al-evdev-probe --rumble --device /dev/input/eventN
@@ -82,8 +84,12 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Options, Strin
             "--live" if live_seconds.is_some() => return Err("duplicate --live".into()),
             "--live" => {
                 let v = args.next().ok_or("--live requires a number of seconds")??;
-                let seconds = v.parse().map_err(|_| "--live expects whole seconds")?;
+                if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("--live expects whole seconds".into());
+                }
+                let seconds: u64 = v.parse().map_err(|_| "--live expects whole seconds")?;
                 if seconds == 0
+                    || seconds > MAX_LIVE_SECONDS
                     || Instant::now()
                         .checked_add(Duration::from_secs(seconds))
                         .is_none()
@@ -95,7 +101,10 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Options, Strin
             "--device" if device.is_some() => return Err("duplicate --device".into()),
             "--device" => {
                 let path = args.next().ok_or("--device requires a path")??;
-                if path.trim().is_empty() || path.starts_with('-') {
+                if path.trim().is_empty()
+                    || path.starts_with('-')
+                    || path.chars().any(char::is_control)
+                {
                     return Err("--device requires a path like /dev/input/eventN".into());
                 }
                 device = Some(PathBuf::from(path));
@@ -266,7 +275,7 @@ impl Activity {
     }
 
     fn observe(&mut self, pad: XInputGamepad, mut emit: impl FnMut(String)) {
-        self.reports += 1;
+        self.reports = self.reports.saturating_add(1);
         self.buttons_seen |= pad.buttons;
         let Some(previous) = &mut self.previous_buttons else {
             return;
@@ -326,12 +335,13 @@ fn probe(
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(seconds) {
         let mut result = Ok(());
-        events += poll(&mut |pad| {
+        let polled = poll(&mut |pad| {
             activity.observe(pad, |change| println!("[button] {change}"));
             if result.is_ok() {
                 result = push(pad).map(|_| ());
             }
         })? as u64;
+        events = events.saturating_add(polled);
         result?;
         std::thread::sleep(Duration::from_millis(8));
     }
@@ -642,5 +652,55 @@ mod tests {
             err.contains("per-device read ACL") && !err.contains("listed gamepad"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn entry840_evdev_probe_hardening_rejects_signed_huge_durations_control_paths_and_saturates() {
+        // Signed positive integers and durations above MAX_LIVE_SECONDS must be rejected.
+        for bad_dur in ["+1", "+10", " 5", "5 ", "86401", "999999999999"] {
+            assert!(
+                parse_args(["--live".into(), bad_dur.into()]).is_err(),
+                "must reject duration {bad_dur:?}"
+            );
+        }
+        assert!(matches!(
+            parse_args(["--live".into(), MAX_LIVE_SECONDS.to_string().into()]),
+            Ok(Options::Gamepad {
+                live_seconds: Some(s),
+                device: None
+            }) if s == MAX_LIVE_SECONDS
+        ));
+
+        // Control characters (NUL, LF, CR, ESC, DEL) in --device must be rejected.
+        for bad_dev in [
+            "/dev/input/event0\0",
+            "/dev/input/event0\n",
+            "/dev/input/event0\r",
+            "/dev/input/\x1b[31mevent0",
+            "/dev/input/event0\x7f",
+        ] {
+            assert!(
+                parse_args([
+                    "--live".into(),
+                    "1".into(),
+                    "--device".into(),
+                    bad_dev.into(),
+                ])
+                .is_err(),
+                "must reject control-char device {bad_dev:?}"
+            );
+        }
+
+        // Activity report counter saturates cleanly at u64::MAX instead of wrapping/panicking.
+        let mut activity = Activity::new(Source::Gamepad(XInputGamepad::default()));
+        activity.reports = u64::MAX;
+        activity.observe(
+            XInputGamepad {
+                buttons: XINPUT_GAMEPAD_A,
+                ..Default::default()
+            },
+            |_| {},
+        );
+        assert_eq!(activity.reports, u64::MAX);
     }
 }
