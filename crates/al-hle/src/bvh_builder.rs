@@ -16,6 +16,12 @@ use std::time::Instant;
 
 const AS_BUFFER_ALIGNMENT_BYTES: u64 = 256;
 const AS_SCRATCH_ALIGNMENT_BYTES: u64 = 256;
+/// Maximum number of active `XboxBvhBuilder` instances tracked concurrently.
+pub const MAX_BVH_BUILDERS: usize = 4096;
+/// Maximum number of acceleration structures tracked per builder instance.
+pub const MAX_TRACKED_AS_PER_BUILDER: usize = 65_536;
+/// Maximum number of items accepted in a single batched build or rehydrate call.
+pub const MAX_BVH_BATCH_SIZE: usize = 16_384;
 
 /// Opaque handle to an `XboxBvhBuilder` instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -117,10 +123,16 @@ struct BvhBuilderInstance {
 }
 
 /// Stateful runtime tracking `XboxBvhBuilder.dll` instances and built acceleration structures.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct BvhBuilderRuntime {
     next_id: u64,
     builders: BTreeMap<BvhBuilderHandle, BvhBuilderInstance>,
+}
+
+impl Default for BvhBuilderRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl BvhBuilderRuntime {
@@ -165,8 +177,22 @@ impl BvhBuilderRuntime {
             }
         }
 
+        if self.builders.len() >= MAX_BVH_BUILDERS {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::bvh_builder",
+                "active BvhBuilder instance limit reached",
+            ));
+        }
+
         let handle = BvhBuilderHandle(self.next_id);
-        self.next_id += 1;
+        self.next_id = self.next_id.checked_add(1).ok_or_else(|| {
+            AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::bvh_builder",
+                "BvhBuilderHandle space exhausted",
+            )
+        })?;
         self.builders.insert(
             handle,
             BvhBuilderInstance {
@@ -309,10 +335,10 @@ impl BvhBuilderRuntime {
         recorder: &FlightRecorder,
     ) -> Result<Option<FenceHandle>, AlError> {
         let start = Instant::now();
-        if batches.is_empty() {
+        if batches.is_empty() || batches.len() > MAX_BVH_BATCH_SIZE {
             return Err(AlError::invalid_input(
                 "hle::bvh_builder",
-                "BuildRaytracingAccelerationStructureBatched2X requires >= 1 batch",
+                "BuildRaytracingAccelerationStructureBatched2X requires 1..=MAX_BVH_BATCH_SIZE batches",
             ));
         }
         let builder = self.builders.get_mut(&handle).ok_or_else(|| {
@@ -322,6 +348,8 @@ impl BvhBuilderRuntime {
             )
         })?;
 
+        let mut pending: Vec<(u64, BvhPrebuildInfo)> = Vec::with_capacity(batches.len());
+        let mut new_entries = 0usize;
         let mut total_result_bytes = 0u64;
         let mut total_scratch_bytes = 0u64;
         for batch in batches {
@@ -337,11 +365,24 @@ impl BvhBuilderRuntime {
                     "AS scratch GPU VA must be non-zero and 256-byte aligned",
                 ));
             }
+            if !builder.tracked_as.contains_key(&batch.dst_gpu_va) {
+                new_entries += 1;
+            }
             let info = compute_prebuild_sizes(batch.inputs, builder.morton_64bit);
             total_result_bytes = total_result_bytes.saturating_add(info.result_data_max_size_bytes);
             total_scratch_bytes = total_scratch_bytes.saturating_add(info.scratch_data_size_bytes);
-            builder.tracked_as.insert(batch.dst_gpu_va, info);
-            builder.built_count += 1;
+            pending.push((batch.dst_gpu_va, info));
+        }
+        if builder.tracked_as.len().saturating_add(new_entries) > MAX_TRACKED_AS_PER_BUILDER {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::bvh_builder",
+                "tracked acceleration structure limit exceeded",
+            ));
+        }
+        for (dst_va, info) in pending {
+            builder.tracked_as.insert(dst_va, info);
+            builder.built_count = builder.built_count.saturating_add(1);
         }
 
         let fence = match rhi_device {
@@ -397,10 +438,13 @@ impl BvhBuilderRuntime {
         recorder: &FlightRecorder,
     ) -> Result<Option<FenceHandle>, AlError> {
         let start = Instant::now();
-        if dst_gpu_vas.is_empty() || dst_gpu_vas.len() != serialized_sizes.len() {
+        if dst_gpu_vas.is_empty()
+            || dst_gpu_vas.len() != serialized_sizes.len()
+            || dst_gpu_vas.len() > MAX_BVH_BATCH_SIZE
+        {
             return Err(AlError::invalid_input(
                 "hle::bvh_builder",
-                "RehydrateRaytracingAccelerationStructureBatched2X requires matching non-empty VA and size slices",
+                "RehydrateRaytracingAccelerationStructureBatched2X requires matching non-empty VA and size slices within batch limit",
             ));
         }
         let builder = self.builders.get_mut(&handle).ok_or_else(|| {
@@ -410,16 +454,35 @@ impl BvhBuilderRuntime {
             )
         })?;
 
+        let mut pending: Vec<(u64, u64)> = Vec::with_capacity(dst_gpu_vas.len());
+        let mut new_entries = 0usize;
         let mut total_bytes = 0u64;
         for (&va, &sz) in dst_gpu_vas.iter().zip(serialized_sizes.iter()) {
-            if va == 0 || va % AS_BUFFER_ALIGNMENT_BYTES != 0 || sz == 0 {
+            if va == 0
+                || va % AS_BUFFER_ALIGNMENT_BYTES != 0
+                || sz == 0
+                || sz > u64::MAX - (AS_BUFFER_ALIGNMENT_BYTES - 1)
+            {
                 return Err(AlError::invalid_input(
                     "hle::bvh_builder",
-                    "rehydrate target VA must be 256-byte aligned with non-zero serialized size",
+                    "rehydrate target VA must be 256-byte aligned with valid non-zero serialized size",
                 ));
+            }
+            if !builder.tracked_as.contains_key(&va) {
+                new_entries += 1;
             }
             let aligned_sz = align_up(sz, AS_BUFFER_ALIGNMENT_BYTES);
             total_bytes = total_bytes.saturating_add(aligned_sz);
+            pending.push((va, aligned_sz));
+        }
+        if builder.tracked_as.len().saturating_add(new_entries) > MAX_TRACKED_AS_PER_BUILDER {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::bvh_builder",
+                "tracked acceleration structure limit exceeded",
+            ));
+        }
+        for (va, aligned_sz) in pending {
             builder.tracked_as.entry(va).or_insert(BvhPrebuildInfo {
                 result_data_max_size_bytes: aligned_sz,
                 scratch_data_size_bytes: AS_SCRATCH_ALIGNMENT_BYTES,
@@ -427,7 +490,7 @@ impl BvhBuilderRuntime {
                 serialized_data_size_bytes: aligned_sz,
                 uses_64bit_morton_codes: builder.morton_64bit,
             });
-            builder.rehydrated_count += 1;
+            builder.rehydrated_count = builder.rehydrated_count.saturating_add(1);
         }
 
         let fence = match rhi_device {
@@ -499,13 +562,22 @@ impl BvhBuilderRuntime {
                 uses_64bit_morton_codes: builder.morton_64bit,
             });
         let copied_size = match mode {
-            BvhCopyMode::Compact => align_up(
-                (src_info.result_data_max_size_bytes * 3) / 4,
-                AS_BUFFER_ALIGNMENT_BYTES,
-            ),
+            BvhCopyMode::Compact => {
+                let compacted = ((u128::from(src_info.result_data_max_size_bytes) * 3) / 4) as u64;
+                align_up(compacted, AS_BUFFER_ALIGNMENT_BYTES)
+            }
             BvhCopyMode::Serialize => src_info.serialized_data_size_bytes,
             BvhCopyMode::Clone | BvhCopyMode::Deserialize => src_info.result_data_max_size_bytes,
         };
+        if !builder.tracked_as.contains_key(&dst_gpu_va)
+            && builder.tracked_as.len() >= MAX_TRACKED_AS_PER_BUILDER
+        {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::bvh_builder",
+                "tracked acceleration structure limit exceeded",
+            ));
+        }
         builder.tracked_as.insert(
             dst_gpu_va,
             BvhPrebuildInfo {
@@ -513,7 +585,7 @@ impl BvhBuilderRuntime {
                 ..src_info
             },
         );
-        builder.copied_count += 1;
+        builder.copied_count = builder.copied_count.saturating_add(1);
 
         recorder.record_hle_call(
             "XboxBvhBuilder.dll",
@@ -590,7 +662,7 @@ pub fn compute_prebuild_sizes(inputs: BvhPrebuildInputs, morton_64bit: bool) -> 
     } else {
         AS_SCRATCH_ALIGNMENT_BYTES
     };
-    let serialized_data_size_bytes = align_up(result_data_max_size_bytes + 56, 8);
+    let serialized_data_size_bytes = align_up(result_data_max_size_bytes.saturating_add(56), 8);
 
     BvhPrebuildInfo {
         result_data_max_size_bytes,

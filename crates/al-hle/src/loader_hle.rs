@@ -28,6 +28,20 @@ const BASE_HMODULE_ADDR: u64 = 0x0000_7FFE_4000_0000;
 const HMODULE_STEP: u64 = 0x0001_0000;
 const SYNTHETIC_PROC_BASE: u64 = 0x0000_7FFD_8000_0000;
 const MAX_BCRYPT_RANDOM_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of modules tracked in [`DynamicModuleRegistry`].
+pub const MAX_REGISTERED_MODULES: usize = 1024;
+/// Maximum number of named exports cached per module.
+pub const MAX_EXPORTS_PER_MODULE: usize = 8192;
+/// Maximum accepted module name byte length.
+pub const MAX_MODULE_NAME_BYTES: usize = 512;
+/// Maximum accepted export symbol name byte length.
+pub const MAX_SYMBOL_NAME_BYTES: usize = 512;
+/// Maximum accepted module path byte length.
+pub const MAX_MODULE_PATH_BYTES: usize = 4096;
+
+fn is_valid_bounded_str(s: &str, max_bytes: usize) -> bool {
+    !s.is_empty() && s.len() <= max_bytes && !s.contains('\0')
+}
 
 const BUILTIN_SYSTEM_MODULES: &[&str] = &[
     "kernel32.dll",
@@ -165,6 +179,14 @@ impl DynamicModuleRegistry {
 
     /// Registers or updates the primary guest executable (`GetModuleHandleW(NULL)`).
     pub fn register_guest_image(&self, module_name: &str, image_base: u64, full_path: &str) {
+        let trimmed_name = module_name.trim();
+        let trimmed_path = full_path.trim();
+        if image_base == 0
+            || !is_valid_bounded_str(trimmed_name, MAX_MODULE_NAME_BYTES)
+            || !is_valid_bounded_str(trimmed_path, MAX_MODULE_PATH_BYTES)
+        {
+            return;
+        }
         let mut st = self
             .state
             .lock()
@@ -173,8 +195,8 @@ impl DynamicModuleRegistry {
         st.hmodule_to_name.remove(&old_guest);
         st.modules_by_name.retain(|_, v| v.hmodule != old_guest);
         st.guest_hmodule = image_base;
-        let key = module_name.trim().to_ascii_lowercase();
-        st.register_entry(&key, image_base, full_path, true);
+        let key = trimmed_name.to_ascii_lowercase();
+        st.register_entry(&key, image_base, trimmed_path, true);
     }
 
     /// Registers a concrete export address (for example an executable Win64 HLE thunk)
@@ -186,17 +208,34 @@ impl DynamicModuleRegistry {
         addr: u64,
         ordinal: Option<u16>,
     ) {
+        let trimmed_dll = dll_name.trim();
+        if !is_valid_bounded_str(trimmed_dll, MAX_MODULE_NAME_BYTES)
+            || !is_valid_bounded_str(symbol_name, MAX_SYMBOL_NAME_BYTES)
+        {
+            return;
+        }
         let mut st = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let canonical = st.resolver.resolve(dll_name).canonical_module;
+        let canonical = st.resolver.resolve(trimmed_dll).canonical_module;
+        if !is_valid_bounded_str(&canonical, MAX_MODULE_NAME_BYTES) {
+            return;
+        }
         if !st.modules_by_name.contains_key(&canonical) {
+            if st.modules_by_name.len() >= MAX_REGISTERED_MODULES {
+                return;
+            }
             let hmod = st.alloc_hmodule();
             let path = format!("C:\\Windows\\System32\\{canonical}");
             st.register_entry(&canonical, hmod, &path, false);
         }
         if let Some(entry) = st.modules_by_name.get_mut(&canonical) {
+            if !entry.exports_by_name.contains_key(symbol_name)
+                && entry.exports_by_name.len() >= MAX_EXPORTS_PER_MODULE
+            {
+                return;
+            }
             entry.exports_by_name.insert(symbol_name.to_owned(), addr);
             if let Some(ord) = ordinal {
                 entry.ordinal_to_name.insert(ord, symbol_name.to_owned());
@@ -206,16 +245,32 @@ impl DynamicModuleRegistry {
 
     /// Registers an additional loadable module and optional synthetic HLE path.
     pub fn register_custom_module(&self, dll_name: &str, full_path: &str, pinned: bool) -> u64 {
+        let trimmed_dll = dll_name.trim();
+        let trimmed_path = full_path.trim();
+        if !is_valid_bounded_str(trimmed_dll, MAX_MODULE_NAME_BYTES)
+            || !is_valid_bounded_str(trimmed_path, MAX_MODULE_PATH_BYTES)
+        {
+            self.set_last_error(ERROR_MOD_NOT_FOUND);
+            return 0;
+        }
         let mut st = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let normalized = normalize_dll_name(dll_name);
+        let normalized = normalize_dll_name(trimmed_dll);
+        if !is_valid_bounded_str(&normalized, MAX_MODULE_NAME_BYTES) {
+            self.set_last_error(ERROR_MOD_NOT_FOUND);
+            return 0;
+        }
         if let Some(existing) = st.modules_by_name.get(&normalized) {
             return existing.hmodule;
         }
+        if st.modules_by_name.len() >= MAX_REGISTERED_MODULES {
+            self.set_last_error(ERROR_MOD_NOT_FOUND);
+            return 0;
+        }
         let hmod = st.alloc_hmodule();
-        st.register_entry(&normalized, hmod, full_path, pinned);
+        st.register_entry(&normalized, hmod, trimmed_path, pinned);
         hmod
     }
 
@@ -239,7 +294,7 @@ impl DynamicModuleRegistry {
     ) -> Result<u64, u32> {
         let api_sym = if wide { "LoadLibraryW" } else { "LoadLibraryA" };
         let trimmed = dll_name.trim();
-        if trimmed.is_empty() {
+        if !is_valid_bounded_str(trimmed, MAX_MODULE_NAME_BYTES) {
             self.set_last_error(ERROR_MOD_NOT_FOUND);
             recorder.record_hle_call("KERNEL32.dll", api_sym, HleCallDisposition::Handled);
             return Err(ERROR_MOD_NOT_FOUND);
@@ -297,15 +352,19 @@ impl DynamicModuleRegistry {
         let result = match module_name.map(str::trim).filter(|s| !s.is_empty()) {
             None => Ok(st.guest_hmodule),
             Some(name) => {
-                let lower = name.to_ascii_lowercase();
-                if let Some(entry) = st.modules_by_name.get(&lower) {
-                    Ok(entry.hmodule)
+                if !is_valid_bounded_str(name, MAX_MODULE_NAME_BYTES) {
+                    Err(ERROR_MOD_NOT_FOUND)
                 } else {
-                    let canonical = st.resolver.resolve(name).canonical_module;
-                    st.modules_by_name
-                        .get(&canonical)
-                        .map(|e| e.hmodule)
-                        .ok_or(ERROR_MOD_NOT_FOUND)
+                    let lower = name.to_ascii_lowercase();
+                    if let Some(entry) = st.modules_by_name.get(&lower) {
+                        Ok(entry.hmodule)
+                    } else {
+                        let canonical = st.resolver.resolve(name).canonical_module;
+                        st.modules_by_name
+                            .get(&canonical)
+                            .map(|e| e.hmodule)
+                            .ok_or(ERROR_MOD_NOT_FOUND)
+                    }
                 }
             }
         };
@@ -344,7 +403,18 @@ impl DynamicModuleRegistry {
         };
 
         let resolved_name = match lookup {
-            ProcLookup::Name(sym) => sym.to_owned(),
+            ProcLookup::Name(sym) => {
+                if !is_valid_bounded_str(sym, MAX_SYMBOL_NAME_BYTES) {
+                    self.set_last_error(ERROR_PROC_NOT_FOUND);
+                    recorder.record_hle_call(
+                        "KERNEL32.dll",
+                        "GetProcAddress",
+                        HleCallDisposition::Handled,
+                    );
+                    return Err(ERROR_PROC_NOT_FOUND);
+                }
+                sym.to_owned()
+            }
             ProcLookup::Ordinal(ord) => {
                 let custom = st
                     .modules_by_name
@@ -394,7 +464,9 @@ impl DynamicModuleRegistry {
         ) {
             let synthetic = st.alloc_synthetic_proc();
             if let Some(entry) = st.modules_by_name.get_mut(&canonical_name) {
-                entry.exports_by_name.insert(resolved_name, synthetic);
+                if entry.exports_by_name.len() < MAX_EXPORTS_PER_MODULE {
+                    entry.exports_by_name.insert(resolved_name, synthetic);
+                }
             }
             self.set_last_error(ERROR_SUCCESS);
             recorder.record_hle_call(
@@ -421,6 +493,9 @@ impl DynamicModuleRegistry {
         dll_name: &str,
         symbol: &ImportSymbol,
     ) -> Option<(u64, u64)> {
+        if !is_valid_bounded_str(dll_name.trim(), MAX_MODULE_NAME_BYTES) {
+            return None;
+        }
         let canonical = canonical_module_name(dll_name);
         let st = self
             .state
@@ -428,7 +503,12 @@ impl DynamicModuleRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = st.modules_by_name.get(&canonical)?;
         let sym_name = match symbol {
-            ImportSymbol::ByName { name, .. } => name.as_str(),
+            ImportSymbol::ByName { name, .. } => {
+                if !is_valid_bounded_str(name, MAX_SYMBOL_NAME_BYTES) {
+                    return None;
+                }
+                name.as_str()
+            }
             ImportSymbol::ByOrdinal(ord) => entry
                 .ordinal_to_name
                 .get(ord)

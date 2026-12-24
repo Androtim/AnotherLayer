@@ -12,6 +12,12 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 const FFX_DLL: &str = "amd_fidelityfx_loader_xbox.dll";
+/// Maximum number of concurrent FidelityFX contexts tracked by [`FfxRuntime`].
+pub const MAX_FFX_CONTEXTS: usize = 256;
+/// Maximum render or output dimension accepted by FidelityFX contexts and queries.
+pub const MAX_FFX_DIM: u32 = 32_768;
+/// Upper bound on jitter phase counts returned by `GetJitterPhaseCount`.
+pub const MAX_JITTER_PHASE_COUNT: i32 = 1024;
 
 /// Opaque FidelityFX API context handle (`ffxContext`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -137,10 +143,16 @@ struct FfxContextState {
 }
 
 /// Stateful FidelityFX SDK runtime managing active contexts, queries, and dispatch spans.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FfxRuntime {
     next_id: u64,
     contexts: BTreeMap<FfxContextHandle, FfxContextState>,
+}
+
+impl Default for FfxRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FfxRuntime {
@@ -168,15 +180,32 @@ impl FfxRuntime {
             || desc.max_render_height == 0
             || desc.max_upscale_width == 0
             || desc.max_upscale_height == 0
+            || desc.max_render_width > MAX_FFX_DIM
+            || desc.max_render_height > MAX_FFX_DIM
+            || desc.max_upscale_width > MAX_FFX_DIM
+            || desc.max_upscale_height > MAX_FFX_DIM
         {
             return Err(AlError::invalid_input(
                 "hle::fidelityfx",
-                "FidelityFX max render/upscale dimensions must be > 0",
+                "FidelityFX max render/upscale dimensions must be in 1..=MAX_FFX_DIM",
+            ));
+        }
+        if self.contexts.len() >= MAX_FFX_CONTEXTS {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::fidelityfx",
+                "active FidelityFX context limit reached",
             ));
         }
 
         let handle = FfxContextHandle(self.next_id);
-        self.next_id += 1;
+        self.next_id = self.next_id.checked_add(1).ok_or_else(|| {
+            AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::fidelityfx",
+                "FfxContextHandle space exhausted",
+            )
+        })?;
         self.contexts.insert(
             handle,
             FfxContextState {
@@ -248,15 +277,23 @@ impl FfxRuntime {
                 display_height,
                 quality_mode,
             } => {
-                if display_width == 0 || display_height == 0 {
+                if display_width == 0
+                    || display_height == 0
+                    || display_width > MAX_FFX_DIM
+                    || display_height > MAX_FFX_DIM
+                {
                     return Err(AlError::invalid_input(
                         "hle::fidelityfx",
-                        "display resolution must be > 0",
+                        "display resolution must be in 1..=MAX_FFX_DIM",
                     ));
                 }
-                let ratio = quality_mode.ratio();
-                let rw = ((display_width as f32) / ratio).round().max(1.0) as u32;
-                let rh = ((display_height as f32) / ratio).round().max(1.0) as u32;
+                let ratio = f64::from(quality_mode.ratio());
+                let rw = (f64::from(display_width) / ratio)
+                    .round()
+                    .clamp(1.0, f64::from(MAX_FFX_DIM)) as u32;
+                let rh = (f64::from(display_height) / ratio)
+                    .round()
+                    .clamp(1.0, f64::from(MAX_FFX_DIM)) as u32;
                 FfxQueryResult::RenderResolution {
                     render_width: rw,
                     render_height: rh,
@@ -266,15 +303,22 @@ impl FfxRuntime {
                 render_width,
                 display_width,
             } => {
-                if render_width == 0 || display_width == 0 {
+                if render_width == 0
+                    || display_width == 0
+                    || render_width > MAX_FFX_DIM
+                    || display_width > MAX_FFX_DIM
+                {
                     return Err(AlError::invalid_input(
                         "hle::fidelityfx",
-                        "render_width and display_width must be > 0",
+                        "render_width and display_width must be in 1..=MAX_FFX_DIM",
                     ));
                 }
                 // Public FSR formula: ceil(8 * (display_width / render_width)^2)
-                let scale = (display_width as f32) / (render_width as f32);
-                let count = (8.0f32 * scale * scale).ceil().max(8.0) as i32;
+                let scale = f64::from(display_width) / f64::from(render_width);
+                let count = (8.0f64 * scale * scale)
+                    .ceil()
+                    .clamp(8.0, f64::from(MAX_JITTER_PHASE_COUNT))
+                    as i32;
                 FfxQueryResult::JitterPhaseCount(count)
             }
             FfxQueryRequest::GetJitterOffset { index, phase_count } => {
@@ -284,7 +328,7 @@ impl FfxRuntime {
                         "phase_count must be > 0",
                     ));
                 }
-                let idx = (index.rem_euclid(phase_count)) + 1;
+                let idx = i64::from(index).rem_euclid(i64::from(phase_count)) + 1;
                 let x = halton(idx, 2) - 0.5;
                 let y = halton(idx, 3) - 0.5;
                 FfxQueryResult::JitterOffset { x, y }
@@ -332,7 +376,20 @@ impl FfxRuntime {
             ));
         }
 
-        state.dispatch_count += 1;
+        if !desc.jitter_x.is_finite()
+            || !desc.jitter_y.is_finite()
+            || !desc.frame_time_delta_ms.is_finite()
+            || desc.frame_time_delta_ms < 0.0
+            || !desc.sharpness.is_finite()
+            || !(0.0..=1.0).contains(&desc.sharpness)
+        {
+            return Err(AlError::invalid_input(
+                "hle::fidelityfx",
+                "ffxDispatch requires finite jitter/delta/sharpness, delta >= 0, sharpness in 0..=1",
+            ));
+        }
+
+        state.dispatch_count = state.dispatch_count.saturating_add(1);
         state.last_render_size = (desc.render_width, desc.render_height);
         state.last_output_size = (desc.output_width, desc.output_height);
         let dispatch_num = state.dispatch_count;
@@ -401,16 +458,19 @@ impl FfxRuntime {
     }
 }
 
-fn halton(mut index: i32, base: i32) -> f32 {
-    let mut f = 1.0f32;
-    let mut result = 0.0f32;
-    let inv_base = 1.0f32 / (base as f32);
+fn halton(mut index: i64, base: i64) -> f32 {
+    if base <= 1 || index <= 0 {
+        return 0.0;
+    }
+    let mut f = 1.0f64;
+    let mut result = 0.0f64;
+    let inv_base = 1.0f64 / (base as f64);
     while index > 0 {
         f *= inv_base;
-        result += f * ((index % base) as f32);
+        result += f * ((index % base) as f64);
         index /= base;
     }
-    result
+    result as f32
 }
 
 #[cfg(test)]

@@ -80,6 +80,9 @@ fn decompress_lzw(
     if !(2..=8).contains(&min_code_size) {
         return Err(WINCODEC_ERR_BADIMAGE);
     }
+    if expected_pixels == 0 {
+        return Ok(Vec::new());
+    }
     let clear_code = 1u16 << min_code_size;
     let eoi_code = clear_code + 1;
 
@@ -213,7 +216,7 @@ fn parse_color_table(data: &[u8], pos: &mut usize, count: usize) -> Result<Vec<[
 }
 
 /// Decodes all frames of a GIF87a or GIF89a image into `32bppRGBA` [`DecodedImage`] frames.
-pub(crate) fn decode_gif(data: &[u8]) -> Result<Vec<DecodedImage>, i32> {
+pub fn decode_gif(data: &[u8]) -> Result<Vec<DecodedImage>, i32> {
     if data.len() > WIC_MAX_INPUT_BYTES {
         return Err(E_OUTOFMEMORY);
     }
@@ -240,6 +243,7 @@ pub(crate) fn decode_gif(data: &[u8]) -> Result<Vec<DecodedImage>, i32> {
     let mut gce = GraphicControl::default();
     let mut frames: Vec<DecodedImage> = Vec::new();
     let mut cumulative_bytes = 0usize;
+    let mut cumulative_lzw_pixels = 0usize;
 
     while pos < data.len() {
         let introducer = data[pos];
@@ -313,7 +317,16 @@ pub(crate) fn decode_gif(data: &[u8]) -> Result<Vec<DecodedImage>, i32> {
                     return Err(WINCODEC_ERR_BADIMAGE);
                 }
                 let expected_pixels = img_w.checked_mul(img_h).ok_or(E_OUTOFMEMORY)?;
-                if expected_pixels > WIC_MAX_DECODED_BYTES {
+                if expected_pixels
+                    .checked_mul(4)
+                    .map_or(true, |b| b > WIC_MAX_DECODED_BYTES)
+                {
+                    return Err(E_OUTOFMEMORY);
+                }
+                cumulative_lzw_pixels = cumulative_lzw_pixels
+                    .checked_add(expected_pixels)
+                    .ok_or(E_OUTOFMEMORY)?;
+                if cumulative_lzw_pixels > WIC_MAX_DECODED_BYTES {
                     return Err(E_OUTOFMEMORY);
                 }
 
@@ -350,14 +363,18 @@ pub(crate) fn decode_gif(data: &[u8]) -> Result<Vec<DecodedImage>, i32> {
                 let cw = canvas_w as usize;
                 let ch = canvas_h as usize;
                 for iy in 0..img_h {
-                    let cy = top + iy;
+                    let Some(cy) = top.checked_add(iy) else {
+                        break;
+                    };
                     if cy >= ch {
-                        continue;
+                        break;
                     }
                     for ix in 0..img_w {
-                        let cx = left + ix;
+                        let Some(cx) = left.checked_add(ix) else {
+                            break;
+                        };
                         if cx >= cw {
-                            continue;
+                            break;
                         }
                         let idx = indices[iy * img_w + ix];
                         if gce.transparent_idx == Some(idx) {
@@ -385,14 +402,18 @@ pub(crate) fn decode_gif(data: &[u8]) -> Result<Vec<DecodedImage>, i32> {
                 match gce.disposal {
                     2 => {
                         for iy in 0..img_h {
-                            let cy = top + iy;
+                            let Some(cy) = top.checked_add(iy) else {
+                                break;
+                            };
                             if cy >= ch {
-                                continue;
+                                break;
                             }
                             for ix in 0..img_w {
-                                let cx = left + ix;
+                                let Some(cx) = left.checked_add(ix) else {
+                                    break;
+                                };
                                 if cx >= cw {
-                                    continue;
+                                    break;
                                 }
                                 let off = (cy * cw + cx) * 4;
                                 canvas[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);

@@ -10,6 +10,10 @@ mod tests;
 /// Implementation limits on payload bytes per frame and per fragmented message.
 pub const MAX_FRAME_LEN: usize = 1024 * 1024;
 pub const MAX_MESSAGE_LEN: usize = 16 * MAX_FRAME_LEN;
+/// Maximum number of HTTP response headers accepted during WebSocket upgrade validation.
+pub const MAX_HANDSHAKE_HEADERS: usize = 256;
+/// Maximum byte length accepted for any single handshake header name or value.
+pub const MAX_HANDSHAKE_HEADER_BYTES: usize = 8192;
 
 // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-5.2
 const FIN: u8 = 0x80;
@@ -57,7 +61,15 @@ pub fn validate_upgrade<'a>(
     offered: &[&str],
 ) -> Result<Option<&'a str>, Error> {
     // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-4.1
-    if status != 101 {
+    if status != 101
+        || key.is_empty()
+        || key.len() > MAX_HANDSHAKE_HEADER_BYTES
+        || key.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        || headers.len() > MAX_HANDSHAKE_HEADERS
+        || headers.iter().any(|(name, value)| {
+            name.len() > MAX_HANDSHAKE_HEADER_BYTES || value.len() > MAX_HANDSHAKE_HEADER_BYTES
+        })
+    {
         return Err(Error::InvalidHandshake);
     }
 
@@ -205,6 +217,9 @@ impl Message {
             return Ok(());
         }
         while self.tail_len != 0 && !bytes.is_empty() {
+            if self.tail_len >= self.tail.len() {
+                return Err(Error::InvalidUtf8);
+            }
             self.tail[self.tail_len] = bytes[0];
             self.tail_len += 1;
             bytes = &bytes[1..];
@@ -261,6 +276,7 @@ impl Decoder {
         let event = self.decode(input);
         if matches!(event, Err(_) | Ok(Some(Frame::Close { .. }))) {
             self.ended = true;
+            self.payload = Vec::new();
         }
         event
     }

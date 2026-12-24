@@ -12,8 +12,12 @@ pub const MAX_GLYPH_POINTS: usize = 8192;
 pub const MAX_COMPOUND_DEPTH: usize = 8;
 /// Maximum components allowed inside a single compound glyph.
 pub const MAX_COMPOUND_COMPONENTS: usize = 64;
+/// Maximum total compound glyph component expansions across a single glyph tree (prevents DAG bombs).
+pub const MAX_COMPOUND_EXPANSIONS: usize = 256;
 /// Maximum rasterized bitmap width or height in pixels (anti-OOM cap).
 pub const MAX_GLYPH_BITMAP_DIM: usize = 256;
+/// Maximum flattened edges accepted by the rasterizer (anti-OOM cap for external outlines).
+pub const MAX_RASTER_EDGES: usize = 131_072;
 /// Maximum quadratic Bezier subdivision depth (at most 64 segments per curve).
 const MAX_FLATTEN_DEPTH: u8 = 6;
 /// Quadratic Bezier flatness tolerance in pixels.
@@ -245,6 +249,7 @@ pub fn parse_loca_range(
 struct ParseBudget {
     contours_used: usize,
     points_used: usize,
+    components_visited: usize,
 }
 
 /// Parses a TrueType glyph outline from `loca` and `glyf` tables.
@@ -263,6 +268,7 @@ pub fn parse_glyf_outline(
     let mut budget = ParseBudget {
         contours_used: 0,
         points_used: 0,
+        components_visited: 0,
     };
     let mut out = GlyphOutline::default();
     parse_glyf_recursive(
@@ -293,7 +299,11 @@ fn parse_glyf_recursive(
     budget: &mut ParseBudget,
     out: &mut GlyphOutline,
 ) -> Option<()> {
-    if depth >= MAX_COMPOUND_DEPTH || ancestors.contains(&glyph_id) {
+    if depth >= MAX_COMPOUND_DEPTH || ancestors.contains(&glyph_id) || !transform.is_finite() {
+        return None;
+    }
+    budget.components_visited = budget.components_visited.checked_add(1)?;
+    if budget.components_visited > MAX_COMPOUND_EXPANSIONS {
         return None;
     }
     let (start, end) = parse_loca_range(loca, index_to_loc_format, num_glyphs, glyph_id)?;
@@ -354,7 +364,7 @@ fn parse_simple_glyph(
     for _ in 0..contour_count {
         let ep = usize::from(cur.read_u16()?);
         if let Some(pe) = prev_end {
-            if ep < pe {
+            if ep <= pe {
                 return None;
             }
         }
@@ -440,14 +450,14 @@ fn parse_simple_glyph(
         }
         let len = c_end - c_start + 1;
         if len >= 2 {
-            let pts: Vec<(GlyphPoint, bool)> = (c_start..=c_end)
-                .map(|i| {
-                    (
-                        transform.apply(GlyphPoint::new(xs[i], ys[i])),
-                        (flags[i] & FLAG_ON_CURVE) != 0,
-                    )
-                })
-                .collect();
+            let mut pts = Vec::with_capacity(len);
+            for i in c_start..=c_end {
+                let tp = transform.apply(GlyphPoint::new(xs[i], ys[i]));
+                if !tp.x.is_finite() || !tp.y.is_finite() {
+                    return None;
+                }
+                pts.push((tp, (flags[i] & FLAG_ON_CURVE) != 0));
+            }
             if let Some(contour) = build_closed_contour(&pts) {
                 out.contours.push(contour);
             }
@@ -583,6 +593,9 @@ fn parse_compound_glyph(
         };
         // Compose: apply component transform first, then parent transform.
         let combined = compose_transforms(comp, parent_transform);
+        if !combined.is_finite() {
+            return None;
+        }
         parse_glyf_recursive(
             glyf,
             loca,
@@ -630,18 +643,31 @@ fn flatten_quad_bezier(
     depth: u8,
     out: &mut Vec<GlyphPoint>,
 ) {
+    if !p0.x.is_finite()
+        || !p0.y.is_finite()
+        || !p1.x.is_finite()
+        || !p1.y.is_finite()
+        || !p2.x.is_finite()
+        || !p2.y.is_finite()
+    {
+        return;
+    }
     let mid = p0.midpoint(p2);
     let dx = p1.x - mid.x;
     let dy = p1.y - mid.y;
     // Maximum deviation of a quadratic Bezier from its chord is 0.5 * |p1 - mid(p0, p2)|.
     let err = (dx * dx + dy * dy).sqrt() * 0.5;
-    if depth >= MAX_FLATTEN_DEPTH || err <= tolerance {
+    if depth >= MAX_FLATTEN_DEPTH || !err.is_finite() || err <= tolerance {
         out.push(p2);
         return;
     }
     let p01 = p0.midpoint(p1);
     let p12 = p1.midpoint(p2);
     let p012 = p01.midpoint(p12);
+    if !p012.x.is_finite() || !p012.y.is_finite() {
+        out.push(p2);
+        return;
+    }
     flatten_quad_bezier(p0, p01, p012, tolerance, depth + 1, out);
     flatten_quad_bezier(p012, p12, p2, tolerance, depth + 1, out);
 }
@@ -704,7 +730,7 @@ pub fn rasterize_outline(
 /// using 4x4 supersampled non-zero winding coverage.
 #[must_use]
 pub fn rasterize_outline_matrix(outline: &GlyphOutline, transform: GlyphTransform) -> GlyphBitmap {
-    if outline.is_empty() || !transform.is_finite() {
+    if outline.is_empty() || !transform.is_finite() || outline.contours.len() > MAX_GLYPH_CONTOURS {
         return GlyphBitmap::default();
     }
 
@@ -715,9 +741,15 @@ pub fn rasterize_outline_matrix(outline: &GlyphOutline, transform: GlyphTransfor
     let mut max_y = f32::NEG_INFINITY;
 
     for contour in &outline.contours {
+        if contour.segments.len() > MAX_GLYPH_POINTS {
+            return GlyphBitmap::default();
+        }
         let poly = flatten_contour(contour, transform);
         if poly.len() < 2 {
             continue;
+        }
+        if edges.len().saturating_add(poly.len()) > MAX_RASTER_EDGES {
+            return GlyphBitmap::default();
         }
         for &p in &poly {
             if !p.x.is_finite() || !p.y.is_finite() {
@@ -768,7 +800,7 @@ pub fn rasterize_outline_matrix(outline: &GlyphOutline, transform: GlyphTransfor
 
     for py in 0..h {
         row_cov.fill(0);
-        let y_base = (iy0 + py as i32) as f32;
+        let y_base = (i64::from(iy0) + py as i64) as f32;
 
         for sr in 0..4u32 {
             let sy = y_base + (sr as f32 + 0.5) * 0.25;
@@ -777,7 +809,9 @@ pub fn rasterize_outline_matrix(outline: &GlyphOutline, transform: GlyphTransfor
                 if sy >= e.y_lo && sy < e.y_hi {
                     let t = (sy - e.y0) * e.inv_dy;
                     let ix = e.x0 + (e.x1 - e.x0) * t;
-                    crossings.push((ix, e.dir));
+                    if ix.is_finite() {
+                        crossings.push((ix, e.dir));
+                    }
                 }
             }
             if crossings.is_empty() {
@@ -789,7 +823,7 @@ pub fn rasterize_outline_matrix(outline: &GlyphOutline, transform: GlyphTransfor
             let mut span_start = 0.0f32;
             for &(cx, dir) in &crossings {
                 let prev = winding;
-                winding += dir;
+                winding = winding.saturating_add(dir);
                 if prev == 0 && winding != 0 {
                     span_start = cx;
                 } else if prev != 0 && winding == 0 {
@@ -922,8 +956,10 @@ pub fn composite_glyph_bitmaps(items: &[GlyphBitmap]) -> GlyphBitmap {
         }
         min_x = min_x.min(b.offset_x);
         min_y = min_y.min(b.offset_y);
-        max_x = max_x.max(b.offset_x.saturating_add(b.width as i32));
-        max_y = max_y.max(b.offset_y.saturating_add(b.height as i32));
+        let bw_i32 = i32::try_from(b.width).unwrap_or(i32::MAX);
+        let bh_i32 = i32::try_from(b.height).unwrap_or(i32::MAX);
+        max_x = max_x.max(b.offset_x.saturating_add(bw_i32));
+        max_y = max_y.max(b.offset_y.saturating_add(bh_i32));
     }
 
     if min_x >= max_x || min_y >= max_y {

@@ -13,7 +13,12 @@ use crate::wic_com::{
 use al_shader::crc32_ieee;
 
 /// Encodes a [`DecodedImage`] as a standard 24-bit or 32-bit bottom-up Windows BMP.
-pub(crate) fn encode_bmp(image: &DecodedImage) -> Result<Vec<u8>, i32> {
+pub fn encode_bmp(image: &DecodedImage) -> Result<Vec<u8>, i32> {
+    let expected_in =
+        validate_image_dims(image.width, image.height, image.format.bytes_per_pixel())?;
+    if image.pixels.len() < expected_in {
+        return Err(crate::wic_com::WINCODEC_ERR_BADIMAGE);
+    }
     let target_fmt = match image.format {
         WicPixelFormat::Gray8 | WicPixelFormat::Rgb24 | WicPixelFormat::Bgr24 => {
             WicPixelFormat::Bgr24
@@ -76,9 +81,14 @@ fn push_png_chunk(out: &mut Vec<u8>, ctype: &[u8; 4], payload: &[u8]) -> Result<
     Ok(())
 }
 
-fn encode_zlib_stored(raw: &[u8]) -> Vec<u8> {
+fn encode_zlib_stored(raw: &[u8]) -> Result<Vec<u8>, i32> {
     let block_count = raw.len().div_ceil(65_535).max(1);
-    let mut zlib = Vec::with_capacity(2 + raw.len() + block_count * 5 + 4);
+    let overhead = block_count
+        .checked_mul(5)
+        .and_then(|n| n.checked_add(6))
+        .ok_or(E_OUTOFMEMORY)?;
+    let cap = raw.len().checked_add(overhead).ok_or(E_OUTOFMEMORY)?;
+    let mut zlib = Vec::with_capacity(cap);
     zlib.push(0x78); // CMF: DEFLATE, 32 KiB window
     zlib.push(0x01); // FLG: FCHECK (0x7801 % 31 == 0)
 
@@ -99,11 +109,16 @@ fn encode_zlib_stored(raw: &[u8]) -> Vec<u8> {
     }
 
     zlib.extend_from_slice(&adler32(raw).to_be_bytes());
-    zlib
+    Ok(zlib)
 }
 
 /// Encodes a [`DecodedImage`] as a valid 8-bit Grayscale, RGB, or RGBA PNG.
-pub(crate) fn encode_png(image: &DecodedImage) -> Result<Vec<u8>, i32> {
+pub fn encode_png(image: &DecodedImage) -> Result<Vec<u8>, i32> {
+    let expected_in =
+        validate_image_dims(image.width, image.height, image.format.bytes_per_pixel())?;
+    if image.pixels.len() < expected_in {
+        return Err(crate::wic_com::WINCODEC_ERR_BADIMAGE);
+    }
     let (target_fmt, color_type) = match image.format {
         WicPixelFormat::Gray8 => (WicPixelFormat::Gray8, 0u8),
         WicPixelFormat::Rgb24 | WicPixelFormat::Bgr24 => (WicPixelFormat::Rgb24, 2u8),
@@ -137,9 +152,10 @@ pub(crate) fn encode_png(image: &DecodedImage) -> Result<Vec<u8>, i32> {
         raw_scanlines.extend_from_slice(&src.pixels[off..off + row_bytes]);
     }
 
-    let zlib = encode_zlib_stored(&raw_scanlines);
+    let zlib = encode_zlib_stored(&raw_scanlines)?;
 
-    let mut png = Vec::with_capacity(8 + 25 + 12 + zlib.len() + 12);
+    let png_cap = zlib.len().checked_add(57).ok_or(E_OUTOFMEMORY)?;
+    let mut png = Vec::with_capacity(png_cap);
     png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
 
     let mut ihdr = [0u8; 13];
@@ -155,7 +171,7 @@ pub(crate) fn encode_png(image: &DecodedImage) -> Result<Vec<u8>, i32> {
 }
 
 /// Encodes a [`DecodedImage`] to the requested WIC container format (`BMP` or `PNG`).
-pub(crate) fn encode_image_bytes(
+pub fn encode_image_bytes(
     container: &crate::d3d12_com::Guid,
     image: &DecodedImage,
 ) -> Result<Vec<u8>, i32> {
