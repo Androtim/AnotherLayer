@@ -44,6 +44,8 @@ pub const MAX_SAFEARRAY_DIMS: usize = 64;
 pub const MAX_SAFEARRAY_ELEMENTS: usize = 16 * 1024 * 1024;
 /// Maximum accepted data buffer size per `SAFEARRAY` (128 MiB).
 pub const MAX_SAFEARRAY_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum accepted single-element byte size on untracked `SAFEARRAY`s (64 KiB).
+const MAX_SAFEARRAY_ELEMENT_BYTES: usize = 64 * 1024;
 /// Maximum `VT_BYREF` indirection hops allowed in `VariantCopyInd` / conversions.
 const MAX_BYREF_DEPTH: usize = 16;
 /// Maximum nesting depth for recursive `SAFEARRAY(VT_VARIANT)` / `VARIANT(VT_ARRAY)` graphs.
@@ -1324,7 +1326,11 @@ impl OleAut32State {
     ) -> Result<(usize, u32, u16, *mut u8), i32> {
         let hdr = unsafe { ptr::read_unaligned(psa) };
         let c_dims = hdr.c_dims as usize;
-        if c_dims == 0 || c_dims > MAX_SAFEARRAY_DIMS || hdr.cb_elements == 0 {
+        if c_dims == 0
+            || c_dims > MAX_SAFEARRAY_DIMS
+            || hdr.cb_elements == 0
+            || (hdr.cb_elements as usize) > MAX_SAFEARRAY_ELEMENT_BYTES
+        {
             return Err(E_INVALIDARG);
         }
         let bounds_ptr = (psa as *const u8).wrapping_add(24).cast::<SafeArrayBound>();
@@ -1365,6 +1371,12 @@ impl OleAut32State {
         let byte_off = linear_idx
             .checked_mul(hdr.cb_elements as usize)
             .ok_or(DISP_E_BADINDEX)?;
+        let byte_end = byte_off
+            .checked_add(hdr.cb_elements as usize)
+            .ok_or(DISP_E_BADINDEX)?;
+        if byte_end > MAX_SAFEARRAY_BYTES {
+            return Err(DISP_E_BADINDEX);
+        }
         let vt = tracked
             .map(|(v, _, _, _)| v)
             .or_else(|| unsafe { infer_safe_array_vartype(psa) })
@@ -1712,6 +1724,9 @@ impl OleAut32State {
         }
         let raw = pvarg.cast::<u8>();
         let vt = unsafe { ptr::read_unaligned(raw.cast::<u16>()) };
+        if !is_valid_variant_vartype(vt) {
+            return DISP_E_BADVARTYPE;
+        }
         if (vt & VT_BYREF) == 0 {
             if (vt & VT_ARRAY) != 0 {
                 let psa =
@@ -1763,6 +1778,9 @@ impl OleAut32State {
             ptr::copy_nonoverlapping(src.cast::<u8>(), (&raw mut out).cast::<u8>(), 24);
         }
         let vt = out.vt;
+        if !is_valid_variant_vartype(vt) {
+            return Err(DISP_E_BADVARTYPE);
+        }
         if (vt & VT_BYREF) != 0 {
             return Ok(out);
         }
@@ -1828,7 +1846,12 @@ impl OleAut32State {
             return E_INVALIDARG;
         }
         if ptr::eq(dest, src) {
-            return S_OK;
+            let vt = unsafe { ptr::read_unaligned(src.cast::<u16>()) };
+            return if is_valid_variant_vartype(vt) {
+                S_OK
+            } else {
+                DISP_E_BADVARTYPE
+            };
         }
         let mut cloned = match unsafe { self.clone_variant_value_depth(src, depth) } {
             Ok(v) => v,
@@ -1896,6 +1919,9 @@ impl OleAut32State {
                 VT_BSTR => {
                     let b = unsafe { ptr::read_unaligned(byref_ptr.cast::<*const u16>()) };
                     if !b.is_null() {
+                        if !is_valid_guest_ptr(b) {
+                            return Err(E_INVALIDARG);
+                        }
                         let dup = unsafe { self.dup_bstr(b) };
                         if dup.is_null() {
                             return Err(E_OUTOFMEMORY);
@@ -2901,14 +2927,32 @@ fn safe_array_vt_layout(vt: u16) -> Option<(u32, u16)> {
     }
 }
 
+/// Validates whether `vt` is a supported Win64 OLE Automation `VARTYPE` combination.
+fn is_valid_variant_vartype(vt: u16) -> bool {
+    let flags = vt & !VT_TYPEMASK;
+    if (flags & !(VT_ARRAY | VT_BYREF)) != 0 {
+        return false;
+    }
+    let base = vt & VT_TYPEMASK;
+    let is_array = (flags & VT_ARRAY) != 0;
+    let is_byref = (flags & VT_BYREF) != 0;
+    if is_array {
+        return safe_array_vt_layout(base).is_some();
+    }
+    match base {
+        VT_EMPTY | VT_NULL => !is_byref,
+        VT_VARIANT => is_byref,
+        VT_I1 | VT_UI1 | VT_I2 | VT_UI2 | VT_BOOL | VT_I4 | VT_UI4 | VT_INT | VT_UINT | VT_R4
+        | VT_ERROR | VT_I8 | VT_UI8 | VT_R8 | VT_CY | VT_DATE | VT_BSTR | VT_UNKNOWN
+        | VT_DISPATCH | VT_DECIMAL => true,
+        _ => false,
+    }
+}
+
 unsafe fn infer_safe_array_vartype(psa: *const SafeArray) -> Option<u16> {
     let f = unsafe { ptr::read_unaligned(&raw const (*psa).f_features) };
-    if (f & FADF_HAVEVARTYPE) != 0 {
-        let raw_vt = unsafe { ptr::read_unaligned((psa as *const u8).sub(4).cast::<u32>()) };
-        if let Ok(vt) = u16::try_from(raw_vt) {
-            return Some(vt);
-        }
-    }
+    // Never read `psa - 4` on untracked caller-allocated SAFEARRAY structs because
+    // they may not have a 16-byte private prefix preceding the struct.
     if (f & FADF_BSTR) != 0 {
         Some(VT_BSTR)
     } else if (f & FADF_UNKNOWN) != 0 {
@@ -3194,11 +3238,18 @@ impl ComErrorInfo {
     }
 
     unsafe fn add_ref(obj: *mut Self) -> u32 {
-        let prev = unsafe { (*obj).ref_count.load(Ordering::Relaxed) };
-        if prev == u32::MAX {
-            return u32::MAX;
+        let counter = unsafe { &(*obj).ref_count };
+        let mut cur = counter.load(Ordering::Relaxed);
+        loop {
+            if cur == u32::MAX {
+                return u32::MAX;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return cur + 1,
+                Err(next) => cur = next,
+            }
         }
-        unsafe { (*obj).ref_count.fetch_add(1, Ordering::Relaxed) }.saturating_add(1)
     }
 
     unsafe fn release(obj: *mut Self) -> u32 {

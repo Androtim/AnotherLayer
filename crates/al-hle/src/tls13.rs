@@ -1292,11 +1292,27 @@ fn write_u16(out: &mut Vec<u8>, v: u16) {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
+fn try_write_vec_u8(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Tls13Error> {
+    let len = u8::try_from(bytes.len()).map_err(|_| Tls13Error::InvalidParameter)?;
+    out.push(len);
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn try_write_vec_u16(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Tls13Error> {
+    let len = u16::try_from(bytes.len()).map_err(|_| Tls13Error::InvalidParameter)?;
+    write_u16(out, len);
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+#[cfg(test)]
 fn write_vec_u8(out: &mut Vec<u8>, bytes: &[u8]) {
     out.push(bytes.len() as u8);
     out.extend_from_slice(bytes);
 }
 
+#[cfg(test)]
 fn write_vec_u16(out: &mut Vec<u8>, bytes: &[u8]) {
     write_u16(out, bytes.len() as u16);
     out.extend_from_slice(bytes);
@@ -2162,9 +2178,16 @@ pub fn parse_x509_certificate(cert_der: &[u8]) -> Result<ParsedX509Certificate, 
     let mut is_ca = false;
     let mut path_len_constraint = None;
 
+    let mut saw_extensions = false;
     while !tbs_r.is_empty() {
         let (ext_tag, ext_val) = tbs_r.read_any_tlv()?;
         if ext_tag == 0xA3 {
+            if saw_extensions {
+                return Err(Tls13Error::InvalidCertificate(
+                    "duplicate X.509 extensions block",
+                ));
+            }
+            saw_extensions = true;
             let mut exts_outer = DerReader::new(ext_val);
             let exts_seq = exts_outer.read_tlv(0x30)?;
             if !exts_outer.is_empty() {
@@ -3043,12 +3066,17 @@ impl Tls13Client {
         fill_os_csprng(&mut self.client_random).map_err(|_| Tls13Error::RngFailed)?;
         fill_os_csprng(&mut self.legacy_session_id).map_err(|_| Tls13Error::RngFailed)?;
 
+        if self.config.cipher_suites.is_empty()
+            || self.config.key_share_groups.is_empty()
+            || self.config.cipher_suites.len() > 256
+            || self.config.key_share_groups.len() > 16
+            || self.config.alpn_protocols.len() > 64
+        {
+            return Err(Tls13Error::InvalidParameter);
+        }
         self.key_shares.clear();
         for &group in &self.config.key_share_groups {
             self.key_shares.push(EphemeralKeyPair::generate(group)?);
-        }
-        if self.key_shares.is_empty() || self.config.cipher_suites.is_empty() {
-            return Err(Tls13Error::InvalidParameter);
         }
         if self.config.server_name.len() > 65_500 {
             return Err(Tls13Error::InvalidParameter);
@@ -3068,14 +3096,21 @@ impl Tls13Client {
         let mut body = Vec::with_capacity(256);
         write_u16(&mut body, TLS_LEGACY_VERSION);
         body.extend_from_slice(&self.client_random);
-        write_vec_u8(&mut body, &self.legacy_session_id);
+        try_write_vec_u8(&mut body, &self.legacy_session_id)?;
 
         // Cipher suites
-        let mut cs_buf = Vec::with_capacity(self.config.cipher_suites.len() * 2);
+        let cs_bytes = self
+            .config
+            .cipher_suites
+            .len()
+            .checked_mul(2)
+            .filter(|&n| n <= usize::from(u16::MAX))
+            .ok_or(Tls13Error::InvalidParameter)?;
+        let mut cs_buf = Vec::with_capacity(cs_bytes);
         for &suite in &self.config.cipher_suites {
             write_u16(&mut cs_buf, suite.wire_id());
         }
-        write_vec_u16(&mut body, &cs_buf);
+        try_write_vec_u16(&mut body, &cs_buf)?;
 
         // legacy_compression_methods = [0]
         body.push(1);
@@ -3087,27 +3122,27 @@ impl Tls13Client {
         // server_name (SNI)
         if !self.config.server_name.is_empty() {
             let sni_bytes = self.config.server_name.as_bytes();
-            let mut sni_list = Vec::with_capacity(3 + sni_bytes.len());
+            let mut sni_list = Vec::with_capacity(3usize.saturating_add(sni_bytes.len()));
             sni_list.push(0); // host_name
-            write_vec_u16(&mut sni_list, sni_bytes);
-            let mut sni_ext = Vec::with_capacity(2 + sni_list.len());
-            write_vec_u16(&mut sni_ext, &sni_list);
+            try_write_vec_u16(&mut sni_list, sni_bytes)?;
+            let mut sni_ext = Vec::with_capacity(2usize.saturating_add(sni_list.len()));
+            try_write_vec_u16(&mut sni_ext, &sni_list)?;
             write_u16(&mut exts, ext_type::SERVER_NAME);
-            write_vec_u16(&mut exts, &sni_ext);
+            try_write_vec_u16(&mut exts, &sni_ext)?;
         }
 
         // supported_versions (TLS 1.3 only)
         write_u16(&mut exts, ext_type::SUPPORTED_VERSIONS);
-        write_vec_u16(&mut exts, &[2, 0x03, 0x04]);
+        try_write_vec_u16(&mut exts, &[2, 0x03, 0x04])?;
 
         // supported_groups
         let mut groups = Vec::with_capacity(4);
         write_u16(&mut groups, NamedGroup::X25519.wire_id());
         write_u16(&mut groups, NamedGroup::Secp256r1.wire_id());
         let mut groups_ext = Vec::with_capacity(2 + groups.len());
-        write_vec_u16(&mut groups_ext, &groups);
+        try_write_vec_u16(&mut groups_ext, &groups)?;
         write_u16(&mut exts, ext_type::SUPPORTED_GROUPS);
-        write_vec_u16(&mut exts, &groups_ext);
+        try_write_vec_u16(&mut exts, &groups_ext)?;
 
         // signature_algorithms
         let mut sigalgs = Vec::with_capacity(6);
@@ -3118,45 +3153,42 @@ impl Tls13Client {
         write_u16(&mut sigalgs, SignatureScheme::RsaPssRsaeSha256.wire_id());
         write_u16(&mut sigalgs, SignatureScheme::RsaPssRsaeSha384.wire_id());
         let mut sigalgs_ext = Vec::with_capacity(2 + sigalgs.len());
-        write_vec_u16(&mut sigalgs_ext, &sigalgs);
+        try_write_vec_u16(&mut sigalgs_ext, &sigalgs)?;
         write_u16(&mut exts, ext_type::SIGNATURE_ALGORITHMS);
-        write_vec_u16(&mut exts, &sigalgs_ext);
+        try_write_vec_u16(&mut exts, &sigalgs_ext)?;
 
         // key_share
         let mut shares = Vec::with_capacity(128);
         for kp in &self.key_shares {
             write_u16(&mut shares, kp.group().wire_id());
-            write_vec_u16(&mut shares, &kp.public_key_bytes());
+            try_write_vec_u16(&mut shares, &kp.public_key_bytes())?;
         }
-        let mut ks_ext = Vec::with_capacity(2 + shares.len());
-        write_vec_u16(&mut ks_ext, &shares);
+        let mut ks_ext = Vec::with_capacity(2usize.saturating_add(shares.len()));
+        try_write_vec_u16(&mut ks_ext, &shares)?;
         write_u16(&mut exts, ext_type::KEY_SHARE);
-        write_vec_u16(&mut exts, &ks_ext);
+        try_write_vec_u16(&mut exts, &ks_ext)?;
 
         // Optional ALPN
         if !self.config.alpn_protocols.is_empty() {
             let mut proto_list = Vec::new();
             for proto in &self.config.alpn_protocols {
-                write_vec_u8(&mut proto_list, proto);
+                try_write_vec_u8(&mut proto_list, proto)?;
             }
-            let mut alpn_ext = Vec::with_capacity(2 + proto_list.len());
-            write_vec_u16(&mut alpn_ext, &proto_list);
+            let mut alpn_ext = Vec::with_capacity(2usize.saturating_add(proto_list.len()));
+            try_write_vec_u16(&mut alpn_ext, &proto_list)?;
             write_u16(&mut exts, ext_type::ALPN);
-            write_vec_u16(&mut exts, &alpn_ext);
+            try_write_vec_u16(&mut exts, &alpn_ext)?;
         }
 
         // Optional HRR cookie echo
         if let Some(cookie_bytes) = cookie {
-            let mut cookie_ext = Vec::with_capacity(2 + cookie_bytes.len());
-            write_vec_u16(&mut cookie_ext, cookie_bytes);
+            let mut cookie_ext = Vec::with_capacity(2usize.saturating_add(cookie_bytes.len()));
+            try_write_vec_u16(&mut cookie_ext, cookie_bytes)?;
             write_u16(&mut exts, ext_type::COOKIE);
-            write_vec_u16(&mut exts, &cookie_ext);
+            try_write_vec_u16(&mut exts, &cookie_ext)?;
         }
 
-        if exts.len() > usize::from(u16::MAX) {
-            return Err(Tls13Error::InvalidParameter);
-        }
-        write_vec_u16(&mut body, &exts);
+        try_write_vec_u16(&mut body, &exts)?;
 
         let hs_msg = wrap_handshake(HandshakeType::ClientHello, &body);
         if hs_msg.len() > MAX_RECORD_PLAINTEXT_LEN {
@@ -3190,6 +3222,9 @@ impl Tls13Client {
         keep_write_open: bool,
     ) -> Result<Tls13ClientOutput, Tls13Error> {
         let mut out = Tls13ClientOutput::default();
+        if self.state == Tls13ClientState::Closed {
+            return Ok(out);
+        }
         self.framer.push_bytes(data)?;
 
         while let Some((outer_ct, raw_record)) = self.framer.next_record()? {
@@ -3683,8 +3718,8 @@ impl SchannelTlsBridge {
         input_token: &[u8],
     ) -> Result<SchannelStepOutput, Tls13Error> {
         if !self.started {
-            self.started = true;
             let ch = self.client.build_client_hello()?;
+            self.started = true;
             return Ok(SchannelStepOutput {
                 status: SchannelStepStatus::ContinueNeeded,
                 output_token: ch,

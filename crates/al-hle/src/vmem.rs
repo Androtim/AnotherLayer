@@ -569,14 +569,22 @@ impl GuestVmemManager {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let base = virtual_alloc_locked(
+        let base = match virtual_alloc_locked(
             &mut guard,
             req_addr,
             size,
             alloc_type,
             validated_prot,
             guard_flag,
-        )?;
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                if err.kind() == ErrorKind::PolicyViolation {
+                    self.rwx_rejections.fetch_add(1, Ordering::Relaxed);
+                }
+                return Err(err);
+            }
+        };
         self.total_virtual_allocs.fetch_add(1, Ordering::Relaxed);
         Ok(base)
     }
@@ -650,7 +658,7 @@ impl GuestVmemManager {
                 None,
             )?
         } else {
-            virtual_alloc2_locked(
+            match virtual_alloc2_locked(
                 &mut guard,
                 req_addr,
                 size,
@@ -659,7 +667,15 @@ impl GuestVmemManager {
                 guard_flag,
                 is_placeholder,
                 addr_reqs,
-            )?
+            ) {
+                Ok(b) => b,
+                Err(err) => {
+                    if err.kind() == ErrorKind::PolicyViolation {
+                        self.rwx_rejections.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Err(err);
+                }
+            }
         };
         self.total_virtual_allocs.fetch_add(1, Ordering::Relaxed);
         Ok(base)
@@ -883,6 +899,12 @@ impl GuestVmemManager {
     /// Win32 `UnmapViewOfFile` / `UnmapViewOfFile2`: unmaps a view created by `MapViewOfFile3`
     /// and returns `MEM_RELEASE` (or restores placeholder if `MEM_PRESERVE_PLACEHOLDER` is set).
     pub fn unmap_view_of_file(&self, base_address: u64, flags: u32) -> Result<(), AlError> {
+        if (flags & !MEM_PRESERVE_PLACEHOLDER) != 0 {
+            return Err(AlError::invalid_input(
+                "hle::vmem",
+                format!("UnmapViewOfFile2 unsupported flags 0x{flags:x}"),
+            ));
+        }
         let mut guard = self
             .state
             .lock()
@@ -2093,6 +2115,34 @@ fn virtual_alloc2_locked(
                     "VirtualAlloc(MEM_COMMIT) cannot commit an unreplaced placeholder",
                 ));
             }
+            if let Some(max_prot) = region.max_protect {
+                if prot.is_writable() && !max_prot.is_writable() {
+                    if max_prot.is_executable() {
+                        return Err(AlError::new(
+                            ErrorKind::PolicyViolation,
+                            "hle::vmem",
+                            "W^X policy violation: VirtualAlloc(MEM_COMMIT) cannot commit executable section view as writable",
+                        ));
+                    }
+                    return Err(AlError::invalid_input(
+                        "hle::vmem",
+                        "VirtualAlloc(MEM_COMMIT) cannot grant write access on read-only file mapping view",
+                    ));
+                }
+                if prot.is_executable() && !max_prot.is_executable() {
+                    if max_prot.is_writable() {
+                        return Err(AlError::new(
+                            ErrorKind::PolicyViolation,
+                            "hle::vmem",
+                            "W^X policy violation: VirtualAlloc(MEM_COMMIT) cannot commit writable section view as executable",
+                        ));
+                    }
+                    return Err(AlError::invalid_input(
+                        "hle::vmem",
+                        "VirtualAlloc(MEM_COMMIT) cannot grant execute access on non-executable file mapping view",
+                    ));
+                }
+            }
             let start_idx = ((page_start - region.base) / GUEST_PAGE_SIZE) as usize;
             let end_idx = ((page_end - region.base) / GUEST_PAGE_SIZE) as usize;
             for entry in &mut region.pages[start_idx..end_idx] {
@@ -2200,10 +2250,17 @@ fn replace_placeholder_locked(
             "placeholder replacement requires 64 KiB aligned target and non-zero size",
         ));
     }
-    let span = align_up_checked(
-        align_up_checked(size, GUEST_PAGE_SIZE)?,
-        GUEST_ALLOC_GRANULARITY,
-    )?;
+    let aligned_size = align_up_checked(size, GUEST_PAGE_SIZE)?;
+    if aligned_size > MAX_VIRTUAL_ALLOC_BYTES {
+        return Err(AlError::new(
+            ErrorKind::BudgetExhausted,
+            "hle::vmem",
+            format!(
+                "placeholder replacement size {aligned_size} exceeds {MAX_VIRTUAL_ALLOC_BYTES} byte limit"
+            ),
+        ));
+    }
+    let span = align_up_checked(aligned_size, GUEST_ALLOC_GRANULARITY)?;
     let end = target.checked_add(span).ok_or_else(|| {
         AlError::invalid_input("hle::vmem", "placeholder replacement range overflow")
     })?;
@@ -2217,6 +2274,14 @@ fn replace_placeholder_locked(
         return Err(AlError::invalid_input(
             "hle::vmem",
             format!("range [0x{target:016x}, 0x{end:016x}) is not an uncommitted placeholder"),
+        ));
+    }
+    let added_regions = usize::from(target > reg_base) + usize::from(end < region.end());
+    if state.regions.len().saturating_add(added_regions) > MAX_ACTIVE_REGIONS {
+        return Err(AlError::new(
+            ErrorKind::BudgetExhausted,
+            "hle::vmem",
+            format!("placeholder split would exceed active region limit ({MAX_ACTIVE_REGIONS})"),
         ));
     }
     let old = state.regions.remove(&reg_base).ok_or_else(|| {
@@ -2277,7 +2342,6 @@ fn replace_placeholder_locked(
             },
         );
     }
-    let aligned_size = align_up_checked(size, GUEST_PAGE_SIZE)?;
     let page_count = (aligned_size / GUEST_PAGE_SIZE) as usize;
     state.regions.insert(
         target,
@@ -2350,6 +2414,15 @@ fn virtual_free_locked(
             return Err(AlError::invalid_input(
                 "hle::vmem",
                 "MEM_COALESCE_PLACEHOLDERS requires 64 KiB aligned addr and size",
+            ));
+        }
+        if size > MAX_VIRTUAL_ALLOC_BYTES {
+            return Err(AlError::new(
+                ErrorKind::BudgetExhausted,
+                "hle::vmem",
+                format!(
+                    "MEM_COALESCE_PLACEHOLDERS size {size} exceeds {MAX_VIRTUAL_ALLOC_BYTES} byte limit"
+                ),
             ));
         }
         let target_end = addr
@@ -2467,6 +2540,18 @@ fn virtual_free_locked(
             return Err(AlError::invalid_input(
                 "hle::vmem",
                 "VirtualFree(MEM_DECOMMIT) cannot decommit an unreplaced placeholder",
+            ));
+        }
+        if region.is_heap_slab {
+            return Err(AlError::invalid_input(
+                "hle::vmem",
+                "VirtualFree(MEM_DECOMMIT) cannot decommit an active heap slab",
+            ));
+        }
+        if region.mapping_backing.is_some() {
+            return Err(AlError::invalid_input(
+                "hle::vmem",
+                "VirtualFree(MEM_DECOMMIT) cannot decommit a mapped file view",
             ));
         }
         let start_idx = ((page_start - region.base) / GUEST_PAGE_SIZE) as usize;

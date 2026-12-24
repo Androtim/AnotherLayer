@@ -644,6 +644,7 @@ pub fn parse_dxbc_view(bytes: &[u8]) -> Result<DxbcContainerView<'_>, i32> {
     let max_chunk_span = total_usize - table_end;
     let mut cumulative_chunk_span = 0usize;
     let mut chunks = Vec::with_capacity(chunk_count);
+    let mut intervals = Vec::with_capacity(chunk_count);
     for idx in 0..chunk_count {
         let off = read_u32_le(bounded, DXBC_HEADER_BYTES + idx * 4).ok_or(E_INVALIDARG)?;
         let off_usize = off as usize;
@@ -668,12 +669,21 @@ pub fn parse_dxbc_view(bytes: &[u8]) -> Result<DxbcContainerView<'_>, i32> {
         if cumulative_chunk_span > max_chunk_span {
             return Err(E_INVALIDARG);
         }
+        intervals.push((off_usize, payload_end));
         let payload = bounded.get(hdr_end..payload_end).ok_or(E_INVALIDARG)?;
         chunks.push(DxbcChunkRef {
             fourcc,
             offset: off,
             payload,
         });
+    }
+    if intervals.len() > 1 {
+        intervals.sort_unstable_by_key(|&(start, _)| start);
+        for pair in intervals.windows(2) {
+            if pair[1].0 < pair[0].1 {
+                return Err(E_INVALIDARG);
+            }
+        }
     }
 
     Ok(DxbcContainerView {
@@ -1208,8 +1218,8 @@ fn parse_rdef_chunk(
     let minor = target_ver & 0xFF;
     let api_version = (prog_type << 16) | ((major & 0xF) << 4) | (minor & 0xF);
 
-    let creator = if creator_offset > 0 && creator_offset < payload.len() {
-        read_cstr_bounded(payload, creator_offset, 1024).unwrap_or_default()
+    let creator = if creator_offset > 0 {
+        read_cstr_bounded(payload, creator_offset, 1024).ok_or(E_INVALIDARG)?
     } else {
         String::new()
     };
@@ -1568,13 +1578,32 @@ fn parse_dxbc_reflection(bytes: &[u8]) -> Result<ShaderReflectionState, i32> {
         None => None,
     };
 
-    let dxil_ver = dxil_chunk.and_then(|d| {
-        if d.len() >= 24 && d.get(8..12) == Some(b"DXIL") {
-            read_u32_le(d, 0)
-        } else {
-            None
+    let dxil_ver = match dxil_chunk {
+        Some(d) => {
+            if d.len() < 24 || d.get(8..12) != Some(b"DXIL") {
+                return Err(E_INVALIDARG);
+            }
+            let ver = read_u32_le(d, 0).ok_or(E_INVALIDARG)?;
+            let size_dwords = read_u32_le(d, 4).ok_or(E_INVALIDARG)? as usize;
+            let bitcode_off = read_u32_le(d, 16).ok_or(E_INVALIDARG)? as usize;
+            let bitcode_size = read_u32_le(d, 20).ok_or(E_INVALIDARG)? as usize;
+            if size_dwords > 0 {
+                let prog_bytes = size_dwords.checked_mul(4).ok_or(E_INVALIDARG)?;
+                if prog_bytes > d.len() {
+                    return Err(E_INVALIDARG);
+                }
+            }
+            let bitcode_end = 8usize
+                .checked_add(bitcode_off)
+                .and_then(|v| v.checked_add(bitcode_size))
+                .ok_or(E_INVALIDARG)?;
+            if bitcode_end > d.len() {
+                return Err(E_INVALIDARG);
+            }
+            Some(ver)
         }
-    });
+        None => None,
+    };
 
     let stats = if let Some(stat_data) = stat_chunk {
         parse_stat_chunk(stat_data)?
