@@ -2463,6 +2463,8 @@ impl<'a> DxilSpirvCtx<'a> {
                     || outp.semantic_name.eq_ignore_ascii_case("SV_CLIPDISTANCE");
                 let is_cull_out = outp.sys_val_kind == 3
                     || outp.semantic_name.eq_ignore_ascii_case("SV_CULLDISTANCE");
+                let is_vrs_out = outp.sys_val_kind == 24
+                    || outp.semantic_name.eq_ignore_ascii_case("SV_SHADINGRATE");
                 if is_hs && is_pos {
                     if self.hs_out_pos_arr_var.is_none() {
                         let t_per_vtx = self.spv.alloc();
@@ -2608,6 +2610,26 @@ impl<'a> DxilSpirvCtx<'a> {
                         );
                         self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_PRIMITIVE_ID]);
                         self.out_gs_prim_id_var = Some(v);
+                        iface_vars.push(v);
+                    }
+                } else if matches!(
+                    self.module.stage,
+                    ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Domain
+                ) && is_vrs_out
+                {
+                    if self.out_prim_shading_rate_var.is_none() {
+                        self.spv.cap(CAP_FRAGMENT_SHADING_RATE_KHR);
+                        self.spv.ext("SPV_KHR_fragment_shading_rate");
+                        let ptr_out_i32 = self.ptr_type(SC_OUTPUT, self.t_i32);
+                        let v = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.types_globals,
+                            OP_VARIABLE,
+                            &[ptr_out_i32, v, SC_OUTPUT],
+                        );
+                        self.spv
+                            .dec(v, DEC_BUILTIN, &[BUILTIN_PRIMITIVE_SHADING_RATE_KHR]);
+                        self.out_prim_shading_rate_var = Some(v);
                         iface_vars.push(v);
                     }
                 } else if matches!(

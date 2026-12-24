@@ -2604,6 +2604,9 @@ impl<'a> DxilSpirvCtx<'a> {
             if let Some(_vp) = self.out_viewport_index_var {
                 self.get_or_alloc_out_shadow(u32::MAX - 2);
             }
+            if let Some(_vrs) = self.out_prim_shading_rate_var {
+                self.get_or_alloc_out_shadow(u32::MAX - 4);
+            }
             let locs: Vec<u32> = self.out_loc_vars.keys().copied().collect();
             for loc in locs {
                 self.get_or_alloc_out_shadow(loc);
@@ -3491,6 +3494,21 @@ impl<'a> DxilSpirvCtx<'a> {
             );
             let i0 = self.bitcast_to(self.t_i32, s0, self.t_f32);
             SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[pid_var, i0]);
+        }
+        if let (Some(vrs_var), Some(&shadow)) = (
+            self.out_prim_shading_rate_var,
+            self.out_shadows.get(&(u32::MAX - 4)),
+        ) {
+            let v = self.spv.alloc();
+            SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_v4f32, v, shadow]);
+            let s0 = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_COMPOSITE_EXTRACT,
+                &[self.t_f32, s0, v, 0],
+            );
+            let i0 = self.bitcast_to(self.t_i32, s0, self.t_f32);
+            SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[vrs_var, i0]);
         }
         let pairs: Vec<(u32, u32)> = self.out_loc_vars.iter().map(|(&k, &v)| (k, v)).collect();
         for (loc, out_var) in pairs {
@@ -5919,6 +5937,9 @@ impl<'a> DxilSpirvCtx<'a> {
                 let is_cull_out = sig.is_some_and(|s| {
                     s.sys_val_kind == 3 || s.semantic_name.eq_ignore_ascii_case("SV_CULLDISTANCE")
                 });
+                let is_vrs_out = sig.is_some_and(|s| {
+                    s.sys_val_kind == 24 || s.semantic_name.eq_ignore_ascii_case("SV_SHADINGRATE")
+                });
                 let out_stream = sig.map_or(0, |s| s.stream);
                 let base_row = sig.map_or(sig_id, |s| s.start_row);
                 let row_count = sig.map_or(1, |s| s.rows.max(1));
@@ -6153,6 +6174,12 @@ impl<'a> DxilSpirvCtx<'a> {
                         (u32::MAX - 2, 0)
                     } else if self.module.stage == ShaderStage::Geometry && is_prim_id_out {
                         (u32::MAX - 3, 0)
+                    } else if matches!(
+                        self.module.stage,
+                        ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Domain
+                    ) && is_vrs_out
+                    {
+                        (u32::MAX - 4, 0)
                     } else {
                         (loc, col_eff)
                     };
