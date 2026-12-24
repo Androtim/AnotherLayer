@@ -877,6 +877,7 @@ impl SehDispatcher {
             return 0;
         }
         if handler_data_out != 0 && !mem.write_u64(handler_data_out, handler_data_va) {
+            clear_outputs();
             return 0;
         }
         handler_va

@@ -158,9 +158,12 @@ pub fn normalize_module_query(raw_name: &str) -> (String, String, bool, bool) {
     (full, norm_base, has_dir, is_sys_dir)
 }
 
+/// Maximum nested eager import depth permitted by [`ModuleLifecycleRegistry::load_library`].
+pub const MAX_MODULE_IMPORT_DEPTH: usize = 128;
+
 /// Deterministic, cycle-safe multi-DLL lifecycle manager integrated with
 /// [`SharedFunctionTableRegistry`] for automatic `.pdata` registration and cleanup.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ModuleLifecycleRegistry {
     modules: BTreeMap<u64, LoadedModuleEntry>,
     /// Modules currently mid-load (allocated and resolving imports) to break import cycles safely.
@@ -168,6 +171,12 @@ pub struct ModuleLifecycleRegistry {
     next_attach_seq: u64,
     pdata_registry: SharedFunctionTableRegistry,
     events: Vec<LifecycleCallbackEvent>,
+}
+
+impl Default for ModuleLifecycleRegistry {
+    fn default() -> Self {
+        Self::with_pdata_registry(SharedFunctionTableRegistry::new())
+    }
 }
 
 impl ModuleLifecycleRegistry {
@@ -258,7 +267,7 @@ impl ModuleLifecycleRegistry {
         L: FnMut(&str) -> Option<ModuleImageSpec>,
         D: FnMut(u64, &str, u32) -> bool,
     {
-        self.load_library_inner(raw_name, &mut resolve_image, &mut on_dll_main, false)
+        self.load_library_inner(raw_name, &mut resolve_image, &mut on_dll_main, false, 0)
             .map(|(base, _)| base)
     }
 
@@ -268,6 +277,7 @@ impl ModuleLifecycleRegistry {
         resolve_image: &mut L,
         on_dll_main: &mut D,
         is_dep_edge: bool,
+        depth: usize,
     ) -> Result<(u64, bool), ModuleLifecycleError>
     where
         L: FnMut(&str) -> Option<ModuleImageSpec>,
@@ -276,6 +286,11 @@ impl ModuleLifecycleRegistry {
         let (norm_full, norm_base, _has_dir, _is_sys_dir) = normalize_module_query(raw_name);
         if norm_base.is_empty() {
             return Err(ModuleLifecycleError::EmptyName);
+        }
+        if depth > MAX_MODULE_IMPORT_DEPTH {
+            return Err(ModuleLifecycleError::DllInitFailed {
+                module_name: raw_name.trim().to_owned(),
+            });
         }
 
         // Fast path: already loaded.
@@ -328,6 +343,9 @@ impl ModuleLifecycleRegistry {
                 name: raw_name.trim().to_owned(),
             })?;
 
+        if spec.base_addr == 0 {
+            return Err(ModuleLifecycleError::InvalidHandle);
+        }
         if self.modules.contains_key(&spec.base_addr) {
             return Err(ModuleLifecycleError::BaseAddressConflict {
                 base_addr: spec.base_addr,
@@ -407,7 +425,8 @@ impl ModuleLifecycleRegistry {
         let mut acquired_deps: Vec<u64> = Vec::new();
         if !spec.dont_resolve {
             for imp in &spec.imports {
-                let dep_res = self.load_library_inner(imp, resolve_image, on_dll_main, true);
+                let dep_res =
+                    self.load_library_inner(imp, resolve_image, on_dll_main, true, depth + 1);
                 match dep_res {
                     Ok((dep_base, ref_acquired)) => {
                         if dep_base != base_addr && !acquired_deps.contains(&dep_base) {

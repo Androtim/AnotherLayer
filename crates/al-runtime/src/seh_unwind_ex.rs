@@ -1248,6 +1248,18 @@ impl CScopeTable {
             ));
         }
 
+        // Probe first and last entries before allocating `byte_len` bytes so corrupt
+        // large counts targeting unmapped/truncated guest memory fail with zero heap spike.
+        let mut probe = [0u8; SCOPE_ENTRY_SIZE];
+        let last_entry_addr = end_addr - (SCOPE_ENTRY_SIZE as u64);
+        if !mem.read_bytes(entries_addr, &mut probe) || !mem.read_bytes(last_entry_addr, &mut probe)
+        {
+            return Err(AlError::parse(
+                "runtime::seh_unwind_ex",
+                format!("truncated SCOPE_TABLE entries ({count} entries) at 0x{entries_addr:016x}"),
+            ));
+        }
+
         let mut buf = vec![0u8; byte_len];
         if !mem.read_bytes(entries_addr, &mut buf) {
             return Err(AlError::parse(

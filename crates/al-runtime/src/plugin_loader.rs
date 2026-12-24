@@ -408,6 +408,12 @@ fn inspect_plugin_subdir(
             ));
         }
     };
+    if (manifest_bytes.len() as u64) > MAX_PLUGIN_MANIFEST_BYTES {
+        return SubdirInspect::Rejected(ManifestRejectionReason::InvalidManifest(format!(
+            "{PLUGIN_MANIFEST_FILE_NAME} exceeds {MAX_PLUGIN_MANIFEST_BYTES} byte limit ({} B)",
+            manifest_bytes.len()
+        )));
+    }
     let manifest_text = match std::str::from_utf8(&manifest_bytes) {
         Ok(text) => text,
         Err(_) => {
@@ -451,7 +457,16 @@ fn inspect_plugin_subdir(
     }
 
     let entry_lib_path = Path::new(&manifest.entry_library);
-    if entry_lib_path.is_absolute() || has_parent_dir_traversal(entry_lib_path) {
+    if manifest.entry_library.contains('\0')
+        || entry_lib_path.is_absolute()
+        || has_parent_dir_traversal(entry_lib_path)
+        || entry_lib_path.components().any(|c| {
+            matches!(
+                c,
+                Component::Prefix(_) | Component::RootDir | Component::ParentDir
+            )
+        })
+    {
         return SubdirInspect::Rejected(ManifestRejectionReason::OutsidePluginsRoot);
     }
 
@@ -633,16 +648,74 @@ impl PluginRegistry {
             ));
         }
 
+        if !policy
+            .allowed_capabilities
+            .contains(item.manifest.capabilities)
+        {
+            return Err(ManifestRejectionReason::DisallowedCapabilities(
+                item.manifest.capabilities,
+            ));
+        }
+
+        // Re-verify library containment, non-symlink status, and size cap right before reading
+        // or dlopen/LoadLibraryW so crafted DiscoveredPlugin values or TOCTOU swaps are blocked.
+        let lib_raw = item.library_path.to_string_lossy();
+        if lib_raw.contains('\0') || has_parent_dir_traversal(&item.library_path) {
+            return Err(ManifestRejectionReason::OutsidePluginsRoot);
+        }
+        let lib_meta = match fs::symlink_metadata(&item.library_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ManifestRejectionReason::MissingLibrary);
+            }
+            Err(err) => {
+                return Err(ManifestRejectionReason::LibraryLoadFailed(
+                    redact_and_sanitize_diagnostic(&err.to_string()),
+                ));
+            }
+        };
+        if is_symlink_or_reparse(&lib_meta) {
+            return Err(ManifestRejectionReason::SymlinkOrReparse);
+        }
+        if !lib_meta.is_file() {
+            return Err(ManifestRejectionReason::LibraryNotRegularFile);
+        }
+        let live_size = lib_meta.len();
+        if live_size == 0 {
+            return Err(ManifestRejectionReason::EmptyLibrary);
+        }
+        if live_size > policy.max_library_bytes {
+            return Err(ManifestRejectionReason::LibraryExceedsSizeCap {
+                size_bytes: live_size,
+                max_bytes: policy.max_library_bytes,
+            });
+        }
+        let Ok(canon_dir) = fs::canonicalize(&item.plugin_dir) else {
+            return Err(ManifestRejectionReason::OutsidePluginsRoot);
+        };
+        let Ok(canon_lib) = fs::canonicalize(&item.library_path) else {
+            return Err(ManifestRejectionReason::OutsidePluginsRoot);
+        };
+        if canon_lib.parent() != Some(canon_dir.as_path()) {
+            return Err(ManifestRejectionReason::OutsidePluginsRoot);
+        }
+
         if let Some(ref expected_sha) = item.manifest.sha256 {
-            let bytes = fs::read(&item.library_path)
+            let bytes = fs::read(&canon_lib)
                 .map_err(|err| ManifestRejectionReason::Sha256Mismatch(err.to_string()))?;
+            if (bytes.len() as u64) > policy.max_library_bytes {
+                return Err(ManifestRejectionReason::LibraryExceedsSizeCap {
+                    size_bytes: bytes.len() as u64,
+                    max_bytes: policy.max_library_bytes,
+                });
+            }
             verify_bytes_sha256(&bytes, expected_sha)
                 .map_err(|err| ManifestRejectionReason::Sha256Mismatch(err.message().to_owned()))?;
         } else if policy.require_sha256 {
             return Err(ManifestRejectionReason::MissingRequiredSha256);
         }
 
-        let library = DynamicLibrary::open(&item.library_path)
+        let library = DynamicLibrary::open(&canon_lib)
             .map_err(|err| ManifestRejectionReason::LibraryLoadFailed(err.message().to_owned()))?;
 
         let describe_ptr = library.symbol(AL_PLUGIN_DESCRIBE_SYMBOL).map_err(|err| {

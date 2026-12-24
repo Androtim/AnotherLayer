@@ -70,6 +70,9 @@ mod os_seh {
     }
 }
 
+/// Sanity cap on `.pdata` `RUNTIME_FUNCTION` entries registered in one [`SehUnwindTable`].
+pub const MAX_SEH_TABLE_ENTRIES: usize = 4_000_000;
+
 /// Registered `.pdata` SEH unwind table tied to a mapped PE64 image's lifetime.
 pub struct SehUnwindTable {
     base_address: u64,
@@ -89,7 +92,11 @@ impl SehUnwindTable {
             .filter(|rf| {
                 rf.begin_rva < rf.end_rva
                     && base_address.checked_add(u64::from(rf.end_rva)).is_some()
+                    && base_address
+                        .checked_add(u64::from(rf.unwind_info_rva & !1))
+                        .is_some()
             })
+            .take(MAX_SEH_TABLE_ENTRIES)
             .map(|rf| RuntimeFunctionEntry {
                 begin_address: rf.begin_rva,
                 end_address: rf.end_rva,
@@ -97,7 +104,10 @@ impl SehUnwindTable {
             })
             .collect();
         // RtlAddFunctionTable requires entries sorted by BeginAddress ascending.
-        entries_vec.sort_by_key(|e| e.begin_address);
+        // Ordering by (begin_address, end_address) ensures wider duplicate-begin ranges
+        // are not shadowed by narrower entries in partition_point lookup.
+        entries_vec.sort_by_key(|e| (e.begin_address, e.end_address, e.unwind_info_address));
+        entries_vec.dedup();
         let mut entries = entries_vec.into_boxed_slice();
 
         let os_registered = {

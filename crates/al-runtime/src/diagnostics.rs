@@ -475,23 +475,35 @@ fn redact_secret_assignments(input: &str) -> String {
         "AUTHORIZATION",
     ];
     let mut out = String::with_capacity(input.len());
-    let mut first = true;
-    for part in input.split(' ') {
-        if !first {
-            out.push(' ');
-        }
-        first = false;
-        if let Some((lhs, rhs)) = part.split_once('=') {
+    let mut token_start: Option<usize> = None;
+    let is_sep = |ch: char| ch.is_whitespace() || matches!(ch, '&' | ';');
+
+    let flush_token = |tok: &str, dst: &mut String| {
+        if let Some((lhs, rhs)) = tok.split_once('=') {
             let key_upper = lhs
                 .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                 .to_ascii_uppercase();
             let looks_secret = SECRET_KEYS.iter().any(|k| key_upper.contains(k));
             if looks_secret && !rhs.is_empty() {
-                let _ = write!(out, "{lhs}=[REDACTED]");
-                continue;
+                let _ = write!(dst, "{lhs}=[REDACTED]");
+                return;
             }
         }
-        out.push_str(part);
+        dst.push_str(tok);
+    };
+
+    for (idx, ch) in input.char_indices() {
+        if is_sep(ch) {
+            if let Some(start) = token_start.take() {
+                flush_token(&input[start..idx], &mut out);
+            }
+            out.push(ch);
+        } else if token_start.is_none() {
+            token_start = Some(idx);
+        }
+    }
+    if let Some(start) = token_start {
+        flush_token(&input[start..], &mut out);
     }
     out
 }
@@ -504,7 +516,7 @@ pub fn validate_cli_path(flag: &str, raw: &str) -> Result<PathBuf, String> {
     if raw.contains('\0') {
         return Err(format!("{flag} path contains an invalid NUL byte"));
     }
-    if raw.starts_with('-') {
+    if raw.trim_start().starts_with('-') {
         return Err(format!(
             "{flag} expected a path, got `{}`",
             sanitize_label(raw)
@@ -528,21 +540,23 @@ pub fn validate_plugin_id_arg(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("--plugin-info requires a non-empty plugin id".to_owned());
     }
-    if raw.starts_with('-') {
+    if trimmed.starts_with('-') {
         return Err(format!(
             "--plugin-info expected a plugin id, got `{}`",
             sanitize_label(raw)
         ));
     }
-    if raw.contains('\0')
+    if trimmed == "."
+        || raw.contains('\0')
         || raw.chars().any(char::is_control)
         || raw.contains('/')
         || raw.contains('\\')
+        || raw.contains(':')
         || raw.contains("..")
         || raw.chars().any(char::is_whitespace)
     {
         return Err(format!(
-            "--plugin-info rejected invalid plugin id `{}` (must not contain path separators, '..', whitespace, or control chars)",
+            "--plugin-info rejected invalid plugin id `{}` (must not contain path separators, '..', ':', whitespace, or control chars)",
             sanitize_label(raw)
         ));
     }

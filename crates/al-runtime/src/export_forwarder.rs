@@ -317,6 +317,9 @@ pub fn find_guest_module<'a>(
     let api_canon = is_api_set_name(basename).then(|| canonical_module_name(basename));
 
     let match_rec = |needle: &str| -> Option<&'a GuestModuleExportRecord> {
+        if needle.is_empty() {
+            return None;
+        }
         guest_modules.iter().map(Arc::as_ref).find(|rec| {
             let rec_lower = rec.module_name.to_ascii_lowercase();
             let rec_base = rec_lower

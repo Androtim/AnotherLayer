@@ -19,6 +19,8 @@ const PAGE_SIZE: usize = 4096;
 /// Maximum allowed PE64 `SizeOfImage` (1 GiB), backed by lazy OS virtual reservation
 /// so large real-world binaries map cleanly without eager zero-fill heap spikes.
 pub const MAX_PE64_IMAGE_SIZE: usize = 1024 * 1024 * 1024;
+/// Maximum allowed `ExecutableThunkArena` allocation size (64 MiB).
+pub const MAX_THUNK_ARENA_SIZE: usize = 64 * 1024 * 1024;
 const IMAGE_FILE_RELOCS_STRIPPED: u16 = 0x0001;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
@@ -133,6 +135,12 @@ mod os_vm {
             return Err(AlError::invalid_input(
                 "runtime::mapper",
                 format!("preferred_base 0x{preferred_base:016x} is not page-aligned"),
+            ));
+        }
+        if addr_usize.checked_add(aligned_size).is_none() {
+            return Err(AlError::invalid_input(
+                "runtime::mapper",
+                "preferred_base + SizeOfImage overflow",
             ));
         }
         let p = VirtualAlloc(
@@ -295,6 +303,12 @@ mod os_vm {
                 "preferred_base + SizeOfImage overflow",
             ));
         }
+        if addr_usize.checked_add(aligned_size).is_none() {
+            return Err(AlError::invalid_input(
+                "runtime::mapper",
+                "preferred_base + SizeOfImage overflow",
+            ));
+        }
         let raw = mmap(
             addr_usize as *mut c_void,
             aligned_size,
@@ -446,6 +460,12 @@ impl MappedPe64Image {
                     format!("section {} virtual span exceeds host usize", sec.name),
                 )
             })?;
+            if va_start > image_size || va_start.checked_add(mapped_span).is_none() {
+                return Err(AlError::parse(
+                    "runtime::mapper",
+                    format!("section {} virtual address exceeds SizeOfImage", sec.name),
+                ));
+            }
             let span = align_up_page(mapped_span).max(PAGE_SIZE);
             let prot = PageProtection::from_section_characteristics(sec.characteristics);
             sections.push(MappedSectionProtection {
@@ -666,18 +686,47 @@ impl MappedPe64Image {
                 format!("range 0x{rva:08x}+{len} exceeds mapped image size"),
             ));
         }
-        if self.wx_finalized {
-            let covers_rw = self.sections.iter().any(|sec| {
-                let sec_start = sec.rva as usize;
-                let sec_end = sec_start.saturating_add(sec.mapped_bytes);
-                sec.protection == PageProtection::ReadWrite && start >= sec_start && end <= sec_end
-            });
-            if !covers_rw {
-                return Err(AlError::new(
-                    ErrorKind::PolicyViolation,
-                    "runtime::mapper",
-                    format!("W^X policy blocked write to non-RW range 0x{rva:08x}..0x{end:08x}"),
-                ));
+        if self.wx_finalized && len > 0 {
+            let first_sec_rva = self
+                .sections
+                .iter()
+                .map(|s| s.rva as usize)
+                .min()
+                .unwrap_or(self.aligned_size);
+            let hdr_end = align_up_page(self.size_of_headers as usize).min(first_sec_rva);
+            let first_page = start & !(PAGE_SIZE - 1);
+            let last_page = (end - 1) & !(PAGE_SIZE - 1);
+            let mut page = first_page;
+            loop {
+                // Compute effective final protection for `page` using the exact same
+                // order as `finalize_wx_protections` (headers RO, then sections in order).
+                let mut effective = if page < hdr_end {
+                    Some(PageProtection::ReadOnly)
+                } else {
+                    None
+                };
+                for sec in &self.sections {
+                    let sec_start = (sec.rva as usize) & !(PAGE_SIZE - 1);
+                    let sec_end =
+                        align_up_page((sec.rva as usize).saturating_add(sec.mapped_bytes))
+                            .min(self.aligned_size);
+                    if page >= sec_start && page < sec_end {
+                        effective = Some(sec.protection);
+                    }
+                }
+                if effective != Some(PageProtection::ReadWrite) {
+                    return Err(AlError::new(
+                        ErrorKind::PolicyViolation,
+                        "runtime::mapper",
+                        format!(
+                            "W^X policy blocked write to non-RW range 0x{rva:08x}..0x{end:08x}"
+                        ),
+                    ));
+                }
+                if page == last_page {
+                    break;
+                }
+                page += PAGE_SIZE;
             }
         }
         let whole = unsafe { slice::from_raw_parts_mut(self.base.as_ptr(), self.image_size) };
@@ -768,6 +817,12 @@ pub struct ExecutableThunkArena {
 impl ExecutableThunkArena {
     /// Allocates a page-aligned `PAGE_READWRITE` arena to emit IAT dispatch stubs.
     pub fn new(min_bytes: usize) -> Result<Self, AlError> {
+        if min_bytes > MAX_THUNK_ARENA_SIZE {
+            return Err(AlError::invalid_input(
+                "runtime::mapper",
+                format!("thunk arena size {min_bytes} exceeds limit {MAX_THUNK_ARENA_SIZE} bytes"),
+            ));
+        }
         let capacity = align_up_page(min_bytes.max(PAGE_SIZE));
         let (raw_ptr, os_backed) = unsafe { os_vm::alloc_rw(capacity)? };
         let base = NonNull::new(raw_ptr).ok_or_else(|| {
@@ -798,7 +853,11 @@ impl ExecutableThunkArena {
                 "cannot emit IAT stub after W^X finalization",
             ));
         }
-        let aligned_cursor = (self.cursor + 15) & !15;
+        let aligned_cursor = self
+            .cursor
+            .checked_add(15)
+            .map(|v| v & !15)
+            .ok_or_else(|| AlError::invalid_input("runtime::mapper", "thunk cursor overflow"))?;
         let end = aligned_cursor.checked_add(bytes.len()).ok_or_else(|| {
             AlError::invalid_input("runtime::mapper", "thunk stub offset overflow")
         })?;

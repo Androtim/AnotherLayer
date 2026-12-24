@@ -104,9 +104,10 @@ impl Drop for GuestTlsModule {
 }
 
 fn write_unique_temp_dll(image: &[u8]) -> io::Result<PathBuf> {
+    const MAX_TEMP_DLL_ATTEMPTS: u32 = 4096;
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let dir = std::path::absolute(std::env::temp_dir())?;
-    loop {
+    for _ in 0..MAX_TEMP_DLL_ATTEMPTS {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("al-guest-tls-{}-{n}.dll", std::process::id()));
         match write_new(&path, image) {
@@ -116,6 +117,10 @@ fn write_unique_temp_dll(image: &[u8]) -> io::Result<PathBuf> {
             Ok(()) => return Ok(path),
         }
     }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "exhausted unique temp DLL filename attempts",
+    ))
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -133,16 +138,33 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-reloc-section-image-only
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-idata-section
 fn build_tls_dll(plan: &StaticTlsPlan) -> Result<Vec<u8>, AlError> {
-    let template_end = TEMPLATE_RVA + plan.total_slot_bytes();
-    let image_size = u32::try_from(template_end.next_multiple_of(0x1000))
-        .ok()
+    let total_slot_bytes = plan.total_slot_bytes();
+    if plan.template_data.len() > total_slot_bytes {
+        return Err(AlError::invalid_input(
+            "runtime::guest_tls",
+            "guest static TLS template exceeds total slot bytes",
+        ));
+    }
+    let template_end = TEMPLATE_RVA.checked_add(total_slot_bytes).ok_or_else(|| {
+        AlError::invalid_input("runtime::guest_tls", "guest static TLS block size overflow")
+    })?;
+    let image_size = template_end
+        .checked_next_multiple_of(0x1000)
+        .and_then(|aligned| u32::try_from(aligned).ok())
         .filter(|&size| i32::try_from(size).is_ok())
         .ok_or_else(|| {
             AlError::invalid_input("runtime::guest_tls", "guest static TLS block exceeds 2 GiB")
         })?;
-    let raw_size =
-        (TEMPLATE_RVA - SECTION_RVA + plan.template_data.len()).next_multiple_of(FILE_ALIGN);
-    let mut img = vec![0u8; FILE_ALIGN + raw_size];
+    let raw_size = (TEMPLATE_RVA - SECTION_RVA)
+        .checked_add(plan.template_data.len())
+        .and_then(|v| v.checked_next_multiple_of(FILE_ALIGN))
+        .ok_or_else(|| {
+            AlError::invalid_input("runtime::guest_tls", "guest static TLS raw size overflow")
+        })?;
+    let total_file_len = FILE_ALIGN.checked_add(raw_size).ok_or_else(|| {
+        AlError::invalid_input("runtime::guest_tls", "guest static TLS file size overflow")
+    })?;
+    let mut img = vec![0u8; total_file_len];
 
     write_u16(&mut img, 0, IMAGE_DOS_SIGNATURE);
     write_u32(&mut img, 0x3C, 0x40);
@@ -191,7 +213,9 @@ fn build_tls_dll(plan: &StaticTlsPlan) -> Result<Vec<u8>, AlError> {
     write_u64(&mut img, tls, IMAGE_BASE + TEMPLATE_RVA as u64);
     write_u64(&mut img, tls + 8, IMAGE_BASE + template_end as u64);
     write_u64(&mut img, tls + 16, IMAGE_BASE + INDEX_RVA as u64);
-    write_u32(&mut img, tls + 36, plan.directory.characteristics); // alignment
+    // Sanitize alignment bits (bits 20..23): max valid PE alignment is 8192 bytes (0x00E0_0000).
+    let align_bits = (plan.directory.characteristics & 0x00F0_0000).min(0x00E0_0000);
+    write_u32(&mut img, tls + 36, align_bits); // alignment
 
     write_u32(&mut img, off(INDEX_RVA), INDEX_UNASSIGNED);
 
@@ -285,5 +309,18 @@ pub(crate) mod tests {
         let b = GuestTlsModule::load(&plan(Vec::new(), 0)).unwrap();
         assert_ne!(a.index(), b.index());
         assert!(GuestTlsModule::load(&plan(Vec::new(), u32::MAX)).is_err());
+    }
+
+    #[test]
+    fn build_tls_dll_sanitizes_reserved_alignment_and_rejects_overflow() {
+        let mut p = plan(vec![1, 2, 3, 4], 16);
+        p.directory.characteristics = 0xFFFF_FFFF; // reserved alignment 0xF + garbage bits
+        let img = build_tls_dll(&p).expect("build_tls_dll sanitizes characteristics");
+        let tls_off = FILE_ALIGN;
+        let written_chars = u32::from_le_bytes(img[tls_off + 36..tls_off + 40].try_into().unwrap());
+        assert_eq!(written_chars, 0x00E0_0000);
+
+        let huge = plan(Vec::new(), u32::MAX);
+        assert!(build_tls_dll(&huge).is_err());
     }
 }

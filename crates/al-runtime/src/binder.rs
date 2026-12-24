@@ -85,6 +85,8 @@ pub struct PerThreadStaticTls {
 
 /// Safety cap for materialized per-thread static TLS slots (64 MiB).
 const MAX_STATIC_TLS_SLOT_BYTES: usize = 64 * 1024 * 1024;
+/// Safety cap on distinct OS thread static TLS slots tracked simultaneously.
+pub const MAX_STATIC_TLS_THREAD_SLOTS: usize = 4_096;
 /// Safety cap on total eager + delay-load IAT symbols bound per PE64 image.
 const MAX_BOUND_IMPORT_SYMBOLS: usize = 65_536;
 /// Safety cap on delay-load staging buffer size (64 MiB).
@@ -114,15 +116,42 @@ impl PerThreadStaticTls {
     }
 
     /// Ensures the calling OS thread owns an isolated `[template_data | zero_fill]` block
-    /// and returns its stable host virtual address.
-    pub fn ensure_current_thread_slot(&self) -> u64 {
+    /// and returns its stable host virtual address, returning an error if the thread slot
+    /// cap ([`MAX_STATIC_TLS_THREAD_SLOTS`]) is reached.
+    pub fn try_ensure_current_thread_slot(&self) -> Result<u64, AlError> {
         let tid = thread::current().id();
         let mut guard = self
             .slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.get(&tid) {
+            return Ok(existing.as_ptr() as usize as u64);
+        }
+        if guard.len() >= MAX_STATIC_TLS_THREAD_SLOTS {
+            return Err(AlError::new(
+                ErrorKind::PolicyViolation,
+                "runtime::tls",
+                format!("static TLS thread slot limit ({MAX_STATIC_TLS_THREAD_SLOTS}) reached"),
+            ));
+        }
         let entry = guard.entry(tid).or_insert_with(|| self.materialize());
-        entry.as_ptr() as usize as u64
+        Ok(entry.as_ptr() as usize as u64)
+    }
+
+    /// Releases the calling OS thread's materialized static TLS block, returning `true` if removed.
+    pub fn release_current_thread_slot(&self) -> bool {
+        let tid = thread::current().id();
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&tid)
+            .is_some()
+    }
+
+    /// Ensures the calling OS thread owns an isolated `[template_data | zero_fill]` block
+    /// and returns its stable host virtual address (or `0` if the slot cap is exhausted).
+    pub fn ensure_current_thread_slot(&self) -> u64 {
+        self.try_ensure_current_thread_slot().unwrap_or(0)
     }
 
     /// Writes a 64-bit value into the calling thread's isolated static TLS block at `offset`.
@@ -132,6 +161,13 @@ impl PerThreadStaticTls {
             .slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.contains_key(&tid) && guard.len() >= MAX_STATIC_TLS_THREAD_SLOTS {
+            return Err(AlError::new(
+                ErrorKind::PolicyViolation,
+                "runtime::tls",
+                format!("static TLS thread slot limit ({MAX_STATIC_TLS_THREAD_SLOTS}) reached"),
+            ));
+        }
         let entry = guard.entry(tid).or_insert_with(|| self.materialize());
         let end = offset.checked_add(8).ok_or_else(|| {
             AlError::invalid_input(
@@ -715,6 +751,15 @@ pub fn bind_and_prepare_pe64(
     let tls_plan =
         parse_static_tls_from_mapped(mapped.as_slice(), &pe, actual_base, Some(&recorder))?;
     let (tls, per_thread_tls) = if let Some(plan) = tls_plan {
+        let thread_slot_bytes = plan.total_slot_bytes();
+        if thread_slot_bytes > MAX_STATIC_TLS_SLOT_BYTES {
+            return Err(AlError::parse(
+                "runtime::binder",
+                format!(
+                    "static TLS slot size {thread_slot_bytes} exceeds limit {MAX_STATIC_TLS_SLOT_BYTES} bytes"
+                ),
+            ));
+        }
         let mgr = TlsSlotManager::new(plan.clone(), config.tls_index);
         {
             let slice = mapped.as_mut_slice()?;
@@ -733,7 +778,6 @@ pub fn bind_and_prepare_pe64(
                 })
             })
             .collect::<Result<Vec<u64>, AlError>>()?;
-        let thread_slot_bytes = plan.total_slot_bytes();
         let per_thread = Arc::new(PerThreadStaticTls::new(
             plan.template_data.clone(),
             plan.zero_fill_bytes,
@@ -1226,7 +1270,7 @@ mod win64_abi_mem {
             if !is_canonical_user_range(ptr_val, (i + 1) * 2) {
                 return None;
             }
-            let u = unsafe { *ptr.add(i) };
+            let u = unsafe { std::ptr::read_unaligned(ptr.add(i)) };
             if u == 0 {
                 return Some(String::from_utf16_lossy(&units));
             }
@@ -1304,10 +1348,15 @@ mod win64_abi_mem {
         if !is_canonical_user_range(ptr_val, byte_len) {
             return 0;
         }
-        let dst = ptr_val as usize as *mut u16;
+        let dst = ptr_val as usize as *mut u8;
         unsafe {
-            std::ptr::copy_nonoverlapping(units.as_ptr(), dst, copy_chars);
-            *dst.add(copy_chars) = 0;
+            for (idx, &unit) in units[..copy_chars].iter().enumerate() {
+                let le = unit.to_le_bytes();
+                *dst.add(idx * 2) = le[0];
+                *dst.add(idx * 2 + 1) = le[1];
+            }
+            *dst.add(copy_chars * 2) = 0;
+            *dst.add(copy_chars * 2 + 1) = 0;
         }
         u32::try_from(copy_chars).unwrap_or(u32::MAX)
     }
@@ -1327,8 +1376,11 @@ mod win64_abi_mem {
         let lo = data.file_size as u32;
         buf[28..32].copy_from_slice(&hi.to_le_bytes());
         buf[32..36].copy_from_slice(&lo.to_le_bytes());
-        // cFileName starts at offset 44 (`[u8; 260]`)
-        write_c_str_nul(ptr_val + 44, 260, &data.file_name);
+        // cFileName starts at offset 44 (`[u8; 260]`), written directly into `buf` to avoid aliasing UB.
+        let raw_name = data.file_name.as_bytes();
+        let copy_len = raw_name.len().min(259);
+        buf[44..44 + copy_len].copy_from_slice(&raw_name[..copy_len]);
+        buf[44 + copy_len] = 0;
         true
     }
 
@@ -1346,8 +1398,11 @@ mod win64_abi_mem {
         let lo = data.file_size as u32;
         buf[28..32].copy_from_slice(&hi.to_le_bytes());
         buf[32..36].copy_from_slice(&lo.to_le_bytes());
-        // cFileName starts at offset 44 (`[u16; 260]`)
-        write_utf16_str_nul(ptr_val + 44, 260, &data.file_name);
+        // cFileName starts at offset 44 (`[u16; 260]`), written directly into `buf` to avoid aliasing UB.
+        for (idx, unit) in data.file_name.encode_utf16().take(259).enumerate() {
+            let off = 44 + idx * 2;
+            buf[off..off + 2].copy_from_slice(&unit.to_le_bytes());
+        }
         true
     }
 
@@ -1890,6 +1945,12 @@ fn dispatch_iat_call(
                     .pinned_pdata
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(existing) = map.get(&key) {
+                    return Ok(existing.as_ptr() as usize as u64);
+                }
+                if map.len() >= MAX_BOUND_IMPORT_SYMBOLS {
+                    return Ok(0);
+                }
                 let boxed = map
                     .entry(key)
                     .or_insert_with(|| Box::pin([rf.begin_rva, rf.end_rva, rf.unwind_info_rva]));
@@ -1902,7 +1963,7 @@ fn dispatch_iat_call(
         }
         "CreateDXGIFactory" | "CreateDXGIFactory1" => {
             #[cfg(all(windows, target_arch = "x86_64"))]
-            if arg1 >= 0x10000 {
+            if win64_abi_mem::is_canonical_user_range(arg1, 8) {
                 let factory_ptr = env.d3d12_com.create_dxgi_factory4();
                 win64_abi_mem::write_u64(arg1, factory_ptr as usize as u64);
                 return Ok(0); // S_OK
@@ -1924,7 +1985,7 @@ fn dispatch_iat_call(
         }
         "CreateDXGIFactory2" => {
             #[cfg(all(windows, target_arch = "x86_64"))]
-            if arg2 >= 0x10000 {
+            if win64_abi_mem::is_canonical_user_range(arg2, 8) {
                 let factory_ptr = env.d3d12_com.create_dxgi_factory4();
                 win64_abi_mem::write_u64(arg2, factory_ptr as usize as u64);
                 return Ok(0); // S_OK
@@ -1946,10 +2007,10 @@ fn dispatch_iat_call(
         }
         "D3D12SerializeRootSignature" => {
             #[cfg(all(windows, target_arch = "x86_64"))]
-            if arg2 >= 0x10000 {
+            if win64_abi_mem::is_canonical_user_range(arg2, 8) {
                 let blob_ptr = env.d3d12_com.serialize_root_signature_blob(arg1 as u32);
                 win64_abi_mem::write_u64(arg2, blob_ptr as usize as u64);
-                if arg3 >= 0x10000 {
+                if win64_abi_mem::is_canonical_user_range(arg3, 8) {
                     win64_abi_mem::write_u64(arg3, 0);
                 }
                 return Ok(0); // S_OK
@@ -1970,10 +2031,10 @@ fn dispatch_iat_call(
         }
         "D3D12SerializeVersionedRootSignature" => {
             #[cfg(all(windows, target_arch = "x86_64"))]
-            if arg1 >= 0x10000 {
+            if win64_abi_mem::is_canonical_user_range(arg1, 8) {
                 let blob_ptr = env.d3d12_com.serialize_root_signature_blob(1);
                 win64_abi_mem::write_u64(arg1, blob_ptr as usize as u64);
-                if arg2 >= 0x10000 {
+                if win64_abi_mem::is_canonical_user_range(arg2, 8) {
                     win64_abi_mem::write_u64(arg2, 0);
                 }
                 return Ok(0); // S_OK
@@ -1994,7 +2055,9 @@ fn dispatch_iat_call(
         }
         "D3D12CreateDevice" | "D3D12CreateDeviceX" | "D3D12XboxCreateDevice" => {
             #[cfg(all(windows, target_arch = "x86_64"))]
-            if arg2 >= 0x10000 && arg3 >= 0x10000 {
+            if win64_abi_mem::is_canonical_user_range(arg2, 16)
+                && win64_abi_mem::is_canonical_user_range(arg3, 8)
+            {
                 let dev_ptr = env.d3d12_com.create_d3d12_device();
                 win64_abi_mem::write_u64(arg3, dev_ptr as usize as u64);
                 return Ok(0); // S_OK
@@ -2075,7 +2138,7 @@ fn dispatch_iat_call(
         "XAudio2Create" => {
             let ptr_val = env.audio_input_com.alloc_xaudio2_com() as usize as u64;
             #[cfg(all(windows, target_arch = "x86_64"))]
-            if arg0 >= 0x10000 {
+            if win64_abi_mem::is_canonical_user_range(arg0, 8) {
                 win64_abi_mem::write_u64(arg0, ptr_val);
                 return Ok(0); // S_OK
             }
@@ -2084,7 +2147,7 @@ fn dispatch_iat_call(
         "GameInputCreate" => {
             let ptr_val = env.audio_input_com.alloc_game_input_com() as usize as u64;
             #[cfg(all(windows, target_arch = "x86_64"))]
-            if arg0 >= 0x10000 {
+            if win64_abi_mem::is_canonical_user_range(arg0, 8) {
                 win64_abi_mem::write_u64(arg0, ptr_val);
                 return Ok(0); // S_OK
             }
@@ -2190,14 +2253,18 @@ fn dispatch_iat_call(
         "ReadFile" => {
             #[cfg(all(windows, target_arch = "x86_64"))]
             {
+                let req_len = (arg2 as usize).min(16 * 1024 * 1024);
+                if req_len > 0 && !win64_abi_mem::is_canonical_user_range(arg1, req_len) {
+                    return Ok(0);
+                }
                 let vfs = env
                     .hle
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .vfs_handle();
-                return match vfs.read_file(VfsHandle(arg0), arg2 as usize, &env.recorder) {
+                return match vfs.read_file(VfsHandle(arg0), req_len, &env.recorder) {
                     Ok(bytes) => {
-                        if !win64_abi_mem::copy_to_guest(arg1, &bytes) {
+                        if !bytes.is_empty() && !win64_abi_mem::copy_to_guest(arg1, &bytes) {
                             return Ok(0);
                         }
                         win64_abi_mem::write_u32(arg3, bytes.len() as u32);
@@ -2307,21 +2374,30 @@ fn dispatch_iat_call(
                     &compare_bytes,
                     arg3 as u32,
                     |addr, dst| {
-                        let ptr = addr as *const u8;
-                        // SAFETY: Win64 guest ABI passes a valid aligned Address of `dst.len()` bytes.
+                        let ptr = addr as usize as *const u8;
+                        let aligned = ((addr as usize) & (dst.len() - 1)) == 0;
+                        // SAFETY: Win64 guest ABI passes a canonical user-space address of `dst.len()` bytes.
+                        // Use typed volatile loads only when naturally aligned; fall back to byte-wise
+                        // volatile reads on unaligned guest pointers to avoid alignment UB.
                         unsafe {
-                            match dst.len() {
-                                1 => dst[0] = std::ptr::read_volatile(ptr),
-                                2 => dst.copy_from_slice(
-                                    &std::ptr::read_volatile(ptr as *const u16).to_le_bytes(),
-                                ),
-                                4 => dst.copy_from_slice(
-                                    &std::ptr::read_volatile(ptr as *const u32).to_le_bytes(),
-                                ),
-                                8 => dst.copy_from_slice(
-                                    &std::ptr::read_volatile(ptr as *const u64).to_le_bytes(),
-                                ),
-                                _ => return false,
+                            if aligned {
+                                match dst.len() {
+                                    1 => dst[0] = std::ptr::read_volatile(ptr),
+                                    2 => dst.copy_from_slice(
+                                        &std::ptr::read_volatile(ptr as *const u16).to_le_bytes(),
+                                    ),
+                                    4 => dst.copy_from_slice(
+                                        &std::ptr::read_volatile(ptr as *const u32).to_le_bytes(),
+                                    ),
+                                    8 => dst.copy_from_slice(
+                                        &std::ptr::read_volatile(ptr as *const u64).to_le_bytes(),
+                                    ),
+                                    _ => return false,
+                                }
+                            } else {
+                                for (i, byte) in dst.iter_mut().enumerate() {
+                                    *byte = std::ptr::read_volatile(ptr.add(i));
+                                }
                             }
                         }
                         true
@@ -2707,5 +2783,36 @@ mod tests {
         assert_eq!(&buf[44..56], b"shader.dxil\0");
         // Canary bytes past the 320-byte WIN32_FIND_DATAA struct must remain untouched.
         assert!(buf[320..].iter().all(|&b| b == 0xAA));
+    }
+
+    #[test]
+    fn win64_abi_mem_handles_unaligned_utf16_and_find_data_w_safely() {
+        // Use an odd-aligned offset (+1) to verify read/write_utf16_str_nul never trigger alignment UB.
+        let mut backing = [0x55u8; 128];
+        let odd_addr = (backing.as_mut_ptr() as usize as u64) + 1;
+        let written = win64_abi_mem::write_utf16_str_nul(odd_addr, 32, "hello_utf16");
+        assert_eq!(written, 11);
+        assert_eq!(
+            win64_abi_mem::read_utf16_str(odd_addr).as_deref(),
+            Some("hello_utf16")
+        );
+
+        let mut find_w = [0xBBu8; 640];
+        let data = VfsFindData {
+            file_name: "wide_test.bin".to_owned(),
+            file_size: 0x0000_0002_0000_0040,
+            file_attributes: 0x20,
+            creation_time_100ns: 10,
+            last_write_time_100ns: 20,
+        };
+        assert!(win64_abi_mem::write_win32_find_data_w(
+            find_w.as_mut_ptr() as usize as u64,
+            &data,
+        ));
+        assert_eq!(
+            win64_abi_mem::read_utf16_str((find_w.as_ptr() as usize as u64) + 44).as_deref(),
+            Some("wide_test.bin")
+        );
+        assert!(find_w[592..].iter().all(|&b| b == 0xBB));
     }
 }
