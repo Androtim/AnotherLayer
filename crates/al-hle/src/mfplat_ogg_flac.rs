@@ -204,7 +204,9 @@ impl ParsedFlac {
                 let mut out = Vec::with_capacity(frame.interleaved_i32.len() * 2);
                 for &s in &frame.interleaved_i32 {
                     let v16 = if src_bps < 16 {
-                        (s << (16 - src_bps)).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+                        (i64::from(s) << (16 - src_bps))
+                            .clamp(i64::from(i16::MIN), i64::from(i16::MAX))
+                            as i16
                     } else if src_bps > 16 {
                         (s >> (src_bps - 16)).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
                     } else {
@@ -243,7 +245,7 @@ impl ParsedFlac {
     /// Finds the frame index containing `pos_100ns` using sample-accurate block counting.
     #[must_use]
     pub fn seek_frame(&self, pos_100ns: i64) -> usize {
-        if self.frames.is_empty() {
+        if self.frames.is_empty() || self.info.sample_rate == 0 {
             return 0;
         }
         if pos_100ns <= 0 {
@@ -582,7 +584,7 @@ impl OggStreamInfo {
                 samples,
                 ..
             } => {
-                if samples.is_empty() {
+                if samples.is_empty() || headers.id.sample_rate == 0 {
                     return 0;
                 }
                 if pos_100ns <= 0 {
@@ -1371,13 +1373,22 @@ fn parse_ogg_flac_stream(
     let first_len = (usize::from(first_hdr[1]) << 16)
         | (usize::from(first_hdr[2]) << 8)
         | usize::from(first_hdr[3]);
-    if first_type != 0 || first_len < 34 || id_pkt.len() < 17 + first_len {
+    if first_type != 0
+        || first_len < 34
+        || 17usize
+            .checked_add(first_len)
+            .map_or(true, |end| id_pkt.len() < end)
+    {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
     let info = parse_flac_streaminfo(&id_pkt[17..17 + first_len])?;
 
     let mut pkt_idx = 1usize;
+    let mut meta_blocks = 1usize;
     while !is_last && pkt_idx < packets.len() {
+        if meta_blocks >= MAX_FLAC_METADATA_BLOCKS {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         if declared_headers > 0 && pkt_idx > declared_headers {
             break;
         }
@@ -1387,6 +1398,7 @@ fn parse_ogg_flac_stream(
         }
         is_last = (meta[0] & 0x80) != 0;
         pkt_idx += 1;
+        meta_blocks += 1;
     }
 
     let mut frames = Vec::new();
@@ -1574,7 +1586,11 @@ pub fn parse_ogg(bytes: &[u8]) -> Result<ParsedOgg, i32> {
         }
 
         if first_pkt.starts_with(b"OpusHead") {
-            if first_pkt.len() < 19 || (first_pkt[8] & 0xF0) != 0 || first_pkt[9] == 0 {
+            if first_pkt.len() < 19
+                || (first_pkt[8] & 0xF0) != 0
+                || first_pkt[9] == 0
+                || first_pkt[9] > 8
+            {
                 return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
             }
             let channels = u16::from(first_pkt[9]);
@@ -1668,10 +1684,12 @@ pub fn parse_ogg(bytes: &[u8]) -> Result<ParsedOgg, i32> {
                 } else {
                     0
                 };
-                let ts = ((u128::from(running_samples) * 10_000_000u128) / u128::from(sample_rate))
-                    as i64;
-                let dur = ((u128::from(actual_count as u64) * 10_000_000u128)
-                    / u128::from(sample_rate)) as i64;
+                let ts = (((u128::from(running_samples) * 10_000_000u128)
+                    / u128::from(sample_rate))
+                .min(i64::MAX as u128)) as i64;
+                let dur = (((u128::from(actual_count as u64) * 10_000_000u128)
+                    / u128::from(sample_rate))
+                .min(i64::MAX as u128)) as i64;
                 let offset = packet_arena.len();
                 if offset.saturating_add(pkt.len()) > MF_MAX_BUFFER_BYTES {
                     return Err(E_OUTOFMEMORY);
@@ -1688,8 +1706,9 @@ pub fn parse_ogg(bytes: &[u8]) -> Result<ParsedOgg, i32> {
                 running_samples = running_samples.saturating_add(actual_count as u64);
                 prev_n = Some(cur_n);
             }
-            let duration_100ns =
-                ((u128::from(running_samples) * 10_000_000u128) / u128::from(sample_rate)) as u64;
+            let duration_100ns = (((u128::from(running_samples) * 10_000_000u128)
+                / u128::from(sample_rate))
+            .min(u64::MAX as u128)) as u64;
             max_duration_100ns = max_duration_100ns.max(duration_100ns);
             streams.push(OggStreamInfo::VorbisAudio {
                 serial_number: accum.serial_number,
@@ -1763,8 +1782,9 @@ pub fn parse_ogg(bytes: &[u8]) -> Result<ParsedOgg, i32> {
                 running_frames = frame_idx.saturating_add(1);
             }
             let duration_100ns =
-                ((u128::from(running_frames) * u128::from(fps_den) * 10_000_000u128)
-                    / u128::from(fps_num)) as u64;
+                (((u128::from(running_frames) * u128::from(fps_den) * 10_000_000u128)
+                    / u128::from(fps_num))
+                .min(u64::MAX as u128)) as u64;
             max_duration_100ns = max_duration_100ns.max(duration_100ns);
             streams.push(OggStreamInfo::CompressedVideo {
                 serial_number: accum.serial_number,

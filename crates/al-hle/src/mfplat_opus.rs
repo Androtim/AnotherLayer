@@ -31,6 +31,8 @@ pub const OPUS_SAMPLE_RATE: u32 = 48_000;
 pub const MAX_OPUS_FRAME_BYTES: usize = 1275;
 /// Maximum Opus frames permitted in a single packet (120 ms / 2.5 ms).
 pub const MAX_OPUS_FRAMES_PER_PACKET: usize = 48;
+/// Maximum Opus packet length in bytes (guards Code-3 padding DoS).
+pub const MAX_OPUS_PACKET_BYTES: usize = 128 * 1024;
 /// Maximum channels supported by our decoder.
 pub const MAX_OPUS_CHANNELS: u16 = 8;
 
@@ -272,10 +274,17 @@ pub fn parse_opus_head(data: &[u8]) -> Result<OpusHead, i32> {
     }
     let stream_count = data[19];
     let coupled_count = data[20];
-    if stream_count == 0 || coupled_count > stream_count {
+    let total_decoded = usize::from(stream_count) + usize::from(coupled_count);
+    if stream_count == 0 || coupled_count > stream_count || total_decoded > 255 {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
     let channel_mapping = data[21..21 + usize::from(channels)].to_vec();
+    if channel_mapping
+        .iter()
+        .any(|&m| m != 255 && usize::from(m) >= total_decoded)
+    {
+        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+    }
     Ok(OpusHead {
         version,
         channels,
@@ -525,7 +534,7 @@ fn parse_frame_len(data: &[u8], pos: &mut usize) -> Result<usize, i32> {
 /// Splits an Opus packet into its TOC byte and individual compressed frame slices
 /// (RFC 6716 Section 3.2, codes 0, 1, 2, and 3 with VBR/CBR and Opus padding).
 pub fn parse_packet_frames(packet: &[u8]) -> Result<(OpusToc, Vec<&[u8]>), i32> {
-    if packet.is_empty() {
+    if packet.is_empty() || packet.len() > MAX_OPUS_PACKET_BYTES {
         return Err(MF_E_INVALIDMEDIATYPE);
     }
     let toc = OpusToc::parse(packet[0]);
@@ -658,7 +667,7 @@ pub struct EcDec<'a> {
     storage: usize,
     offs: usize,
     end_offs: usize,
-    end_window: u32,
+    end_window: u64,
     nend_bits: u32,
     nbits_total: i32,
     rem: i32,
@@ -891,25 +900,29 @@ impl<'a> EcDec<'a> {
         if bits == 0 {
             return 0;
         }
+        if bits > 32 {
+            self.error = true;
+            return 0;
+        }
         let mut window = self.end_window;
         let mut available = self.nend_bits;
         while available < bits {
-            if available > 24 {
+            if available > 56 {
                 self.error = true;
                 break;
             }
-            window |= u32::from(self.read_byte_from_end()) << available;
+            window |= u64::from(self.read_byte_from_end()) << available;
             available += 8;
         }
-        let mask = if bits >= 32 {
-            u32::MAX
+        let mask = if bits == 32 {
+            u64::from(u32::MAX)
         } else {
-            (1u32 << bits) - 1
+            (1u64 << bits) - 1
         };
-        let ret = window & mask;
-        self.end_window = if bits >= 32 { 0 } else { window >> bits };
+        let ret = (window & mask) as u32;
+        self.end_window = window >> bits;
         self.nend_bits = available.saturating_sub(bits);
-        self.nbits_total = self.nbits_total.saturating_add(bits.min(32) as i32);
+        self.nbits_total = self.nbits_total.saturating_add(bits as i32);
         ret
     }
 
@@ -1090,7 +1103,8 @@ impl OpusDecoder {
                     let mut celt_redundancy = false;
                     let mut celt_to_silk = false;
                     let told = ec.tell();
-                    if told + 17 <= (frame.len() as i32) * 8 {
+                    let frame_bits = (frame.len() as i32).saturating_mul(8);
+                    if told.saturating_add(17) <= frame_bits {
                         let red = ec.dec_bit_logp(12) != 0;
                         if red {
                             celt_redundancy = true;
@@ -2307,5 +2321,34 @@ pub(crate) mod tests {
         celt.decode_frame(&mut ec2, 77, 0, 21, 2, 2, false, &mut short_out);
         celt.decode_frame(&mut ec2, 960, 25, 30, 2, 2, false, &mut short_out);
         celt.decode_frame(&mut ec2, 960, 0, 21, 2, 2, false, &mut short_out);
+    }
+
+    #[test]
+    fn entry810_opus_mapping_packet_cap_and_ec_dec_bits_hardening() {
+        // 1. parse_opus_head rejects invalid channel mapping entries & stream_count+coupled_count > 255.
+        let mut bad_map = Vec::from(&b"OpusHead"[..]);
+        bad_map.extend_from_slice(&[1, 2, 0, 0, 0x80, 0xBB, 0, 0, 0, 0, 1]);
+        bad_map.extend_from_slice(&[1, 0, 0, 5]);
+        assert!(parse_opus_head(&bad_map).is_err());
+
+        let mut overflow_streams = Vec::from(&b"OpusHead"[..]);
+        overflow_streams.extend_from_slice(&[1, 2, 0, 0, 0x80, 0xBB, 0, 0, 0, 0, 1]);
+        overflow_streams.extend_from_slice(&[200, 100, 0, 1]);
+        assert!(parse_opus_head(&overflow_streams).is_err());
+
+        // 2. parse_packet_frames rejects oversized Code-3 padding DoS payloads in O(1).
+        let mut huge_pkt = vec![0xFFu8; MAX_OPUS_PACKET_BYTES + 1];
+        huge_pkt[0] = 0xFB;
+        huge_pkt[1] = 0x41;
+        assert!(parse_packet_frames(&huge_pkt).is_err());
+
+        // 3. EcDec::dec_bits handles 25..=32-bit reads without premature truncation and flags >32.
+        let raw = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let mut ec = EcDec::new(&raw);
+        let _ = ec.dec_bits(1);
+        let _ = ec.dec_bits(25);
+        assert!(!ec.error);
+        let _ = ec.dec_bits(33);
+        assert!(ec.error);
     }
 }

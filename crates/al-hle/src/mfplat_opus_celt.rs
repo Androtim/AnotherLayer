@@ -56,7 +56,8 @@ fn get_pulses(i: usize) -> i32 {
     if i < 8 {
         i as i32
     } else {
-        ((8 + (i & 7)) << ((i >> 3) - 1)) as i32
+        let shift = ((i >> 3) - 1).min(24);
+        ((8 + (i & 7)) << shift) as i32
     }
 }
 
@@ -237,8 +238,13 @@ fn pvq_v(n: usize, k: usize) -> u32 {
 
 /// Exact PVQ vector decoding from codebook index (RFC 6716 Section 4.3.4.2).
 fn decode_pulses(ec: &mut EcDec<'_>, x: &mut [f32], n: usize, k: usize) {
+    const MAX_PVQ_TABLE_ENTRIES: usize = 262_144;
     let n = n.min(x.len());
-    if k == 0 || n == 0 || k > 2048 {
+    if k == 0
+        || n == 0
+        || k > 2048
+        || n.saturating_add(1).saturating_mul(k.saturating_add(1)) > MAX_PVQ_TABLE_ENTRIES
+    {
         for v in x.iter_mut().take(n) {
             *v = 0.0;
         }
@@ -434,6 +440,17 @@ fn deinterleave_hadamard(x: &mut [f32], n0: usize, stride: usize, hadamard: bool
 /// scaled by `1/2` (RFC 6716 Section 4.3.7).
 fn mdct_backward(input: &[f32], n: usize, out: &mut [f32], stride: usize, overlap: usize) {
     let n2 = n << 1;
+    if n == 0
+        || stride == 0
+        || out.len() < n2
+        || (n - 1)
+            .checked_mul(stride)
+            .map_or(true, |last| last >= input.len())
+        || (n > 32 && (n & 1) != 0)
+    {
+        out.fill(0.0);
+        return;
+    }
     let half_n = n >> 1;
     let inv_scale = 1.0f64;
 
@@ -824,15 +841,19 @@ impl CeltDecoder {
             let mut dynalloc_loop_logp = dynalloc_logp;
             let mut boost = 0i32;
             let mut j = 0usize;
-            while tell_frac + (dynalloc_loop_logp << BITRES) < max_depth && boost < caps[i] {
+            while quanta > 0
+                && !ec.error
+                && tell_frac.saturating_add(dynalloc_loop_logp << BITRES) < max_depth
+                && boost < caps[i]
+            {
                 let flag = ec.dec_bit_logp(dynalloc_loop_logp as u32);
                 tell_frac = ec.tell_frac();
                 if flag == 0 {
                     break;
                 }
-                boost += quanta;
-                total_boost += quanta;
-                max_depth -= quanta;
+                boost = boost.saturating_add(quanta);
+                total_boost = total_boost.saturating_add(quanta);
+                max_depth = max_depth.saturating_sub(quanta);
                 dynalloc_loop_logp = 1;
                 j += 1;
             }
@@ -1268,6 +1289,9 @@ impl CeltDecoder {
                 }
                 let mut left = total - alloc_sum;
                 let width_all = (EBAND5MS[coded_bands] - EBAND5MS[start]) as i32;
+                if width_all <= 0 {
+                    break;
+                }
                 let percoeff = left / width_all;
                 left -= width_all * percoeff;
                 let bw = (EBAND5MS[coded_bands] - EBAND5MS[j]) as i32;
@@ -1323,15 +1347,17 @@ impl CeltDecoder {
         let mut balance = (total - alloc_sum).max(0);
         if balance > 0 && coded_bands > start {
             let width_all = (EBAND5MS[coded_bands] - EBAND5MS[start]) as i32;
-            let percoeff = balance / width_all;
-            balance -= width_all * percoeff;
-            for j in start..coded_bands {
-                let bw = (EBAND5MS[j + 1] - EBAND5MS[j]) as i32;
-                let headroom = (caps[j] - pulses[j]).max(0);
-                let base_add = (percoeff * bw).min(headroom);
-                let extra = bw.min(balance).min(headroom - base_add);
-                balance -= extra;
-                pulses[j] += base_add + extra;
+            if width_all > 0 {
+                let percoeff = balance / width_all;
+                balance -= width_all * percoeff;
+                for j in start..coded_bands {
+                    let bw = (EBAND5MS[j + 1] - EBAND5MS[j]) as i32;
+                    let headroom = (caps[j] - pulses[j]).max(0);
+                    let base_add = (percoeff * bw).min(headroom);
+                    let extra = bw.min(balance).min(headroom - base_add);
+                    balance -= extra;
+                    pulses[j] += base_add + extra;
+                }
             }
         }
 
@@ -1408,7 +1434,7 @@ impl CeltDecoder {
             if fine_quant[i] <= 0 {
                 continue;
             }
-            let bits = fine_quant[i] as u32;
+            let bits = fine_quant[i].clamp(1, MAX_FINE_BITS) as u32;
             let scale = 1.0 / ((1u32 << bits) as f32);
             for ch in 0..channels {
                 let q = ec.dec_bits(bits);
@@ -1746,6 +1772,7 @@ impl CeltDecoder {
     ) -> i32 {
         let tell_entry = ec.tell_frac();
         let b_effective = b.max(0);
+        let n = n.min(x.len());
         if n == 0 {
             *collapse_mask = 0;
             return 0;
@@ -1797,7 +1824,7 @@ impl CeltDecoder {
         let k = get_pulses(q) as usize;
 
         // RFC 6716 Section 4.3.4.4: split when budget exceeds cache[max_q] + 12 (max_b + 11).
-        let need_split = lm >= 0 && n > 2 && max_b > 0 && b_effective > max_b + 11;
+        let need_split = lm >= 0 && n > 2 && (n & 1) == 0 && max_b > 0 && b_effective > max_b + 11;
         if !need_split {
             decode_pulses(ec, x, n, k);
             renormalise_vector(&mut x[..n], 1.0);
@@ -2043,11 +2070,16 @@ impl CeltDecoder {
                     * (t_new[0] * mem[idx - p_new]
                         + t_new[1] * (mem[idx - p_new + 1] + mem[idx - p_new - 1])
                         + t_new[2] * (mem[idx - p_new + 2] + mem[idx - p_new - 2]));
-                let y = if i < fade {
+                let y_raw = if i < fade {
                     let w = WINDOW120[i] * WINDOW120[i];
                     x + (1.0 - w) * y_old + w * y_new
                 } else {
                     x + y_new
+                };
+                let y = if y_raw.is_finite() {
+                    y_raw.clamp(-16.0, 16.0)
+                } else {
+                    0.0
                 };
                 mem[idx] = y;
                 pcm[i] = y;
@@ -2716,5 +2748,29 @@ mod tests {
             0,
             "zero-budget second half sub-blocks must stay collapsed for anti_collapse"
         );
+    }
+
+    #[test]
+    fn entry810_celt_shift_pvq_cap_mdct_and_postfilter_nan_hardening() {
+        // 1. Extreme pulse index does not shift-overflow.
+        assert!(get_pulses(512) > 0);
+
+        // 2. PVQ table allocation cap prevents multi-MiB allocation for extreme (n, k).
+        let mut ec = EcDec::new(&[0xAAu8; 16]);
+        let mut x = vec![1.0f32; 256];
+        decode_pulses(&mut ec, &mut x, 256, 2000);
+        assert!(x.iter().all(|&v| v == 0.0));
+
+        // 3. mdct_backward handles invalid/short slices and odd n > 32 without panicking.
+        let mut out = [1.0f32; 4];
+        mdct_backward(&[1.0f32; 2], 35, &mut out, 1, OVERLAP);
+        assert!(out.iter().all(|&v| v == 0.0));
+
+        // 4. apply_postfilter_and_deemph sanitizes NaN/Inf inputs instead of poisoning state.
+        let mut dec = CeltDecoder::new(1);
+        let mut pcm = [f32::NAN; 120];
+        dec.apply_postfilter_and_deemph(0, &mut pcm, 32, 0.5, 0, false);
+        assert!(pcm.iter().all(|v| v.is_finite()));
+        assert!(dec.postfilter_mem[0].iter().all(|v| v.is_finite()));
     }
 }

@@ -39,6 +39,8 @@ use crate::wic_com::{
 
 /// Maximum number of frames accepted from an animated WebP stream.
 pub const WEBP_MAX_FRAMES: usize = 64;
+/// Maximum number of RIFF chunks or ANMF sub-chunks processed per WebP stream.
+const MAX_WEBP_CHUNKS: usize = 1024;
 
 const VP8L_SIGNATURE: u8 = 0x2F;
 const MAX_HUFFMAN_BITS: usize = 15;
@@ -203,8 +205,11 @@ fn read_le_u32(data: &[u8], off: usize) -> Result<u32, i32> {
 
 #[inline]
 fn div_round_up(val: usize, shift: u32) -> usize {
+    if shift >= usize::BITS {
+        return usize::from(val > 0);
+    }
     let step = 1usize << shift;
-    (val + step - 1) >> shift
+    val.saturating_add(step - 1) >> shift
 }
 
 #[inline]
@@ -288,6 +293,9 @@ impl<'a> Vp8lBitReader<'a> {
 
     #[inline]
     fn consume(&mut self, n: u32) -> Result<(), i32> {
+        if n > 32 {
+            return Err(WINCODEC_ERR_BADIMAGE);
+        }
         if n > self.bit_count {
             self.fill();
             if n > self.bit_count {
@@ -521,6 +529,9 @@ impl HuffmanTree {
 
 #[inline]
 fn reverse_bits(code: u32, len: u32) -> u32 {
+    if len == 0 || len > 32 {
+        return 0;
+    }
     code.reverse_bits() >> (32 - len)
 }
 
@@ -952,6 +963,9 @@ fn decode_vp8l_image_data(
     height: usize,
     is_level0: bool,
 ) -> Result<Vec<u32>, i32> {
+    if width == 0 || height == 0 {
+        return Err(WINCODEC_ERR_BADIMAGE);
+    }
     let total_pixels = pixel_count_checked(width, height)?;
 
     // Optional color cache.
@@ -1014,7 +1028,7 @@ fn decode_vp8l_image_data(
         0
     };
     let mut active_group_idx = if let Some(ref himg) = huffman_image {
-        usize::from(himg[0])
+        usize::from(*himg.first().ok_or(WINCODEC_ERR_BADIMAGE)?)
     } else {
         0
     };
@@ -1022,11 +1036,13 @@ fn decode_vp8l_image_data(
     while pos < total_pixels {
         if let Some(ref himg) = huffman_image {
             if (last_x & h_mask) == 0 {
-                let h_idx = (last_y >> huffman_bits) * h_width + (last_x >> huffman_bits);
-                active_group_idx = usize::from(himg[h_idx]);
+                let h_idx = (last_y >> huffman_bits)
+                    .saturating_mul(h_width)
+                    .saturating_add(last_x >> huffman_bits);
+                active_group_idx = usize::from(*himg.get(h_idx).ok_or(WINCODEC_ERR_BADIMAGE)?);
             }
         }
-        let group = &groups[active_group_idx];
+        let group = groups.get(active_group_idx).ok_or(WINCODEC_ERR_BADIMAGE)?;
         let code = group.green.read_symbol(br)?;
 
         if code < NUM_LITERAL_CODES as u32 {
@@ -1067,8 +1083,10 @@ fn decode_vp8l_image_data(
             last_y = pos / width;
             if let Some(ref himg) = huffman_image {
                 if pos < total_pixels {
-                    let h_idx = (last_y >> huffman_bits) * h_width + (last_x >> huffman_bits);
-                    active_group_idx = usize::from(himg[h_idx]);
+                    let h_idx = (last_y >> huffman_bits)
+                        .saturating_mul(h_width)
+                        .saturating_add(last_x >> huffman_bits);
+                    active_group_idx = usize::from(*himg.get(h_idx).ok_or(WINCODEC_ERR_BADIMAGE)?);
                 }
             }
         } else {
@@ -1243,6 +1261,10 @@ fn decode_vp8l_chunk(payload: &[u8]) -> Result<(u32, u32, Vec<u8>), i32> {
 // ---- ALPH Chunk Decoder (WebP Container Specification) ----
 
 fn unfilter_alpha(alpha: &mut [u8], width: usize, height: usize, filter: u8) -> Result<(), i32> {
+    let expected = width.checked_mul(height).ok_or(WINCODEC_ERR_BADIMAGE)?;
+    if alpha.len() < expected {
+        return Err(WINCODEC_ERR_BADIMAGE);
+    }
     match filter {
         0 => Ok(()),
         1 => {
@@ -1390,8 +1412,32 @@ fn fill_rect_bgra(
     rh: usize,
     color: [u8; 4],
 ) {
-    for y in ry..ry + rh {
-        let row = &mut canvas[(y * canvas_w + rx) * 4..(y * canvas_w + rx + rw) * 4];
+    if rw == 0 || rh == 0 || canvas_w == 0 {
+        return;
+    }
+    let Some(x_end) = rx.checked_add(rw) else {
+        return;
+    };
+    let Some(y_end) = ry.checked_add(rh) else {
+        return;
+    };
+    if x_end > canvas_w {
+        return;
+    }
+    for y in ry..y_end {
+        let Some(start) = y
+            .checked_mul(canvas_w)
+            .and_then(|r| r.checked_add(rx))
+            .and_then(|p| p.checked_mul(4))
+        else {
+            return;
+        };
+        let Some(end) = start.checked_add(rw.saturating_mul(4)) else {
+            return;
+        };
+        let Some(row) = canvas.get_mut(start..end) else {
+            return;
+        };
         for px in row.chunks_exact_mut(4) {
             px.copy_from_slice(&color);
         }
@@ -1399,10 +1445,37 @@ fn fill_rect_bgra(
 }
 
 fn composite_anmf_frame(canvas: &mut [u8], canvas_w: usize, frame: &AnmfFrame) {
+    if frame.width == 0 || frame.height == 0 || canvas_w == 0 {
+        return;
+    }
+    let Some(row_bytes) = frame.width.checked_mul(4) else {
+        return;
+    };
     for y in 0..frame.height {
-        let src_row = &frame.bgra[y * frame.width * 4..(y + 1) * frame.width * 4];
-        let dst_off = ((frame.y + y) * canvas_w + frame.x) * 4;
-        let dst_row = &mut canvas[dst_off..dst_off + frame.width * 4];
+        let Some(src_start) = y.checked_mul(row_bytes) else {
+            return;
+        };
+        let Some(src_end) = src_start.checked_add(row_bytes) else {
+            return;
+        };
+        let Some(src_row) = frame.bgra.get(src_start..src_end) else {
+            return;
+        };
+        let Some(dst_off) = frame
+            .y
+            .checked_add(y)
+            .and_then(|dy| dy.checked_mul(canvas_w))
+            .and_then(|r| r.checked_add(frame.x))
+            .and_then(|p| p.checked_mul(4))
+        else {
+            return;
+        };
+        let Some(dst_end) = dst_off.checked_add(row_bytes) else {
+            return;
+        };
+        let Some(dst_row) = canvas.get_mut(dst_off..dst_end) else {
+            return;
+        };
         if !frame.blend_alpha {
             dst_row.copy_from_slice(src_row);
         } else {
@@ -1445,9 +1518,14 @@ fn decode_anmf_payload(payload: &[u8], canvas_w: u32, canvas_h: u32) -> Result<A
     let _ = validate_image_dims(frame_w, frame_h, 4)?;
 
     let mut pos = 16usize;
+    let mut sub_chunks = 0usize;
     let mut decoded_frame: Option<Vec<u8>> = None;
     let mut pending_alpha: Option<&[u8]> = None;
     while pos < payload.len() {
+        sub_chunks += 1;
+        if sub_chunks > MAX_WEBP_CHUNKS {
+            return Err(WINCODEC_ERR_BADIMAGE);
+        }
         let data_start = pos.checked_add(8).ok_or(WINCODEC_ERR_BADHEADER)?;
         if data_start > payload.len() {
             return Err(WINCODEC_ERR_BADHEADER);
@@ -1469,6 +1547,9 @@ fn decode_anmf_payload(payload: &[u8], canvas_w: u32, canvas_h: u32) -> Result<A
                 pending_alpha = Some(chunk_data);
             }
             b"VP8 " => {
+                if decoded_frame.is_some() {
+                    return Err(WINCODEC_ERR_BADIMAGE);
+                }
                 let (fw, fh, mut bgra) = wic_webp_vp8::decode_vp8_chunk(chunk_data)?;
                 if fw != frame_w || fh != frame_h {
                     return Err(WINCODEC_ERR_BADIMAGE);
@@ -1480,6 +1561,9 @@ fn decode_anmf_payload(payload: &[u8], canvas_w: u32, canvas_h: u32) -> Result<A
                 decoded_frame = Some(bgra);
             }
             b"VP8L" => {
+                if decoded_frame.is_some() {
+                    return Err(WINCODEC_ERR_BADIMAGE);
+                }
                 let (fw, fh, bgra) = decode_vp8l_chunk(chunk_data)?;
                 if fw != frame_w || fh != frame_h {
                     return Err(WINCODEC_ERR_BADIMAGE);
@@ -1543,6 +1627,7 @@ pub fn decode_webp(data: &[u8]) -> Result<Vec<DecodedImage>, i32> {
     }
 
     let mut pos = 12usize;
+    let mut top_chunks = 0usize;
     let mut vp8x_canvas: Option<(u32, u32, u8)> = None;
     let mut anim_bg_bgra: Option<[u8; 4]> = None;
     let mut canvas: Option<Vec<u8>> = None;
@@ -1552,6 +1637,10 @@ pub fn decode_webp(data: &[u8]) -> Result<Vec<DecodedImage>, i32> {
     let mut pending_alpha: Option<&[u8]> = None;
 
     while pos < riff_end {
+        top_chunks += 1;
+        if top_chunks > MAX_WEBP_CHUNKS {
+            return Err(WINCODEC_ERR_BADIMAGE);
+        }
         let data_start = pos.checked_add(8).ok_or(WINCODEC_ERR_BADHEADER)?;
         if data_start > riff_end {
             return Err(WINCODEC_ERR_BADHEADER);
@@ -1606,12 +1695,17 @@ pub fn decode_webp(data: &[u8]) -> Result<Vec<DecodedImage>, i32> {
                 saw_anmf = true;
                 let frame = decode_anmf_payload(chunk_data, cw, ch)?;
                 let canvas_bytes = validate_image_dims(cw, ch, 4)?;
+                let extra_canvas = if canvas.is_none() { canvas_bytes } else { 0 };
+                let projected = total_decoded_bytes
+                    .checked_add(canvas_bytes)
+                    .and_then(|v| v.checked_add(extra_canvas))
+                    .ok_or(E_OUTOFMEMORY)?;
+                if projected > WIC_MAX_DECODED_BYTES {
+                    return Err(E_OUTOFMEMORY);
+                }
                 total_decoded_bytes = total_decoded_bytes
                     .checked_add(canvas_bytes)
                     .ok_or(E_OUTOFMEMORY)?;
-                if total_decoded_bytes > WIC_MAX_DECODED_BYTES {
-                    return Err(E_OUTOFMEMORY);
-                }
                 let bg = anim_bg_bgra.unwrap_or([0, 0, 0, 0]);
                 let buf = canvas.get_or_insert_with(|| {
                     let mut c = vec![0u8; canvas_bytes];

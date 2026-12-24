@@ -17,8 +17,9 @@
 //! - Inverse 4x4 Walsh-Hadamard transform (Y2) and inverse 4x4 DCT (Y, U, V).
 //! - BT.601 limited-range YUV420p to WIC `BGRA32` conversion with fancy chroma upsampling.
 
+use crate::d3d12_com::E_OUTOFMEMORY;
 use crate::wic_com::{
-    validate_image_dims, WINCODEC_ERR_BADHEADER, WINCODEC_ERR_BADIMAGE,
+    validate_image_dims, WIC_MAX_INPUT_BYTES, WINCODEC_ERR_BADHEADER, WINCODEC_ERR_BADIMAGE,
     WINCODEC_ERR_UNSUPPORTEDOPERATION,
 };
 
@@ -568,7 +569,7 @@ impl<'a> BoolDecoder<'a> {
             range: 255,
             value: (b0 << 8) | b1,
             bit_count: 8,
-            overread_bytes: 0,
+            overread_bytes: 2usize.saturating_sub(data.len()),
         }
     }
 
@@ -1356,6 +1357,15 @@ fn filter_edge_normal_mb(
     interior_limit: i32,
     hev_thresh: i32,
 ) {
+    let Some(min_base) = step.checked_mul(4) else {
+        return;
+    };
+    let Some(max_idx) = step.checked_mul(3).and_then(|s| base.checked_add(s)) else {
+        return;
+    };
+    if base < min_base || max_idx >= plane.len() {
+        return;
+    }
     let is = step as isize;
     let bi = base as isize;
     let p3 = u2s(plane[(bi - 4 * is) as usize]);
@@ -1404,6 +1414,15 @@ fn filter_edge_normal_sub(
     interior_limit: i32,
     hev_thresh: i32,
 ) {
+    let Some(min_base) = step.checked_mul(4) else {
+        return;
+    };
+    let Some(max_idx) = step.checked_mul(3).and_then(|s| base.checked_add(s)) else {
+        return;
+    };
+    if base < min_base || max_idx >= plane.len() {
+        return;
+    }
     let is = step as isize;
     let bi = base as isize;
     let p3 = u2s(plane[(bi - 4 * is) as usize]);
@@ -1433,6 +1452,15 @@ fn filter_edge_normal_sub(
 
 #[inline]
 fn filter_edge_simple(plane: &mut [u8], base: usize, step: usize, edge_limit: i32) {
+    let Some(min_base) = step.checked_mul(2) else {
+        return;
+    };
+    let Some(max_idx) = base.checked_add(step) else {
+        return;
+    };
+    if base < min_base || max_idx >= plane.len() {
+        return;
+    }
     let is = step as isize;
     let bi = base as isize;
     let p1 = u2s(plane[(bi - 2 * is) as usize]);
@@ -1712,9 +1740,28 @@ fn yuv420_to_bgra(
     height: usize,
     out_bytes: usize,
 ) -> Vec<u8> {
-    let mut bgra = Vec::with_capacity(out_bytes);
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
     let cw = (width + 1) >> 1;
     let ch = (height + 1) >> 1;
+    if y_plane.len()
+        < height
+            .saturating_sub(1)
+            .saturating_mul(y_stride)
+            .saturating_add(width)
+        || u_plane.len()
+            < ch.saturating_sub(1)
+                .saturating_mul(uv_stride)
+                .saturating_add(cw)
+        || v_plane.len()
+            < ch.saturating_sub(1)
+                .saturating_mul(uv_stride)
+                .saturating_add(cw)
+    {
+        return Vec::new();
+    }
+    let mut bgra = Vec::with_capacity(out_bytes);
 
     // Bilinear (fancy) 4:2:0 -> 4:4:4 chroma upsampling matching standard WebP output.
     // Chroma sample i sits at center (2*i + 0.5), so even x blends (3*i + 1*(i-1))/4
@@ -1789,6 +1836,9 @@ fn read_le_u24(data: &[u8], off: usize) -> Result<usize, i32> {
 }
 
 fn decode_vp8_yuv_internal(payload: &[u8]) -> Result<Vp8YuvInternal, i32> {
+    if payload.len() > WIC_MAX_INPUT_BYTES {
+        return Err(E_OUTOFMEMORY);
+    }
     if payload.len() < 10 {
         return Err(WINCODEC_ERR_BADHEADER);
     }
@@ -1799,6 +1849,9 @@ fn decode_vp8_yuv_internal(payload: &[u8]) -> Result<Vp8YuvInternal, i32> {
         return Err(WINCODEC_ERR_UNSUPPORTEDOPERATION);
     }
     let version = (tag >> 1) & 0x7;
+    if version > 3 {
+        return Err(WINCODEC_ERR_BADHEADER);
+    }
     let first_part_size = tag >> 5;
     if payload[3..6] != VP8_START_CODE {
         return Err(WINCODEC_ERR_BADHEADER);
@@ -2028,6 +2081,9 @@ fn decode_vp8_yuv_internal(payload: &[u8]) -> Result<Vp8YuvInternal, i32> {
         }
 
         for mb_x in 0..mb_cols {
+            if (mb_x & 15) == 0 && (hdr.is_overread(8) || token_decoders[part_idx].is_overread(8)) {
+                return Err(WINCODEC_ERR_BADIMAGE);
+            }
             let segment_id = if seg.enabled && seg.update_map {
                 hdr.read_segment_id(seg.probs)
             } else {
@@ -2260,6 +2316,10 @@ fn decode_vp8_yuv_internal(payload: &[u8]) -> Result<Vp8YuvInternal, i32> {
                 has_nz_coeff,
             };
         }
+    }
+
+    if hdr.is_overread(8) || token_decoders.iter().any(|td| td.is_overread(8)) {
+        return Err(WINCODEC_ERR_BADIMAGE);
     }
 
     apply_loop_filter(

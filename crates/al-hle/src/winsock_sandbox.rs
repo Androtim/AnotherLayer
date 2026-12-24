@@ -66,6 +66,8 @@ pub const MAX_SANDBOX_SOCKETS: usize = 4096;
 pub const MAX_TCP_STREAM_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_UDP_DATAGRAM_BYTES: usize = 65_507;
 pub const MAX_UDP_INBOX_PACKETS: usize = 1024;
+pub const MAX_UDP_INBOX_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_POLL_FDS: usize = MAX_SANDBOX_SOCKETS;
 pub const MAX_ACCEPT_BACKLOG: usize = 512;
 pub const MAX_SOCKOPT_BYTES: usize = 4096;
 pub const MAX_SOCKOPT_ENTRIES: usize = 128;
@@ -855,16 +857,20 @@ impl WinsockSandbox {
             self.set_last_error(WSAENOTSOCK);
             return Err(WSAENOTSOCK);
         };
-        if acc_existing.listening || acc_existing.connected_peer.is_some() {
+        if acc_existing.listening
+            || acc_existing.connected_peer.is_some()
+            || acc_existing.sock_type != SOCK_STREAM
+        {
             self.set_last_error(WSAEINVAL);
             return Err(WSAEINVAL);
         }
+        let acc_family = acc_existing.family;
         let (local_addr, pending) = {
             let Some(listener) = g.sockets.get_mut(&listen_sock) else {
                 self.set_last_error(WSAENOTSOCK);
                 return Err(WSAENOTSOCK);
             };
-            if !listener.listening {
+            if !listener.listening || listener.family != acc_family {
                 self.set_last_error(WSAEINVAL);
                 return Err(WSAEINVAL);
             }
@@ -951,6 +957,12 @@ impl WinsockSandbox {
                 });
             }
             if let Some(cli) = g.sockets.get_mut(&sock) {
+                if let Some(old_tx) = cli.tx_stream.take() {
+                    old_tx.closed.store(true, Ordering::Release);
+                }
+                if let Some(old_rx) = cli.rx_stream.take() {
+                    old_rx.closed.store(true, Ordering::Release);
+                }
                 cli.connected_peer = Some(cli_addr);
                 cli.peer_socket = None;
                 cli.pending_listener = Some(lid);
@@ -1062,6 +1074,12 @@ impl WinsockSandbox {
                     });
                 }
                 if let Some(cli) = g.sockets.get_mut(&sock) {
+                    if let Some(old_tx) = cli.tx_stream.take() {
+                        old_tx.closed.store(true, Ordering::Release);
+                    }
+                    if let Some(old_rx) = cli.rx_stream.take() {
+                        old_rx.closed.store(true, Ordering::Release);
+                    }
                     cli.connected_peer = Some(addr);
                     cli.peer_socket = None;
                     cli.pending_listener = Some(lid);
@@ -1138,8 +1156,8 @@ impl WinsockSandbox {
                 self.set_last_error(WSANOTINITIALISED);
                 return Err(WSANOTINITIALISED);
             }
-            let (family, non_blocking, bound_addr, listening, pending) = {
-                let Some(st) = g.sockets.get_mut(&sock) else {
+            let (family, non_blocking, bound_addr, listening, has_pending) = {
+                let Some(st) = g.sockets.get(&sock) else {
                     self.set_last_error(WSAENOTSOCK);
                     return Err(WSAENOTSOCK);
                 };
@@ -1148,13 +1166,21 @@ impl WinsockSandbox {
                     st.non_blocking,
                     st.bound_addr,
                     st.listening,
-                    st.accept_queue.pop_front(),
+                    !st.accept_queue.is_empty(),
                 )
             };
             if !listening {
                 self.set_last_error(WSAEINVAL);
                 return Err(WSAEINVAL);
             }
+            if has_pending && g.sockets.len() >= MAX_SANDBOX_SOCKETS {
+                self.set_last_error(WSAEMFILE);
+                return Err(WSAEMFILE);
+            }
+            let pending = g
+                .sockets
+                .get_mut(&sock)
+                .and_then(|st| st.accept_queue.pop_front());
             if let Some(p) = pending {
                 let accepted = self.next_socket.fetch_add(1, Ordering::Relaxed);
                 g.sockets.insert(
@@ -1419,6 +1445,19 @@ impl WinsockSandbox {
             self.set_last_error(WSAENOTSOCK);
             return SOCKET_ERROR;
         };
+        if sender.sock_type != SOCK_DGRAM {
+            self.set_last_error(WSAEINVAL);
+            return SOCKET_ERROR;
+        }
+        let to = if sender.family == AF_INET6 && !sender.ipv6_v6only && to.family() == AF_INET {
+            to.to_v6_mapped()
+        } else {
+            to
+        };
+        if sender.family != to.family() {
+            self.set_last_error(WSAEAFNOSUPPORT);
+            return SOCKET_ERROR;
+        }
         if !to.is_loopback() && !to.is_unspecified() {
             g.external_blocked_calls += 1;
             self.set_last_error(WSAEHOSTUNREACH);
@@ -1446,6 +1485,14 @@ impl WinsockSandbox {
                 && st.bound_addr.is_some_and(|b| b.port() == target_port)
         }) {
             if dst.udp_inbox.len() >= MAX_UDP_INBOX_PACKETS {
+                self.set_last_error(WSAENOBUFS);
+                return SOCKET_ERROR;
+            }
+            let queued_bytes: usize = dst
+                .udp_inbox
+                .iter()
+                .fold(0usize, |acc, (_, p)| acc.saturating_add(p.len()));
+            if queued_bytes.saturating_add(data.len()) > MAX_UDP_INBOX_BYTES {
                 self.set_last_error(WSAENOBUFS);
                 return SOCKET_ERROR;
             }
@@ -1527,6 +1574,10 @@ impl WinsockSandbox {
             self.set_last_error(WSANOTINITIALISED);
             return Err(WSANOTINITIALISED);
         }
+        if read.len() > MAX_POLL_FDS || write.len() > MAX_POLL_FDS || except.len() > MAX_POLL_FDS {
+            self.set_last_error(WSAEINVAL);
+            return Err(WSAEINVAL);
+        }
         let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
         loop {
             if self.exiting.load(Ordering::Acquire) {
@@ -1551,7 +1602,10 @@ impl WinsockSandbox {
                     e_out.push(s);
                 }
             }
-            let total = r_out.len() + w_out.len() + e_out.len();
+            let total = r_out
+                .len()
+                .saturating_add(w_out.len())
+                .saturating_add(e_out.len());
             if total > 0 || timeout == Some(Duration::ZERO) {
                 self.set_last_error(WSA_SUCCESS);
                 return Ok(SelectReadySets {
@@ -1620,6 +1674,10 @@ impl WinsockSandbox {
             self.set_last_error(WSANOTINITIALISED);
             return Err(WSANOTINITIALISED);
         }
+        if entries.len() > MAX_POLL_FDS {
+            self.set_last_error(WSAEINVAL);
+            return Err(WSAEINVAL);
+        }
         let deadline = if timeout_ms < 0 {
             None
         } else {
@@ -1638,7 +1696,7 @@ impl WinsockSandbox {
                 }
                 let Some(st) = g.sockets.get(fd) else {
                     *revents = POLLNVAL;
-                    ready_count += 1;
+                    ready_count = ready_count.saturating_add(1);
                     continue;
                 };
                 let mut ev = 0i16;
@@ -1660,7 +1718,7 @@ impl WinsockSandbox {
                 }
                 *revents = ev;
                 if ev != 0 {
-                    ready_count += 1;
+                    ready_count = ready_count.saturating_add(1);
                 }
             }
             if ready_count > 0 || timeout_ms == 0 {

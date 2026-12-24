@@ -76,6 +76,16 @@ pub const DSTORAGE_MAX_QUEUE_CAPACITY: u16 = 8192;
 pub const DSTORAGE_MAX_STATUS_ARRAY_CAPACITY: u32 = 65536;
 /// Maximum single request payload size (128 MiB) to guard against OOM/integer overflow.
 pub const MAX_DSTORAGE_REQUEST_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum configurable staging buffer size (256 MiB).
+pub const MAX_DSTORAGE_STAGING_BUFFER_BYTES: u32 = 256 * 1024 * 1024;
+/// Maximum live DirectStorage queues per bridge.
+pub const MAX_DSTORAGE_QUEUES: usize = 256;
+/// Maximum live DirectStorage status arrays per bridge.
+pub const MAX_DSTORAGE_STATUS_ARRAYS: usize = 1024;
+/// Maximum live DirectStorage open files per bridge.
+pub const MAX_DSTORAGE_OPEN_FILES: usize = 4096;
+/// Maximum queued batches awaiting worker execution per queue.
+pub const MAX_DSTORAGE_SUBMITTED_BATCHES: usize = 256;
 
 const GDEFLATE_ID: u8 = 0x04;
 const GDEFLATE_MAGIC: u8 = GDEFLATE_ID ^ 0xFF;
@@ -131,7 +141,11 @@ impl GDeflateStreamHeader {
     /// Computes total uncompressed output size with strict overflow and anti-OOM guards.
     pub fn total_uncompressed_size(self) -> Result<usize, i32> {
         let n = usize::from(self.num_tiles);
-        if n == 0 {
+        if n == 0
+            || n > MAX_GDEFLATE_TILES
+            || self.tile_size_idx != 0
+            || self.last_tile_size > GDEFLATE_TILE_SIZE as u32
+        {
             return Err(E_INVALIDARG);
         }
         let full_tiles = n - 1;
@@ -539,6 +553,19 @@ struct BridgeState {
     queues: BTreeMap<u64, Arc<Mutex<QueueState>>>,
 }
 
+/// Shared worker context cloned into async queue tasks without holding `AsyncWorkerPool`,
+/// preventing self-join `EDEADLK` if the bridge is dropped while a worker thread is active.
+struct DStorageWorkerCtx {
+    vfs: Arc<VfsRouter>,
+    threading: Option<Arc<ThreadingRuntime>>,
+    d3d12: Option<Arc<D3D12ComBridge>>,
+    recorder: FlightRecorder,
+    state: Arc<Mutex<BridgeState>>,
+    bytes_streamed: Arc<AtomicU64>,
+    fence_signals: Arc<AtomicU64>,
+    error_count: Arc<AtomicU64>,
+}
+
 /// Stateful host DirectStorage COM runtime backed by VFS + worker threads + D3D12 fences.
 pub struct DStorageComBridge {
     vfs: Arc<VfsRouter>,
@@ -546,15 +573,15 @@ pub struct DStorageComBridge {
     d3d12: Option<Arc<D3D12ComBridge>>,
     recorder: FlightRecorder,
     worker_pool: AsyncWorkerPool,
-    state: Mutex<BridgeState>,
+    state: Arc<Mutex<BridgeState>>,
     live_com_objects: AtomicU64,
     total_com_created: AtomicU64,
     total_com_released: AtomicU64,
     files_opened: AtomicU64,
     requests_submitted: AtomicU64,
-    bytes_streamed: AtomicU64,
-    fence_signals: AtomicU64,
-    error_count: AtomicU64,
+    bytes_streamed: Arc<AtomicU64>,
+    fence_signals: Arc<AtomicU64>,
+    error_count: Arc<AtomicU64>,
 }
 
 impl DStorageComBridge {
@@ -573,20 +600,33 @@ impl DStorageComBridge {
             d3d12,
             recorder,
             worker_pool: AsyncWorkerPool::new(4),
-            state: Mutex::new(BridgeState {
+            state: Arc::new(Mutex::new(BridgeState {
                 next_id: 1,
                 staging_buffer_size: 32 * 1024 * 1024,
                 ..BridgeState::default()
-            }),
+            })),
             live_com_objects: AtomicU64::new(0),
             total_com_created: AtomicU64::new(0),
             total_com_released: AtomicU64::new(0),
             files_opened: AtomicU64::new(0),
             requests_submitted: AtomicU64::new(0),
-            bytes_streamed: AtomicU64::new(0),
-            fence_signals: AtomicU64::new(0),
-            error_count: AtomicU64::new(0),
+            bytes_streamed: Arc::new(AtomicU64::new(0)),
+            fence_signals: Arc::new(AtomicU64::new(0)),
+            error_count: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    fn worker_ctx(&self) -> DStorageWorkerCtx {
+        DStorageWorkerCtx {
+            vfs: Arc::clone(&self.vfs),
+            threading: self.threading.clone(),
+            d3d12: self.d3d12.clone(),
+            recorder: self.recorder.clone(),
+            state: Arc::clone(&self.state),
+            bytes_streamed: Arc::clone(&self.bytes_streamed),
+            fence_signals: Arc::clone(&self.fence_signals),
+            error_count: Arc::clone(&self.error_count),
+        }
     }
 
     /// Creates an `IDStorageFactory` COM interface (`DStorageGetFactory`).
@@ -886,6 +926,8 @@ win64_abi_fn!(ds_release(this: *mut DStorageComObject) -> u32 {
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         q.closed = true;
                         q.pending.clear();
+                        q.submitted_batches.clear();
+                        q.in_flight = 0;
                         let h = q.error_event_handle;
                         q.error_event_handle = 0;
                         h
@@ -949,6 +991,16 @@ win64_abi_fn!(ds_factory_create_queue(
         return E_INVALIDARG;
     }
     let q_name = read_utf8_cstr(desc.name as usize as *const u8, 256);
+    {
+        let st = obj
+            .bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.queues.len() >= MAX_DSTORAGE_QUEUES {
+            return crate::d3d12_com::E_OUTOFMEMORY;
+        }
+    }
     let err_ev = match &obj.bridge.threading {
         Some(thr) => thr.create_event(true, false, &obj.bridge.recorder),
         None => obj.bridge.alloc_id() | 0x4556_0000,
@@ -1025,6 +1077,16 @@ win64_abi_fn!(ds_factory_create_status_array(
         }
     }
     let id = obj.bridge.alloc_id();
+    {
+        let st = obj
+            .bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.status_arrays.len() >= MAX_DSTORAGE_STATUS_ARRAYS {
+            return crate::d3d12_com::E_OUTOFMEMORY;
+        }
+    }
     let slots = (0..capacity).map(|_| AtomicSlotState::new()).collect();
     obj.bridge
         .state
@@ -1074,6 +1136,16 @@ win64_abi_fn!(ds_factory_open_file(
     let guest_path = read_utf16_cstr(path_ptr);
     if guest_path.is_empty() {
         return E_INVALIDARG;
+    }
+    {
+        let st = obj
+            .bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.files.len() >= MAX_DSTORAGE_OPEN_FILES {
+            return crate::d3d12_com::E_OUTOFMEMORY;
+        }
     }
     let Ok(vfs_handle) = obj.bridge.vfs.create_file(&guest_path, true, &obj.bridge.recorder) else {
         return 0x8007_0002u32 as i32; // ERROR_FILE_NOT_FOUND
@@ -1133,7 +1205,10 @@ win64_abi_fn!(ds_factory_set_staging_size(this: *mut DStorageComObject, size: u3
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if obj.kind != DStorageComKind::Factory || size == 0 {
+    if obj.kind != DStorageComKind::Factory
+        || size == 0
+        || size > MAX_DSTORAGE_STAGING_BUFFER_BYTES
+    {
         return E_INVALIDARG;
     }
     obj.bridge
@@ -1367,6 +1442,14 @@ fn dispatch_queue_batch(
         if q.closed || q.pending.is_empty() {
             return;
         }
+        if q.submitted_batches.len() >= MAX_DSTORAGE_SUBMITTED_BATCHES {
+            q.pending.clear();
+            q.error_count = q.error_count.saturating_add(1);
+            if q.pending_status_hr == S_OK {
+                q.pending_status_hr = crate::d3d12_com::E_OUTOFMEMORY;
+            }
+            return;
+        }
         let batch: Vec<QueuedCommand> = q.pending.drain(..).collect();
         let count = batch.len();
         q.in_flight = q.in_flight.saturating_add(count);
@@ -1383,12 +1466,18 @@ fn dispatch_queue_batch(
     if !should_spawn {
         return;
     }
-    let b = Arc::clone(bridge);
+    let b = bridge.worker_ctx();
     bridge.worker_pool.submit(Box::new(move || loop {
         let batch = {
             let mut q = q_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if q.closed {
+                q.submitted_batches.clear();
+                q.in_flight = 0;
+                q.worker_active = false;
+                return;
+            }
             match q.submitted_batches.pop_front() {
                 Some(next) => next,
                 None => {
@@ -1464,14 +1553,6 @@ fn dispatch_queue_batch(
                     }
                 }
                 QueuedCommand::Status { array_id, index } => {
-                    let status_hr = {
-                        let mut q = q_arc
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let hr = q.pending_status_hr;
-                        q.pending_status_hr = S_OK;
-                        hr
-                    };
                     let arr = b
                         .state
                         .lock()
@@ -1481,6 +1562,14 @@ fn dispatch_queue_batch(
                         .cloned();
                     if let Some(a) = arr {
                         if let Some(slot) = a.slots.get(*index as usize) {
+                            let status_hr = {
+                                let mut q = q_arc
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let hr = q.pending_status_hr;
+                                q.pending_status_hr = S_OK;
+                                hr
+                            };
                             *slot
                                 .hresult
                                 .lock()
@@ -1526,7 +1615,7 @@ fn dispatch_queue_batch(
 }
 
 fn execute_dstorage_request(
-    bridge: &DStorageComBridge,
+    bridge: &DStorageWorkerCtx,
     compression: u8,
     uncompressed_size: u32,
     source: &QueuedSource,
@@ -1727,13 +1816,23 @@ win64_abi_fn!(ds_queue_enqueue_status(
     }
     if let Some(st_obj) = valid_obj(status_ptr) {
         if st_obj.kind == DStorageComKind::StatusArray {
-            push_cmd_and_maybe_autosubmit(
-                obj,
-                QueuedCommand::Status {
-                    array_id: st_obj.id,
-                    index,
-                },
-            );
+            let valid_idx = obj
+                .bridge
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .status_arrays
+                .get(&st_obj.id)
+                .is_some_and(|a| (index as usize) < a.slots.len());
+            if valid_idx {
+                push_cmd_and_maybe_autosubmit(
+                    obj,
+                    QueuedCommand::Status {
+                        array_id: st_obj.id,
+                        index,
+                    },
+                );
+            }
         }
     }
 });
@@ -1823,6 +1922,8 @@ win64_abi_fn!(ds_queue_close(this: *mut DStorageComObject) -> () {
         let mut q = q_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         q.closed = true;
         q.pending.clear();
+        q.submitted_batches.clear();
+        q.in_flight = 0;
     }
 });
 
@@ -2806,8 +2907,9 @@ mod tests {
                 raw,
             } = cmd
             {
+                let ctx = ds.worker_ctx();
                 let _ = execute_dstorage_request(
-                    &ds,
+                    &ctx,
                     compression,
                     raw.uncompressed_size,
                     &source,
