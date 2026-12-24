@@ -44,7 +44,10 @@ const MAX_AV1_HEIGHT: u32 = 4096;
 const MAX_TILE_COLS: usize = 64;
 const MAX_TILE_ROWS: usize = 64;
 const MAX_MP4_BOX_DEPTH: usize = 16;
+const MAX_MP4_SAMPLES: usize = 65_536;
+const MAX_CONTAINER_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_OBUS_PER_TU: usize = 65_536;
+const MAX_FRAMES_PER_TU: usize = 16;
 const MAX_PENDING_TILE_BYTES: usize = 64 * 1024 * 1024;
 
 // ---- OBU types (AV1 Spec Section 6.2.2) ----
@@ -745,7 +748,7 @@ pub fn parse_obus(mut data: &[u8]) -> Result<Vec<Av1Obu<'_>>, i32> {
         let payload = if has_size {
             let (sz, consumed) = read_leb128_slice(&data[pos..])?;
             pos += consumed;
-            let sz = sz as usize;
+            let sz = usize::try_from(sz).map_err(|_| MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
             if pos.saturating_add(sz) > data.len() {
                 return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
             }
@@ -942,7 +945,7 @@ pub fn parse_mp4_av1_frames(data: &[u8]) -> Result<(Av1Av1CConfig, Vec<Vec<u8>>)
                                 body[p + 3],
                             ]) as usize;
                             let etyp = &body[p + 4..p + 8];
-                            if esz < 8 || p + esz > body.len() {
+                            if esz < 8 || p.checked_add(esz).map_or(true, |end| end > body.len()) {
                                 break;
                             }
                             if etyp == b"av01" && esz >= 86 {
@@ -972,10 +975,23 @@ pub fn parse_mp4_av1_frames(data: &[u8]) -> Result<(Av1Av1CConfig, Vec<Vec<u8>>)
                         let def_sz = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
                         let count =
                             u32::from_be_bytes([body[8], body[9], body[10], body[11]]) as usize;
+                        if count > MAX_MP4_SAMPLES {
+                            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                        }
                         stsz.clear();
                         if def_sz != 0 {
+                            if count
+                                .checked_mul(def_sz as usize)
+                                .map_or(true, |total| total > MAX_CONTAINER_TOTAL_BYTES)
+                            {
+                                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                            }
                             stsz.resize(count, def_sz as usize);
-                        } else if body.len() >= 12 + count * 4 {
+                        } else if count
+                            .checked_mul(4)
+                            .and_then(|n| n.checked_add(12))
+                            .is_some_and(|need| body.len() >= need)
+                        {
                             for i in 0..count {
                                 let o = 12 + i * 4;
                                 stsz.push(u32::from_be_bytes([
@@ -992,8 +1008,15 @@ pub fn parse_mp4_av1_frames(data: &[u8]) -> Result<(Av1Av1CConfig, Vec<Vec<u8>>)
                     if body.len() >= 8 {
                         let count =
                             u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
+                        if count > MAX_MP4_SAMPLES {
+                            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                        }
                         stco.clear();
-                        if body.len() >= 8 + count * 4 {
+                        if count
+                            .checked_mul(4)
+                            .and_then(|n| n.checked_add(8))
+                            .is_some_and(|need| body.len() >= need)
+                        {
                             for i in 0..count {
                                 let o = 8 + i * 4;
                                 stco.push(u64::from(u32::from_be_bytes([
@@ -1010,8 +1033,15 @@ pub fn parse_mp4_av1_frames(data: &[u8]) -> Result<(Av1Av1CConfig, Vec<Vec<u8>>)
                     if body.len() >= 8 {
                         let count =
                             u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
+                        if count > MAX_MP4_SAMPLES {
+                            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                        }
                         stco.clear();
-                        if body.len() >= 8 + count * 8 {
+                        if count
+                            .checked_mul(8)
+                            .and_then(|n| n.checked_add(8))
+                            .is_some_and(|need| body.len() >= need)
+                        {
                             for i in 0..count {
                                 let o = 8 + i * 8;
                                 stco.push(u64::from_be_bytes([
@@ -1030,8 +1060,15 @@ pub fn parse_mp4_av1_frames(data: &[u8]) -> Result<(Av1Av1CConfig, Vec<Vec<u8>>)
                 }
                 b"stsc" if body.len() >= 8 => {
                     let count = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
+                    if count > MAX_MP4_SAMPLES {
+                        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                    }
                     stsc.clear();
-                    if body.len() >= 8 + count * 12 {
+                    if count
+                        .checked_mul(12)
+                        .and_then(|n| n.checked_add(8))
+                        .is_some_and(|need| body.len() >= need)
+                    {
                         for i in 0..count {
                             let o = 8 + i * 12;
                             let first_chunk = u32::from_be_bytes([
@@ -1073,7 +1110,8 @@ pub fn parse_mp4_av1_frames(data: &[u8]) -> Result<(Av1Av1CConfig, Vec<Vec<u8>>)
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
 
-    let mut frames = Vec::with_capacity(stsz.len());
+    let mut frames = Vec::with_capacity(stsz.len().min(MAX_MP4_SAMPLES));
+    let mut total_extracted = 0usize;
     let mut sample_idx = 0usize;
     for (ci, &chunk_off) in stco.iter().enumerate() {
         let chunk_num = (ci + 1) as u32;
@@ -1083,13 +1121,19 @@ pub fn parse_mp4_av1_frames(data: &[u8]) -> Result<(Av1Av1CConfig, Vec<Vec<u8>>)
                 spc = s;
             }
         }
-        let mut off = chunk_off as usize;
+        let Ok(mut off) = usize::try_from(chunk_off) else {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        };
         for _ in 0..spc {
             if sample_idx >= stsz.len() {
                 break;
             }
             let sz = stsz[sample_idx];
             if off.saturating_add(sz) > data.len() {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
+            total_extracted = total_extracted.saturating_add(sz);
+            if total_extracted > MAX_CONTAINER_TOTAL_BYTES {
                 return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
             }
             frames.push(data[off..off + sz].to_vec());
@@ -1117,11 +1161,19 @@ pub fn parse_webm_av1_frames(data: &[u8]) -> Result<(Option<Av1Av1CConfig>, Vec<
                 } else {
                     None
                 };
-                let mut frames = Vec::with_capacity(samples.len());
+                let mut frames = Vec::with_capacity(samples.len().min(MAX_MP4_SAMPLES));
+                let mut total_extracted = 0usize;
                 for s in samples {
+                    if frames.len() >= MAX_MP4_SAMPLES {
+                        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                    }
                     let start = s.offset;
                     let end = start.saturating_add(s.size);
                     if end > data.len() {
+                        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                    }
+                    total_extracted = total_extracted.saturating_add(s.size);
+                    if total_extracted > MAX_CONTAINER_TOTAL_BYTES {
                         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
                     }
                     frames.push(data[start..end].to_vec());
@@ -3446,6 +3498,9 @@ impl Av1Decoder {
                     };
                     if hdr.show_existing_frame {
                         if let Some(frame) = self.emit_show_existing(&hdr) {
+                            if frames.len() >= MAX_FRAMES_PER_TU {
+                                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                            }
                             frames.push(frame);
                         }
                         pending_hdr = None;
@@ -3474,6 +3529,9 @@ impl Av1Decoder {
                             self.update_reference_frames(&hdr_clone, slot);
                         }
                         if let Some(frame) = frame_opt {
+                            if frames.len() >= MAX_FRAMES_PER_TU {
+                                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                            }
                             frames.push(frame);
                         }
                         pending_tiles.clear();
@@ -3486,6 +3544,9 @@ impl Av1Decoder {
                     };
                     if hdr.show_existing_frame {
                         if let Some(frame) = self.emit_show_existing(&hdr) {
+                            if frames.len() >= MAX_FRAMES_PER_TU {
+                                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                            }
                             frames.push(frame);
                         }
                     } else {
@@ -3502,6 +3563,9 @@ impl Av1Decoder {
                         };
                         self.update_reference_frames(&hdr, slot);
                         if let Some(frame) = frame_opt {
+                            if frames.len() >= MAX_FRAMES_PER_TU {
+                                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                            }
                             frames.push(frame);
                         }
                     }
@@ -3629,12 +3693,12 @@ impl Av1Decoder {
 }
 
 fn slot_to_decoded_frame(slot: &RefFrameSlot) -> DecodedVideoFrame {
-    let out_w = slot.upscaled_width as usize;
-    let out_h = slot.frame_height as usize;
-    let out_cw = (out_w + 1) >> 1;
-    let out_ch = (out_h + 1) >> 1;
     let sy = slot.y_stride;
     let suv = slot.uv_stride;
+    let out_w = (slot.upscaled_width as usize).min(sy);
+    let out_h = (slot.frame_height as usize).min(slot.y_h);
+    let out_cw = ((out_w + 1) >> 1).min(suv);
+    let out_ch = ((out_h + 1) >> 1).min(slot.uv_h);
     if slot.bit_depth > 8 {
         let mut y16 = Vec::with_capacity(out_w * out_h);
         let mut u16 = Vec::with_capacity(out_cw * out_ch);
@@ -8147,25 +8211,45 @@ fn cdef_filter_block(
 
 // ---- Superres (Section 7.16) ----
 fn apply_superres(hdr: &Av1FrameHeader, st: &mut FrameState) {
-    let denom = hdr.superres_denom as i32;
-    if denom == 8 {
+    let denom = hdr.superres_denom as i64;
+    if denom <= 8 {
         return;
     }
     let old_planes = st.planes.clone();
+    let old_strides = [st.w_y, st.w_uv, st.w_uv];
+    let old_heights = [st.h_y, st.h_uv, st.h_uv];
     for plane in 0..3 {
         let sub = if plane == 0 { 0 } else { 1 };
-        let w = (hdr.frame_width as usize + sub) >> sub;
-        let up_w = (hdr.upscaled_width as usize + sub) >> sub;
-        let h = (hdr.frame_height as usize + sub) >> sub;
-        let stride = st.plane_stride(plane);
-        if up_w > stride {
+        let w = ((hdr.frame_width as usize + sub) >> sub).max(1);
+        let up_w = ((hdr.upscaled_width as usize + sub) >> sub).max(1);
+        let h = ((hdr.frame_height as usize + sub) >> sub).min(old_heights[plane]);
+        let old_stride = old_strides[plane];
+        if old_stride == 0 || old_planes[plane].len() < h.saturating_mul(old_stride) {
             continue;
         }
-        for r in 0..h {
-            for c in 0..up_w {
-                let src_pos = (c as i32 * 8 + 4) * 16384 / denom;
-                let idx = (src_pos >> 14).clamp(0, w as i32 - 1) as usize;
-                st.planes[plane][r * stride + c] = old_planes[plane][r * stride + idx];
+        let new_stride = up_w.max(old_stride);
+        if new_stride != old_stride {
+            let mut resized = vec![0u16; new_stride.saturating_mul(old_heights[plane])];
+            for r in 0..h {
+                for c in 0..up_w {
+                    let src_pos = (c as i64 * 8 + 4) * 16384 / denom;
+                    let idx = (src_pos >> 14).clamp(0, (w - 1).min(old_stride - 1) as i64) as usize;
+                    resized[r * new_stride + c] = old_planes[plane][r * old_stride + idx];
+                }
+            }
+            st.planes[plane] = resized;
+            if plane == 0 {
+                st.w_y = new_stride;
+            } else {
+                st.w_uv = new_stride;
+            }
+        } else {
+            for r in 0..h {
+                for c in 0..up_w {
+                    let src_pos = (c as i64 * 8 + 4) * 16384 / denom;
+                    let idx = (src_pos >> 14).clamp(0, (w - 1).min(old_stride - 1) as i64) as usize;
+                    st.planes[plane][r * old_stride + c] = old_planes[plane][r * old_stride + idx];
+                }
             }
         }
     }
@@ -8209,12 +8293,22 @@ fn apply_loop_restoration(
             continue;
         }
         let pre_plane = pre_cdef
-            .map(|p| p[plane].as_slice())
+            .and_then(|p| {
+                if p[plane].len() == src_planes[plane].len() {
+                    Some(p[plane].as_slice())
+                } else {
+                    None
+                }
+            })
             .unwrap_or_else(|| src_planes[plane].as_slice());
         let sub = if plane == 0 { 0 } else { 1 };
-        let pw = (hdr.upscaled_width as usize + sub) >> sub;
-        let ph = (hdr.frame_height as usize + sub) >> sub;
         let stride = st.plane_stride(plane);
+        let plane_h = st.plane_height(plane);
+        let pw = ((hdr.upscaled_width as usize + sub) >> sub).min(stride);
+        let ph = ((hdr.frame_height as usize + sub) >> sub).min(plane_h);
+        if pw == 0 || ph == 0 {
+            continue;
+        }
         let unit_sz = hdr.loop_restoration_size[plane];
         let cols = st.lr_cols[plane];
         let rows = st.lr_rows[plane];
@@ -10079,5 +10173,44 @@ pub(crate) mod tests {
             mutated[idx] ^= ((state >> 24) as u8) | 1;
             let _ = Av1Decoder::decode_ivf_all_frames(&mutated);
         }
+    }
+
+    #[test]
+    fn entry807_av1_mp4_stsz_oom_bomb_rejected() {
+        fn mk_box(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let total = (8 + body.len()) as u32;
+            let mut out = Vec::with_capacity(total as usize);
+            out.extend_from_slice(&total.to_be_bytes());
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(body);
+            out
+        }
+        let mut stsz_body = vec![0u8; 12];
+        stsz_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsz_body[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+        let stsz = mk_box(b"stsz", &stsz_body);
+        let mut stco_body = vec![0u8; 12];
+        stco_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+        let stco = mk_box(b"stco", &stco_body);
+        let av1c = mk_box(b"av1C", &[0x81, 0x04, 0x0C, 0x00]);
+        let mut av01_body = vec![0u8; 78];
+        av01_body.extend_from_slice(&av1c);
+        let av01 = mk_box(b"av01", &av01_body);
+        let mut stsd_body = vec![0u8; 8];
+        stsd_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsd_body.extend_from_slice(&av01);
+        let stsd = mk_box(b"stsd", &stsd_body);
+        let mut stbl_body = Vec::new();
+        stbl_body.extend_from_slice(&stsd);
+        stbl_body.extend_from_slice(&stsz);
+        stbl_body.extend_from_slice(&stco);
+        let mp4 = mk_box(
+            b"moov",
+            &mk_box(
+                b"trak",
+                &mk_box(b"mdia", &mk_box(b"minf", &mk_box(b"stbl", &stbl_body))),
+            ),
+        );
+        assert!(parse_mp4_av1_frames(&mp4).is_err());
     }
 }

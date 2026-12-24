@@ -15,6 +15,7 @@ use tables::*;
 const MAX_FRAME_WIDTH: u32 = 8192;
 const MAX_FRAME_HEIGHT: u32 = 8192;
 const MAX_FRAME_PIXELS: u64 = 4096 * 4096;
+const MAX_VP9_PACKET_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TILE_WIDTH_B64: usize = 64;
 const MIN_TILE_WIDTH_B64: usize = 4;
 const INTERP_EXTEND: i32 = 4;
@@ -1002,8 +1003,11 @@ impl Vp9Decoder {
     /// Decodes a VP9 packet (single frame or Annex B superframe) and returns all
     /// displayed frames (`show_frame == 1` or `show_existing_frame == 1`).
     pub fn decode_packet(&mut self, data: &[u8]) -> Result<Vec<DecodedVideoFrame>, i32> {
+        if data.len() > MAX_VP9_PACKET_BYTES {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         let mut out = Vec::new();
-        for frame_bytes in parse_superframe(data) {
+        for frame_bytes in parse_superframe(data).into_iter().take(8) {
             if let Some(frame) = self.decode_frame(frame_bytes)? {
                 out.push(frame);
             }
@@ -1013,7 +1017,7 @@ impl Vp9Decoder {
 
     /// Decodes a single raw VP9 coded frame.
     pub fn decode_frame(&mut self, data: &[u8]) -> Result<Option<DecodedVideoFrame>, i32> {
-        if data.is_empty() {
+        if data.is_empty() || data.len() > MAX_VP9_PACKET_BYTES {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
         let mut br = BitReader::new(data);
@@ -1037,75 +1041,151 @@ impl Vp9Decoder {
             return Ok(Some(frame));
         }
 
-        let last_frame_type = self.frame_type;
-        self.last_frame_type = last_frame_type;
-        let frame_type = br.f(1)? as u8;
-        self.frame_type = frame_type;
-        self.show_frame = br.f(1)? != 0;
-        self.error_resilient_mode = br.f(1)? != 0;
+        // Snapshot mutable header/config state so a truncated or malformed frame
+        // header never corrupts subsequent frames or allocates buffers prematurely.
+        let saved_frame_type = self.frame_type;
+        let saved_last_frame_type = self.last_frame_type;
+        let saved_bit_depth = self.bit_depth;
+        let saved_color_space = self.color_space;
+        let saved_full_range = self.full_range;
+        let saved_show_frame = self.show_frame;
+        let saved_error_resilient = self.error_resilient_mode;
+        let saved_frame_is_intra = self.frame_is_intra;
+        let saved_refresh_flags = self.refresh_frame_flags;
+        let saved_ref_frame_idx = self.ref_frame_idx;
+        let saved_ref_sign_bias = self.ref_frame_sign_bias;
+        let saved_allow_hp_mv = self.allow_high_precision_mv;
+        let saved_interp_filter = self.interpolation_filter;
+        let saved_refresh_ctx = self.refresh_frame_context;
+        let saved_parallel_mode = self.frame_parallel_decoding_mode;
+        let saved_frame_ctx_idx = self.frame_context_idx;
+        let saved_sb64_cols = self.sb64_cols;
 
-        let mut reset_frame_context = 0u32;
-        if frame_type == 0 {
-            self.read_frame_sync(&mut br)?;
-            self.read_color_config(profile, &mut br)?;
-            let (w, h) = self.read_frame_size(&mut br)?;
-            self.compute_image_size(w, h);
-            self.skip_render_size(&mut br)?;
-            self.refresh_frame_flags = 0xFF;
-            self.frame_is_intra = true;
-        } else {
-            let intra_only = if !self.show_frame {
-                br.f(1)? != 0
-            } else {
-                false
-            };
-            self.frame_is_intra = intra_only;
-            reset_frame_context = if !self.error_resilient_mode {
-                br.f(2)?
-            } else {
-                0
-            };
-            if intra_only {
+        let parse_hdr = (|| -> Result<(u32, u32, u32, usize, usize), i32> {
+            self.last_frame_type = saved_frame_type;
+            let frame_type = br.f(1)? as u8;
+            self.frame_type = frame_type;
+            self.show_frame = br.f(1)? != 0;
+            self.error_resilient_mode = br.f(1)? != 0;
+
+            let mut reset_frame_context = 0u32;
+            let (target_w, target_h) = if frame_type == 0 {
                 self.read_frame_sync(&mut br)?;
-                if profile > 0 {
-                    self.read_color_config(profile, &mut br)?;
-                } else {
-                    self.bit_depth = 8;
-                    self.color_space = 1; // CS_BT_601
-                    self.full_range = false;
-                }
-                self.refresh_frame_flags = br.f(8)? as u8;
+                self.read_color_config(profile, &mut br)?;
                 let (w, h) = self.read_frame_size(&mut br)?;
-                self.compute_image_size(w, h);
                 self.skip_render_size(&mut br)?;
+                self.refresh_frame_flags = 0xFF;
+                self.frame_is_intra = true;
+                (w, h)
             } else {
-                let expected_bd = if profile == 2 { 10 } else { 8 };
-                if !self.has_decoded_frame || self.bit_depth != expected_bd {
-                    return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
-                }
-                self.refresh_frame_flags = br.f(8)? as u8;
-                for i in 0..3 {
-                    self.ref_frame_idx[i] = br.f(3)? as usize;
-                    self.ref_frame_sign_bias[LAST_FRAME + i] = br.f(1)? as u8;
-                }
-                self.read_frame_size_with_refs(&mut br)?;
-                self.allow_high_precision_mv = br.f(1)? != 0;
-                self.interpolation_filter = if br.f(1)? != 0 {
-                    SWITCHABLE
+                let intra_only = if !self.show_frame {
+                    br.f(1)? != 0
                 } else {
-                    LITERAL_TO_TYPE[br.f(2)? as usize]
+                    false
                 };
-            }
-        }
+                self.frame_is_intra = intra_only;
+                reset_frame_context = if !self.error_resilient_mode {
+                    br.f(2)?
+                } else {
+                    0
+                };
+                if intra_only {
+                    self.read_frame_sync(&mut br)?;
+                    if profile > 0 {
+                        self.read_color_config(profile, &mut br)?;
+                    } else {
+                        self.bit_depth = 8;
+                        self.color_space = 1; // CS_BT_601
+                        self.full_range = false;
+                    }
+                    self.refresh_frame_flags = br.f(8)? as u8;
+                    let (w, h) = self.read_frame_size(&mut br)?;
+                    self.skip_render_size(&mut br)?;
+                    (w, h)
+                } else {
+                    let expected_bd = if profile == 2 { 10 } else { 8 };
+                    if !self.has_decoded_frame || saved_bit_depth != expected_bd {
+                        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                    }
+                    self.refresh_frame_flags = br.f(8)? as u8;
+                    for i in 0..3 {
+                        self.ref_frame_idx[i] = br.f(3)? as usize;
+                        self.ref_frame_sign_bias[LAST_FRAME + i] = br.f(1)? as u8;
+                    }
+                    let (w, h) = self.read_frame_size_with_refs(&mut br)?;
+                    self.allow_high_precision_mv = br.f(1)? != 0;
+                    self.interpolation_filter = if br.f(1)? != 0 {
+                        SWITCHABLE
+                    } else {
+                        LITERAL_TO_TYPE[br.f(2)? as usize]
+                    };
+                    (w, h)
+                }
+            };
 
-        if !self.error_resilient_mode {
-            self.refresh_frame_context = br.f(1)? != 0;
-            self.frame_parallel_decoding_mode = br.f(1)? != 0;
-        } else {
-            self.refresh_frame_context = false;
-            self.frame_parallel_decoding_mode = true;
-        }
-        self.frame_context_idx = br.f(2)? as usize;
+            if !self.error_resilient_mode {
+                self.refresh_frame_context = br.f(1)? != 0;
+                self.frame_parallel_decoding_mode = br.f(1)? != 0;
+            } else {
+                self.refresh_frame_context = false;
+                self.frame_parallel_decoding_mode = true;
+            }
+            self.frame_context_idx = br.f(2)? as usize;
+
+            let mi_cols_tmp = (target_w as usize + 7) >> 3;
+            self.sb64_cols = (mi_cols_tmp + 7) >> 3;
+
+            self.read_loop_filter_params(&mut br)?;
+            self.read_quantization_params(&mut br)?;
+            self.read_segmentation_params(&mut br)?;
+            self.read_tile_info(&mut br)?;
+            let header_size_in_bytes = br.f(16)? as usize;
+            br.trailing_bits()?;
+
+            let comp_start = br.byte_pos();
+            let tile_start = comp_start
+                .checked_add(header_size_in_bytes)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+            if tile_start > data.len() || data[tile_start..].is_empty() {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
+            Ok((
+                target_w,
+                target_h,
+                reset_frame_context,
+                comp_start,
+                tile_start,
+            ))
+        })();
+
+        let (target_w, target_h, reset_frame_context, comp_start, tile_start) = match parse_hdr {
+            Ok(v) => v,
+            Err(hr) => {
+                self.frame_type = saved_frame_type;
+                self.last_frame_type = saved_last_frame_type;
+                self.bit_depth = saved_bit_depth;
+                self.color_space = saved_color_space;
+                self.full_range = saved_full_range;
+                self.show_frame = saved_show_frame;
+                self.error_resilient_mode = saved_error_resilient;
+                self.frame_is_intra = saved_frame_is_intra;
+                self.refresh_frame_flags = saved_refresh_flags;
+                self.ref_frame_idx = saved_ref_frame_idx;
+                self.ref_frame_sign_bias = saved_ref_sign_bias;
+                self.allow_high_precision_mv = saved_allow_hp_mv;
+                self.interpolation_filter = saved_interp_filter;
+                self.refresh_frame_context = saved_refresh_ctx;
+                self.frame_parallel_decoding_mode = saved_parallel_mode;
+                self.frame_context_idx = saved_frame_ctx_idx;
+                self.sb64_cols = saved_sb64_cols;
+                return Err(hr);
+            }
+        };
+
+        let mut hdr_bc = BoolDecoder::new(&data[comp_start..tile_start])?;
+        let tile_data = &data[tile_start..];
+
+        self.compute_image_size(target_w, target_h);
 
         if self.frame_is_intra || self.error_resilient_mode {
             self.setup_past_independence();
@@ -1119,25 +1199,6 @@ impl Vp9Decoder {
             self.frame_context_idx = 0;
         }
 
-        self.read_loop_filter_params(&mut br)?;
-        self.read_quantization_params(&mut br)?;
-        self.read_segmentation_params(&mut br)?;
-        self.read_tile_info(&mut br)?;
-        let header_size_in_bytes = br.f(16)? as usize;
-        br.trailing_bits()?;
-
-        let comp_start = br.byte_pos();
-        let tile_start = comp_start
-            .checked_add(header_size_in_bytes)
-            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
-        if tile_start > data.len() {
-            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
-        }
-        let tile_data = &data[tile_start..];
-        if tile_data.is_empty() {
-            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
-        }
-
         // Load frame context probabilities and clear counters.
         self.probs
             .load_non_tx_skip_from(&self.contexts[self.frame_context_idx]);
@@ -1146,7 +1207,6 @@ impl Vp9Decoder {
         self.counts.clear();
 
         // Parse compressed header.
-        let mut hdr_bc = BoolDecoder::new(&data[comp_start..tile_start])?;
         self.read_compressed_header(&mut hdr_bc);
 
         // Allocate/zero per-frame buffers.
@@ -1255,7 +1315,7 @@ impl Vp9Decoder {
         Ok(())
     }
 
-    fn read_frame_size_with_refs(&mut self, br: &mut BitReader<'_>) -> Result<(), i32> {
+    fn read_frame_size_with_refs(&mut self, br: &mut BitReader<'_>) -> Result<(u32, u32), i32> {
         let mut found = false;
         let mut w = 0u32;
         let mut h = 0u32;
@@ -1275,9 +1335,8 @@ impl Vp9Decoder {
             w = fw;
             h = fh;
         }
-        self.compute_image_size(w, h);
         self.skip_render_size(br)?;
-        Ok(())
+        Ok((w, h))
     }
 
     fn compute_image_size(&mut self, w: u32, h: u32) {
@@ -3341,6 +3400,9 @@ impl Vp9Decoder {
         h: usize,
         block_idx: usize,
     ) -> Result<(), i32> {
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
         let bd = self.bit_depth;
         let is_compound = self.ref_frame[1] != NONE_FRAME && self.ref_frame[1] != INTRA_FRAME;
         let n_refs = usize::from(is_compound) + 1;
@@ -3506,7 +3568,10 @@ impl Vp9Decoder {
 
         let (buf, stride) = self.plane_buf_mut(plane);
         for r in 0..h {
-            let dst_off = (y + r) * stride + x;
+            let dst_off = (y + r).saturating_mul(stride).saturating_add(x);
+            if dst_off.saturating_add(w) > buf.len() {
+                break;
+            }
             let src_off = r * w;
             if is_compound {
                 for c in 0..w {
@@ -5434,5 +5499,19 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn entry807_vp9_truncated_header_preserves_decoder_state() {
+        let mut d = Vp9Decoder::new();
+        d.bit_depth = 8;
+        d.frame_width = 16;
+        d.frame_height = 16;
+        // Truncated Profile 2 (10-bit) 4096x4096 keyframe header.
+        let trunc = [0x92u8, 0x49, 0x83, 0x42, 0x08, 0x0F, 0xFF, 0x0F, 0xFF, 0x00];
+        assert!(d.decode_frame(&trunc).is_err());
+        assert_eq!(d.bit_depth, 8);
+        assert_eq!(d.frame_width, 16);
+        assert_eq!(d.frame_height, 16);
     }
 }

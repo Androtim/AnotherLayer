@@ -603,12 +603,40 @@ fn is_compressed_video_subtype(subtype: Guid) -> bool {
         || subtype == MF_VIDEO_FORMAT_THEORA
 }
 
+const MAX_SAMPLE_BUFFERS: usize = 1024;
+const MAX_MFT_OUTPUT_BUFFERS: u32 = 64;
+const MAX_MFT_PENDING_FRAMES: usize = 64;
+const MAX_SINK_WRITER_SAMPLES: u64 = 1_000_000;
+
+fn push_bounded_pending_frame(
+    queue: &mut VecDeque<(Vec<u8>, i64, i64)>,
+    frame: (Vec<u8>, i64, i64),
+) -> Result<(), i32> {
+    if queue.len() >= MAX_MFT_PENDING_FRAMES {
+        return Err(E_OUTOFMEMORY);
+    }
+    let current_bytes: usize = queue
+        .iter()
+        .fold(0usize, |acc, (b, _, _)| acc.saturating_add(b.len()));
+    if current_bytes.saturating_add(frame.0.len()) > MF_MAX_BUFFER_BYTES {
+        return Err(E_OUTOFMEMORY);
+    }
+    queue.push_back(frame);
+    Ok(())
+}
+
 fn decode_pcm_to_f32(src: &[u8], encoding: PcmSampleEncoding) -> Result<Vec<f32>, i32> {
     let bps = encoding.bytes_per_sample();
     if src.len() % bps != 0 {
         return Err(MF_E_INVALIDMEDIATYPE);
     }
     let count = src.len() / bps;
+    if count
+        .checked_mul(size_of::<f32>())
+        .map_or(true, |b| b > MF_MAX_BUFFER_BYTES)
+    {
+        return Err(E_OUTOFMEMORY);
+    }
     let mut out = Vec::with_capacity(count);
     match encoding {
         PcmSampleEncoding::U8 => {
@@ -645,8 +673,15 @@ fn decode_pcm_to_f32(src: &[u8], encoding: PcmSampleEncoding) -> Result<Vec<f32>
     Ok(out)
 }
 
-fn encode_f32_to_pcm(samples: &[f32], encoding: PcmSampleEncoding) -> Vec<u8> {
-    let mut out = Vec::with_capacity(samples.len() * encoding.bytes_per_sample());
+fn encode_f32_to_pcm(samples: &[f32], encoding: PcmSampleEncoding) -> Result<Vec<u8>, i32> {
+    let byte_len = samples
+        .len()
+        .checked_mul(encoding.bytes_per_sample())
+        .ok_or(E_OUTOFMEMORY)?;
+    if byte_len > MF_MAX_BUFFER_BYTES {
+        return Err(E_OUTOFMEMORY);
+    }
+    let mut out = Vec::with_capacity(byte_len);
     match encoding {
         PcmSampleEncoding::U8 => {
             for &s in samples {
@@ -690,7 +725,7 @@ fn encode_f32_to_pcm(samples: &[f32], encoding: PcmSampleEncoding) -> Vec<u8> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn remix_channels_f32(samples: &[f32], in_ch: usize, out_ch: usize) -> Result<Vec<f32>, i32> {
@@ -811,7 +846,7 @@ fn convert_pcm_bytes(
         src_fmt.sample_rate,
         dst_fmt.sample_rate,
     )?;
-    Ok(encode_f32_to_pcm(&resampled, dst_fmt.encoding))
+    encode_f32_to_pcm(&resampled, dst_fmt.encoding)
 }
 
 // ---- MFT Registry & `IMFActivate` State ----
@@ -2661,11 +2696,17 @@ impl MfSinkWriterState {
 fn build_wav_container(fmt: PcmAudioFormat, pcm_payload: &[u8]) -> Result<Vec<u8>, i32> {
     let data_len = u32::try_from(pcm_payload.len()).map_err(|_| E_OUTOFMEMORY)?;
     let riff_size = data_len.checked_add(36).ok_or(E_OUTOFMEMORY)?;
+    let total_len = 44usize
+        .checked_add(pcm_payload.len())
+        .ok_or(E_OUTOFMEMORY)?;
+    if total_len > MF_MAX_BUFFER_BYTES {
+        return Err(E_OUTOFMEMORY);
+    }
     let format_tag: u16 = match fmt.encoding {
         PcmSampleEncoding::F32 => 3,
         _ => 1,
     };
-    let mut out = Vec::with_capacity(44 + pcm_payload.len());
+    let mut out = Vec::with_capacity(total_len);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&riff_size.to_le_bytes());
     out.extend_from_slice(b"WAVE");
@@ -2771,6 +2812,9 @@ unsafe fn extract_sample_bytes_and_attrs(
     let dur = sample.sample_duration().unwrap_or(0);
     let attrs = Some(Arc::clone(sample.attributes()));
     let bufs = sample.snapshot_buffers();
+    if bufs.len() > MAX_SAMPLE_BUFFERS {
+        return Err(E_INVALIDARG);
+    }
     if bufs.is_empty() {
         return Ok(ExtractedSample {
             bytes: Vec::new(),
@@ -4588,9 +4632,12 @@ unsafe fn mf_mft_process_message_impl(
                                     dec_dur
                                 };
                                 guard.h264_last_ts = queued.timestamp_100ns.saturating_add(dur);
-                                guard
-                                    .h264_pending
-                                    .push_back((out, queued.timestamp_100ns, dur));
+                                if let Err(hr) = push_bounded_pending_frame(
+                                    &mut guard.h264_pending,
+                                    (out, queued.timestamp_100ns, dur),
+                                ) {
+                                    return hr;
+                                }
                             }
                             Ok((None, _)) => {}
                             Err(hr) => return hr,
@@ -4606,7 +4653,12 @@ unsafe fn mf_mft_process_message_impl(
                                 Ok(b) => b,
                                 Err(hr) => return hr,
                             };
-                            guard.h264_pending.push_back((encoded, ts, default_dur));
+                            if let Err(hr) = push_bounded_pending_frame(
+                                &mut guard.h264_pending,
+                                (encoded, ts, default_dur),
+                            ) {
+                                return hr;
+                            }
                             ts = ts.saturating_add(default_dur);
                         }
                         guard.h264_last_ts = ts;
@@ -4632,7 +4684,11 @@ unsafe fn mf_mft_process_message_impl(
                             Ok(frames) => {
                                 for f in frames {
                                     guard.hevc_last_ts = f.1.saturating_add(f.2);
-                                    guard.hevc_pending.push_back(f);
+                                    if let Err(hr) =
+                                        push_bounded_pending_frame(&mut guard.hevc_pending, f)
+                                    {
+                                        return hr;
+                                    }
                                 }
                             }
                             Err(hr) => return hr,
@@ -4650,7 +4706,12 @@ unsafe fn mf_mft_process_message_impl(
                                 Ok(b) => b,
                                 Err(hr) => return hr,
                             };
-                            guard.hevc_pending.push_back((encoded, ts, dur));
+                            if let Err(hr) = push_bounded_pending_frame(
+                                &mut guard.hevc_pending,
+                                (encoded, ts, dur),
+                            ) {
+                                return hr;
+                            }
                             ts = ts.saturating_add(dur);
                         }
                         guard.hevc_last_ts = ts;
@@ -4802,7 +4863,7 @@ unsafe fn mf_mft_process_output_impl(
     let Ok(mft) = (unsafe { transform_of(this) }) else {
         return E_INVALIDARG;
     };
-    if c_output_buffer_count == 0 {
+    if c_output_buffer_count == 0 || c_output_buffer_count > MAX_MFT_OUTPUT_BUFFERS {
         return E_INVALIDARG;
     }
     if !is_valid_guest_mut_ptr(p_output_samples) {
@@ -4871,7 +4932,9 @@ unsafe fn mf_mft_process_output_impl(
                     Ok(frames) => {
                         for f in frames {
                             guard.av1_last_ts = f.1.saturating_add(f.2);
-                            guard.av1_pending.push_back(f);
+                            if let Err(hr) = push_bounded_pending_frame(&mut guard.av1_pending, f) {
+                                return hr;
+                            }
                         }
                     }
                     Err(hr) => return hr,
@@ -4902,7 +4965,9 @@ unsafe fn mf_mft_process_output_impl(
                     Ok(frames) => {
                         for f in frames {
                             guard.vp9_last_ts = f.1.saturating_add(f.2);
-                            guard.vp9_pending.push_back(f);
+                            if let Err(hr) = push_bounded_pending_frame(&mut guard.vp9_pending, f) {
+                                return hr;
+                            }
                         }
                     }
                     Err(hr) => return hr,
@@ -4962,7 +5027,10 @@ unsafe fn mf_mft_process_output_impl(
                     Ok(frames) => {
                         for f in frames {
                             guard.hevc_last_ts = f.1.saturating_add(f.2);
-                            guard.hevc_pending.push_back(f);
+                            if let Err(hr) = push_bounded_pending_frame(&mut guard.hevc_pending, f)
+                            {
+                                return hr;
+                            }
                         }
                     }
                     Err(hr) => return hr,
@@ -5491,6 +5559,9 @@ unsafe fn mf_sw_write_sample_impl(
     if guard.phase != SinkWriterPhase::Writing {
         return MF_E_INVALIDREQUEST;
     }
+    if guard.stats.qw_num_samples_received >= MAX_SINK_WRITER_SAMPLES {
+        return E_OUTOFMEMORY;
+    }
     let Some(stream) = guard.stream.clone() else {
         return MF_E_INVALIDSTREAMNUMBER;
     };
@@ -5559,6 +5630,9 @@ unsafe fn mf_sw_send_stream_tick_impl(
     if guard.phase != SinkWriterPhase::Writing {
         return MF_E_INVALIDREQUEST;
     }
+    if guard.stats.qw_num_samples_received >= MAX_SINK_WRITER_SAMPLES {
+        return E_OUTOFMEMORY;
+    }
     guard.stats.ll_last_stream_tick_received = ll_timestamp;
     guard.stats.qw_num_stream_ticks_received =
         guard.stats.qw_num_stream_ticks_received.saturating_add(1);
@@ -5582,6 +5656,9 @@ unsafe fn mf_sw_place_marker_impl(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if guard.phase != SinkWriterPhase::Writing {
         return MF_E_INVALIDREQUEST;
+    }
+    if guard.stats.qw_num_samples_received >= MAX_SINK_WRITER_SAMPLES {
+        return E_OUTOFMEMORY;
     }
     S_OK
 }
@@ -5654,6 +5731,8 @@ unsafe fn mf_sw_finalize_impl(this: *mut MfComObject) -> i32 {
             },
         };
         guard.phase = SinkWriterPhase::Finalized;
+        guard.payload_bytes.clear();
+        guard.payload_bytes.shrink_to_fit();
         bytes
     };
 

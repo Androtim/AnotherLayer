@@ -405,10 +405,29 @@ fn read_global_param(
 fn round2_signed_i64(x: i64, n: u32) -> i64 {
     if n == 0 {
         x
+    } else if n >= 63 {
+        0
     } else if x >= 0 {
-        (x + (1i64 << (n - 1))) >> n
+        x.saturating_add(1i64 << (n - 1)) >> n
     } else {
-        -((-x + (1i64 << (n - 1))) >> n)
+        let neg = x.saturating_neg();
+        -(neg.saturating_add(1i64 << (n - 1)) >> n)
+    }
+}
+
+#[inline]
+fn round2_signed_i128(x: i128, n: u32) -> i64 {
+    if n == 0 {
+        x.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    } else if n >= 126 {
+        0
+    } else if x >= 0 {
+        let v = x.saturating_add(1i128 << (n - 1)) >> n;
+        v.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    } else {
+        let neg = x.saturating_neg();
+        let v = -(neg.saturating_add(1i128 << (n - 1)) >> n);
+        v.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
 }
 
@@ -607,8 +626,11 @@ fn project(
             let row = 2 * y8 + 1;
             let col = 2 * x8 + 1;
             let sidx = row * slot.mi_cols + col;
+            if sidx >= slot.saved_ref_frames.len() || sidx >= slot.saved_mvs.len() {
+                continue;
+            }
             let sref = slot.saved_ref_frames[sidx];
-            if sref <= INTRA_FRAME {
+            if sref <= INTRA_FRAME || (sref as usize) >= NUM_REF_FRAMES {
                 continue;
             }
             let ref_offset = get_relative_dist(seq, src_oh, slot.ref_order_hints[sref as usize]);
@@ -2872,40 +2894,49 @@ pub(crate) fn estimate_local_warp(
     let (mut div_factor, mut div_shift) = resolve_divisor_64(det);
     div_shift -= WARPEDMODEL_PREC_BITS as i32;
     if div_shift < 0 {
-        div_factor <<= -div_shift;
+        let neg = (-div_shift) as u32;
+        if neg >= 63 {
+            return None;
+        }
+        div_factor = div_factor.saturating_mul(1i64 << neg);
         div_shift = 0;
     }
     let sh = div_shift as u32;
-    let nondiag = |v: i64| -> i32 {
+    let nondiag = |v: i128| -> i32 {
+        let scaled = round2_signed_i128(v.saturating_mul(i128::from(div_factor)), sh);
         clip3(
             -WARPEDMODEL_NONDIAGAFFINE_CLAMP + 1,
             WARPEDMODEL_NONDIAGAFFINE_CLAMP - 1,
-            round2_signed_i64(v * div_factor, sh) as i32,
+            scaled.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
         )
     };
-    let diag = |v: i64| -> i32 {
+    let diag = |v: i128| -> i32 {
+        let scaled = round2_signed_i128(v.saturating_mul(i128::from(div_factor)), sh);
         clip3(
             (1 << WARPEDMODEL_PREC_BITS) - WARPEDMODEL_NONDIAGAFFINE_CLAMP + 1,
             (1 << WARPEDMODEL_PREC_BITS) + WARPEDMODEL_NONDIAGAFFINE_CLAMP - 1,
-            round2_signed_i64(v * div_factor, sh) as i32,
+            scaled.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
         )
     };
-    let p2 = diag(a11 * bx0 - a01 * bx1);
-    let p3 = nondiag(-a01 * bx0 + a00 * bx1);
-    let p4 = nondiag(a11 * by0 - a01 * by1);
-    let p5 = diag(-a01 * by0 + a00 * by1);
-    let vx = mv.col * (1 << (WARPEDMODEL_PREC_BITS - 3))
-        - (mid_x * (p2 - (1 << WARPEDMODEL_PREC_BITS)) + mid_y * p3);
-    let vy = mv.row * (1 << (WARPEDMODEL_PREC_BITS - 3))
-        - (mid_x * p4 + mid_y * (p5 - (1 << WARPEDMODEL_PREC_BITS)));
-    let params = [
-        clip3(-WARPEDMODEL_TRANS_CLAMP, WARPEDMODEL_TRANS_CLAMP - 1, vx),
-        clip3(-WARPEDMODEL_TRANS_CLAMP, WARPEDMODEL_TRANS_CLAMP - 1, vy),
-        p2,
-        p3,
-        p4,
-        p5,
-    ];
+    let p2 = diag(i128::from(a11) * i128::from(bx0) - i128::from(a01) * i128::from(bx1));
+    let p3 = nondiag(-i128::from(a01) * i128::from(bx0) + i128::from(a00) * i128::from(bx1));
+    let p4 = nondiag(i128::from(a11) * i128::from(by0) - i128::from(a01) * i128::from(by1));
+    let p5 = diag(-i128::from(a01) * i128::from(by0) + i128::from(a00) * i128::from(by1));
+    let vx64 = i64::from(mv.col) * (1i64 << (WARPEDMODEL_PREC_BITS - 3))
+        - (i64::from(mid_x) * i64::from(p2 - (1 << WARPEDMODEL_PREC_BITS))
+            + i64::from(mid_y) * i64::from(p3));
+    let vy64 = i64::from(mv.row) * (1i64 << (WARPEDMODEL_PREC_BITS - 3))
+        - (i64::from(mid_x) * i64::from(p4)
+            + i64::from(mid_y) * i64::from(p5 - (1 << WARPEDMODEL_PREC_BITS)));
+    let vx = vx64.clamp(
+        i64::from(-WARPEDMODEL_TRANS_CLAMP),
+        i64::from(WARPEDMODEL_TRANS_CLAMP - 1),
+    ) as i32;
+    let vy = vy64.clamp(
+        i64::from(-WARPEDMODEL_TRANS_CLAMP),
+        i64::from(WARPEDMODEL_TRANS_CLAMP - 1),
+    ) as i32;
+    let params = [vx, vy, p2, p3, p4, p5];
     let (valid, alpha, beta, gamma, delta) = setup_shear(&params);
     if !valid {
         return None;
@@ -2946,12 +2977,33 @@ pub(crate) fn predict_inter_block(
 
     for ref_list in 0..num_refs {
         let rf = tctx.ref_frame[ref_list];
+        if !(LAST_FRAME..=ALTREF_FRAME).contains(&rf) {
+            let mid = 1i32 << (seq.bit_depth - 1);
+            preds[ref_list].fill(mid << inter_post_round);
+            continue;
+        }
         let slot_idx = hdr.ref_frame_idx[(rf - 1) as usize] as usize;
         let Some(ref_slot) = refs.slots[slot_idx].as_ref() else {
             let mid = 1i32 << (seq.bit_depth - 1);
             preds[ref_list].fill(mid << inter_post_round);
             continue;
         };
+        // Enforce AV1 Spec Section 5.9.8 reference scaling bounds: [1/16, 2].
+        let ref_w = u64::from(ref_slot.frame_width);
+        let ref_h = u64::from(ref_slot.frame_height);
+        let cur_w = u64::from(hdr.frame_width.max(1));
+        let cur_h = u64::from(hdr.frame_height.max(1));
+        if ref_w == 0
+            || ref_h == 0
+            || ref_w > cur_w.saturating_mul(2)
+            || cur_w > ref_w.saturating_mul(16)
+            || ref_h > cur_h.saturating_mul(2)
+            || cur_h > ref_h.saturating_mul(16)
+        {
+            let mid = 1i32 << (seq.bit_depth - 1);
+            preds[ref_list].fill(mid << inter_post_round);
+            continue;
+        }
         let mv = tctx.mv[ref_list];
         let mode = if is_compound {
             if ref_list == 0 {
@@ -3021,10 +3073,24 @@ pub(crate) fn predict_inter_block(
                 / (hdr.frame_height.max(1) as u64);
             let step_x = (scale_x >> (REF_SCALE_SHIFT - SCALE_SUBPEL_BITS)) as i32;
             let step_y = (scale_y >> (REF_SCALE_SHIFT - SCALE_SUBPEL_BITS)) as i32;
-            let mv_x_q4 = if plane == 0 { mv.col * 2 } else { mv.col };
-            let mv_y_q4 = if plane == 0 { mv.row * 2 } else { mv.row };
-            let base_x = (px as i32 * 16 + mv_x_q4) << (SCALE_SUBPEL_BITS - SUBPEL_BITS as u32);
-            let base_y = (py as i32 * 16 + mv_y_q4) << (SCALE_SUBPEL_BITS - SUBPEL_BITS as u32);
+            let mv_x_q4 = if plane == 0 {
+                mv.col.saturating_mul(2)
+            } else {
+                mv.col
+            };
+            let mv_y_q4 = if plane == 0 {
+                mv.row.saturating_mul(2)
+            } else {
+                mv.row
+            };
+            let base_x = (i64::from(px as i32) * 16 + i64::from(mv_x_q4))
+                .saturating_mul(1i64 << (SCALE_SUBPEL_BITS - SUBPEL_BITS as u32))
+                .clamp(i64::from(i32::MIN + 16384), i64::from(i32::MAX - 16384))
+                as i32;
+            let base_y = (i64::from(py as i32) * 16 + i64::from(mv_y_q4))
+                .saturating_mul(1i64 << (SCALE_SUBPEL_BITS - SUBPEL_BITS as u32))
+                .clamp(i64::from(i32::MIN + 16384), i64::from(i32::MAX - 16384))
+                as i32;
             let fx = tctx.interp_filter[1] as usize;
             let fy = tctx.interp_filter[0] as usize;
             inter_convolve_2d(
@@ -3239,34 +3305,52 @@ fn inter_convolve_2d(
             filter_y = 5;
         }
     }
-    let inter_h = (((h as i32 - 1) * step_y + (1 << SCALE_SUBPEL_BITS) - 1) >> SCALE_SUBPEL_BITS)
-        as usize
+    if w == 0 || h == 0 || rw <= 0 || rh <= 0 || stride == 0 {
+        return;
+    }
+    if src.len() < (rh as usize).saturating_mul(stride) || stride < rw as usize {
+        return;
+    }
+    let inter_h_i64 = ((i64::from(h as i32 - 1) * i64::from(step_y.max(0))
+        + ((1i64 << SCALE_SUBPEL_BITS) - 1))
+        >> SCALE_SUBPEL_BITS)
         + 8;
+    if !(8..=2048).contains(&inter_h_i64) {
+        return;
+    }
+    let inter_h = inter_h_i64 as usize;
     let mut inter_buf = vec![0i32; w * inter_h];
     let y_base_int = base_y >> SCALE_SUBPEL_BITS;
     for r in 0..inter_h {
-        let sy = clip3(0, rh - 1, y_base_int + r as i32 - 3) as usize;
+        let sy = clip3(
+            0,
+            rh - 1,
+            y_base_int.saturating_add(r as i32).saturating_sub(3),
+        ) as usize;
         let row_ptr = &src[sy * stride..];
-        let mut x_q10 = base_x;
+        let mut x_q10 = i64::from(base_x);
         for c in 0..w {
-            let sx = x_q10 >> SCALE_SUBPEL_BITS;
-            let phase =
-                ((x_q10 >> (SCALE_SUBPEL_BITS - SUBPEL_BITS as u32)) & SUBPEL_MASK) as usize;
+            let sx = (x_q10 >> SCALE_SUBPEL_BITS)
+                .clamp(i64::from(i32::MIN + 16), i64::from(i32::MAX - 16))
+                as i32;
+            let phase = ((x_q10 >> (SCALE_SUBPEL_BITS - SUBPEL_BITS as u32))
+                & i64::from(SUBPEL_MASK)) as usize;
             let taps = &SUBPEL_FILTERS[filter_x][phase];
             let mut sum = 0i32;
             for k in 0..8 {
-                let cx = clip3(0, rw - 1, sx + k as i32 - 3) as usize;
+                let cx = clip3(0, rw - 1, sx.saturating_add(k as i32).saturating_sub(3)) as usize;
                 sum += i32::from(row_ptr[cx]) * i32::from(taps[k]);
             }
             inter_buf[r * w + c] = round2(sum, round0);
-            x_q10 += step_x;
+            x_q10 = x_q10.saturating_add(i64::from(step_x));
         }
     }
 
-    let mut vy = base_y & ((1 << SCALE_SUBPEL_BITS) - 1);
+    let mut vy = i64::from(base_y & ((1 << SCALE_SUBPEL_BITS) - 1));
     for r in 0..h {
-        let phase = ((vy >> (SCALE_SUBPEL_BITS - SUBPEL_BITS as u32)) & SUBPEL_MASK) as usize;
-        let row_off = (vy >> SCALE_SUBPEL_BITS) as usize;
+        let phase =
+            ((vy >> (SCALE_SUBPEL_BITS - SUBPEL_BITS as u32)) & i64::from(SUBPEL_MASK)) as usize;
+        let row_off = ((vy >> SCALE_SUBPEL_BITS).max(0) as usize).min(inter_h.saturating_sub(8));
         let taps = &SUBPEL_FILTERS[filter_y][phase];
         for c in 0..w {
             let mut sum = 0i32;
@@ -3275,7 +3359,7 @@ fn inter_convolve_2d(
             }
             out[r * w + c] = round2(sum, round1);
         }
-        vy += step_y;
+        vy = vy.saturating_add(i64::from(step_y.max(0)));
     }
 }
 
@@ -3294,6 +3378,12 @@ fn warp_plane(
     round1: u32,
     out: &mut [i32],
 ) {
+    if w == 0 || h == 0 || rw <= 0 || rh <= 0 || stride == 0 {
+        return;
+    }
+    if src.len() < (rh as usize).saturating_mul(stride) || stride < rw as usize {
+        return;
+    }
     let shift_sub = if sub == 0 { 0 } else { 1 };
     let mut inter_buf = [0i32; 8 * 15];
     let mut by = 0usize;
@@ -3322,7 +3412,7 @@ fn warp_plane(
             let delta = i64::from(gm.delta);
 
             for i1 in -7i32..8 {
-                let iy = clip3(0, rh - 1, iy4 + i1) as usize;
+                let iy = clip3(0, rh - 1, iy4.saturating_add(i1)) as usize;
                 let row_ptr = &src[iy * stride..];
                 for i2 in -4i32..4 {
                     let sx = sx4 + alpha * i64::from(i2) + beta * i64::from(i1);
@@ -3332,7 +3422,13 @@ fn warp_plane(
                     let taps = &WARPED_FILTERS[offs];
                     let mut sum = 0i32;
                     for i3 in 0..8 {
-                        let cx = clip3(0, rw - 1, ix4 + i2 - 3 + i3 as i32) as usize;
+                        let cx = clip3(
+                            0,
+                            rw - 1,
+                            ix4.saturating_add(i2)
+                                .saturating_sub(3)
+                                .saturating_add(i3 as i32),
+                        ) as usize;
                         sum += i32::from(row_ptr[cx]) * i32::from(taps[i3]);
                     }
                     inter_buf[((i1 + 7) as usize) * 8 + (i2 + 4) as usize] = round2(sum, round0);

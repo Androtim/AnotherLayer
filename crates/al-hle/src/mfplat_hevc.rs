@@ -45,6 +45,9 @@ const MAX_PPS_COUNT: usize = 64;
 #[cfg(test)]
 const MAX_MP4_BOX_DEPTH: usize = 16;
 const MAX_HEVC_NAL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_HEVC_NALS_PER_AU: usize = 4096;
+const MAX_HEVC_DPB_SIZE: usize = 16;
+const MAX_HEVC_OUTPUT_QUEUE: usize = 32;
 
 // ITU-T H.265 Table 7-1 NAL unit types.
 const NAL_TRAIL_N: u8 = 0;
@@ -1384,6 +1387,9 @@ impl Pps {
         };
         let cb_qp_offset = br.read_se()?;
         let cr_qp_offset = br.read_se()?;
+        if !(-12..=12).contains(&cb_qp_offset) || !(-12..=12).contains(&cr_qp_offset) {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         let slice_chroma_qp_offsets_present = br.read_bool()?;
         let weighted_pred = br.read_bool()?;
         let weighted_bipred = br.read_bool()?;
@@ -1432,6 +1438,9 @@ impl Pps {
             if !deblocking_filter_disabled {
                 beta_offset_div2 = br.read_se()?;
                 tc_offset_div2 = br.read_se()?;
+                if !(-6..=6).contains(&beta_offset_div2) || !(-6..=6).contains(&tc_offset_div2) {
+                    return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                }
             }
         }
         let scaling_list_override = if br.read_bool()? {
@@ -1546,6 +1555,9 @@ fn parse_pred_weight_list(
     for i in 0..n {
         if luma_flag[i] {
             let delta_lw = br.read_se()?;
+            if !(-128..=127).contains(&delta_lw) {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
             wl.luma_weight[i] = default_lw.saturating_add(delta_lw);
             wl.luma_offset[i] = br.read_se()?.clamp(-128, 127) << wp_shift_y;
         }
@@ -1553,6 +1565,9 @@ fn parse_pred_weight_list(
             for j in 0..2 {
                 let delta_cw = br.read_se()?;
                 let delta_co = br.read_se()?;
+                if !(-128..=127).contains(&delta_cw) {
+                    return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                }
                 let cw = default_cw.saturating_add(delta_cw);
                 wl.chroma_weight[i][j] = cw;
                 // ITU-T H.265 Eq. (7-56) with Main/Main10 wp_offset_bd_shift_c.
@@ -1926,6 +1941,11 @@ impl SliceHeader {
             if pps.slice_chroma_qp_offsets_present {
                 out.slice_cb_qp_offset = br.read_se()?;
                 out.slice_cr_qp_offset = br.read_se()?;
+                if !(-12..=12).contains(&out.slice_cb_qp_offset)
+                    || !(-12..=12).contains(&out.slice_cr_qp_offset)
+                {
+                    return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                }
             }
             let mut deblock_override = false;
             if pps.deblocking_filter_override_enabled {
@@ -1936,6 +1956,11 @@ impl SliceHeader {
                 if !out.deblocking_filter_disabled {
                     out.beta_offset_div2 = br.read_se()?;
                     out.tc_offset_div2 = br.read_se()?;
+                    if !(-6..=6).contains(&out.beta_offset_div2)
+                        || !(-6..=6).contains(&out.tc_offset_div2)
+                    {
+                        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                    }
                 } else {
                     out.beta_offset_div2 = 0;
                     out.tc_offset_div2 = 0;
@@ -2312,14 +2337,14 @@ impl HevcPicture {
             tc_offset_div2: sh.tc_offset_div2,
             sao_luma_flag: sh.sao_luma_flag,
             sao_chroma_flag: sh.sao_chroma_flag,
-            cb_qp_offset: pps.cb_qp_offset + sh.slice_cb_qp_offset,
-            cr_qp_offset: pps.cr_qp_offset + sh.slice_cr_qp_offset,
+            cb_qp_offset: pps.cb_qp_offset.saturating_add(sh.slice_cb_qp_offset),
+            cr_qp_offset: pps.cr_qp_offset.saturating_add(sh.slice_cr_qp_offset),
             loop_filter_across_slices: sh.loop_filter_across_slices_enabled,
             loop_filter_across_tiles: pps.loop_filter_across_tiles_enabled,
-            conf_left: (sps.conf_win_left_offset * 2) as usize,
-            conf_right: (sps.conf_win_right_offset * 2) as usize,
-            conf_top: (sps.conf_win_top_offset * 2) as usize,
-            conf_bottom: (sps.conf_win_bottom_offset * 2) as usize,
+            conf_left: sps.conf_win_left_offset.saturating_mul(2) as usize,
+            conf_right: sps.conf_win_right_offset.saturating_mul(2) as usize,
+            conf_top: sps.conf_win_top_offset.saturating_mul(2) as usize,
+            conf_bottom: sps.conf_win_bottom_offset.saturating_mul(2) as usize,
             full_range: sps.video_full_range,
             matrix_coefficients: sps.matrix_coefficients,
         }
@@ -3778,12 +3803,16 @@ fn mc_luma_plane(
     bit_depth: u8,
     dst: &mut [i32],
 ) {
+    if rw == 0 || rh == 0 || ref_y.len() < rw.saturating_mul(rh) {
+        dst.fill(0);
+        return;
+    }
     let shift1 = u32::from(bit_depth - 8);
     let int_shift = u32::from(14 - bit_depth);
     let x_frac = (mv.x & 3) as usize;
     let y_frac = (mv.y & 3) as usize;
-    let x_base = x0 as i32 + (mv.x >> 2);
-    let y_base = y0 as i32 + (mv.y >> 2);
+    let x_base = (x0 as i32).saturating_add(mv.x >> 2);
+    let y_base = (y0 as i32).saturating_add(mv.y >> 2);
     let rw_max = rw as i32 - 1;
     let rh_max = rh as i32 - 1;
     let sample = |x: i32, y: i32| -> i32 {
@@ -3794,22 +3823,22 @@ fn mc_luma_plane(
 
     if x_frac == 0 && y_frac == 0 {
         for dy in 0..ph {
-            let cy = (y_base + dy as i32).clamp(0, rh_max) as usize;
+            let cy = y_base.saturating_add(dy as i32).clamp(0, rh_max) as usize;
             let row = cy * rw;
             for dx in 0..pw {
-                let cx = (x_base + dx as i32).clamp(0, rw_max) as usize;
+                let cx = x_base.saturating_add(dx as i32).clamp(0, rw_max) as usize;
                 dst[dy * pw + dx] = i32::from(ref_y[row + cx]) << int_shift;
             }
         }
     } else if y_frac == 0 {
         let f = &LUMA_INTERP_FILTER[x_frac];
         for dy in 0..ph {
-            let y = y_base + dy as i32;
+            let y = y_base.saturating_add(dy as i32);
             for dx in 0..pw {
-                let x = x_base + dx as i32;
+                let x = x_base.saturating_add(dx as i32);
                 let mut sum = 0i32;
                 for (t, &c) in f.iter().enumerate() {
-                    sum += c * sample(x + t as i32 - 3, y);
+                    sum += c * sample(x.saturating_add(t as i32).saturating_sub(3), y);
                 }
                 dst[dy * pw + dx] = sum >> shift1;
             }
@@ -3817,12 +3846,12 @@ fn mc_luma_plane(
     } else if x_frac == 0 {
         let f = &LUMA_INTERP_FILTER[y_frac];
         for dy in 0..ph {
-            let y = y_base + dy as i32;
+            let y = y_base.saturating_add(dy as i32);
             for dx in 0..pw {
-                let x = x_base + dx as i32;
+                let x = x_base.saturating_add(dx as i32);
                 let mut sum = 0i32;
                 for (t, &c) in f.iter().enumerate() {
-                    sum += c * sample(x, y + t as i32 - 3);
+                    sum += c * sample(x, y.saturating_add(t as i32).saturating_sub(3));
                 }
                 dst[dy * pw + dx] = sum >> shift1;
             }
@@ -3833,12 +3862,12 @@ fn mc_luma_plane(
         let tmp_h = ph + 7;
         let mut tmp = vec![0i32; pw * tmp_h];
         for dy in 0..tmp_h {
-            let y = y_base + dy as i32 - 3;
+            let y = y_base.saturating_add(dy as i32).saturating_sub(3);
             for dx in 0..pw {
-                let x = x_base + dx as i32;
+                let x = x_base.saturating_add(dx as i32);
                 let mut sum = 0i32;
                 for (t, &c) in fx.iter().enumerate() {
-                    sum += c * sample(x + t as i32 - 3, y);
+                    sum += c * sample(x.saturating_add(t as i32).saturating_sub(3), y);
                 }
                 tmp[dy * pw + dx] = sum >> shift1;
             }
@@ -3869,12 +3898,16 @@ fn mc_chroma_plane(
     bit_depth: u8,
     dst: &mut [i32],
 ) {
+    if rw == 0 || rh == 0 || ref_c.len() < rw.saturating_mul(rh) {
+        dst.fill(0);
+        return;
+    }
     let shift1 = u32::from(bit_depth - 8);
     let int_shift = u32::from(14 - bit_depth);
     let x_frac = (mv.x & 7) as usize;
     let y_frac = (mv.y & 7) as usize;
-    let x_base = xc0 as i32 + (mv.x >> 3);
-    let y_base = yc0 as i32 + (mv.y >> 3);
+    let x_base = (xc0 as i32).saturating_add(mv.x >> 3);
+    let y_base = (yc0 as i32).saturating_add(mv.y >> 3);
     let rw_max = rw as i32 - 1;
     let rh_max = rh as i32 - 1;
     let sample = |x: i32, y: i32| -> i32 {
@@ -3885,22 +3918,22 @@ fn mc_chroma_plane(
 
     if x_frac == 0 && y_frac == 0 {
         for dy in 0..ph {
-            let cy = (y_base + dy as i32).clamp(0, rh_max) as usize;
+            let cy = y_base.saturating_add(dy as i32).clamp(0, rh_max) as usize;
             let row = cy * rw;
             for dx in 0..pw {
-                let cx = (x_base + dx as i32).clamp(0, rw_max) as usize;
+                let cx = x_base.saturating_add(dx as i32).clamp(0, rw_max) as usize;
                 dst[dy * pw + dx] = i32::from(ref_c[row + cx]) << int_shift;
             }
         }
     } else if y_frac == 0 {
         let f = &CHROMA_INTERP_FILTER[x_frac];
         for dy in 0..ph {
-            let y = y_base + dy as i32;
+            let y = y_base.saturating_add(dy as i32);
             for dx in 0..pw {
-                let x = x_base + dx as i32;
+                let x = x_base.saturating_add(dx as i32);
                 let mut sum = 0i32;
                 for (t, &c) in f.iter().enumerate() {
-                    sum += c * sample(x + t as i32 - 1, y);
+                    sum += c * sample(x.saturating_add(t as i32).saturating_sub(1), y);
                 }
                 dst[dy * pw + dx] = sum >> shift1;
             }
@@ -3908,12 +3941,12 @@ fn mc_chroma_plane(
     } else if x_frac == 0 {
         let f = &CHROMA_INTERP_FILTER[y_frac];
         for dy in 0..ph {
-            let y = y_base + dy as i32;
+            let y = y_base.saturating_add(dy as i32);
             for dx in 0..pw {
-                let x = x_base + dx as i32;
+                let x = x_base.saturating_add(dx as i32);
                 let mut sum = 0i32;
                 for (t, &c) in f.iter().enumerate() {
-                    sum += c * sample(x, y + t as i32 - 1);
+                    sum += c * sample(x, y.saturating_add(t as i32).saturating_sub(1));
                 }
                 dst[dy * pw + dx] = sum >> shift1;
             }
@@ -3924,12 +3957,12 @@ fn mc_chroma_plane(
         let tmp_h = ph + 3;
         let mut tmp = vec![0i32; pw * tmp_h];
         for dy in 0..tmp_h {
-            let y = y_base + dy as i32 - 1;
+            let y = y_base.saturating_add(dy as i32).saturating_sub(1);
             for dx in 0..pw {
-                let x = x_base + dx as i32;
+                let x = x_base.saturating_add(dx as i32);
                 let mut sum = 0i32;
                 for (t, &c) in fx.iter().enumerate() {
-                    sum += c * sample(x + t as i32 - 1, y);
+                    sum += c * sample(x.saturating_add(t as i32).saturating_sub(1), y);
                 }
                 tmp[dy * pw + dx] = sum >> shift1;
             }
@@ -4341,7 +4374,13 @@ impl HevcDecoder {
     /// Call [`Self::flush`] followed by [`Self::take_frames`] when draining.
     pub fn decode_annex_b_au(&mut self, data: &[u8]) -> Result<Vec<DecodedVideoFrame>, i32> {
         let nals = split_annex_b_nals(data);
+        if nals.len() > MAX_HEVC_NALS_PER_AU {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         for nal in nals {
+            if self.output_queue.len() >= MAX_HEVC_OUTPUT_QUEUE {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
             self.decode_nal(nal)?;
         }
         Ok(std::mem::take(&mut self.output_queue))
@@ -4361,7 +4400,13 @@ impl HevcDecoder {
     /// Decodes a single length-prefixed MP4 `hvc1`/`hev1` access unit.
     pub fn decode_mp4_sample(&mut self, sample: &[u8]) -> Result<Vec<DecodedVideoFrame>, i32> {
         let nals = split_length_prefixed_nals(sample, self.nal_length_size)?;
+        if nals.len() > MAX_HEVC_NALS_PER_AU {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         for nal in nals {
+            if self.output_queue.len() >= MAX_HEVC_OUTPUT_QUEUE {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
             self.decode_nal(nal)?;
         }
         Ok(std::mem::take(&mut self.output_queue))
@@ -4387,6 +4432,9 @@ impl HevcDecoder {
                 motion: pic.motion_4x4,
                 frame,
             });
+            if self.dpb.len() >= MAX_HEVC_DPB_SIZE {
+                self.dpb.remove(0);
+            }
             self.dpb.push(DpbSlot {
                 pic: ref_pic,
                 is_ref: RefStatus::ShortTerm,
@@ -4421,7 +4469,9 @@ impl HevcDecoder {
             };
             let frame = self.dpb[idx].pic.frame.clone();
             self.dpb[idx].needed_for_output = false;
-            self.output_queue.push(frame);
+            if self.output_queue.len() < MAX_HEVC_OUTPUT_QUEUE {
+                self.output_queue.push(frame);
+            }
         }
         self.dpb
             .retain(|p| p.is_ref != RefStatus::Unused || p.needed_for_output);
@@ -4506,7 +4556,7 @@ impl HevcDecoder {
         let mut st_curr_before: Vec<RefEntry> = Vec::new();
         let mut st_curr_after: Vec<RefEntry> = Vec::new();
         for i in 0..sh.st_rps.num_negative_pics {
-            let target_poc = cur_poc + sh.st_rps.delta_poc_s0[i];
+            let target_poc = cur_poc.wrapping_add(sh.st_rps.delta_poc_s0[i]);
             if let Some(idx) = find_poc(&self.dpb, target_poc) {
                 status[idx] = RefStatus::ShortTerm;
                 if sh.st_rps.used_by_curr_pic_s0[i] {
@@ -4518,7 +4568,7 @@ impl HevcDecoder {
             }
         }
         for i in 0..sh.st_rps.num_positive_pics {
-            let target_poc = cur_poc + sh.st_rps.delta_poc_s1[i];
+            let target_poc = cur_poc.wrapping_add(sh.st_rps.delta_poc_s1[i]);
             if let Some(idx) = find_poc(&self.dpb, target_poc) {
                 status[idx] = RefStatus::ShortTerm;
                 if sh.st_rps.used_by_curr_pic_s1[i] {
@@ -4535,8 +4585,9 @@ impl HevcDecoder {
         let mut lt_curr: Vec<RefEntry> = Vec::new();
         for lt in &sh.lt_entries {
             let found = if lt.delta_poc_msb_present {
-                let target_poc = cur_poc_msb - (lt.delta_poc_msb_cycle_lt as i32) * max_poc_lsb
-                    + lt.poc_lsb as i32;
+                let target_poc = cur_poc_msb
+                    .wrapping_sub((lt.delta_poc_msb_cycle_lt as i32).wrapping_mul(max_poc_lsb))
+                    .wrapping_add(lt.poc_lsb as i32);
                 find_poc(&self.dpb, target_poc)
             } else {
                 self.dpb.iter().position(|p| {
@@ -4628,6 +4679,9 @@ impl HevcDecoder {
     pub fn decode_nal(&mut self, raw_nal: &[u8]) -> Result<(), i32> {
         if raw_nal.len() < 2 {
             return Ok(());
+        }
+        if raw_nal.len() > MAX_HEVC_NAL_BYTES {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
         let (hdr, payload) = HevcNalHeader::parse(raw_nal)?;
         let (rbsp, ep_raw_offsets) = unescape_rbsp_with_ep(payload);
@@ -8266,5 +8320,17 @@ pub(crate) mod tests {
             dec.flush();
             let _ = dec.take_frames();
         }
+    }
+
+    #[test]
+    fn entry807_hevc_nal_size_cap_and_lt_poc_wrapping() {
+        let mut dec = HevcDecoder::new();
+        let oversized = vec![0u8; MAX_HEVC_NAL_BYTES + 1];
+        assert!(dec.decode_nal(&oversized).is_err());
+        let mut many_nals = Vec::with_capacity((MAX_HEVC_NALS_PER_AU + 16) * 6);
+        for _ in 0..(MAX_HEVC_NALS_PER_AU + 16) {
+            many_nals.extend_from_slice(&[0x00, 0x00, 0x01, 0x4E, 0x01, 0x80]);
+        }
+        assert!(dec.decode_annex_b_au(&many_nals).is_err());
     }
 }
