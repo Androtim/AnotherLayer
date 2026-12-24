@@ -520,4 +520,225 @@ mod entry327_wave_rawbuf_tests {
             );
         }
     }
+
+    #[test]
+    fn entry800_sm67_sample_cmp_level_and_texture_gather_raw() {
+        let mut values = Vec::new();
+        let op_create = push_c_u32(&mut values, DXOP_CREATE_HANDLE);
+        let op_sample_cmp_level = push_c_u32(&mut values, DXOP_SAMPLE_CMP_LEVEL);
+        let op_gather_raw = push_c_u32(&mut values, DXOP_TEXTURE_GATHER_RAW);
+        let op_tid = push_c_u32(&mut values, DXOP_THREAD_ID);
+        let op_buf_store = push_c_u32(&mut values, DXOP_RAW_BUFFER_STORE);
+
+        let c0 = push_c_u32(&mut values, 0);
+        let c1 = push_c_u32(&mut values, 1);
+        let c2 = push_c_u32(&mut values, 2);
+        let c3 = push_c_u32(&mut values, 3);
+        let c4 = push_c_u32(&mut values, 4);
+        let c_neg1 = push_c_u32(&mut values, (-1i32) as u32);
+        let c_neg2 = push_c_u32(&mut values, (-2i32) as u32);
+        let cb_false = push_c_u32(&mut values, 0);
+        let cf_half = push_c_f32(&mut values, 0.5);
+        let cf_ref = push_c_f32(&mut values, 0.75);
+        let cf_lod = push_c_f32(&mut values, 2.5);
+        let undef_f = push_undef(&mut values, 3);
+        let undef_i = push_undef(&mut values, 2);
+
+        let h_tex2d = push_inst_val(&mut values, 4);
+        let h_smp = push_inst_val(&mut values, 4);
+        let h_uav = push_inst_val(&mut values, 4);
+        let dyn_x = push_inst_val(&mut values, 2);
+        let sc_lvl = push_inst_val(&mut values, 5);
+        let gr_const = push_inst_val(&mut values, 5);
+        let gr_dyn = push_inst_val(&mut values, 5);
+        let s0 = push_inst_val(&mut values, 3);
+        let g0 = push_inst_val(&mut values, 3);
+        let g1 = push_inst_val(&mut values, 3);
+
+        let resources = vec![
+            DxilResDesc {
+                range_id: 0,
+                class: DxilResClass::Srv,
+                space: 0,
+                reg: 0,
+                range_size: 1,
+                shape: 2, // Texture2D
+                elem_type: 9,
+                stride_bytes: 0,
+                global_val_id: None,
+            },
+            DxilResDesc {
+                range_id: 0,
+                class: DxilResClass::Sampler,
+                space: 0,
+                reg: 0,
+                range_size: 1,
+                shape: 14,
+                elem_type: 0,
+                stride_bytes: 0,
+                global_val_id: None,
+            },
+            DxilResDesc {
+                range_id: 0,
+                class: DxilResClass::Uav,
+                space: 0,
+                reg: 0,
+                range_size: 1,
+                shape: 11,
+                elem_type: 5,
+                stride_bytes: 0,
+                global_val_id: None,
+            },
+        ];
+
+        let blk = vec![
+            mk_call(
+                Some(h_tex2d),
+                4,
+                "dx.op.createHandle",
+                vec![op_create, c0, c0, c0, cb_false],
+            ),
+            mk_call(
+                Some(h_smp),
+                4,
+                "dx.op.createHandle",
+                vec![op_create, c3, c0, c0, cb_false],
+            ),
+            mk_call(
+                Some(h_uav),
+                4,
+                "dx.op.createHandle",
+                vec![op_create, c1, c0, c0, cb_false],
+            ),
+            mk_call(Some(dyn_x), 2, "dx.op.threadId.i32", vec![op_tid, c0]),
+            // SM6.7 SampleCmpLevel with explicit non-zero LOD (2.5) and signed ConstOffset (-1, 2)
+            mk_call(
+                Some(sc_lvl),
+                5,
+                "dx.op.sampleCmpLevel.f32",
+                vec![
+                    op_sample_cmp_level,
+                    h_tex2d,
+                    h_smp,
+                    cf_half,
+                    cf_half,
+                    undef_f,
+                    undef_f,
+                    c_neg1,
+                    c2,
+                    undef_i,
+                    cf_ref,
+                    cf_lod,
+                ],
+            ),
+            // SM6.7 TextureGatherRaw with signed ConstOffset (1, -2)
+            mk_call(
+                Some(gr_const),
+                5,
+                "dx.op.textureGatherRaw.f32",
+                vec![
+                    op_gather_raw,
+                    h_tex2d,
+                    h_smp,
+                    cf_half,
+                    cf_half,
+                    undef_f,
+                    undef_f,
+                    c1,
+                    c_neg2,
+                ],
+            ),
+            // SM6.7 TextureGatherRaw with dynamic Offset (dyn_x, 0)
+            mk_call(
+                Some(gr_dyn),
+                5,
+                "dx.op.textureGatherRaw.f32",
+                vec![
+                    op_gather_raw,
+                    h_tex2d,
+                    h_smp,
+                    cf_half,
+                    cf_half,
+                    undef_f,
+                    undef_f,
+                    dyn_x,
+                    c0,
+                ],
+            ),
+            IrInstruction::ExtractVal {
+                res_id: s0,
+                ty: 3,
+                agg: sc_lvl,
+                indices: vec![0],
+            },
+            IrInstruction::ExtractVal {
+                res_id: g0,
+                ty: 3,
+                agg: gr_const,
+                indices: vec![0],
+            },
+            IrInstruction::ExtractVal {
+                res_id: g1,
+                ty: 3,
+                agg: gr_dyn,
+                indices: vec![0],
+            },
+            mk_call(
+                None,
+                0,
+                "dx.op.rawBufferStore.f32",
+                vec![
+                    op_buf_store,
+                    h_uav,
+                    c0,
+                    c0,
+                    s0,
+                    g0,
+                    g1,
+                    s0,
+                    push_c_u32(&mut values, 0xF),
+                    c4,
+                ],
+            ),
+            IrInstruction::Ret { val: None },
+        ];
+
+        let mut module = mk_test_module(ShaderStage::Compute, resources, values, vec![blk]);
+        let func = module.entry_function.take().unwrap();
+        let mut ctx = DxilSpirvCtx::new(&module);
+        ctx.lower_function(&func)
+            .expect("lower SM6.7 SampleCmpLevel + TextureGatherRaw");
+        let words = ctx.spv.finish();
+        validate_spirv(&words).expect("valid raw SPIR-V for SM6.7 SampleCmpLevel + RawGather");
+        let (opt_words, _) = crate::spv_opt::optimize_spirv_with_stats(words)
+            .expect("optimize SM6.7 SampleCmpLevel + RawGather");
+        validate_spirv(&opt_words).expect("valid opt SPIR-V for SM6.7 SampleCmpLevel + RawGather");
+
+        let insts = decode_spv_insts(&opt_words);
+        assert!(
+            insts.iter().any(|(op, ops)| {
+                *op == OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+                    && ops.get(5) == Some(&(IMAGE_OPERAND_LOD | IMAGE_OPERAND_CONST_OFFSET))
+            }),
+            "expected OpImageSampleDrefExplicitLod with Lod|ConstOffset for SM6.7 SampleCmpLevel"
+        );
+        assert!(
+            insts.iter().any(|(op, ops)| {
+                *op == OP_IMAGE_GATHER && ops.get(5) == Some(&IMAGE_OPERAND_CONST_OFFSET)
+            }),
+            "expected OpImageGather with ConstOffset for SM6.7 TextureGatherRaw"
+        );
+        assert!(
+            insts.iter().any(|(op, ops)| {
+                *op == OP_IMAGE_GATHER && ops.get(5) == Some(&IMAGE_OPERAND_OFFSET)
+            }),
+            "expected OpImageGather with dynamic Offset for SM6.7 TextureGatherRaw"
+        );
+        assert!(
+            insts
+                .iter()
+                .any(|(op, ops)| *op == OP_CAPABILITY && ops.first() == Some(&CAP_IMAGE_GATHER_EXTENDED)),
+            "expected ImageGatherExtended capability for dynamic RawGather offset"
+        );
+    }
 }

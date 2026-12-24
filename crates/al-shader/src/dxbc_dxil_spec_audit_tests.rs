@@ -589,6 +589,7 @@ const EXPECTED_DXIL_OPCODES: &[(&str, u32, &str)] = &[
     ("DXOP_SAMPLE_GRAD", 63, "SampleGrad"),
     ("DXOP_SAMPLE_CMP", 64, "SampleCmp"),
     ("DXOP_SAMPLE_CMP_LZ", 65, "SampleCmpLevelZero"),
+    ("DXOP_TEXTURE_GATHER_RAW", 223, "TextureGatherRaw"),
     ("DXOP_SAMPLE_CMP_LEVEL", 224, "SampleCmpLevel"),
     ("DXOP_TEXTURE_LOAD", 66, "TextureLoad"),
     ("DXOP_TEXTURE_STORE", 67, "TextureStore"),

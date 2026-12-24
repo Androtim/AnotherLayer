@@ -297,6 +297,7 @@ pub(super) const DXOP_UNPACK_4X8: u32 = 219;
 pub(super) const DXOP_PACK_4X8: u32 = 220;
 pub(super) const DXOP_IS_HELPER_LANE: u32 = 221;
 pub(super) const DXOP_QUAD_VOTE: u32 = 222;
+pub(super) const DXOP_TEXTURE_GATHER_RAW: u32 = 223;
 pub(super) const DXOP_SAMPLE_CMP_LEVEL: u32 = 224;
 // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DXIL/DxilConstants.h (DXR 1.1 RayQuery)
 pub(super) const DXOP_ALLOCATE_RAY_QUERY: u32 = 178;
