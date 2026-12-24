@@ -53,21 +53,9 @@ jobs:
       - name: Progress & devlog schema check
         run: cargo run -p xtask -- devlog-check
 
-      - name: Formatting check (Linux)
+      - name: Formatting check
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
-
-      - name: Formatting check (Windows)
-        if: matrix.os == 'windows-latest'
-        shell: pwsh
-        run: |
-          $files = git ls-files '*.rs'
-          for ($i = 0; $i -lt $files.Count; $i += 50) {
-            $end = [Math]::Min($i + 49, $files.Count - 1)
-            $batch = $files[$i..$end]
-            rustfmt --edition 2021 --check @batch
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
 
       - name: Clippy lints
         run: cargo clippy --workspace --all-targets -- -D warnings
