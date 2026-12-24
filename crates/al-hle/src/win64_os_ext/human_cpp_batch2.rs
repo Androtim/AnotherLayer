@@ -1555,7 +1555,124 @@ hcb2_abi_fn!(pub hle_ostream_ins_ptr(this: *mut c_void, v: *const c_void) -> *mu
     unsafe { super::msvcp140_ext::ostream_insert_bytes(this, s.as_bytes()) };
     this
 });
-hcb2_abi_fn!(pub hle_ostream_ins_sb(this: *mut c_void, _sb: *mut c_void) -> *mut c_void { this });
+hcb2_abi_fn!(pub hle_ostream_ins_sb(this: *mut c_void, sb: *mut c_void) -> *mut c_void {
+    if !is_valid_mut_ptr(this) {
+        return this;
+    }
+    if !is_valid_mut_ptr(sb) {
+        unsafe { set_stream_state_bits(this, IOS_BADBIT) };
+        return this;
+    }
+    let std_kind = std_ostream_kind(this);
+    let ios = unsafe { ios_base_from_stream(this) };
+    if is_valid_mut_ptr(ios) {
+        let state = unsafe { ptr::read_unaligned(ios.add(IOS_STATE_OFFSET).cast::<i32>()) };
+        if state != 0 {
+            return this;
+        }
+    }
+    let dst_sb = if std_kind.is_some() {
+        ptr::null_mut()
+    } else if is_valid_mut_ptr(ios) {
+        unsafe { ptr::read_unaligned(ios.add(BASIC_IOS_RDBUF_OFFSET).cast::<*mut c_void>()) }
+    } else {
+        ptr::null_mut()
+    };
+    if std_kind.is_none() && !is_valid_mut_ptr(dst_sb) {
+        unsafe { set_stream_state_bits(this, IOS_BADBIT) };
+        return this;
+    }
+
+    let mut inserted: usize = 0;
+    let mut scratch = [0u8; 4096];
+    let sb_base = sb.cast::<u8>();
+    while inserted < MAX_STD_STREAM_WRITE_BYTES {
+        let remaining = MAX_STD_STREAM_WRITE_BYTES - inserted;
+        let ig_next = unsafe { ptr::read_unaligned(sb_base.add(0x38).cast::<*mut *mut u8>()) };
+        let ig_count = unsafe { ptr::read_unaligned(sb_base.add(0x50).cast::<*mut i32>()) };
+        if is_valid_mut_ptr(ig_next) && is_valid_mut_ptr(ig_count) {
+            let cur = unsafe { ptr::read_unaligned(ig_next) };
+            let cnt = unsafe { ptr::read_unaligned(ig_count) };
+            if cnt > 0 && is_valid_ptr(cur) {
+                let chunk_len = (cnt as usize).min(scratch.len()).min(remaining);
+                unsafe { ptr::copy_nonoverlapping(cur, scratch.as_mut_ptr(), chunk_len) };
+                let written = if let Some(kind) = std_kind {
+                    write_std_stream_bytes(kind, &scratch[..chunk_len]);
+                    chunk_len
+                } else {
+                    let n = unsafe {
+                        super::msvcp140_ext::hle_streambuf_sputn(
+                            dst_sb,
+                            scratch.as_ptr(),
+                            chunk_len as i64,
+                        )
+                    };
+                    if n <= 0 {
+                        0
+                    } else {
+                        (n as usize).min(chunk_len)
+                    }
+                };
+                if written > 0 {
+                    // Re-read indirect slots in case dst_sb == sb triggered reallocation.
+                    let ig_next_after =
+                        unsafe { ptr::read_unaligned(sb_base.add(0x38).cast::<*mut *mut u8>()) };
+                    let ig_count_after =
+                        unsafe { ptr::read_unaligned(sb_base.add(0x50).cast::<*mut i32>()) };
+                    if is_valid_mut_ptr(ig_next_after) && is_valid_mut_ptr(ig_count_after) {
+                        let cur_after = unsafe { ptr::read_unaligned(ig_next_after) };
+                        let cnt_after = unsafe { ptr::read_unaligned(ig_count_after) };
+                        if is_valid_ptr(cur_after) && cnt_after >= written as i32 {
+                            unsafe {
+                                ptr::write_unaligned(ig_next_after, cur_after.add(written));
+                                ptr::write_unaligned(ig_count_after, cnt_after - written as i32);
+                            }
+                        }
+                    }
+                    inserted += written;
+                }
+                if written < chunk_len {
+                    unsafe { set_stream_state_bits(this, IOS_BADBIT) };
+                    break;
+                }
+                continue;
+            }
+        }
+        // Get area is empty: ask the source streambuf to refill via underflow().
+        let peek = unsafe { super::msvcp140_ext::streambuf_sgetc(sb) };
+        if peek == -1 {
+            break;
+        }
+        if is_valid_mut_ptr(ig_next) && is_valid_mut_ptr(ig_count) {
+            let cnt_refilled = unsafe { ptr::read_unaligned(ig_count) };
+            if cnt_refilled > 0 {
+                continue;
+            }
+        }
+        // Custom streambuf whose underflow() did not expose a contiguous get buffer.
+        let ch = unsafe { super::msvcp140_ext::streambuf_sbumpc(sb) };
+        if ch == -1 {
+            break;
+        }
+        let byte = ch as u8;
+        let written = if let Some(kind) = std_kind {
+            write_std_stream_bytes(kind, &[byte]);
+            1usize
+        } else {
+            let n = unsafe { super::msvcp140_ext::hle_streambuf_sputn(dst_sb, &byte, 1) };
+            usize::from(n == 1)
+        };
+        if written == 0 {
+            unsafe { set_stream_state_bits(this, IOS_BADBIT) };
+            break;
+        }
+        inserted += 1;
+    }
+    if inserted == 0 {
+        unsafe { set_stream_state_bits(this, IOS_FAILBIT) };
+    }
+    this
+});
 
 hcb2_abi_fn!(pub hle_ostream_ins_manip(
     this: *mut c_void,
