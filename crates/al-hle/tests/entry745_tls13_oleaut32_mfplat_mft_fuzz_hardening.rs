@@ -31,7 +31,8 @@ use al_hle::oleaut32_com::{
     dos_date_time_to_variant_time_impl, hle_create_error_info, hle_get_error_info,
     hle_set_error_info, system_time_to_variant_time_impl, variant_time_to_dos_date_time_impl,
     variant_time_to_system_time_impl, OleAut32State, SafeArray, SafeArrayBound, SystemTime,
-    Variant, DISP_E_TYPEMISMATCH, FADF_VARIANT, MAX_BSTR_BYTES, MAX_SAFEARRAY_ELEMENTS,
+    Variant, DISP_E_BADVARTYPE, DISP_E_TYPEMISMATCH, FADF_VARIANT, MAX_BSTR_BYTES,
+    MAX_SAFEARRAY_ELEMENTS,
     NORM_IGNORECASE, VARIANT_ALPHABOOL, VT_ARRAY, VT_BOOL, VT_BSTR, VT_BYREF, VT_CY, VT_DATE,
     VT_DECIMAL, VT_EMPTY, VT_I1, VT_I2, VT_I4, VT_I8, VT_NULL, VT_R4, VT_R8, VT_UI1, VT_UI2,
     VT_UI4, VT_UI8, VT_VARIANT,
@@ -707,8 +708,18 @@ fn entry745_oleaut32_1000_case_com_marshaling_fuzz_hardening() {
                     let _ = state.variant_copy_ind(&mut ind_out, &byref);
                     assert_eq!(state.variant_clear(&mut ind_out), S_OK);
                     assert_eq!(state.variant_clear(&mut out), S_OK);
-                    assert_eq!(state.variant_clear(&mut src), S_OK);
-                    assert_eq!(state.variant_clear(&mut rhs), S_OK);
+                    let expected_src_clear = if matches!(src_vt, VT_VARIANT | 0x00FF | 0x7FFF) {
+                        DISP_E_BADVARTYPE
+                    } else {
+                        S_OK
+                    };
+                    let expected_rhs_clear = if matches!(dst_vt, VT_VARIANT | 0x00FF | 0x7FFF) {
+                        DISP_E_BADVARTYPE
+                    } else {
+                        S_OK
+                    };
+                    assert_eq!(state.variant_clear(&mut src), expected_src_clear);
+                    assert_eq!(state.variant_clear(&mut rhs), expected_rhs_clear);
                 }
             }
             _ => {
