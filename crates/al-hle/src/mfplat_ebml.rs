@@ -26,7 +26,11 @@ pub(crate) mod mfplat_vp9;
 
 const MAX_EBML_DEPTH: usize = 16;
 const MAX_EBML_SAMPLES_PER_TRACK: usize = 1_000_000;
+const MAX_EBML_TOTAL_SAMPLES: usize = 1_000_000;
 const MAX_EBML_TRACKS: usize = 64;
+const MAX_EBML_DOC_TYPE_BYTES: usize = 64;
+const MAX_EBML_CODEC_ID_BYTES: usize = 256;
+const MAX_EBML_CODEC_PRIVATE_BYTES: usize = 1024 * 1024;
 const DEFAULT_TIMESTAMP_SCALE_NS: u64 = 1_000_000;
 const MF_VIDEO_INTERLACE_PROGRESSIVE: u32 = 2;
 
@@ -486,9 +490,13 @@ fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
 fn next_known_element(bytes: &[u8], pos: usize, end: usize) -> Result<(u32, usize, usize), i32> {
     let window = bytes.get(..end).ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     let (id, id_len) = read_ebml_id(window, pos)?;
-    let size_pos = pos + id_len;
+    let size_pos = pos
+        .checked_add(id_len)
+        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     let (size_opt, size_len) = read_ebml_size(window, size_pos)?;
-    let payload_start = size_pos + size_len;
+    let payload_start = size_pos
+        .checked_add(size_len)
+        .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     let size = size_opt.ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     let size_usize = usize::try_from(size).map_err(|_| MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
     let payload_end = payload_start
@@ -545,6 +553,9 @@ fn parse_ebml_header(bytes: &[u8], start: usize, end: usize) -> Result<String, i
     while pos < end {
         let (id, p_start, p_end) = next_known_element(bytes, pos, end)?;
         if id == ID_EBML_DOC_TYPE {
+            if p_end.saturating_sub(p_start) > MAX_EBML_DOC_TYPE_BYTES {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
             doc_type = read_ebml_string(&bytes[p_start..p_end])?;
         }
         pos = p_end;
@@ -887,9 +898,15 @@ fn parse_track_entry(bytes: &[u8], start: usize, end: usize) -> Result<RawTrackB
                 track.default_duration_ns = read_ebml_uint(&bytes[p_start..p_end])?;
             }
             ID_CODEC_ID => {
+                if p_end.saturating_sub(p_start) > MAX_EBML_CODEC_ID_BYTES {
+                    return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                }
                 track.codec_id = Some(read_ebml_string(&bytes[p_start..p_end])?);
             }
             ID_CODEC_PRIVATE => {
+                if p_end.saturating_sub(p_start) > MAX_EBML_CODEC_PRIVATE_BYTES {
+                    return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                }
                 track.codec_private = bytes[p_start..p_end].to_vec();
             }
             ID_CODEC_DELAY => {
@@ -987,9 +1004,10 @@ fn parse_laced_frames(
             frames.push((pos, payload_end.saturating_sub(pos)));
         }
         2 => {
-            // Fixed-size lacing: remaining bytes split evenly.
+            // Fixed-size lacing: remaining bytes split evenly (must be non-empty so
+            // a tiny 7-byte SimpleBlock cannot amplify into 256 zero-byte samples).
             let rem = payload_end.saturating_sub(pos);
-            if rem % frame_count != 0 {
+            if rem == 0 || rem % frame_count != 0 {
                 return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
             }
             let frame_sz = rem / frame_count;
@@ -1053,6 +1071,7 @@ fn emit_block_samples(
     force_keyframe: Option<bool>,
     discard_padding_ns: i64,
     tracks: &mut [RawTrackBuilder],
+    total_samples: &mut usize,
 ) -> Result<(), i32> {
     let window = bytes
         .get(..block_end)
@@ -1097,7 +1116,9 @@ fn emit_block_samples(
 
     let frame_count = frames.len();
     for (idx, (offset, size)) in frames.into_iter().enumerate() {
-        if track.samples.len() >= MAX_EBML_SAMPLES_PER_TRACK {
+        if track.samples.len() >= MAX_EBML_SAMPLES_PER_TRACK
+            || *total_samples >= MAX_EBML_TOTAL_SAMPLES
+        {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
         let frame_ts_ns = base_ts_ns.saturating_add((idx as i128).saturating_mul(per_frame_ns));
@@ -1114,7 +1135,9 @@ fn emit_block_samples(
         } else {
             0
         };
-        if dp != 0 || !track.sample_discard_padding_ns.is_empty() {
+        if track.track_type == Some(TRACK_TYPE_AUDIO)
+            && (dp != 0 || !track.sample_discard_padding_ns.is_empty())
+        {
             if track.sample_discard_padding_ns.is_empty() {
                 track
                     .sample_discard_padding_ns
@@ -1129,10 +1152,12 @@ fn emit_block_samples(
             duration_100ns: dur_100ns,
             is_keyframe: if idx == 0 { is_keyframe } else { false },
         });
+        *total_samples += 1;
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_block_group(
     bytes: &[u8],
     start: usize,
@@ -1140,6 +1165,7 @@ fn parse_block_group(
     cluster_timestamp: u64,
     timestamp_scale_ns: u64,
     tracks: &mut [RawTrackBuilder],
+    total_samples: &mut usize,
 ) -> Result<(), i32> {
     let mut block_range: Option<(usize, usize)> = None;
     let mut block_duration_ticks: Option<u64> = None;
@@ -1180,6 +1206,7 @@ fn parse_block_group(
             Some(!has_reference_block),
             discard_padding_ns,
             tracks,
+            total_samples,
         )?;
     }
     Ok(())
@@ -1200,6 +1227,7 @@ fn is_segment_top_level_id(id: u32) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_cluster(
     bytes: &[u8],
     start: usize,
@@ -1207,6 +1235,7 @@ fn parse_cluster(
     limit_end: usize,
     timestamp_scale_ns: u64,
     tracks: &mut [RawTrackBuilder],
+    total_samples: &mut usize,
 ) -> Result<usize, i32> {
     let mut cluster_timestamp = 0u64;
     let mut pos = start;
@@ -1219,9 +1248,13 @@ fn parse_cluster(
         if known_end.is_none() && is_segment_top_level_id(id) {
             return Ok(pos);
         }
-        let size_pos = pos + id_len;
+        let size_pos = pos
+            .checked_add(id_len)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         let (size_opt, size_len) = read_ebml_size(window, size_pos)?;
-        let p_start = size_pos + size_len;
+        let p_start = size_pos
+            .checked_add(size_len)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         let size = size_opt.ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         let sz_usize = usize::try_from(size).map_err(|_| MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         let p_end = p_start
@@ -1245,6 +1278,7 @@ fn parse_cluster(
                     None,
                     0,
                     tracks,
+                    total_samples,
                 )?;
             }
             ID_BLOCK_GROUP => {
@@ -1255,6 +1289,7 @@ fn parse_cluster(
                     cluster_timestamp,
                     timestamp_scale_ns,
                     tracks,
+                    total_samples,
                 )?;
             }
             _ => {}
@@ -1514,9 +1549,13 @@ pub fn parse_ebml(bytes: &[u8]) -> Result<ParsedEbml, i32> {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
         let (id, id_len) = read_ebml_id(bytes, pos)?;
-        let size_pos = pos + id_len;
+        let size_pos = pos
+            .checked_add(id_len)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         let (size_opt, size_len) = read_ebml_size(bytes, size_pos)?;
-        let p_start = size_pos + size_len;
+        let p_start = size_pos
+            .checked_add(size_len)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         let p_end = match size_opt {
             Some(sz) => {
                 let sz_usize = usize::try_from(sz).map_err(|_| MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
@@ -1543,6 +1582,7 @@ pub fn parse_ebml(bytes: &[u8]) -> Result<ParsedEbml, i32> {
     let mut timestamp_scale_ns = DEFAULT_TIMESTAMP_SCALE_NS;
     let mut info_duration_100ns = 0u64;
     let mut raw_tracks = Vec::new();
+    let mut total_samples = 0usize;
     let mut depth_steps = 0usize;
 
     pos = seg_start;
@@ -1555,9 +1595,13 @@ pub fn parse_ebml(bytes: &[u8]) -> Result<ParsedEbml, i32> {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
         let (id, id_len) = read_ebml_id(seg_window, pos)?;
-        let size_pos = pos + id_len;
+        let size_pos = pos
+            .checked_add(id_len)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         let (size_opt, size_len) = read_ebml_size(seg_window, size_pos)?;
-        let p_start = size_pos + size_len;
+        let p_start = size_pos
+            .checked_add(size_len)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
 
         if id == ID_CLUSTER {
             let known_end = match size_opt {
@@ -1581,6 +1625,7 @@ pub fn parse_ebml(bytes: &[u8]) -> Result<ParsedEbml, i32> {
                 seg_end,
                 timestamp_scale_ns,
                 &mut raw_tracks,
+                &mut total_samples,
             )?;
             continue;
         }
@@ -2628,9 +2673,21 @@ mod tests {
         // Block track number VINT truncated inside block_end must fail cleanly.
         let block_trunc = [0x40, 0x01, 0x00, 0x00, 0x80];
         let mut tracks = Vec::new();
+        let mut total_samples = 0usize;
         assert_eq!(
-            emit_block_samples(&block_trunc, 0, 1, 0, 1_000_000, None, None, 0, &mut tracks)
-                .unwrap_err(),
+            emit_block_samples(
+                &block_trunc,
+                0,
+                1,
+                0,
+                1_000_000,
+                None,
+                None,
+                0,
+                &mut tracks,
+                &mut total_samples
+            )
+            .unwrap_err(),
             MF_E_UNSUPPORTED_BYTESTREAM_TYPE
         );
 
@@ -2660,7 +2717,8 @@ mod tests {
                 None,
                 None,
                 0,
-                &mut tracks
+                &mut tracks,
+                &mut total_samples
             )
             .unwrap_err(),
             MF_E_UNSUPPORTED_BYTESTREAM_TYPE
@@ -2677,7 +2735,15 @@ mod tests {
             pixel_height: 16,
             ..Default::default()
         };
-        let _ = parse_block_group(&bg, 0, bg.len(), 0, u64::MAX, &mut [video_track]);
+        let _ = parse_block_group(
+            &bg,
+            0,
+            bg.len(),
+            0,
+            u64::MAX,
+            &mut [video_track],
+            &mut total_samples,
+        );
     }
 
     #[test]

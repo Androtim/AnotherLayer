@@ -142,11 +142,17 @@ pub fn vorbis_lookup1_values(entries: usize, dimensions: usize) -> usize {
     if dimensions == 1 {
         return entries;
     }
+    if entries == 1 {
+        return 1;
+    }
     let mut r = (entries as f64)
         .powf(1.0 / (dimensions as f64))
         .floor()
         .max(0.0) as usize;
     let fits = |base: usize| -> bool {
+        if base <= 1 {
+            return base <= entries;
+        }
         let mut acc = 1usize;
         for _ in 0..dimensions {
             let Some(next) = acc.checked_mul(base) else {
@@ -162,8 +168,11 @@ pub fn vorbis_lookup1_values(entries: usize, dimensions: usize) -> usize {
     while r > 0 && !fits(r) {
         r -= 1;
     }
-    while fits(r + 1) {
-        r += 1;
+    while let Some(next_r) = r.checked_add(1) {
+        if !fits(next_r) {
+            break;
+        }
+        r = next_r;
     }
     r
 }
@@ -248,7 +257,24 @@ pub fn vorbis_render_line(x0: i32, y0: i32, x1: i32, y1: i32, v: &mut [i32]) {
         v[x0_i64 as usize] = y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
     }
     let limit = x1_i64.min(v.len() as i64);
-    for x in (x0_i64 + 1)..limit {
+    if limit <= 0 {
+        return;
+    }
+    // Fast-forward past negative x coordinates in O(1) so extreme negative x0
+    // (e.g. i32::MIN) cannot cause a multi-billion-iteration no-op loop.
+    let start_x = if x0_i64 < -1 {
+        let skip = i128::from(-1 - x0_i64);
+        let err_total = skip * i128::from(ady);
+        let adx_128 = i128::from(adx);
+        let carries = err_total / adx_128;
+        err = (err_total % adx_128) as i64;
+        let y_delta = skip * i128::from(base) + carries * i128::from(sy - base);
+        y = (i128::from(y) + y_delta).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+        0i64
+    } else {
+        x0_i64 + 1
+    };
+    for x in start_x..limit {
         err += ady;
         if err >= adx {
             err -= adx;
@@ -969,6 +995,8 @@ impl VorbisResidue {
             return;
         }
 
+        const MAX_RESIDUE_VQ_OPS: usize = 2_097_152;
+        let mut vq_ops = 0usize;
         let mut vq_scratch = Vec::new();
         if self.residue_type == 2 {
             let mut classifications = vec![0usize; partitions_to_read];
@@ -976,12 +1004,14 @@ impl VorbisResidue {
                 let mut part = 0usize;
                 while part < partitions_to_read {
                     if pass == 0 {
-                        let Some(mut temp) = classbook.decode_scalar(br) else {
+                        let Some(temp) = classbook.decode_scalar(br) else {
                             break 'type2;
                         };
                         let mut t = temp as usize;
-                        let _ = &mut temp;
                         for i in (0..classwords).rev() {
+                            if t == 0 {
+                                break;
+                            }
                             let cls = t % self.classifications;
                             t /= self.classifications;
                             if part + i < partitions_to_read {
@@ -1003,6 +1033,10 @@ impl VorbisResidue {
                             let offset = limit_begin + part * self.partition_size;
                             let mut ii = 0usize;
                             while ii < self.partition_size {
+                                vq_ops = vq_ops.saturating_add(dim.max(1));
+                                if vq_ops > MAX_RESIDUE_VQ_OPS {
+                                    break 'type2;
+                                }
                                 if book.decode_vq_into(br, &mut vq_scratch[..dim]).is_none() {
                                     break 'type2;
                                 }
@@ -1038,6 +1072,9 @@ impl VorbisResidue {
                         };
                         let mut t = temp as usize;
                         for i in (0..classwords).rev() {
+                            if t == 0 {
+                                break;
+                            }
                             let cls = t % self.classifications;
                             t /= self.classifications;
                             if part + i < partitions_to_read {
@@ -1066,6 +1103,10 @@ impl VorbisResidue {
                             if self.residue_type == 0 {
                                 let step = (self.partition_size / dim).max(1);
                                 for ii in 0..step {
+                                    vq_ops = vq_ops.saturating_add(dim.max(1));
+                                    if vq_ops > MAX_RESIDUE_VQ_OPS {
+                                        break 'type01;
+                                    }
                                     if book.decode_vq_into(br, &mut vq_scratch[..dim]).is_none() {
                                         break 'type01;
                                     }
@@ -1079,6 +1120,10 @@ impl VorbisResidue {
                             } else {
                                 let mut ii = 0usize;
                                 while ii < self.partition_size {
+                                    vq_ops = vq_ops.saturating_add(dim.max(1));
+                                    if vq_ops > MAX_RESIDUE_VQ_OPS {
+                                        break 'type01;
+                                    }
                                     if book.decode_vq_into(br, &mut vq_scratch[..dim]).is_none() {
                                         break 'type01;
                                     }
@@ -1208,7 +1253,7 @@ pub struct VorbisIdHeader {
 
 /// Parses a Vorbis I identification header packet (`\x01vorbis`).
 pub fn parse_vorbis_id_header(pkt: &[u8]) -> Result<VorbisIdHeader, i32> {
-    if pkt.len() < 30 || &pkt[0..7] != b"\x01vorbis" {
+    if pkt.len() < 30 || pkt.len() > MAX_VORBIS_HEADER_BYTES || &pkt[0..7] != b"\x01vorbis" {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     }
     let version = u32::from_le_bytes([pkt[7], pkt[8], pkt[9], pkt[10]]);
@@ -1315,10 +1360,17 @@ impl VorbisHeaders {
         }
         let mut br = VorbisBitReader::new(&setup_pkt[7..]);
 
+        const MAX_TOTAL_HUFF_NODES: usize = 512_000;
         let codebook_count = (br.read_bits(8)? as usize) + 1;
         let mut codebooks = Vec::with_capacity(codebook_count);
+        let mut total_huff_nodes = 0usize;
         for _ in 0..codebook_count {
-            codebooks.push(VorbisCodebook::parse(&mut br)?);
+            let cb = VorbisCodebook::parse(&mut br)?;
+            total_huff_nodes = total_huff_nodes.saturating_add(cb.nodes.len());
+            if total_huff_nodes > MAX_TOTAL_HUFF_NODES {
+                return Err(E_OUTOFMEMORY);
+            }
+            codebooks.push(cb);
         }
 
         let time_count = (br.read_bits(6)? as usize) + 1;
@@ -1555,34 +1607,34 @@ pub fn unpack_vorbis_headers_blob(blob: &[u8]) -> Result<VorbisHeaderPackets, i3
     if blob.len() >= 12 {
         let l0 = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
         if let Some(p0_end) = 4usize.checked_add(l0) {
-            if p0_end + 4 <= blob.len() {
-                let l1 = u32::from_le_bytes([
-                    blob[p0_end],
-                    blob[p0_end + 1],
-                    blob[p0_end + 2],
-                    blob[p0_end + 3],
-                ]) as usize;
-                if let Some(p1_end) = (p0_end + 4).checked_add(l1) {
-                    if p1_end + 4 <= blob.len() {
-                        let l2 = u32::from_le_bytes([
-                            blob[p1_end],
-                            blob[p1_end + 1],
-                            blob[p1_end + 2],
-                            blob[p1_end + 3],
-                        ]) as usize;
-                        if 4usize
-                            .checked_add(l2)
-                            .and_then(|rest| p1_end.checked_add(rest))
-                            == Some(blob.len())
-                        {
-                            let p0 = blob[4..p0_end].to_vec();
-                            let p1 = blob[p0_end + 4..p1_end].to_vec();
-                            let p2 = blob[p1_end + 4..].to_vec();
-                            if p0.starts_with(b"\x01vorbis")
-                                && p1.starts_with(b"\x03vorbis")
-                                && p2.starts_with(b"\x05vorbis")
-                            {
-                                return Ok((p0, p1, p2));
+            if let Some(p1_start) = p0_end.checked_add(4) {
+                if p1_start <= blob.len() {
+                    let l1 = u32::from_le_bytes([
+                        blob[p0_end],
+                        blob[p0_end + 1],
+                        blob[p0_end + 2],
+                        blob[p0_end + 3],
+                    ]) as usize;
+                    if let Some(p1_end) = p1_start.checked_add(l1) {
+                        if let Some(p2_start) = p1_end.checked_add(4) {
+                            if p2_start <= blob.len() {
+                                let l2 = u32::from_le_bytes([
+                                    blob[p1_end],
+                                    blob[p1_end + 1],
+                                    blob[p1_end + 2],
+                                    blob[p1_end + 3],
+                                ]) as usize;
+                                if p2_start.checked_add(l2) == Some(blob.len()) {
+                                    let p0 = blob[4..p0_end].to_vec();
+                                    let p1 = blob[p1_start..p1_end].to_vec();
+                                    let p2 = blob[p2_start..].to_vec();
+                                    if p0.starts_with(b"\x01vorbis")
+                                        && p1.starts_with(b"\x03vorbis")
+                                        && p2.starts_with(b"\x05vorbis")
+                                    {
+                                        return Ok((p0, p1, p2));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1766,7 +1818,7 @@ impl VorbisDecoder {
     /// Creates a new Vorbis I decoder from parsed 3-packet headers.
     #[must_use]
     pub fn new(headers: Arc<VorbisHeaders>) -> Self {
-        let ch = usize::from(headers.id.channels);
+        let ch = usize::from(headers.id.channels).min(usize::from(MAX_VORBIS_CHANNELS));
         Self {
             headers,
             prev_right: vec![Vec::new(); ch],
@@ -1809,11 +1861,17 @@ impl VorbisDecoder {
             .modes
             .get(mode_idx)
             .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
-        let n = if mode.blockflag {
-            self.headers.id.blocksize_1
-        } else {
-            self.headers.id.blocksize_0
-        };
+        const MAX_VORBIS_BLOCKSIZE: usize = 8192;
+        let b0 = self.headers.id.blocksize_0;
+        let b1 = self.headers.id.blocksize_1;
+        if !(64..=MAX_VORBIS_BLOCKSIZE).contains(&b0)
+            || !b0.is_power_of_two()
+            || !(b0..=MAX_VORBIS_BLOCKSIZE).contains(&b1)
+            || !b1.is_power_of_two()
+        {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
+        let n = if mode.blockflag { b1 } else { b0 };
         let n2 = n / 2;
 
         let (prev_window_flag, next_window_flag) = if mode.blockflag {
@@ -1824,8 +1882,19 @@ impl VorbisDecoder {
             (false, false)
         };
 
-        let mapping = &self.headers.mappings[mode.mapping];
+        let mapping = self
+            .headers
+            .mappings
+            .get(mode.mapping)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         let channels = usize::from(self.headers.id.channels);
+        if channels == 0
+            || channels > usize::from(MAX_VORBIS_CHANNELS)
+            || mapping.mux.len() != channels
+            || self.prev_right.len() != channels
+        {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
 
         // 1. Floor decode per channel
         let mut no_residue = vec![false; channels];
@@ -1872,6 +1941,10 @@ impl VorbisDecoder {
 
         // 4. Inverse polar coupling (reverse order)
         for step in mapping.coupling.iter().rev() {
+            if step.magnitude >= channels || step.angle >= channels || step.magnitude == step.angle
+            {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
             let (left, right) = if step.magnitude < step.angle {
                 let (a, b) = residue_vecs.split_at_mut(step.angle);
                 (&mut a[step.magnitude], &mut b[0])
@@ -2079,7 +2152,9 @@ pub fn decode_ogg_vorbis_sample(
         *decoder_cache = Some((cursor, dec));
     }
 
-    let (expected, dec) = decoder_cache.as_mut().expect("initialized above");
+    let Some((expected, dec)) = decoder_cache.as_mut() else {
+        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+    };
     let channels = usize::from(headers.id.channels);
     let mut idx = cursor;
     loop {

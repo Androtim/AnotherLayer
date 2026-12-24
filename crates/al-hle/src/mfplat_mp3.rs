@@ -288,45 +288,46 @@ pub struct VbrHeaderInfo {
 /// Inspects a single MPEG Layer III frame for a `Xing`, `Info`, or `VBRI` VBR header.
 #[must_use]
 pub fn parse_vbr_header(frame: &[u8], hdr: &Mp3FrameHeader) -> Option<VbrHeaderInfo> {
-    let xing_off = 4 + hdr.crc_bytes() + hdr.side_info_bytes;
-    if frame.len() >= xing_off + 8 {
-        let tag = &frame[xing_off..xing_off + 4];
-        if tag == b"Xing" || tag == b"Info" {
-            let flags = u32::from_be_bytes([
-                frame[xing_off + 4],
-                frame[xing_off + 5],
-                frame[xing_off + 6],
-                frame[xing_off + 7],
-            ]);
-            let mut cursor = xing_off + 8;
-            let total_frames = if (flags & 0x01) != 0 && frame.len() >= cursor + 4 {
-                let v = u32::from_be_bytes([
-                    frame[cursor],
-                    frame[cursor + 1],
-                    frame[cursor + 2],
-                    frame[cursor + 3],
-                ]);
-                cursor += 4;
-                Some(v)
-            } else {
-                None
-            };
-            let total_bytes = if (flags & 0x02) != 0 && frame.len() >= cursor + 4 {
-                let v = u32::from_be_bytes([
-                    frame[cursor],
-                    frame[cursor + 1],
-                    frame[cursor + 2],
-                    frame[cursor + 3],
-                ]);
-                Some(v)
-            } else {
-                None
-            };
-            return Some(VbrHeaderInfo {
-                is_metadata_frame: true,
-                total_frames,
-                total_bytes,
-            });
+    if let Some(xing_off) = 4usize
+        .checked_add(hdr.crc_bytes())
+        .and_then(|v| v.checked_add(hdr.side_info_bytes))
+    {
+        if let Some(xing_hdr_end) = xing_off.checked_add(8) {
+            if let Some(xing_hdr) = frame.get(xing_off..xing_hdr_end) {
+                let tag = &xing_hdr[0..4];
+                if tag == b"Xing" || tag == b"Info" {
+                    let flags =
+                        u32::from_be_bytes([xing_hdr[4], xing_hdr[5], xing_hdr[6], xing_hdr[7]]);
+                    let mut cursor = xing_hdr_end;
+                    let total_frames = if (flags & 0x01) != 0 {
+                        if let Some(bytes) =
+                            cursor.checked_add(4).and_then(|end| frame.get(cursor..end))
+                        {
+                            cursor += 4;
+                            Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let total_bytes = if (flags & 0x02) != 0 {
+                        cursor
+                            .checked_add(4)
+                            .and_then(|end| frame.get(cursor..end))
+                            .map(|bytes| {
+                                u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+                            })
+                    } else {
+                        None
+                    };
+                    return Some(VbrHeaderInfo {
+                        is_metadata_frame: true,
+                        total_frames,
+                        total_bytes,
+                    });
+                }
+            }
         }
     }
 
@@ -976,7 +977,7 @@ impl Count1Trie {
             let mut cur = 0usize;
             loop {
                 let b = reader.read_bit_bounded(end_bit)? as usize;
-                let next = self.nodes[cur].child[b];
+                let next = self.nodes.get(cur)?.child[b];
                 if next == i16::MIN {
                     return None;
                 }
@@ -1523,6 +1524,7 @@ fn requantize_granule(
         }
     };
 
+    let rzero = rzero.min(576);
     if g.window_switching_flag && g.block_type == 2 {
         let long_end = if g.mixed_block_flag {
             let mixed_l = if sfreq_idx < 3 { 8 } else { 6 };
@@ -2013,11 +2015,22 @@ pub fn decode_parsed_mp3_frame(
     let Some(frame_idx) = mp3.frames.get(cursor) else {
         return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
     };
-    let need_preroll = decoder_cache
-        .as_ref()
-        .map_or(true, |(expected, _)| *expected != cursor);
-
-    if need_preroll {
+    if let Some((expected, dec)) = decoder_cache
+        .as_mut()
+        .filter(|(expected, _)| *expected == cursor)
+    {
+        let end = frame_idx
+            .offset
+            .checked_add(frame_idx.size)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+        let slice = mp3
+            .data
+            .get(frame_idx.offset..end)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+        let (_, pcm) = dec.decode_frame_bytes(slice, out_fmt)?;
+        *expected = cursor + 1;
+        Ok(pcm)
+    } else {
         let mut dec = Mp3Decoder::new();
         let start_preroll = cursor.saturating_sub(PREROLL_FRAMES_ON_SEEK);
         for pre in start_preroll..cursor {
@@ -2038,19 +2051,6 @@ pub fn decode_parsed_mp3_frame(
             .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         let (_, pcm) = dec.decode_frame_bytes(slice, out_fmt)?;
         *decoder_cache = Some((cursor + 1, dec));
-        Ok(pcm)
-    } else {
-        let (expected, dec) = decoder_cache.as_mut().expect("checked above");
-        let end = frame_idx
-            .offset
-            .checked_add(frame_idx.size)
-            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
-        let slice = mp3
-            .data
-            .get(frame_idx.offset..end)
-            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
-        let (_, pcm) = dec.decode_frame_bytes(slice, out_fmt)?;
-        *expected = cursor + 1;
         Ok(pcm)
     }
 }

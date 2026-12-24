@@ -387,7 +387,10 @@ impl AudioSpecificConfig {
 
     /// Synthesizes a 2-byte AAC-LC `AudioSpecificConfig` from `(sample_rate, channels)`.
     pub fn from_params(sample_rate: u32, channels: u16) -> Result<Self, i32> {
-        if !(1..=MAX_AAC_CHANNELS).contains(&channels) || sample_rate == 0 {
+        if !(1..=MAX_AAC_CHANNELS).contains(&channels)
+            || sample_rate == 0
+            || sample_rate > 0x00FF_FFFF
+        {
             return Err(MF_E_TOPO_CODEC_NOT_FOUND);
         }
         let sr_idx = AAC_SAMPLE_RATES
@@ -2903,12 +2906,16 @@ impl ChannelStream {
                 loop {
                     let incr = br.read_bits(sect_bits)?;
                     sect_len = sect_len.saturating_add(incr as usize);
+                    if k.saturating_add(sect_len) > ics.max_sfb {
+                        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                    }
                     if incr < sect_esc_val {
                         break;
                     }
                 }
-                if k.checked_add(sect_len)
-                    .map_or(true, |end| end > ics.max_sfb)
+                if sect_len == 0
+                    || k.checked_add(sect_len)
+                        .map_or(true, |end| end > ics.max_sfb)
                 {
                     return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
                 }
@@ -3252,7 +3259,9 @@ fn apply_cpe_stereo_and_pns(
 /// Computes `x[n] = (2 / N) * sum_{k=0}^{N/2 - 1} X[k] * cos(2*PI/N * (n + 0.5 + N/4) * (k + 0.5))`.
 #[must_use]
 pub fn aac_imdct(spec: &[f64]) -> Vec<f64> {
-    let n = spec.len() * 2;
+    let Some(n) = spec.len().checked_mul(2) else {
+        return Vec::new();
+    };
     if n < 8 || !n.is_power_of_two() {
         return vec![0.0; n];
     }
@@ -3283,6 +3292,13 @@ fn bessel_i0(x: f64) -> f64 {
 /// Generates a symmetric Sine or Kaiser-Bessel Derived (KBD) AAC window of length `n` (`256` or `2048`).
 #[must_use]
 pub fn build_aac_window(n: usize, shape: u8) -> Vec<f64> {
+    const MAX_AAC_WINDOW_LEN: usize = 4096;
+    if n == 0 || n > MAX_AAC_WINDOW_LEN {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![1.0];
+    }
     if shape == 0 {
         (0..n)
             .map(|i| (PI / (n as f64) * ((i as f64) + 0.5)).sin())
@@ -3437,7 +3453,7 @@ impl AacDecoder {
     /// Creates a new AAC-LC decoder configured from `AudioSpecificConfig`.
     #[must_use]
     pub fn new(config: AudioSpecificConfig) -> Self {
-        let ch = usize::from(config.channels);
+        let ch = usize::from(config.channels).min(usize::from(MAX_AAC_CHANNELS));
         let sr_index = config.sfb_rate_index();
         Self {
             config,
@@ -3471,6 +3487,12 @@ impl AacDecoder {
         let books = aac_codebooks();
         let mut br = AacBitReader::new(block);
         let target_channels = usize::from(self.config.channels);
+        if target_channels == 0
+            || target_channels > usize::from(MAX_AAC_CHANNELS)
+            || target_channels > self.overlap.len()
+        {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         let mut decoded_channels: Vec<[f64; 1024]> = Vec::with_capacity(target_channels);
         let mut ch_cursor = 0usize;
         let mut saw_end = false;
@@ -3746,7 +3768,9 @@ pub fn decode_adts_aac_frame(
         *decoder_cache = Some((cursor, dec));
     }
 
-    let (expected, dec) = decoder_cache.as_mut().expect("initialized above");
+    let Some((expected, dec)) = decoder_cache.as_mut() else {
+        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+    };
     let raw_end = frame
         .raw_offset
         .checked_add(frame.raw_size)
@@ -3800,7 +3824,9 @@ pub fn decode_mp4_aac_sample(
         *decoder_cache = Some((cursor, dec));
     }
 
-    let (expected, dec) = decoder_cache.as_mut().expect("initialized above");
+    let Some((expected, dec)) = decoder_cache.as_mut() else {
+        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+    };
     let end = smp
         .offset
         .checked_add(smp.size)
