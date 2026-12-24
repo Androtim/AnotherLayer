@@ -1170,9 +1170,15 @@ mod tests {
             write_u64(&mut b.buf, off + 88, spec.security_cookie);
         }
         if spec.size >= 112 {
+            if spec.se_handler_count > 0 {
+                write_u64(&mut b.buf, off + 96, 0x0000_0001_8000_0000 + u64::from(va));
+            }
             write_u64(&mut b.buf, off + 104, spec.se_handler_count);
         }
         if spec.size >= 144 {
+            if spec.guard_cf_function_count > 0 {
+                write_u64(&mut b.buf, off + 128, 0x0000_0001_8000_0000 + u64::from(va));
+            }
             write_u64(&mut b.buf, off + 136, spec.guard_cf_function_count);
         }
         if spec.size >= 148 {
