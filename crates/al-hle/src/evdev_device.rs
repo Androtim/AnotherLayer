@@ -28,6 +28,12 @@ use std::path::{Path, PathBuf};
 pub const SYS_CLASS_INPUT: &str = "/sys/class/input";
 /// Default directory holding the `event*` character devices.
 pub const DEV_INPUT: &str = "/dev/input";
+/// Hard upper bound on 64-bit words parsed from a sysfs capability bitmap (covers full `u16` bit space).
+pub const MAX_CAPABILITY_BITMAP_WORDS: usize = 1024;
+/// Hard upper bound on gamepads returned by [`discover_gamepads_in`].
+pub const MAX_DISCOVERED_GAMEPADS: usize = 256;
+/// Hard upper bound on bytes read from a single sysfs capability/name file.
+const MAX_SYSFS_FILE_BYTES: u64 = 16 * 1024;
 
 /// A gamepad found in sysfs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +55,18 @@ pub struct EvdevDeviceInfo {
 pub fn parse_capability_bitmap(text: &str) -> Result<Vec<u64>, AlError> {
     let mut words = Vec::new();
     for token in text.split_whitespace() {
+        if words.len() >= MAX_CAPABILITY_BITMAP_WORDS {
+            return Err(AlError::parse(
+                "hle::evdev_device",
+                format!("capability bitmap exceeds maximum of {MAX_CAPABILITY_BITMAP_WORDS} words"),
+            ));
+        }
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(AlError::parse(
+                "hle::evdev_device",
+                format!("bad capability word {token:?}: expected unsigned hex digits"),
+            ));
+        }
         let word = u64::from_str_radix(token, 16).map_err(|e| {
             AlError::parse(
                 "hle::evdev_device",
@@ -102,6 +120,13 @@ pub fn is_gamepad(key_bits: &[u64], abs_bits: &[u64]) -> bool {
             || (BTN_DPAD_UP..=BTN_DPAD_RIGHT).all(|key| capability_has_bit(key_bits, key)))
 }
 
+fn read_capped_sysfs_string(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_SYSFS_FILE_BYTES).read_to_end(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
 /// Scans `sys_class_input` for gamepads and maps each to `dev_input/eventN`.
 /// Missing or unreadable directories simply yield an empty list (no gamepad, or not Linux).
 #[must_use]
@@ -111,6 +136,9 @@ pub fn discover_gamepads_in(sys_class_input: &Path, dev_input: &Path) -> Vec<Evd
     };
     let mut found = Vec::new();
     for entry in entries.flatten() {
+        if found.len() >= MAX_DISCOVERED_GAMEPADS {
+            break;
+        }
         let file_name = entry.file_name();
         let Some(number) = file_name
             .to_str()
@@ -120,7 +148,7 @@ pub fn discover_gamepads_in(sys_class_input: &Path, dev_input: &Path) -> Vec<Evd
             continue;
         };
         let device = entry.path().join("device");
-        let read = |rel: &str| std::fs::read_to_string(device.join(rel)).ok();
+        let read = |rel: &str| read_capped_sysfs_string(&device.join(rel));
         let Some(key) = read("capabilities/key") else {
             continue;
         };
@@ -151,10 +179,11 @@ pub fn discover_gamepads() -> Vec<EvdevDeviceInfo> {
 }
 
 /// Re-frames an arbitrary byte stream into whole `struct input_event` records, keeping a
-/// partial trailing record until the next chunk completes it.
+/// partial trailing record in a fixed stack buffer until the next chunk completes it.
 #[derive(Debug, Default)]
 pub struct EvdevStreamDecoder {
-    pending: Vec<u8>,
+    pending: [u8; LINUX_INPUT_EVENT_BYTES],
+    pending_len: usize,
 }
 
 impl EvdevStreamDecoder {
@@ -164,18 +193,45 @@ impl EvdevStreamDecoder {
     }
 
     /// Appends `chunk` and returns every event completed by it.
-    pub fn push(&mut self, chunk: &[u8]) -> Vec<LinuxInputEvent> {
-        self.pending.extend_from_slice(chunk);
-        let whole = self.pending.len() - self.pending.len() % LINUX_INPUT_EVENT_BYTES;
-        let events = parse_input_events(&self.pending[..whole]).unwrap_or_default();
-        self.pending.drain(..whole);
+    pub fn push(&mut self, mut chunk: &[u8]) -> Vec<LinuxInputEvent> {
+        if chunk.is_empty() {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        if self.pending_len > 0 {
+            let need = LINUX_INPUT_EVENT_BYTES.saturating_sub(self.pending_len);
+            if chunk.len() < need {
+                self.pending[self.pending_len..self.pending_len + chunk.len()]
+                    .copy_from_slice(chunk);
+                self.pending_len += chunk.len();
+                return events;
+            }
+            self.pending[self.pending_len..LINUX_INPUT_EVENT_BYTES].copy_from_slice(&chunk[..need]);
+            self.pending_len = 0;
+            if let Ok(parsed) = parse_input_events(&self.pending) {
+                events.extend(parsed);
+            }
+            chunk = &chunk[need..];
+        }
+        let whole = chunk.len() - (chunk.len() % LINUX_INPUT_EVENT_BYTES);
+        let max_batch_bytes = crate::evdev::MAX_INPUT_EVENTS_PER_PARSE * LINUX_INPUT_EVENT_BYTES;
+        for part in chunk[..whole].chunks(max_batch_bytes) {
+            if let Ok(parsed) = parse_input_events(part) {
+                events.extend(parsed);
+            }
+        }
+        let rem = &chunk[whole..];
+        if !rem.is_empty() {
+            self.pending[..rem.len()].copy_from_slice(rem);
+            self.pending_len = rem.len();
+        }
         events
     }
 
     /// Bytes of an incomplete record still waiting for more data.
     #[must_use]
     pub fn pending_bytes(&self) -> usize {
-        self.pending.len()
+        self.pending_len
     }
 }
 

@@ -14,6 +14,81 @@ const EAGAIN: c_long = 11;
 const EPIPE: c_long = 32;
 const RTLD_NOW: c_int = 2;
 
+/// Hard upper bound on stereo frames accepted in a single ALSA write call.
+pub const MAX_ALSA_WRITE_FRAMES: usize = 65_536;
+/// Hard upper bound on interleaved stereo `f32` samples accepted in a single ALSA write call.
+pub const MAX_ALSA_WRITE_SAMPLES: usize = MAX_ALSA_WRITE_FRAMES * WASAPI_CHANNELS;
+
+/// Validates and sanitizes an interleaved stereo `f32` buffer for ALSA playback.
+///
+/// Rejects odd sample counts, bounds the per-call chunk to [`MAX_ALSA_WRITE_SAMPLES`],
+/// replaces non-finite or `-0.0` samples with `+0.0`, and clamps finite values to `-1.0..=1.0`.
+pub fn sanitize_stereo_f32_chunk(samples: &[f32]) -> Result<Vec<f32>, String> {
+    if samples.len() % WASAPI_CHANNELS != 0 {
+        return Err("stereo sample count must be even".to_owned());
+    }
+    if samples.is_empty() {
+        return Ok(Vec::new());
+    }
+    let capped_len = samples.len().min(MAX_ALSA_WRITE_SAMPLES);
+    let mut clean = Vec::with_capacity(capped_len);
+    for &s in &samples[..capped_len] {
+        let v = if s.is_finite() {
+            let clamped = s.clamp(-1.0, 1.0);
+            if clamped == 0.0 {
+                0.0
+            } else {
+                clamped
+            }
+        } else {
+            0.0
+        };
+        clean.push(v);
+    }
+    Ok(clean)
+}
+
+/// Pure, hardware-independent ALSA write/recovery state machine used by [`AlsaAudioSink`].
+pub fn execute_alsa_write_with<FWrite, FRecover>(
+    samples: &[f32],
+    frames_written: &mut u64,
+    underrun_count: &mut u64,
+    mut writei: FWrite,
+    mut recover: FRecover,
+) -> Result<usize, String>
+where
+    FWrite: FnMut(&[f32], c_ulong) -> c_long,
+    FRecover: FnMut(c_int) -> c_int,
+{
+    let clean = sanitize_stereo_f32_chunk(samples)?;
+    let frame_count = clean.len() / WASAPI_CHANNELS;
+    if frame_count == 0 {
+        return Ok(0);
+    }
+    let frames = frame_count as c_ulong;
+    // One retry after recovering from an underrun or suspend.
+    for _ in 0..2 {
+        let rc = writei(&clean, frames);
+        if rc >= 0 {
+            let written = usize::try_from(rc).unwrap_or(frame_count).min(frame_count);
+            *frames_written = frames_written.saturating_add(written as u64);
+            return Ok(written);
+        }
+        if rc == -EAGAIN {
+            return Ok(0);
+        }
+        if rc == -EPIPE {
+            *underrun_count = underrun_count.saturating_add(1);
+        }
+        let err_code = rc.clamp(c_long::from(c_int::MIN), c_long::from(c_int::MAX)) as c_int;
+        let recovered = recover(err_code);
+        if recovered < 0 {
+            return Err(format!("snd_pcm_writei failed: {rc}"));
+        }
+    }
+    Ok(0)
+}
+
 #[link(name = "dl")]
 extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -92,7 +167,7 @@ impl AlsaAudioSink {
                 SND_PCM_STREAM_PLAYBACK,
                 SND_PCM_NONBLOCK,
             );
-            if rc < 0 {
+            if rc < 0 || pcm.is_null() {
                 return Err(format!("snd_pcm_open(default) failed: {rc}"));
             }
             let rc = set_params(
@@ -133,42 +208,16 @@ impl AudioSink for AlsaAudioSink {
     }
 
     fn write_stereo_f32(&mut self, samples: &[f32]) -> Result<usize, String> {
-        if samples.len() % WASAPI_CHANNELS != 0 {
-            return Err("stereo sample count must be even".to_owned());
-        }
-        let clean: Vec<f32> = samples
-            .iter()
-            .map(|s| {
-                if s.is_finite() {
-                    s.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                }
-            })
-            .collect();
-        let frames = (clean.len() / WASAPI_CHANNELS) as c_ulong;
-        if frames == 0 {
-            return Ok(0);
-        }
-        // One retry after recovering from an underrun or suspend.
-        for _ in 0..2 {
-            let rc = unsafe { (self.writei)(self.pcm, clean.as_ptr().cast(), frames) };
-            if rc >= 0 {
-                self.frames_written = self.frames_written.saturating_add(rc as u64);
-                return Ok(rc as usize);
-            }
-            if rc == -EAGAIN {
-                return Ok(0);
-            }
-            if rc == -EPIPE {
-                self.underrun_count = self.underrun_count.saturating_add(1);
-            }
-            let recovered = unsafe { (self.recover)(self.pcm, rc as c_int, 1) };
-            if recovered < 0 {
-                return Err(format!("snd_pcm_writei failed: {rc}"));
-            }
-        }
-        Ok(0)
+        let pcm = self.pcm;
+        let writei = self.writei;
+        let recover = self.recover;
+        execute_alsa_write_with(
+            samples,
+            &mut self.frames_written,
+            &mut self.underrun_count,
+            |clean, frames| unsafe { (writei)(pcm, clean.as_ptr().cast(), frames) },
+            |err_code| unsafe { (recover)(pcm, err_code, 1) },
+        )
     }
 
     fn underrun_count(&self) -> u64 {
@@ -191,5 +240,107 @@ impl Drop for AlsaAudioSink {
             let _ = (self.drain)(self.pcm);
             let _ = (self.close)(self.pcm);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_rejects_odd_and_clamps_non_finite_and_oversized() {
+        assert!(sanitize_stereo_f32_chunk(&[0.5]).is_err());
+        assert!(sanitize_stereo_f32_chunk(&[]).unwrap().is_empty());
+
+        let clean = sanitize_stereo_f32_chunk(&[
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0,
+            2.5,
+            -3.5,
+        ])
+        .unwrap();
+        assert_eq!(clean, vec![0.0, 0.0, 0.0, 0.0, 1.0, -1.0]);
+        assert!(clean[3].is_sign_positive());
+
+        let huge = vec![0.25f32; MAX_ALSA_WRITE_SAMPLES + 128];
+        let capped = sanitize_stereo_f32_chunk(&huge).unwrap();
+        assert_eq!(capped.len(), MAX_ALSA_WRITE_SAMPLES);
+    }
+
+    #[test]
+    fn execute_alsa_write_handles_eagain_epipe_overflow_and_driver_bogus_rc() {
+        let mut written = u64::MAX - 1;
+        let mut underruns = u64::MAX;
+
+        // Bogus driver returning rc > frames must be clamped to frame_count, and counters saturate.
+        let got = execute_alsa_write_with(
+            &[0.1, -0.1, 0.2, -0.2],
+            &mut written,
+            &mut underruns,
+            |_buf, _frames| 999_999,
+            |_| 0,
+        )
+        .unwrap();
+        assert_eq!(got, 2);
+        assert_eq!(written, u64::MAX);
+
+        // -EAGAIN returns Ok(0) without triggering recovery.
+        let mut recovered_calls = 0usize;
+        let got = execute_alsa_write_with(
+            &[0.0, 0.0],
+            &mut written,
+            &mut underruns,
+            |_, _| -EAGAIN,
+            |_| {
+                recovered_calls += 1;
+                0
+            },
+        )
+        .unwrap();
+        assert_eq!(got, 0);
+        assert_eq!(recovered_calls, 0);
+
+        // -EPIPE increments underrun_count (saturating) and retries once.
+        let mut attempt = 0usize;
+        let mut underrun_counter = 0u64;
+        let mut frame_counter = 0u64;
+        let got = execute_alsa_write_with(
+            &[0.5, -0.5, 0.25, -0.25],
+            &mut frame_counter,
+            &mut underrun_counter,
+            |_, frames| {
+                attempt += 1;
+                if attempt == 1 {
+                    -EPIPE
+                } else {
+                    frames as c_long
+                }
+            },
+            |code| {
+                assert_eq!(code, -32);
+                0
+            },
+        )
+        .unwrap();
+        assert_eq!(got, 2);
+        assert_eq!(underrun_counter, 1);
+        assert_eq!(frame_counter, 2);
+
+        // Extreme negative c_long::MIN clamps cleanly to c_int::MIN for snd_pcm_recover.
+        let mut seen_code = 0i32;
+        let err = execute_alsa_write_with(
+            &[0.1, 0.2],
+            &mut frame_counter,
+            &mut underrun_counter,
+            |_, _| c_long::MIN,
+            |code| {
+                seen_code = code;
+                -1
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(seen_code, c_int::MIN);
     }
 }

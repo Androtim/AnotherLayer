@@ -60,7 +60,7 @@ struct Slot {
 
 impl Slot {
     fn cancel(&mut self) {
-        self.stop += 1;
+        self.stop = self.stop.saturating_add(1);
     }
 
     fn invalidate(&mut self) {
@@ -83,7 +83,9 @@ struct State {
 
 impl State {
     fn accepts(&self, index: usize, generation: u64) -> bool {
-        let slot = &self.slots[index];
+        let Some(slot) = self.slots.get(index) else {
+            return false;
+        };
         !self.closed && slot.available && slot.generation == generation
     }
 }
@@ -112,7 +114,10 @@ impl std::fmt::Debug for Output {
 impl Output {
     pub(crate) fn bind(&self, index: usize, motor: Option<Box<dyn Motor>>) -> u64 {
         let mut state = self.0.lock();
-        state.generation += 1;
+        if index >= state.slots.len() {
+            return 0;
+        }
+        state.generation = state.generation.saturating_add(1);
         let generation = state.generation;
         let live = !state.closed;
         let slot = &mut state.slots[index];
@@ -129,7 +134,9 @@ impl Output {
 
     pub(crate) fn unbind(&self, index: usize, generation: u64) {
         let mut state = self.0.lock();
-        let slot = &mut state.slots[index];
+        let Some(slot) = state.slots.get_mut(index) else {
+            return;
+        };
         if slot.generation == generation {
             slot.invalidate();
             self.0.wake.notify_all();
@@ -141,13 +148,16 @@ impl Output {
         if !state.accepts(index, generation) {
             return;
         }
+        let disabled = state.disabled;
+        let Some(slot) = state.slots.get_mut(index) else {
+            return;
+        };
         // Disable has already queued its own stop. Preserve that barrier and
         // remember only the last request, including zero, until enable.
-        if state.disabled {
-            state.slots[index].desired = value;
+        if disabled {
+            slot.desired = value;
             return;
         }
-        let slot = &mut state.slots[index];
         if slot.desired != value {
             slot.desired = value;
             if value == Value::default() {
@@ -303,5 +313,30 @@ impl Output {
 impl Drop for Output {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+
+    #[test]
+    fn out_of_range_slot_indices_never_panic() {
+        let out = Output::default();
+        for bad in [N, N + 1, 64, usize::MAX] {
+            assert_eq!(out.bind(bad, None), 0);
+            assert!(!out.available(bad, 0));
+            assert!(!out.available(bad, 1));
+            out.request(
+                bad,
+                1,
+                Value {
+                    left_motor_speed: u16::MAX,
+                    right_motor_speed: u16::MAX,
+                },
+            );
+            out.unbind(bad, 1);
+        }
+        out.shutdown();
     }
 }

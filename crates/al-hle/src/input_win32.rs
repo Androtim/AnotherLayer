@@ -111,6 +111,9 @@ mod win32_ffi {
         }
 
         pub(super) fn read_slot(&self, user_index: u32) -> Result<XInputGamepad, u32> {
+            if user_index >= super::XINPUT_MAX_SLOTS as u32 {
+                return Err(ERROR_DEVICE_NOT_CONNECTED);
+            }
             let mut raw = RawXInputState::default();
             let status = unsafe { (self.get_state)(user_index, &mut raw) };
             if status == ERROR_SUCCESS {
@@ -124,15 +127,14 @@ mod win32_ffi {
                     thumb_ry: raw.gamepad.s_thumb_ry,
                 })
             } else {
-                Err(if status == 0 {
-                    ERROR_DEVICE_NOT_CONNECTED
-                } else {
-                    status
-                })
+                Err(status)
             }
         }
 
         pub(super) fn write_rumble(&self, user_index: u32, vib: XInputVibration) -> u32 {
+            if user_index >= super::XINPUT_MAX_SLOTS as u32 {
+                return ERROR_DEVICE_NOT_CONNECTED;
+            }
             let raw = RawXInputVibration {
                 w_left_motor_speed: vib.left_motor_speed,
                 w_right_motor_speed: vib.right_motor_speed,
@@ -219,6 +221,9 @@ impl Win32XInputPoller {
 
     /// Forwards `runtime.current_vibration(user_index)` directly to `XInputSetState`.
     pub fn forward_rumble(&self, runtime: &InputRuntime, user_index: u32) -> Result<u32, u32> {
+        if user_index >= XINPUT_MAX_SLOTS as u32 {
+            return Err(ERROR_DEVICE_NOT_CONNECTED);
+        }
         let vib = runtime.current_vibration(user_index)?;
         let status = match &self.backend {
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -239,7 +244,8 @@ impl Win32XInputPoller {
         Ok(status)
     }
 
-    fn poll_with_ops<FRead, FRumble>(
+    /// Runs one deterministic poll pass using caller-provided slot read and rumble write hooks.
+    pub fn poll_with_ops<FRead, FRumble>(
         &self,
         runtime: &InputRuntime,
         mut read_slot: FRead,
@@ -267,12 +273,15 @@ impl Win32XInputPoller {
                     if runtime.push_input(slot, gamepad).is_ok() {
                         updated_slots += 1;
                     }
-                    connected_mask |= 1u8 << slot;
+                    if slot < 8 {
+                        connected_mask |= 1u8 << slot;
+                    }
                     connected_slots += 1;
 
                     if let Ok(target_vib) = runtime.current_vibration(slot) {
-                        if cache[slot_idx] != Some(target_vib) {
-                            let _ = write_rumble(slot, target_vib);
+                        if cache[slot_idx] != Some(target_vib)
+                            && write_rumble(slot, target_vib) == ERROR_SUCCESS
+                        {
                             cache[slot_idx] = Some(target_vib);
                             rumble_updates += 1;
                         }

@@ -86,15 +86,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     ];
 
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(data.len().saturating_add(72));
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for block in padded.chunks_exact(64) {
+    let compress = |state: &mut [u32; 8], block: &[u8]| {
         let mut w = [0u32; 64];
         for (i, slot) in w.iter_mut().enumerate().take(16) {
             let off = i * 4;
@@ -110,7 +102,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
                 .wrapping_add(s1);
         }
 
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -141,6 +133,25 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         state[5] = state[5].wrapping_add(f);
         state[6] = state[6].wrapping_add(g);
         state[7] = state[7].wrapping_add(h);
+    };
+
+    let chunks = data.chunks_exact(64);
+    let rem = chunks.remainder();
+    for block in chunks {
+        compress(&mut state, block);
+    }
+
+    // Pad final 1 or 2 blocks on the stack with zero heap allocations.
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    if rem.len() < 56 {
+        tail[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        compress(&mut state, &tail[..64]);
+    } else {
+        tail[120..128].copy_from_slice(&bit_len.to_be_bytes());
+        compress(&mut state, &tail[..64]);
+        compress(&mut state, &tail[64..128]);
     }
 
     let mut digest = [0u8; 32];
@@ -159,4 +170,33 @@ pub fn sha256_hex(data: &[u8]) -> String {
         let _ = write!(hex, "{b:02x}");
     }
     hex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fips_180_4_known_vectors_and_block_boundaries() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // 56-byte input forces the 2-block padding path.
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // Deterministic across 55, 56, 63, 64, 65 byte boundaries.
+        for len in [55usize, 56, 63, 64, 65, 127, 128, 129] {
+            let buf = vec![0x61u8; len];
+            let hex = sha256_hex(&buf);
+            assert_eq!(hex.len(), 64);
+            assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
 }

@@ -22,6 +22,21 @@ pub const CRASH_BUNDLE_SCHEMA_VERSION: u32 = 1;
 /// Default maximum number of recent flight-recorder events included in a crash bundle.
 pub const DEFAULT_CRASH_BUNDLE_MAX_EVENTS: usize = 64;
 
+/// Hard upper bound on recent flight-recorder events retained in a single crash bundle.
+pub const MAX_CRASH_BUNDLE_EVENTS: usize = 1024;
+
+/// Hard upper bound on compiled shader hash entries retained in a single crash bundle.
+pub const MAX_CRASH_BUNDLE_SHADERS: usize = 256;
+
+/// Hard upper bound on key/value fields retained per crash event.
+pub const MAX_CRASH_EVENT_FIELDS: usize = 64;
+
+/// Hard upper bound on byte length of sanitized free-form crash text fields.
+pub const MAX_CRASH_TEXT_BYTES: usize = 4096;
+
+/// Hard upper bound on byte length of sanitized path/label crash fields.
+pub const MAX_CRASH_LABEL_BYTES: usize = 256;
+
 /// Active GPU / backend probe metadata attached to a diagnostic bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HardwareProbeSummary {
@@ -223,9 +238,14 @@ impl<'a> CrashDiagnosticBundleBuilder<'a> {
             },
         ];
 
+        let shader_skip = self
+            .shader_hashes
+            .len()
+            .saturating_sub(MAX_CRASH_BUNDLE_SHADERS);
         let sanitized_shaders = self
             .shader_hashes
             .into_iter()
+            .skip(shader_skip)
             .map(|s| CompiledShaderHashEntry {
                 shader_name: sanitize_path_or_label(&s.shader_name),
                 stage: sanitize_crash_text(&s.stage),
@@ -236,15 +256,16 @@ impl<'a> CrashDiagnosticBundleBuilder<'a> {
             })
             .collect();
 
+        let effective_max_events = self.max_events.min(MAX_CRASH_BUNDLE_EVENTS);
         let total_recent = snap.recent_events.len();
-        let skip = total_recent.saturating_sub(self.max_events);
+        let skip = total_recent.saturating_sub(effective_max_events);
         let recent_events = snap
             .recent_events
             .iter()
             .skip(skip)
             .map(|ev| {
                 let mut fields = BTreeMap::new();
-                for (k, v) in &ev.fields {
+                for (k, v) in ev.fields.iter().take(MAX_CRASH_EVENT_FIELDS) {
                     let clean_key = sanitize_crash_text(k);
                     let clean_val = match v {
                         TelemetryValue::Str(s) => TelemetryValue::Str(sanitize_crash_text(s)),
@@ -271,9 +292,9 @@ impl<'a> CrashDiagnosticBundleBuilder<'a> {
             brand: sanitize_crash_text(&snap.provenance.brand),
             build_label: sanitize_crash_text(&self.build_label),
             crate_name: info.crate_name.to_owned(),
-            crate_version: snap.provenance.crate_version.clone(),
-            target_os: snap.provenance.target_os.clone(),
-            target_arch: snap.provenance.target_arch.clone(),
+            crate_version: sanitize_crash_text(&snap.provenance.crate_version),
+            target_os: sanitize_crash_text(&snap.provenance.target_os),
+            target_arch: sanitize_crash_text(&snap.provenance.target_arch),
             profile: info.profile.to_owned(),
             run_id: sanitize_path_or_label(&snap.provenance.run_id),
             source_kind: snap.provenance.run_kind.as_str().to_owned(),
@@ -592,19 +613,26 @@ pub fn sanitize_path_or_label(input: &str) -> String {
     if trimmed.is_empty() {
         return "unnamed".to_owned();
     }
-    if looks_like_host_path(trimmed) {
-        return format!("<redacted>/{}", sanitize_label(trimmed));
+    let clean = if looks_like_host_path(trimmed) {
+        format!("<redacted>/{}", sanitize_label(trimmed))
+    } else {
+        trimmed.to_owned()
+    };
+    let stripped = strip_control_chars(&clean);
+    if stripped.trim().is_empty() {
+        return "unnamed".to_owned();
     }
-    trimmed.to_owned()
+    truncate_utf8_owned(stripped, MAX_CRASH_LABEL_BYTES)
 }
 
 /// Scrubs any embedded Windows drive paths, UNC paths, or POSIX home/absolute paths
 /// from free-form text so private local directory names and usernames never leak.
 #[must_use]
 pub fn sanitize_crash_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+    let bounded = truncate_utf8_slice(input, MAX_CRASH_TEXT_BYTES.saturating_mul(2));
+    let mut out = String::with_capacity(bounded.len().min(MAX_CRASH_TEXT_BYTES));
     let mut first = true;
-    let mut rest = input;
+    let mut rest = bounded;
     while !rest.is_empty() {
         rest = rest.trim_start();
         if rest.is_empty() {
@@ -633,6 +661,9 @@ pub fn sanitize_crash_text(input: &str) -> String {
                     }
                     rest = &after[punct_end..];
                     first = false;
+                    if out.len() >= MAX_CRASH_TEXT_BYTES {
+                        break;
+                    }
                     continue;
                 }
             }
@@ -645,8 +676,43 @@ pub fn sanitize_crash_text(input: &str) -> String {
         out.push_str(&sanitize_embedded_token(raw_tok));
         first = false;
         rest = &rest[tok_end..];
+        if out.len() >= MAX_CRASH_TEXT_BYTES {
+            break;
+        }
     }
-    out
+    truncate_utf8_owned(strip_control_chars(&out), MAX_CRASH_TEXT_BYTES)
+}
+
+fn truncate_utf8_slice(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn truncate_utf8_owned(mut s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s
+}
+
+fn strip_control_chars(s: &str) -> String {
+    if !s.chars().any(|c| (c as u32) < 0x20 || c == '\u{007f}') {
+        return s.to_owned();
+    }
+    s.chars()
+        .filter(|&c| (c as u32) >= 0x20 && c != '\u{007f}')
+        .collect()
 }
 
 fn sanitize_embedded_token(tok: &str) -> String {
@@ -743,6 +809,9 @@ fn escape_json(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\u{007f}' => out.push_str("\\u007f"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
             c if (c as u32) < 0x20 => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }

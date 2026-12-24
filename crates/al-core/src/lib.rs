@@ -10,6 +10,8 @@ pub use crash_report::{
     sanitize_crash_text, sanitize_path_or_label, CompiledShaderHashEntry, CrashDiagnosticBundle,
     CrashDiagnosticBundleBuilder, FaultContext, HardwareProbeSummary, MemoryClassPeakSummary,
     SanitizedCrashEvent, CRASH_BUNDLE_SCHEMA_VERSION, DEFAULT_CRASH_BUNDLE_MAX_EVENTS,
+    MAX_CRASH_BUNDLE_EVENTS, MAX_CRASH_BUNDLE_SHADERS, MAX_CRASH_EVENT_FIELDS,
+    MAX_CRASH_LABEL_BYTES, MAX_CRASH_TEXT_BYTES,
 };
 pub use hash::{sha256, sha256_hex};
 pub use telemetry::{

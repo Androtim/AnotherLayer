@@ -24,14 +24,36 @@ pub struct AxisRange {
 }
 
 impl AxisRange {
+    /// Returns `true` when the axis range is strictly ordered (`min < max`).
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        self.min < self.max
+    }
+
     /// Rescales `value` from this range onto `0..=out_max`, clamping out-of-range input.
     fn scale_unsigned(self, value: i32, out_max: i64) -> i64 {
-        let span = i64::from(self.max) - i64::from(self.min);
+        if out_max <= 0 {
+            return 0;
+        }
+        let span = i128::from(self.max) - i128::from(self.min);
         if span <= 0 {
             return 0;
         }
-        let v = i64::from(value).clamp(i64::from(self.min), i64::from(self.max));
-        (v - i64::from(self.min)) * out_max / span
+        let v = i128::from(value).clamp(i128::from(self.min), i128::from(self.max));
+        let scaled = ((v - i128::from(self.min)) * i128::from(out_max)) / span;
+        i64::try_from(scaled).unwrap_or(out_max).clamp(0, out_max)
+    }
+
+    /// Maps `value` onto the XInput signed 16-bit stick range, optionally inverting sign.
+    #[must_use]
+    pub fn map_stick(self, value: i32, invert: bool) -> i16 {
+        map_stick(self, value, invert)
+    }
+
+    /// Maps `value` onto the XInput unsigned 8-bit trigger range.
+    #[must_use]
+    pub fn map_trigger(self, value: i32) -> u8 {
+        map_trigger(self, value)
     }
 }
 

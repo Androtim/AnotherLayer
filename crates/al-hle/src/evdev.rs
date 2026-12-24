@@ -12,6 +12,9 @@ use al_core::AlError;
 // Spec: https://www.kernel.org/doc/html/latest/input/input.html#event-interface
 pub const LINUX_INPUT_EVENT_BYTES: usize = 24;
 
+/// Hard upper bound on events decoded in a single [`parse_input_events`] call.
+pub const MAX_INPUT_EVENTS_PER_PARSE: usize = 65_536;
+
 // Spec: https://www.kernel.org/doc/html/latest/input/event-codes.html (event types)
 pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;
@@ -90,6 +93,15 @@ pub fn parse_input_events(bytes: &[u8]) -> Result<Vec<LinuxInputEvent>, AlError>
             format!(
                 "input event buffer of {} bytes is not a multiple of {LINUX_INPUT_EVENT_BYTES}",
                 bytes.len()
+            ),
+        ));
+    }
+    let count = bytes.len() / LINUX_INPUT_EVENT_BYTES;
+    if count > MAX_INPUT_EVENTS_PER_PARSE {
+        return Err(AlError::parse(
+            "hle::evdev",
+            format!(
+                "input event buffer has {count} records, exceeding cap of {MAX_INPUT_EVENTS_PER_PARSE}"
             ),
         ));
     }
@@ -181,7 +193,7 @@ impl EvdevGamepadTracker {
             },
             EV_SYN if ev.code == SYN_REPORT => {
                 self.commit();
-                self.reports += 1;
+                self.reports = self.reports.saturating_add(1);
                 return true;
             }
             _ => {}
