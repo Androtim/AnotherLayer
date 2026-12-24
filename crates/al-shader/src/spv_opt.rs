@@ -259,6 +259,8 @@ const OP_EMIT_MESH_TASKS_EXT: u16 = 5294;
 const OP_SET_MESH_OUTPUTS_EXT: u16 = 5295;
 const OP_REPORT_INTERSECTION_KHR: u16 = 5334;
 const OP_TYPE_ACCELERATION_STRUCTURE_KHR: u16 = 5341;
+const OP_BEGIN_INVOCATION_INTERLOCK_EXT: u16 = 5364;
+const OP_END_INVOCATION_INTERLOCK_EXT: u16 = 5365;
 const OP_DEMOTE_TO_HELPER_INVOCATION: u16 = 5380;
 const OP_IS_HELPER_INVOCATION_EXT: u16 = 5381;
 const OP_DECORATE_STRING: u16 = 5632;
@@ -817,6 +819,8 @@ impl SpvInst {
             | OP_UNREACHABLE
             | OP_TERMINATE_INVOCATION
             | OP_DEMOTE_TO_HELPER_INVOCATION
+            | OP_BEGIN_INVOCATION_INTERLOCK_EXT
+            | OP_END_INVOCATION_INTERLOCK_EXT
             | OP_EMIT_VERTEX
             | OP_END_PRIMITIVE
             | OP_FUNCTION_END => {
@@ -2206,6 +2210,8 @@ impl ModuleTables {
                         OP_STORE
                             | OP_CONTROL_BARRIER
                             | OP_MEMORY_BARRIER
+                            | OP_BEGIN_INVOCATION_INTERLOCK_EXT
+                            | OP_END_INVOCATION_INTERLOCK_EXT
                             | OP_FUNCTION_CALL
                             | OP_ATOMIC_FLAG_TEST_AND_SET
                             | OP_ATOMIC_FLAG_CLEAR
@@ -5579,6 +5585,8 @@ fn is_local_memory_barrier_or_call(op: u16) -> bool {
         OP_FUNCTION_CALL
             | OP_CONTROL_BARRIER
             | OP_MEMORY_BARRIER
+            | OP_BEGIN_INVOCATION_INTERLOCK_EXT
+            | OP_END_INVOCATION_INTERLOCK_EXT
             | OP_ATOMIC_LOAD
             | OP_ATOMIC_STORE
             | OP_ATOMIC_EXCHANGE

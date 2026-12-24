@@ -241,6 +241,8 @@ const OP_NO_LINE: u16 = 317;
 const OP_IMAGE_SPARSE_READ: u16 = 320;
 const OP_EMIT_MESH_TASKS_EXT: u16 = 5294;
 const OP_SET_MESH_OUTPUTS_EXT: u16 = 5295;
+const OP_BEGIN_INVOCATION_INTERLOCK_EXT: u16 = 5364;
+const OP_END_INVOCATION_INTERLOCK_EXT: u16 = 5365;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpDemoteToHelperInvocation
 const OP_DEMOTE_TO_HELPER_INVOCATION: u16 = 5380;
 const OP_IS_HELPER_INVOCATION_EXT: u16 = 5381;
@@ -408,6 +410,7 @@ const CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT: u32 = 5254;
 const CAP_MESH_SHADING_EXT: u32 = 5283;
 const CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR: u32 = 5288;
 const CAP_COMPUTE_DERIVATIVE_GROUP_LINEAR_KHR: u32 = 5350;
+const CAP_FRAGMENT_SHADER_PIXEL_INTERLOCK_EXT: u32 = 5378;
 const CAP_DEMOTE_TO_HELPER_INVOCATION: u32 = 5379;
 const CAP_STENCIL_EXPORT_EXT: u32 = 5013;
 const CAP_FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
@@ -482,6 +485,7 @@ const EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR: u32 = 5289;
 const EXEC_MODE_DERIVATIVE_GROUP_LINEAR_KHR: u32 = 5290;
 const EXEC_MODE_STENCIL_REF_REPLACING_EXT: u32 = 5027;
 const EXEC_MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298;
+const EXEC_MODE_PIXEL_INTERLOCK_ORDERED_EXT: u32 = 5366;
 
 const DEC_BLOCK: u32 = 2;
 const DEC_BUFFER_BLOCK: u32 = 3;
@@ -3321,6 +3325,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut glsl_ext_ids: BTreeSet<u32> = BTreeSet::new();
     let mut uses_sparse_image_ops = false;
     let mut uses_demote_ops = false;
+    let mut uses_invocation_interlock = false;
+    let mut has_pixel_interlock_cap = false;
+    let mut has_fragment_interlock_ext = false;
+    let mut has_pixel_interlock_exec_mode = false;
     let mut uses_is_helper_invocation_ext = false;
     let mut uses_helper_invocation_builtin = false;
     let mut bool_types: BTreeSet<u32> = BTreeSet::new();
@@ -3905,6 +3913,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         has_vulkan_memory_model_cap = true;
                     } else if cap == CAP_MESH_SHADING_EXT {
                         has_mesh_shading_cap = true;
+                    } else if cap == CAP_FRAGMENT_SHADER_PIXEL_INTERLOCK_EXT {
+                        has_pixel_interlock_cap = true;
                     } else if cap == CAP_GROUP_NON_UNIFORM
                         || cap == CAP_GROUP_NON_UNIFORM_VOTE
                         || cap == CAP_GROUP_NON_UNIFORM_ARITHMETIC
@@ -3980,6 +3990,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 } else if ops == encode_spirv_string("SPV_KHR_fragment_shader_barycentric").as_slice()
                 {
                     has_frag_bary_ext = true;
+                } else if ops
+                    == encode_spirv_string("SPV_EXT_fragment_shader_interlock").as_slice()
+                {
+                    has_fragment_interlock_ext = true;
                 }
             }
             OP_MEMORY_MODEL => {
@@ -4879,6 +4893,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     has_depth_less = true;
                 } else if ops.get(1).copied() == Some(EXEC_MODE_STENCIL_REF_REPLACING_EXT) {
                     has_stencil_ref_replacing = true;
+                } else if ops.get(1).copied() == Some(EXEC_MODE_PIXEL_INTERLOCK_ORDERED_EXT) {
+                    has_pixel_interlock_exec_mode = true;
                 } else if ops.get(1).copied() == Some(EXEC_MODE_LOCAL_SIZE) {
                     if ops.len() != 5 {
                         return Err(AlError::parse(
@@ -5693,6 +5709,24 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
                 uses_sparse_image_ops = true;
                 pending_sparse_resident_checks.push((ops[0], ops[2]));
+            }
+            OP_BEGIN_INVOCATION_INTERLOCK_EXT | OP_END_INVOCATION_INTERLOCK_EXT => {
+                if !in_block {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        "OpBegin/EndInvocationInterlockEXT outside block",
+                    ));
+                }
+                if !ops.is_empty() {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpBegin/EndInvocationInterlockEXT takes no operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                uses_invocation_interlock = true;
             }
             OP_DEMOTE_TO_HELPER_INVOCATION => {
                 if !in_block {
@@ -8762,6 +8796,22 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             "RayQuery instructions require OpCapability RayQueryKHR and SPV_KHR_ray_query",
         ));
     }
+    if uses_invocation_interlock
+        && (!has_pixel_interlock_cap
+            || !has_fragment_interlock_ext
+            || !has_pixel_interlock_exec_mode)
+    {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "OpBegin/EndInvocationInterlockEXT requires FragmentShaderPixelInterlockEXT, SPV_EXT_fragment_shader_interlock, and PixelInterlockOrderedEXT",
+        ));
+    }
+    if has_pixel_interlock_cap != has_fragment_interlock_ext {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "OpCapability FragmentShaderPixelInterlockEXT and OpExtension \"SPV_EXT_fragment_shader_interlock\" must be declared together",
+        ));
+    }
     if has_ray_query_cap != has_ray_query_ext {
         return Err(AlError::parse(
             "shader::spirv",
@@ -10862,6 +10912,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 | EXEC_MODE_DEPTH_GREATER
                 | EXEC_MODE_DEPTH_LESS
                 | EXEC_MODE_DEPTH_UNCHANGED
+                | EXEC_MODE_PIXEL_INTERLOCK_ORDERED_EXT
                     if model != EXEC_MODEL_FRAGMENT =>
                 {
                     return Err(AlError::parse(

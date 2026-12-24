@@ -1469,6 +1469,87 @@ pub(super) fn parse_dxil_resources_node(
     }
 }
 
+pub(super) type UavSlotSet = std::collections::BTreeSet<(u32, u32)>;
+
+impl ParsedDxilModule {
+    /// Extracts `(rov_uavs, globally_coherent_uavs)` as `(space, reg)` sets from DXIL
+    /// `!dx.resources` / `!dx.entryPoints` UAV metadata (field 7 = GloballyCoherent,
+    /// field 9 = IsROV).
+    pub(super) fn uav_rov_and_coherent_slots(&self) -> (UavSlotSet, UavSlotSet) {
+        let mut rov = std::collections::BTreeSet::new();
+        let mut coherent = std::collections::BTreeSet::new();
+        let mut scan_res_node = |res_node: &[Option<usize>]| {
+            let Some(uav_list) = md_as_node(&self.metadata, res_node.get(1).copied().flatten())
+            else {
+                return;
+            };
+            for &entry_id in uav_list {
+                let Some(fields) = md_as_node(&self.metadata, entry_id) else {
+                    continue;
+                };
+                let space = md_as_int(
+                    &self.metadata,
+                    &self.module_values,
+                    fields.get(3).copied().flatten(),
+                )
+                .unwrap_or(0) as u32;
+                let reg = md_as_int(
+                    &self.metadata,
+                    &self.module_values,
+                    fields.get(4).copied().flatten(),
+                )
+                .unwrap_or(0) as u32;
+                let range_size = md_as_int(
+                    &self.metadata,
+                    &self.module_values,
+                    fields.get(5).copied().flatten(),
+                )
+                .unwrap_or(1)
+                .clamp(1, 64) as u32;
+                let is_globally_coherent = md_as_int(
+                    &self.metadata,
+                    &self.module_values,
+                    fields.get(7).copied().flatten(),
+                )
+                .unwrap_or(0)
+                    != 0;
+                let is_rov = md_as_int(
+                    &self.metadata,
+                    &self.module_values,
+                    fields.get(9).copied().flatten(),
+                )
+                .unwrap_or(0)
+                    != 0;
+                for offset in 0..range_size {
+                    let key = (space, reg.saturating_add(offset));
+                    if is_rov {
+                        rov.insert(key);
+                        coherent.insert(key);
+                    } else if is_globally_coherent {
+                        coherent.insert(key);
+                    }
+                }
+            }
+        };
+        if let Some(res_nodes) = self.named_metadata.get("dx.resources") {
+            if let Some(res_node) = md_as_node(&self.metadata, res_nodes.first().copied()) {
+                scan_res_node(res_node);
+            }
+        }
+        if let Some(ep_nodes) = self.named_metadata.get("dx.entryPoints") {
+            for &ep_id in ep_nodes {
+                if let Some(ep) = md_as_node(&self.metadata, Some(ep_id)) {
+                    if let Some(res_node) = md_as_node(&self.metadata, ep.get(3).copied().flatten())
+                    {
+                        scan_res_node(res_node);
+                    }
+                }
+            }
+        }
+        (rov, coherent)
+    }
+}
+
 pub(super) fn read_val_id_rel(
     raw_op: u64,
     cur_val_id: usize,

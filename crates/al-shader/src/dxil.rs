@@ -661,6 +661,7 @@ struct DxilSpirvCtx<'a> {
     uses_compute_derivs: bool,
     sparse_status_calls: BTreeSet<usize>,
     uses_demote_for_discard: bool,
+    uses_rov_interlock: bool,
     bindless_idx_overrides: BTreeMap<usize, u32>,
 }
 
@@ -931,6 +932,7 @@ impl<'a> DxilSpirvCtx<'a> {
             uses_compute_derivs: false,
             sparse_status_calls: BTreeSet::new(),
             uses_demote_for_discard: false,
+            uses_rov_interlock: false,
             bindless_idx_overrides: BTreeMap::new(),
         }
     }
@@ -2088,6 +2090,10 @@ impl<'a> DxilSpirvCtx<'a> {
         let uav_img_array_slots = std::mem::take(&mut slots.uav_img_array_slots);
         let uav_img_array_non_uniform = std::mem::take(&mut slots.uav_img_array_non_uniform);
         let uav_counter_slots = std::mem::take(&mut slots.uav_counter_slots);
+        let (rov_uavs, coherent_uavs) = self.module.uav_rov_and_coherent_slots();
+        let uses_rov_interlock = self.module.stage == ShaderStage::Fragment
+            && (!rov_uavs.is_empty() || (self.module.shader_flags & 0x10) != 0);
+        self.uses_rov_interlock = uses_rov_interlock;
         let mut scan_handles: BTreeMap<usize, (DxilResClass, u32, u32)> = BTreeMap::new();
         let mut atomic_uav_imgs: BTreeMap<(u32, u32), bool> = BTreeMap::new();
 
@@ -2617,6 +2623,10 @@ impl<'a> DxilSpirvCtx<'a> {
                 self.spv.ext("SPV_KHR_fragment_shader_barycentric");
                 self.spv.cap(CAP_FRAGMENT_BARYCENTRIC_KHR);
             }
+            if uses_rov_interlock {
+                self.spv.ext("SPV_EXT_fragment_shader_interlock");
+                self.spv.cap(CAP_FRAGMENT_SHADER_PIXEL_INTERLOCK_EXT);
+            }
         }
 
         // Local Root Signature CBVs mapped to ShaderRecordBufferKHR
@@ -2801,6 +2811,9 @@ impl<'a> DxilSpirvCtx<'a> {
             self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
             let spv_b = plan.uav_img.get(&key).copied().unwrap_or(64);
             self.spv.dec(var_id, DEC_BINDING, &[spv_b]);
+            if coherent_uavs.contains(&key) {
+                self.spv.dec(var_id, DEC_COHERENT, &[]);
+            }
             self.uav_img_vars
                 .insert(key, (var_id, shape, eff_elem, t_simg));
             iface_vars.push(var_id);
@@ -3114,6 +3127,9 @@ impl<'a> DxilSpirvCtx<'a> {
                 self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
                 let spv_b = plan.uav_buf.get(&key).copied().unwrap_or(64);
                 self.spv.dec(var_id, DEC_BINDING, &[spv_b]);
+                if coherent_uavs.contains(&key) {
+                    self.spv.dec(var_id, DEC_COHERENT, &[]);
+                }
                 self.uav_buf_vars
                     .insert(key, (var_id, (stride / 4).max(1), shape));
                 self.uav_buf_bindings.insert(key, spv_b);
@@ -5005,6 +5021,13 @@ impl<'a> DxilSpirvCtx<'a> {
                         &[main_id, EXEC_MODE_STENCIL_REF_REPLACING_EXT],
                     );
                 }
+                if self.uses_rov_interlock {
+                    SpvEmitter::inst(
+                        &mut self.spv.exec_modes,
+                        OP_EXECUTION_MODE,
+                        &[main_id, EXEC_MODE_PIXEL_INTERLOCK_ORDERED_EXT],
+                    );
+                }
             }
             ShaderStage::Compute | ShaderStage::Amplification => {
                 let wg = self.module.workgroup_size;
@@ -5238,6 +5261,9 @@ impl<'a> DxilSpirvCtx<'a> {
         };
         SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[start_lbl]);
         self.spv.body.extend_from_slice(&self.func_vars_buf);
+        if self.uses_rov_interlock {
+            SpvEmitter::inst(&mut self.spv.body, OP_BEGIN_INVOCATION_INTERLOCK_EXT, &[]);
+        }
         if !is_single_block {
             // Jump from entry variable-decl block into first block / dispatcher
             if let Some(first_lbl) = body_insts
@@ -5254,14 +5280,34 @@ impl<'a> DxilSpirvCtx<'a> {
         }
         // Note: in single-block mode, start_lbl WAS already emitted at the top of `func_vars_buf`,
         // so strip duplicate leading OP_LABEL(start_lbl) from `body_insts` if present.
-        if is_single_block
+        let body_slice = if is_single_block
             && body_insts.len() >= 2
             && body_insts[0] == ((2 << 16) | u32::from(OP_LABEL))
             && body_insts[1] == start_lbl
         {
-            self.spv.body.extend_from_slice(&body_insts[2..]);
+            &body_insts[2..]
         } else {
-            self.spv.body.extend_from_slice(&body_insts);
+            &body_insts[..]
+        };
+        if self.uses_rov_interlock {
+            // Insert OpEndInvocationInterlockEXT immediately before every OpReturn.
+            let mut idx = 0usize;
+            while idx < body_slice.len() {
+                let w = body_slice[idx];
+                let wc = (w >> 16) as usize;
+                let op = (w & 0xFFFF) as u16;
+                if wc == 0 || idx + wc > body_slice.len() {
+                    self.spv.body.extend_from_slice(&body_slice[idx..]);
+                    break;
+                }
+                if op == OP_RETURN {
+                    SpvEmitter::inst(&mut self.spv.body, OP_END_INVOCATION_INTERLOCK_EXT, &[]);
+                }
+                self.spv.body.extend_from_slice(&body_slice[idx..idx + wc]);
+                idx += wc;
+            }
+        } else {
+            self.spv.body.extend_from_slice(body_slice);
         }
         if self.module.stage == ShaderStage::Mesh {
             self.coalesce_mesh_vec4_stores();
