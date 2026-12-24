@@ -20,6 +20,20 @@ pub const D3D12_ERROR_ADAPTER_NOT_FOUND: i32 = 0x887E_0001u32 as i32;
 pub const D3D12_ERROR_DRIVER_VERSION_MISMATCH: i32 = 0x887E_0002u32 as i32;
 
 const TRAILER_SHA256_BYTES: usize = 32;
+/// Maximum accepted serialized PSO blob or library archive size (64 MiB).
+pub const MAX_PSO_BLOB_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum UTF-8 string length (compiler tag, semantic name, or pipeline key).
+pub const MAX_PSO_STRING_BYTES: usize = 4_096;
+/// Maximum SPIR-V words per shader stage (4 MiB).
+pub const MAX_SPIRV_WORDS: usize = 1_048_576;
+/// Maximum shader resource bindings per cached PSO.
+pub const MAX_PSO_BINDINGS: usize = 4_096;
+/// Maximum vertex-shader input declarations per cached PSO.
+pub const MAX_PSO_VS_INPUTS: usize = 256;
+/// Maximum D3D12 input layout elements per cached PSO.
+pub const MAX_PSO_INPUT_ELEMENTS: usize = 256;
+/// Maximum named PSO entries in a single `ALPL` pipeline library archive.
+pub const MAX_PIPELINE_LIBRARY_ENTRIES: usize = 16_384;
 
 /// Device & shader compiler identity embedded in every serialized PSO blob and library.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +169,9 @@ impl<'a> Cursor<'a> {
 
     fn string(&mut self) -> Result<String, i32> {
         let len = self.u32()? as usize;
+        if len > MAX_PSO_STRING_BYTES {
+            return Err(HRESULT_INVALIDARG);
+        }
         let raw = self.take(len)?;
         std::str::from_utf8(raw)
             .map(str::to_owned)
@@ -166,6 +183,9 @@ impl<'a> Cursor<'a> {
             0 => Ok(None),
             1 => {
                 let count = self.u32()? as usize;
+                if count > MAX_SPIRV_WORDS {
+                    return Err(HRESULT_INVALIDARG);
+                }
                 let byte_len = count.checked_mul(4).ok_or(HRESULT_INVALIDARG)?;
                 let raw = self.take(byte_len)?;
                 let mut words = Vec::with_capacity(count);
@@ -184,7 +204,7 @@ fn verify_envelope<'a>(
     magic: [u8; 4],
     expected: &PipelineCacheIdentity,
 ) -> Result<Cursor<'a>, i32> {
-    if blob.len() < 20 + TRAILER_SHA256_BYTES {
+    if blob.len() < 20 + TRAILER_SHA256_BYTES || blob.len() > MAX_PSO_BLOB_BYTES {
         return Err(HRESULT_INVALIDARG);
     }
     let body_len = blob.len() - TRAILER_SHA256_BYTES;
@@ -288,7 +308,9 @@ fn decode_payload_body(cur: &mut Cursor<'_>) -> Result<CachedPsoPayload, i32> {
     let cs_spirv = cur.opt_words()?;
 
     let binding_count = cur.u32()? as usize;
-    if binding_count > cur.bytes.len().saturating_sub(cur.pos) / 16 {
+    if binding_count > MAX_PSO_BINDINGS
+        || binding_count > cur.bytes.len().saturating_sub(cur.pos) / 16
+    {
         return Err(HRESULT_INVALIDARG);
     }
     let mut bindings = Vec::with_capacity(binding_count);
@@ -302,7 +324,8 @@ fn decode_payload_body(cur: &mut Cursor<'_>) -> Result<CachedPsoPayload, i32> {
     }
 
     let vs_in_count = cur.u32()? as usize;
-    if vs_in_count > cur.bytes.len().saturating_sub(cur.pos) / 12 {
+    if vs_in_count > MAX_PSO_VS_INPUTS || vs_in_count > cur.bytes.len().saturating_sub(cur.pos) / 12
+    {
         return Err(HRESULT_INVALIDARG);
     }
     let mut vs_inputs = Vec::with_capacity(vs_in_count);
@@ -311,7 +334,9 @@ fn decode_payload_body(cur: &mut Cursor<'_>) -> Result<CachedPsoPayload, i32> {
     }
 
     let elem_count = cur.u32()? as usize;
-    if elem_count > cur.bytes.len().saturating_sub(cur.pos) / 28 {
+    if elem_count > MAX_PSO_INPUT_ELEMENTS
+        || elem_count > cur.bytes.len().saturating_sub(cur.pos) / 28
+    {
         return Err(HRESULT_INVALIDARG);
     }
     let mut input_elements = Vec::with_capacity(elem_count);
@@ -332,6 +357,9 @@ fn decode_payload_body(cur: &mut Cursor<'_>) -> Result<CachedPsoPayload, i32> {
     let front_ccw = cur.bool()?;
     let depth_bias = cur.i32()?;
     let slope_scaled_depth_bias = cur.f32()?;
+    if !slope_scaled_depth_bias.is_finite() {
+        return Err(HRESULT_INVALIDARG);
+    }
     let depth_enable = cur.bool()?;
     let depth_write = cur.bool()?;
     let depth_func = cur.u32()?;
@@ -434,7 +462,10 @@ pub fn encode_pipeline_library(
     identity: &PipelineCacheIdentity,
     entries: &BTreeMap<String, CachedPsoPayload>,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(128 + entries.len() * 512);
+    let prealloc = 128usize
+        .saturating_add(entries.len().saturating_mul(512))
+        .min(MAX_PSO_BLOB_BYTES);
+    let mut out = Vec::with_capacity(prealloc);
     push_identity_header(&mut out, ALPL_MAGIC, identity);
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for (name, payload) in entries {
@@ -458,7 +489,7 @@ pub fn decode_pipeline_library(
     }
     let mut cur = verify_envelope(blob, ALPL_MAGIC, expected)?;
     let count = cur.u32()? as usize;
-    if count > cur.bytes.len().saturating_sub(cur.pos) / 8 {
+    if count > MAX_PIPELINE_LIBRARY_ENTRIES || count > cur.bytes.len().saturating_sub(cur.pos) / 8 {
         return Err(HRESULT_INVALIDARG);
     }
     let mut map = BTreeMap::new();
@@ -485,9 +516,13 @@ pub fn decode_pipeline_library(
 /// Computes a deterministic hash of fixed pipeline description parameters and shader bytecodes.
 #[must_use]
 pub fn compute_pso_desc_hash(parts: &[&[u8]], fixed_words: &[u32]) -> u64 {
-    let mut buf = Vec::with_capacity(
-        parts.iter().map(|p| 4 + p.len()).sum::<usize>() + fixed_words.len() * 4,
-    );
+    let parts_bytes = parts.iter().fold(0usize, |acc, p| {
+        acc.saturating_add(4).saturating_add(p.len())
+    });
+    let cap = parts_bytes
+        .saturating_add(fixed_words.len().saturating_mul(4))
+        .min(MAX_PSO_BLOB_BYTES);
+    let mut buf = Vec::with_capacity(cap);
     for p in parts {
         buf.extend_from_slice(&(p.len() as u32).to_le_bytes());
         buf.extend_from_slice(p);

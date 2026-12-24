@@ -6,6 +6,28 @@ use al_core::{FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValu
 use al_loader::{ImportSymbol, Pe64Image};
 use std::collections::BTreeMap;
 
+/// Maximum accepted DLL name length for import classification and ordinal resolution.
+const MAX_DLL_NAME_LEN: usize = 512;
+/// Maximum accepted symbol name length for import classification.
+const MAX_SYMBOL_NAME_LEN: usize = 4_096;
+/// Maximum number of DLL import descriptors audited in a single `audit_imports` call.
+const MAX_AUDIT_DLLS: usize = 4_096;
+/// Maximum number of imported symbols audited per DLL descriptor.
+const MAX_AUDIT_SYMBOLS_PER_DLL: usize = 65_536;
+/// Maximum number of unsupported symbol names stored per DLL in `DllImportAudit`.
+const MAX_UNSUPPORTED_SYMBOLS_PER_DLL: usize = 1_024;
+
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Disposition assigned to every PE32+ imported symbol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ImportResolution {
@@ -72,8 +94,12 @@ impl ImportAuditReport {
         if self.total_imports == 0 {
             return 1.0;
         }
-        let covered = self.native_forward + self.hle_implemented + self.hle_stubbed;
-        (covered as f64) / (self.total_imports as f64)
+        let covered = self
+            .native_forward
+            .saturating_add(self.hle_implemented)
+            .saturating_add(self.hle_stubbed)
+            .min(self.total_imports);
+        ((covered as f64) / (self.total_imports as f64)).clamp(0.0, 1.0)
     }
 }
 
@@ -83,7 +109,14 @@ impl ImportAuditReport {
 // Spec: https://learn.microsoft.com/en-us/windows/win32/winsock/windows-sockets-start-page-2
 #[must_use]
 pub fn resolve_ordinal_symbol(dll_name: &str, ordinal: u16) -> Option<&'static str> {
-    let dll_lower = dll_name.trim().to_ascii_lowercase();
+    if ordinal == 0 {
+        return None;
+    }
+    let trimmed = dll_name.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_DLL_NAME_LEN || trimmed.contains('\0') {
+        return None;
+    }
+    let dll_lower = trimmed.to_ascii_lowercase();
     let module_stem = dll_lower.strip_suffix(".dll").unwrap_or(&dll_lower);
     match (module_stem, ordinal) {
         ("gameinput", 1) => Some("GameInputCreate"),
@@ -153,18 +186,29 @@ pub fn resolve_ordinal_symbol(dll_name: &str, ordinal: u16) -> Option<&'static s
     }
 }
 
+fn parse_strict_ordinal(raw: &str) -> Option<u16> {
+    let digits = raw.trim();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u16>().ok().filter(|&ord| ord > 0)
+}
+
 /// Normalizes a dispatch symbol name, mapping `#<ord>` or `<dll>#<ord>` ordinal strings
 /// into canonical symbol names when known (e.g. `gameinput.dll` + `#1` -> `GameInputCreate`).
 #[must_use]
 pub fn resolve_import_symbol_name<'a>(dll_name: &str, symbol: &'a str) -> &'a str {
+    if symbol.len() > MAX_SYMBOL_NAME_LEN || symbol.contains('\0') {
+        return symbol;
+    }
     if let Some(ord_str) = symbol.strip_prefix('#') {
-        if let Ok(ord) = ord_str.trim().parse::<u16>() {
+        if let Some(ord) = parse_strict_ordinal(ord_str) {
             if let Some(resolved) = resolve_ordinal_symbol(dll_name, ord) {
                 return resolved;
             }
         }
     } else if let Some((prefix, ord_str)) = symbol.split_once('#') {
-        if let Ok(ord) = ord_str.trim().parse::<u16>() {
+        if let Some(ord) = parse_strict_ordinal(ord_str) {
             if let Some(resolved) = resolve_ordinal_symbol(prefix, ord) {
                 return resolved;
             }
@@ -178,12 +222,22 @@ pub fn resolve_import_symbol_name<'a>(dll_name: &str, symbol: &'a str) -> &'a st
 // Spec: https://learn.microsoft.com/en-us/windows/win32/apiindex/windows-apisets
 #[must_use]
 pub fn classify_import(dll_name: &str, symbol: &ImportSymbol) -> ImportResolution {
-    let dll_lower = dll_name.trim().to_ascii_lowercase();
+    let trimmed_dll = dll_name.trim();
+    if trimmed_dll.is_empty() || trimmed_dll.len() > MAX_DLL_NAME_LEN || trimmed_dll.contains('\0')
+    {
+        return ImportResolution::Unsupported;
+    }
+    let dll_lower = trimmed_dll.to_ascii_lowercase();
     let module_stem = dll_lower.strip_suffix(".dll").unwrap_or(&dll_lower);
 
     let sym_name = match symbol {
-        ImportSymbol::ByName { name, .. } => Some(name.as_str()),
-        ImportSymbol::ByOrdinal(ord) => resolve_ordinal_symbol(dll_name, *ord),
+        ImportSymbol::ByName { name, .. } => {
+            if name.is_empty() || name.len() > MAX_SYMBOL_NAME_LEN || name.contains('\0') {
+                return ImportResolution::Unsupported;
+            }
+            Some(name.as_str())
+        }
+        ImportSymbol::ByOrdinal(ord) => resolve_ordinal_symbol(trimmed_dll, *ord),
     };
 
     // 1. Symbol-specific HLE hooks take precedence across Win32/API-Set/GDK modules.
@@ -826,8 +880,13 @@ fn is_gdk_or_dx_dll(module_stem: &str) -> bool {
 /// Audits every import in `pe`, categorizing each symbol, recording per-symbol and per-DLL
 /// telemetry into `recorder` with `rows_lost == 0`, and returning a complete breakdown.
 pub fn audit_imports(pe: &Pe64Image, recorder: &mut FlightRecorder) -> ImportAuditReport {
+    let total_dlls = pe
+        .imports
+        .len()
+        .saturating_add(pe.delay_imports.len())
+        .min(MAX_AUDIT_DLLS);
     let mut report = ImportAuditReport {
-        dll_count: pe.imports.len() + pe.delay_imports.len(),
+        dll_count: total_dlls,
         ..ImportAuditReport::default()
     };
 
@@ -839,11 +898,13 @@ pub fn audit_imports(pe: &Pe64Image, recorder: &mut FlightRecorder) -> ImportAud
             pe.delay_imports
                 .iter()
                 .map(|d| (d.dll_name.as_str(), d.symbols.as_slice())),
-        );
+        )
+        .take(MAX_AUDIT_DLLS);
 
     for (dll_name, symbols) in dll_iter {
+        let safe_dll_name = truncate_utf8_prefix(dll_name, MAX_DLL_NAME_LEN);
         let mut dll_audit = DllImportAudit {
-            dll_name: dll_name.to_owned(),
+            dll_name: safe_dll_name.to_owned(),
             total: 0,
             native_forward: 0,
             hle_implemented: 0,
@@ -852,39 +913,46 @@ pub fn audit_imports(pe: &Pe64Image, recorder: &mut FlightRecorder) -> ImportAud
             unsupported_symbols: Vec::new(),
         };
 
-        for sym in symbols {
+        for sym in symbols.iter().take(MAX_AUDIT_SYMBOLS_PER_DLL) {
             let sym_label = match sym {
-                ImportSymbol::ByName { name, .. } => name.clone(),
+                ImportSymbol::ByName { name, .. } => {
+                    truncate_utf8_prefix(name, MAX_SYMBOL_NAME_LEN).to_owned()
+                }
                 ImportSymbol::ByOrdinal(ord) => format!("#{ord}"),
             };
             let res = classify_import(dll_name, sym);
-            recorder.record_hle_call(dll_name, &sym_label, res.to_hle_disposition());
+            recorder.record_hle_call(safe_dll_name, &sym_label, res.to_hle_disposition());
 
-            dll_audit.total += 1;
-            report.total_imports += 1;
+            dll_audit.total = dll_audit.total.saturating_add(1);
+            report.total_imports = report.total_imports.saturating_add(1);
             match res {
                 ImportResolution::NativeHostForward => {
-                    dll_audit.native_forward += 1;
-                    report.native_forward += 1;
+                    dll_audit.native_forward = dll_audit.native_forward.saturating_add(1);
+                    report.native_forward = report.native_forward.saturating_add(1);
                 }
                 ImportResolution::HleImplemented => {
-                    dll_audit.hle_implemented += 1;
-                    report.hle_implemented += 1;
+                    dll_audit.hle_implemented = dll_audit.hle_implemented.saturating_add(1);
+                    report.hle_implemented = report.hle_implemented.saturating_add(1);
                 }
                 ImportResolution::HleStubbed => {
-                    dll_audit.hle_stubbed += 1;
-                    report.hle_stubbed += 1;
+                    dll_audit.hle_stubbed = dll_audit.hle_stubbed.saturating_add(1);
+                    report.hle_stubbed = report.hle_stubbed.saturating_add(1);
                 }
                 ImportResolution::Unsupported => {
-                    dll_audit.unsupported += 1;
-                    report.unsupported += 1;
-                    dll_audit.unsupported_symbols.push(sym_label);
+                    dll_audit.unsupported = dll_audit.unsupported.saturating_add(1);
+                    report.unsupported = report.unsupported.saturating_add(1);
+                    if dll_audit.unsupported_symbols.len() < MAX_UNSUPPORTED_SYMBOLS_PER_DLL {
+                        dll_audit.unsupported_symbols.push(sym_label);
+                    }
                 }
             }
         }
 
         let mut fields = BTreeMap::new();
-        fields.insert("dll".to_owned(), TelemetryValue::Str(dll_name.to_owned()));
+        fields.insert(
+            "dll".to_owned(),
+            TelemetryValue::Str(safe_dll_name.to_owned()),
+        );
         fields.insert("total".to_owned(), TelemetryValue::U64(dll_audit.total));
         fields.insert(
             "native_forward".to_owned(),
@@ -908,7 +976,7 @@ pub fn audit_imports(pe: &Pe64Image, recorder: &mut FlightRecorder) -> ImportAud
             None,
             format!(
                 "Audited {}: total={} native={} hle={} stubbed={} unsupported={}",
-                dll_name,
+                safe_dll_name,
                 dll_audit.total,
                 dll_audit.native_forward,
                 dll_audit.hle_implemented,

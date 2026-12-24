@@ -22,6 +22,8 @@ pub const XG_STANDARD_TILE_BYTES: u64 = STANDARD_TEXTURE_PLACEMENT_BYTES;
 const MAX_XG_MIP_LEVELS: u32 = 32;
 /// Maximum linear/tiled staging buffer size for pure-CPU swizzle conversion (256 MiB).
 const MAX_XG_SWIZZLE_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum live texture address computers tracked by [`XgLayoutRuntime`].
+pub const MAX_XG_COMPUTERS: usize = 4_096;
 
 /// Opaque handle to an `XGTextureAddressComputer` instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -173,10 +175,16 @@ pub struct XgTextureLayout {
 }
 
 /// Stateless/stateful `xg_xs.dll` runtime managing texture address computers.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct XgLayoutRuntime {
     next_id: u64,
     computers: BTreeMap<XgComputerHandle, XgTextureLayout>,
+}
+
+impl Default for XgLayoutRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl XgLayoutRuntime {
@@ -233,9 +241,25 @@ impl XgLayoutRuntime {
         desc: &XgTextureDesc,
         recorder: &FlightRecorder,
     ) -> Result<(XgComputerHandle, XgTextureLayout), AlError> {
+        if self.computers.len() >= MAX_XG_COMPUTERS {
+            return Err(AlError::invalid_input(
+                "hle::xg_layout",
+                format!("XGCreateTextureComputer limit {MAX_XG_COMPUTERS} reached"),
+            ));
+        }
         let layout = compute_texture_layout(desc)?;
-        let handle = XgComputerHandle(self.next_id);
-        self.next_id += 1;
+        let mut id = self.next_id;
+        if id == 0 {
+            id = 1;
+        }
+        while self.computers.contains_key(&XgComputerHandle(id)) {
+            id = id.wrapping_add(1);
+            if id == 0 {
+                id = 1;
+            }
+        }
+        let handle = XgComputerHandle(id);
+        self.next_id = id.wrapping_add(1).max(1);
         self.computers.insert(handle, layout.clone());
 
         recorder.record_hle_call(
@@ -340,11 +364,22 @@ pub fn compute_texture_layout(desc: &XgTextureDesc) -> Result<XgTextureLayout, A
         };
         let blocks_x = u64::from(mw.div_ceil(bw));
         let blocks_y = u64::from(mh.div_ceil(bh));
-        let raw_row = blocks_x.saturating_mul(u64::from(bpb));
-        let row_pitch_bytes = align_up(raw_row, XG_ROW_PITCH_ALIGNMENT);
-        let slice_pitch_bytes = row_pitch_bytes.saturating_mul(blocks_y);
-        let mip_bytes = slice_pitch_bytes.saturating_mul(u64::from(md));
-        let aligned_mip_offset = align_up(running_offset, 512);
+        let raw_row = blocks_x
+            .checked_mul(u64::from(bpb))
+            .ok_or_else(|| AlError::invalid_input("hle::xg_layout", "row byte size overflow"))?;
+        let row_pitch_bytes = checked_align_up(raw_row, XG_ROW_PITCH_ALIGNMENT)
+            .ok_or_else(|| AlError::invalid_input("hle::xg_layout", "row pitch align overflow"))?;
+        let slice_pitch_bytes = row_pitch_bytes
+            .checked_mul(blocks_y)
+            .ok_or_else(|| AlError::invalid_input("hle::xg_layout", "slice pitch overflow"))?;
+        let mip_bytes = slice_pitch_bytes
+            .checked_mul(u64::from(md))
+            .ok_or_else(|| AlError::invalid_input("hle::xg_layout", "mip byte size overflow"))?;
+        let aligned_mip_offset = checked_align_up(running_offset, 512)
+            .ok_or_else(|| AlError::invalid_input("hle::xg_layout", "mip offset align overflow"))?;
+        let next_offset = aligned_mip_offset
+            .checked_add(mip_bytes)
+            .ok_or_else(|| AlError::invalid_input("hle::xg_layout", "mip chain offset overflow"))?;
         mips.push(XgMipLevelLayout {
             mip_level: mip,
             width: mw,
@@ -355,14 +390,16 @@ pub fn compute_texture_layout(desc: &XgTextureDesc) -> Result<XgTextureLayout, A
             slice_pitch_bytes,
             size_bytes: mip_bytes,
         });
-        running_offset = aligned_mip_offset.saturating_add(mip_bytes);
+        running_offset = next_offset;
     }
 
     let array_slices = match desc.dimension {
         XgTextureDimension::Tex2D => u64::from(desc.depth_or_array_size),
         XgTextureDimension::Tex3D => 1,
     };
-    let raw_total = running_offset.saturating_mul(array_slices);
+    let raw_total = running_offset
+        .checked_mul(array_slices)
+        .ok_or_else(|| AlError::invalid_input("hle::xg_layout", "texture array size overflow"))?;
     let eligible_for_4kib_pool = desc.dimension == XgTextureDimension::Tex2D
         && desc.depth_or_array_size == 1
         && !desc.allow_display
@@ -382,7 +419,8 @@ pub fn compute_texture_layout(desc: &XgTextureDesc) -> Result<XgTextureLayout, A
     };
 
     let base_alignment_bytes = swizzle_mode.base_alignment_bytes();
-    let total_size_bytes = align_up(raw_total, base_alignment_bytes);
+    let total_size_bytes = checked_align_up(raw_total, base_alignment_bytes)
+        .ok_or_else(|| AlError::invalid_input("hle::xg_layout", "total size align overflow"))?;
     let saved_vs_64kib_bytes = if eligible_for_4kib_pool {
         XG_STANDARD_TILE_BYTES.saturating_sub(total_size_bytes)
     } else {
@@ -400,15 +438,15 @@ pub fn compute_texture_layout(desc: &XgTextureDesc) -> Result<XgTextureLayout, A
 }
 
 #[must_use]
-const fn align_up(val: u64, align: u64) -> u64 {
+const fn checked_align_up(val: u64, align: u64) -> Option<u64> {
     if align <= 1 {
-        return val;
+        return Some(val);
     }
     let rem = val % align;
     if rem == 0 {
-        val
+        Some(val)
     } else {
-        val.saturating_add(align - rem)
+        val.checked_add(align - rem)
     }
 }
 
@@ -453,13 +491,16 @@ fn xg_swizzle_copy(
     let tile_h = 8usize;
     let tiles_x = bpw.div_ceil(tile_w).max(1);
     let tiles_y = bph.div_ceil(tile_h).max(1);
-    let tile_bytes = tile_w * tile_h * elem;
+    let tile_bytes = tile_w
+        .checked_mul(tile_h)
+        .and_then(|n| n.checked_mul(elem))
+        .ok_or_else(|| AlError::invalid_input("hle::xg_layout", "tile byte size overflow"))?;
+    let tiled_capacity = tiles_x
+        .checked_mul(tiles_y)
+        .and_then(|t| t.checked_mul(tile_bytes))
+        .ok_or_else(|| AlError::invalid_input("hle::xg_layout", "tiled capacity overflow"))?;
     let req_bytes = if encode_to_tiled {
-        let tiled_capacity = tiles_x
-            .checked_mul(tiles_y)
-            .and_then(|t| t.checked_mul(tile_bytes))
-            .ok_or_else(|| AlError::invalid_input("hle::xg_layout", "tiled capacity overflow"))?;
-        tiled_len.max(tiled_capacity).min(tiled_len)
+        tiled_len.max(tiled_capacity)
     } else {
         linear_len
     };
@@ -472,24 +513,38 @@ fn xg_swizzle_copy(
     let mut out = vec![0u8; req_bytes];
     for by in 0..bph {
         for bx in 0..bpw {
-            let lin_off = (by * bpw + bx) * elem;
+            let Some(lin_off) = by
+                .checked_mul(bpw)
+                .and_then(|row| row.checked_add(bx))
+                .and_then(|idx| idx.checked_mul(elem))
+            else {
+                continue;
+            };
+            let Some(lin_end) = lin_off.checked_add(elem) else {
+                continue;
+            };
             let tx = bx / tile_w;
             let ty = by / tile_h;
             let lx = (bx % tile_w) as u32;
             let ly = (by % tile_h) as u32;
             let swiz_idx = morton_2d(lx, ly) as usize;
-            let Some(tiled_off) = (ty * tiles_x + tx)
-                .checked_mul(tile_bytes)
-                .and_then(|base| base.checked_add(swiz_idx * elem))
+            let Some(tiled_off) = ty
+                .checked_mul(tiles_x)
+                .and_then(|row| row.checked_add(tx))
+                .and_then(|tile| tile.checked_mul(tile_bytes))
+                .and_then(|base| base.checked_add(swiz_idx.saturating_mul(elem)))
             else {
                 continue;
             };
+            let Some(tiled_end) = tiled_off.checked_add(elem) else {
+                continue;
+            };
             if encode_to_tiled {
-                if lin_off + elem <= src.len() && tiled_off + elem <= out.len() {
-                    out[tiled_off..tiled_off + elem].copy_from_slice(&src[lin_off..lin_off + elem]);
+                if lin_end <= src.len() && tiled_end <= out.len() {
+                    out[tiled_off..tiled_end].copy_from_slice(&src[lin_off..lin_end]);
                 }
-            } else if tiled_off + elem <= src.len() && lin_off + elem <= out.len() {
-                out[lin_off..lin_off + elem].copy_from_slice(&src[tiled_off..tiled_off + elem]);
+            } else if tiled_end <= src.len() && lin_end <= out.len() {
+                out[lin_off..lin_end].copy_from_slice(&src[tiled_off..tiled_end]);
             }
         }
     }

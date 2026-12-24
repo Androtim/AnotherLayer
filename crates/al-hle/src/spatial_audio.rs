@@ -30,6 +30,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const DEFAULT_SPEED_OF_SOUND_MPS: f32 = 343.0;
 /// Maximum interaural time difference across a human head (`0.65 ms`).
 pub const MAX_ITD_SECONDS: f32 = 0.000_65;
+/// Maximum simultaneous active 3D emitters in [`SpatialAudioEngine`].
+pub const MAX_SPATIAL_EMITTERS: usize = 256;
+/// Maximum mono PCM buffer length per spatial emitter (60 seconds at 48 kHz).
+pub const MAX_EMITTER_PCM_SAMPLES: usize = 48_000 * 60;
+/// Maximum frames mixed in a single `mix_frames` quantum.
+pub const MAX_SPATIAL_MIX_QUANTUM_FRAMES: usize = 65_536;
+/// Maximum pending interleaved stereo samples queued for an [`AudioSink`].
+const MAX_PENDING_SINK_SAMPLES: usize = 262_144 * AUDIO_MIXER_CHANNELS;
+/// Upper bound on linear emitter gain to prevent float overflow / NaN accumulation.
+const MAX_EMITTER_GAIN: f32 = 1024.0;
+/// Minimum clamped speed of sound (`m/s`).
+const MIN_SPEED_OF_SOUND_MPS: f32 = 50.0;
+/// Maximum clamped speed of sound (`m/s`).
+const MAX_SPEED_OF_SOUND_MPS: f32 = 10_000.0;
 /// Fractional ITD ring capacity per emitter in samples (must exceed `MAX_ITD_SECONDS * 48000`).
 const ITD_DELAY_RING_LEN: usize = 64;
 
@@ -135,16 +149,16 @@ impl ActiveSpatialEmitter {
     }
 
     fn read_itd_delayed(&self, delay_samples: f32) -> f32 {
-        let clamped = delay_samples.clamp(0.0, (ITD_DELAY_RING_LEN - 2) as f32);
-        let d0 = clamped.floor() as usize;
-        let frac = clamped - (d0 as f32);
+        let clamped = sanitize(delay_samples).clamp(0.0, (ITD_DELAY_RING_LEN - 2) as f32);
+        let d0 = (clamped.floor() as usize).min(ITD_DELAY_RING_LEN - 2);
+        let frac = (clamped - (d0 as f32)).clamp(0.0, 1.0);
         // Most recent sample is at (itd_write_idx + len - 1) % len
         let latest = (self.itd_write_idx + ITD_DELAY_RING_LEN - 1) % ITD_DELAY_RING_LEN;
         let i0 = (latest + ITD_DELAY_RING_LEN - d0) % ITD_DELAY_RING_LEN;
         let i1 = (i0 + ITD_DELAY_RING_LEN - 1) % ITD_DELAY_RING_LEN;
-        let s0 = self.itd_ring[i0];
-        let s1 = self.itd_ring[i1];
-        s0 + (s1 - s0) * frac
+        let s0 = sanitize(self.itd_ring[i0]);
+        let s1 = sanitize(self.itd_ring[i1]);
+        sanitize(s0 + (s1 - s0) * frac)
     }
 }
 
@@ -163,16 +177,16 @@ impl CombFilter {
         Self {
             buf: vec![0.0; delay_samples.max(1)],
             idx: 0,
-            feedback: feedback.clamp(0.0, 0.96),
-            damp: damp.clamp(0.0, 0.95),
+            feedback: sanitize(feedback).clamp(0.0, 0.96),
+            damp: sanitize(damp).clamp(0.0, 0.95),
             lp_state: 0.0,
         }
     }
 
     fn process(&mut self, input: f32) -> f32 {
-        let out = self.buf[self.idx];
-        self.lp_state = out * (1.0 - self.damp) + self.lp_state * self.damp;
-        self.buf[self.idx] = sanitize(input + self.lp_state * self.feedback);
+        let out = sanitize(self.buf[self.idx]);
+        self.lp_state = sanitize(out * (1.0 - self.damp) + self.lp_state * self.damp);
+        self.buf[self.idx] = sanitize(sanitize(input) + self.lp_state * self.feedback);
         self.idx = (self.idx + 1) % self.buf.len();
         out
     }
@@ -191,16 +205,16 @@ impl AllpassFilter {
         Self {
             buf: vec![0.0; delay_samples.max(1)],
             idx: 0,
-            coeff: coeff.clamp(-0.9, 0.9),
+            coeff: sanitize(coeff).clamp(-0.9, 0.9),
         }
     }
 
     fn process(&mut self, input: f32) -> f32 {
-        let delayed = self.buf[self.idx];
-        let v = sanitize(input + self.coeff * delayed);
+        let delayed = sanitize(self.buf[self.idx]);
+        let v = sanitize(sanitize(input) + self.coeff * delayed);
         self.buf[self.idx] = v;
         self.idx = (self.idx + 1) % self.buf.len();
-        -self.coeff * v + delayed
+        sanitize(-self.coeff * v + delayed)
     }
 }
 
@@ -239,12 +253,14 @@ impl SchroederReverbBus {
             ],
             allpass_l: [AllpassFilter::new(241, 0.5), AllpassFilter::new(83, 0.5)],
             allpass_r: [AllpassFilter::new(257, 0.5), AllpassFilter::new(97, 0.5)],
-            wet_level: wet_level.clamp(0.0, 2.0),
+            wet_level: sanitize(wet_level).clamp(0.0, 2.0),
         }
     }
 
     /// Processes one stereo reverb-send input frame `(in_l, in_r)` and returns wet `(out_l, out_r)`.
     pub fn process_frame(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        let in_l = sanitize(in_l);
+        let in_r = sanitize(in_r);
         let mut sum_l = 0.0f32;
         let mut sum_r = 0.0f32;
         for c in &mut self.combs_l {
@@ -253,15 +269,18 @@ impl SchroederReverbBus {
         for c in &mut self.combs_r {
             sum_r += c.process(in_r);
         }
-        sum_l *= 0.25;
-        sum_r *= 0.25;
+        sum_l = sanitize(sum_l * 0.25);
+        sum_r = sanitize(sum_r * 0.25);
         for ap in &mut self.allpass_l {
             sum_l = ap.process(sum_l);
         }
         for ap in &mut self.allpass_r {
             sum_r = ap.process(sum_r);
         }
-        (sum_l * self.wet_level, sum_r * self.wet_level)
+        (
+            sanitize(sum_l * self.wet_level),
+            sanitize(sum_r * self.wet_level),
+        )
     }
 }
 
@@ -323,7 +342,21 @@ impl SpatialAudioEngine {
 
     /// Updates the 3D listener pose and velocity.
     pub fn set_listener(&mut self, listener: AudioListener3D) {
-        self.listener = listener;
+        let speed = if listener.speed_of_sound_mps.is_finite() && listener.speed_of_sound_mps > 0.0
+        {
+            listener
+                .speed_of_sound_mps
+                .clamp(MIN_SPEED_OF_SOUND_MPS, MAX_SPEED_OF_SOUND_MPS)
+        } else {
+            DEFAULT_SPEED_OF_SOUND_MPS
+        };
+        self.listener = AudioListener3D {
+            position: sanitize_vec3(listener.position),
+            forward: sanitize_vec3(listener.forward),
+            up: sanitize_vec3(listener.up),
+            velocity: sanitize_vec3(listener.velocity),
+            speed_of_sound_mps: speed,
+        };
     }
 
     /// Returns the active 3D listener pose and velocity.
@@ -343,17 +376,42 @@ impl SpatialAudioEngine {
                 "spatial emitter mono PCM buffer must not be empty",
             ));
         }
-        let handle = SpatialEmitterHandle(self.next_emitter_id);
-        self.next_emitter_id += 1;
+        if desc.pcm_mono.len() > MAX_EMITTER_PCM_SAMPLES {
+            return Err(AlError::invalid_input(
+                "hle::spatial_audio",
+                format!(
+                    "spatial emitter PCM length {} exceeds max {MAX_EMITTER_PCM_SAMPLES}",
+                    desc.pcm_mono.len()
+                ),
+            ));
+        }
+        if self.emitters.len() >= MAX_SPATIAL_EMITTERS {
+            return Err(AlError::invalid_input(
+                "hle::spatial_audio",
+                format!("spatial emitter limit {MAX_SPATIAL_EMITTERS} reached"),
+            ));
+        }
+        let mut id = self.next_emitter_id;
+        if id == 0 {
+            id = 1;
+        }
+        while self.emitters.contains_key(&SpatialEmitterHandle(id)) {
+            id = id.wrapping_add(1);
+            if id == 0 {
+                id = 1;
+            }
+        }
+        let handle = SpatialEmitterHandle(id);
+        self.next_emitter_id = id.wrapping_add(1).max(1);
         let ref_d = if desc.ref_distance.is_finite() {
-            desc.ref_distance.max(0.01)
+            desc.ref_distance.clamp(0.01, 1e6)
         } else {
             1.0
         };
         let max_d = if desc.max_distance.is_finite() {
-            desc.max_distance.max(ref_d)
+            desc.max_distance.clamp(ref_d, 1e7)
         } else {
-            100.0
+            ref_d.max(100.0)
         };
         self.emitters.insert(
             handle,
@@ -363,14 +421,14 @@ impl SpatialAudioEngine {
                 position: sanitize_vec3(desc.position),
                 velocity: sanitize_vec3(desc.velocity),
                 gain: if desc.gain.is_finite() {
-                    desc.gain.max(0.0)
+                    desc.gain.clamp(0.0, MAX_EMITTER_GAIN)
                 } else {
                     0.0
                 },
                 ref_distance: ref_d,
                 max_distance: max_d,
                 rolloff_factor: if desc.rolloff_factor.is_finite() {
-                    desc.rolloff_factor.max(0.0)
+                    desc.rolloff_factor.clamp(0.0, 1000.0)
                 } else {
                     1.0
                 },
@@ -407,7 +465,7 @@ impl SpatialAudioEngine {
         em.position = sanitize_vec3(params.position);
         em.velocity = sanitize_vec3(params.velocity);
         em.gain = if params.gain.is_finite() {
-            params.gain.max(0.0)
+            params.gain.clamp(0.0, MAX_EMITTER_GAIN)
         } else {
             0.0
         };
@@ -432,40 +490,61 @@ impl SpatialAudioEngine {
         em: &ActiveSpatialEmitter,
     ) -> (f32, f32, f32, f32, f32, f32) {
         let (_, _, right) = listener.basis();
-        let delta = [
-            em.position[0] - listener.position[0],
-            em.position[1] - listener.position[1],
-            em.position[2] - listener.position[2],
-        ];
-        let dist = dot3(delta, delta).sqrt();
-        let d_clamped = dist.clamp(em.ref_distance, em.max_distance);
-        let denom = (em.ref_distance + em.rolloff_factor * (d_clamped - em.ref_distance)).max(1e-5);
-        let attenuation = (em.ref_distance / denom).clamp(0.0, 1.0);
+        let dx = f64::from(sanitize(em.position[0])) - f64::from(sanitize(listener.position[0]));
+        let dy = f64::from(sanitize(em.position[1])) - f64::from(sanitize(listener.position[1]));
+        let dz = f64::from(sanitize(em.position[2])) - f64::from(sanitize(listener.position[2]));
+        let dist_f64 = (dx * dx + dy * dy + dz * dz).sqrt();
+        let ref_d = em.ref_distance.max(0.01);
+        let max_d = em.max_distance.max(ref_d);
+        let dist = if dist_f64.is_finite() {
+            dist_f64.min(f64::from(max_d)) as f32
+        } else {
+            max_d
+        };
+        let d_clamped = dist.clamp(ref_d, max_d);
+        let denom = sanitize(ref_d + em.rolloff_factor * (d_clamped - ref_d)).max(1e-5);
+        let attenuation = sanitize(ref_d / denom).clamp(0.0, 1.0);
 
-        let dir = if dist > 1e-6 {
-            [delta[0] / dist, delta[1] / dist, delta[2] / dist]
+        let dir = if dist_f64 > 1e-6 && dist_f64.is_finite() {
+            [
+                sanitize((dx / dist_f64) as f32),
+                sanitize((dy / dist_f64) as f32),
+                sanitize((dz / dist_f64) as f32),
+            ]
         } else {
             [0.0, 0.0, -1.0]
         };
-        let pan_sin = dot3(dir, right).clamp(-1.0, 1.0);
+        let pan_sin = sanitize(dot3(dir, right)).clamp(-1.0, 1.0);
 
         // Equal-power azimuth pan + gentle head-shadowing ILD curve ensuring > 12 dB off-axis
         let theta = (pan_sin + 1.0) * std::f32::consts::FRAC_PI_4;
-        let shadow_r = (0.5 - 0.5 * pan_sin).powf(0.45);
-        let shadow_l = (0.5 + 0.5 * pan_sin).powf(0.45);
-        let eff_gain = em.gain * attenuation;
-        let gain_l = eff_gain * theta.cos() * (1.0 - 0.35 * shadow_r);
-        let gain_r = eff_gain * theta.sin() * (1.0 - 0.35 * shadow_l);
+        let shadow_r = (0.5 - 0.5 * pan_sin).max(0.0).powf(0.45);
+        let shadow_l = (0.5 + 0.5 * pan_sin).max(0.0).powf(0.45);
+        let eff_gain = sanitize(em.gain * attenuation).clamp(0.0, MAX_EMITTER_GAIN);
+        let gain_l = sanitize(eff_gain * theta.cos() * (1.0 - 0.35 * shadow_r));
+        let gain_r = sanitize(eff_gain * theta.sin() * (1.0 - 0.35 * shadow_l));
 
-        let itd_samples = pan_sin.abs() * MAX_ITD_SECONDS * (AUDIO_MIXER_SAMPLE_RATE_HZ as f32);
+        let itd_samples =
+            sanitize(pan_sin.abs() * MAX_ITD_SECONDS * (AUDIO_MIXER_SAMPLE_RATE_HZ as f32))
+                .clamp(0.0, (ITD_DELAY_RING_LEN - 2) as f32);
 
-        let c = listener.speed_of_sound_mps.max(50.0);
+        let c = if listener.speed_of_sound_mps.is_finite() && listener.speed_of_sound_mps > 0.0 {
+            listener
+                .speed_of_sound_mps
+                .clamp(MIN_SPEED_OF_SOUND_MPS, MAX_SPEED_OF_SOUND_MPS)
+        } else {
+            DEFAULT_SPEED_OF_SOUND_MPS
+        };
         let max_v = 0.9 * c;
-        let v_l_toward = dot3(listener.velocity, dir).clamp(-max_v, max_v);
-        let v_e_toward = (-dot3(em.velocity, dir)).clamp(-max_v, max_v);
+        let v_l_toward = sanitize(dot3(sanitize_vec3(listener.velocity), dir)).clamp(-max_v, max_v);
+        let v_e_toward = sanitize(-dot3(sanitize_vec3(em.velocity), dir)).clamp(-max_v, max_v);
         let num = c + em.doppler_factor * v_l_toward;
         let den = (c - em.doppler_factor * v_e_toward).max(0.05 * c);
-        let pitch_ratio = (num / den).clamp(0.25, 4.0);
+        let pitch_ratio = if num.is_finite() && den.is_finite() && den > 0.0 {
+            (num / den).clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
 
         (
             attenuation,
@@ -485,6 +564,7 @@ impl SpatialAudioEngine {
         frame_count: usize,
         recorder: Option<&FlightRecorder>,
     ) -> SpatialMixStats {
+        let frame_count = frame_count.min(MAX_SPATIAL_MIX_QUANTUM_FRAMES);
         let mut dry_buf = vec![0.0f32; frame_count * AUDIO_MIXER_CHANNELS];
         let mut send_buf = vec![0.0f32; frame_count * AUDIO_MIXER_CHANNELS];
         let active_emitters_before = self.emitters.len();
@@ -497,6 +577,9 @@ impl SpatialAudioEngine {
             if total_frames == 0 {
                 finished.push(handle);
                 continue;
+            }
+            if !em.cursor_frames.is_finite() || em.cursor_frames < 0.0 {
+                em.cursor_frames = 0.0;
             }
             let (_, pan_sin, gain_l, gain_r, itd_samples, pitch_ratio) =
                 Self::evaluate_spatial_params(&listener, em);
@@ -519,12 +602,12 @@ impl SpatialAudioEngine {
                 };
 
                 let dst = frame_idx * 2;
-                let out_l = s_l * gain_l;
-                let out_r = s_r * gain_r;
-                dry_buf[dst] += out_l;
-                dry_buf[dst + 1] += out_r;
-                send_buf[dst] += out_l * send_gain;
-                send_buf[dst + 1] += out_r * send_gain;
+                let out_l = sanitize(s_l * gain_l);
+                let out_r = sanitize(s_r * gain_r);
+                dry_buf[dst] = sanitize(dry_buf[dst] + out_l);
+                dry_buf[dst + 1] = sanitize(dry_buf[dst + 1] + out_r);
+                send_buf[dst] = sanitize(send_buf[dst] + out_l * send_gain);
+                send_buf[dst + 1] = sanitize(send_buf[dst + 1] + out_r * send_gain);
 
                 em.cursor_frames += step;
                 if em.looping && em.cursor_frames >= (total_frames as f64) {
@@ -663,8 +746,23 @@ impl SpatialAudioEngine {
         if avail > 0 {
             let mut scratch = vec![0.0f32; avail * AUDIO_MIXER_CHANNELS];
             let popped = self.read_output_frames(&mut scratch);
-            self.pending_sink_samples
-                .extend(&scratch[..popped * AUDIO_MIXER_CHANNELS]);
+            let popped_samples = popped * AUDIO_MIXER_CHANNELS;
+            if self
+                .pending_sink_samples
+                .len()
+                .saturating_add(popped_samples)
+                > MAX_PENDING_SINK_SAMPLES
+            {
+                let overflow = self
+                    .pending_sink_samples
+                    .len()
+                    .saturating_add(popped_samples)
+                    .saturating_sub(MAX_PENDING_SINK_SAMPLES);
+                let drop_aligned = (overflow / AUDIO_MIXER_CHANNELS) * AUDIO_MIXER_CHANNELS;
+                let drop_count = drop_aligned.min(self.pending_sink_samples.len());
+                self.pending_sink_samples.drain(..drop_count);
+            }
+            self.pending_sink_samples.extend(&scratch[..popped_samples]);
         }
         if !self.pending_sink_samples.is_empty() {
             let slice = self.pending_sink_samples.make_contiguous();
@@ -675,8 +773,10 @@ impl SpatialAudioEngine {
                     format!("AudioSink write failed: {err}"),
                 )
             })?;
-            self.pending_sink_samples
-                .drain(..accepted * AUDIO_MIXER_CHANNELS);
+            let drain_samples = accepted
+                .saturating_mul(AUDIO_MIXER_CHANNELS)
+                .min(self.pending_sink_samples.len());
+            self.pending_sink_samples.drain(..drain_samples);
         }
         Ok(stats)
     }
@@ -745,31 +845,39 @@ fn normalize_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
 /// 4-point Catmull-Rom cubic interpolation for artifact-free Doppler pitch shifting.
 fn sample_cubic_catmull_rom(buf: &[f32], pos: f64, looping: bool) -> f32 {
     let n = buf.len();
-    if n == 0 {
+    if n == 0 || !pos.is_finite() {
         return 0.0;
     }
+    let pos = if looping {
+        pos.rem_euclid(n as f64)
+    } else if pos < -2.0 || pos > (n as f64) + 2.0 {
+        return 0.0;
+    } else {
+        pos
+    };
     let idx_f = pos.floor();
-    let t = (pos - idx_f) as f32;
-    let i1 = idx_f as isize;
-    let fetch = |idx: isize| -> f32 {
+    let t = sanitize((pos - idx_f) as f32).clamp(0.0, 1.0);
+    let i1 = idx_f as i64;
+    let n_i64 = n as i64;
+    let fetch = |idx: i64| -> f32 {
         if looping {
-            let m = idx.rem_euclid(n as isize) as usize;
+            let m = idx.rem_euclid(n_i64) as usize;
             sanitize(buf[m])
-        } else if idx >= 0 && (idx as usize) < n {
+        } else if idx >= 0 && idx < n_i64 {
             sanitize(buf[idx as usize])
         } else {
             0.0
         }
     };
-    let y0 = fetch(i1 - 1);
+    let y0 = fetch(i1.saturating_sub(1));
     let y1 = fetch(i1);
-    let y2 = fetch(i1 + 1);
-    let y3 = fetch(i1 + 2);
+    let y2 = fetch(i1.saturating_add(1));
+    let y3 = fetch(i1.saturating_add(2));
     let a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
     let a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
     let a2 = -0.5 * y0 + 0.5 * y2;
     let a3 = y1;
-    ((a0 * t + a1) * t + a2) * t + a3
+    sanitize(((a0 * t + a1) * t + a2) * t + a3)
 }
 
 #[cfg(test)]

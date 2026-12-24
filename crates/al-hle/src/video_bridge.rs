@@ -11,6 +11,29 @@ use al_core::{
 use std::collections::{BTreeMap, VecDeque};
 
 const BINK_DLL: &str = "Bink2Scarlett.dll";
+/// Maximum supported video width or height in pixels (8K class).
+pub const MAX_VIDEO_DIM: u32 = 8_192;
+/// Maximum decoded RGBA8 frame size in bytes (160 MiB; covers 8K 7680x4320x4).
+pub const MAX_VIDEO_RGBA_BYTES: usize = 160 * 1024 * 1024;
+/// Maximum simultaneous open Bink video sessions.
+pub const MAX_BINK_SESSIONS: usize = 128;
+/// Maximum decoded frames buffered per session PTS queue.
+pub const MAX_QUEUED_VIDEO_FRAMES: usize = 64;
+/// Maximum active async worker threads tracked by [`VideoBridgeRuntime`].
+const MAX_BINK_ASYNC_THREADS: usize = 16;
+/// Maximum stored session label length in bytes.
+const MAX_BINK_LABEL_BYTES: usize = 256;
+
+fn truncate_label(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
 
 /// Opaque handle to an open Bink video playback session (`HBINK`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -137,19 +160,37 @@ pub fn bt709_studio_yuv_to_rgba8(y: u8, u: u8, v: u8) -> [u8; 4] {
     [r, g, b, 255]
 }
 
-fn validate_420_dimensions(width: u32, height: u32) -> Result<(usize, usize), AlError> {
+fn validate_420_dimensions(width: u32, height: u32) -> Result<(usize, usize, usize), AlError> {
     if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
         return Err(AlError::invalid_input(
             "hle::video_bridge",
             format!("4:2:0 frame dimensions {width}x{height} must be non-zero and even"),
         ));
     }
-    Ok((width as usize, height as usize))
+    if width > MAX_VIDEO_DIM || height > MAX_VIDEO_DIM {
+        return Err(AlError::invalid_input(
+            "hle::video_bridge",
+            format!("4:2:0 frame dimensions {width}x{height} exceed max {MAX_VIDEO_DIM}"),
+        ));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let rgba_len = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| AlError::invalid_input("hle::video_bridge", "RGBA8 frame size overflow"))?;
+    if rgba_len > MAX_VIDEO_RGBA_BYTES {
+        return Err(AlError::invalid_input(
+            "hle::video_bridge",
+            format!("RGBA8 frame size {rgba_len} B exceeds max {MAX_VIDEO_RGBA_BYTES} B"),
+        ));
+    }
+    Ok((w, h, rgba_len))
 }
 
 /// Decodes a studio-range BT.709 `NV12` frame into tightly packed `RGBA8` (`width * height * 4`).
 pub fn decode_nv12_bt709_to_rgba8(frame: &Nv12Frame) -> Result<DecodedRgba8Frame, AlError> {
-    let (w, h) = validate_420_dimensions(frame.width, frame.height)?;
+    let (w, h, rgba_len) = validate_420_dimensions(frame.width, frame.height)?;
     if frame.y_stride < w || frame.uv_stride < w {
         return Err(AlError::invalid_input(
             "hle::video_bridge",
@@ -159,8 +200,14 @@ pub fn decode_nv12_bt709_to_rgba8(frame: &Nv12Frame) -> Result<DecodedRgba8Frame
             ),
         ));
     }
-    let min_y_len = frame.y_stride.saturating_mul(h);
-    let min_uv_len = frame.uv_stride.saturating_mul(h / 2);
+    let min_y_len = frame
+        .y_stride
+        .checked_mul(h)
+        .ok_or_else(|| AlError::invalid_input("hle::video_bridge", "NV12 Y stride overflow"))?;
+    let min_uv_len = frame
+        .uv_stride
+        .checked_mul(h / 2)
+        .ok_or_else(|| AlError::invalid_input("hle::video_bridge", "NV12 UV stride overflow"))?;
     if frame.y_plane.len() < min_y_len || frame.uv_plane.len() < min_uv_len {
         return Err(AlError::invalid_input(
             "hle::video_bridge",
@@ -168,7 +215,7 @@ pub fn decode_nv12_bt709_to_rgba8(frame: &Nv12Frame) -> Result<DecodedRgba8Frame
         ));
     }
 
-    let mut rgba8 = vec![0u8; w * h * 4];
+    let mut rgba8 = vec![0u8; rgba_len];
     for row in 0..h {
         let y_row = &frame.y_plane[row * frame.y_stride..row * frame.y_stride + w];
         let uv_row_off = (row / 2) * frame.uv_stride;
@@ -194,7 +241,7 @@ pub fn decode_nv12_bt709_to_rgba8(frame: &Nv12Frame) -> Result<DecodedRgba8Frame
 
 /// Decodes a studio-range BT.709 `YUV420p` frame into tightly packed `RGBA8`.
 pub fn decode_yuv420p_bt709_to_rgba8(frame: &Yuv420pFrame) -> Result<DecodedRgba8Frame, AlError> {
-    let (w, h) = validate_420_dimensions(frame.width, frame.height)?;
+    let (w, h, rgba_len) = validate_420_dimensions(frame.width, frame.height)?;
     let cw = w / 2;
     let ch = h / 2;
     if frame.y_stride < w || frame.u_stride < cw || frame.v_stride < cw {
@@ -203,9 +250,21 @@ pub fn decode_yuv420p_bt709_to_rgba8(frame: &Yuv420pFrame) -> Result<DecodedRgba
             "YUV420p stride smaller than active plane width",
         ));
     }
-    if frame.y_plane.len() < frame.y_stride.saturating_mul(h)
-        || frame.u_plane.len() < frame.u_stride.saturating_mul(ch)
-        || frame.v_plane.len() < frame.v_stride.saturating_mul(ch)
+    let min_y_len = frame
+        .y_stride
+        .checked_mul(h)
+        .ok_or_else(|| AlError::invalid_input("hle::video_bridge", "YUV420p Y stride overflow"))?;
+    let min_u_len = frame
+        .u_stride
+        .checked_mul(ch)
+        .ok_or_else(|| AlError::invalid_input("hle::video_bridge", "YUV420p U stride overflow"))?;
+    let min_v_len = frame
+        .v_stride
+        .checked_mul(ch)
+        .ok_or_else(|| AlError::invalid_input("hle::video_bridge", "YUV420p V stride overflow"))?;
+    if frame.y_plane.len() < min_y_len
+        || frame.u_plane.len() < min_u_len
+        || frame.v_plane.len() < min_v_len
     {
         return Err(AlError::invalid_input(
             "hle::video_bridge",
@@ -213,7 +272,7 @@ pub fn decode_yuv420p_bt709_to_rgba8(frame: &Yuv420pFrame) -> Result<DecodedRgba
         ));
     }
 
-    let mut rgba8 = vec![0u8; w * h * 4];
+    let mut rgba8 = vec![0u8; rgba_len];
     for row in 0..h {
         let y_row = &frame.y_plane[row * frame.y_stride..row * frame.y_stride + w];
         let u_row = &frame.u_plane[(row / 2) * frame.u_stride..(row / 2) * frame.u_stride + cw];
@@ -244,8 +303,8 @@ pub fn encode_rgba8_to_nv12_bt709(
     height: u32,
     pts_us: u64,
 ) -> Result<Nv12Frame, AlError> {
-    let (w, h) = validate_420_dimensions(width, height)?;
-    if rgba8.len() != w * h * 4 {
+    let (w, h, expected_rgba_len) = validate_420_dimensions(width, height)?;
+    if rgba8.len() != expected_rgba_len {
         return Err(AlError::invalid_input(
             "hle::video_bridge",
             format!(
@@ -324,7 +383,7 @@ struct BinkSessionState {
 }
 
 /// Stateful `Bink2Scarlett.dll` video playback bridge.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct VideoBridgeRuntime {
     next_id: u64,
     custom_allocator_set: bool,
@@ -332,6 +391,12 @@ pub struct VideoBridgeRuntime {
     sound_system_set: bool,
     async_threads_active: Vec<u32>,
     sessions: BTreeMap<BinkHandle, BinkSessionState>,
+}
+
+impl Default for VideoBridgeRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl VideoBridgeRuntime {
@@ -379,6 +444,14 @@ impl VideoBridgeRuntime {
 
     pub fn start_async_thread(&mut self, thread_index: u32, recorder: &FlightRecorder) -> bool {
         if !self.async_threads_active.contains(&thread_index) {
+            if self.async_threads_active.len() >= MAX_BINK_ASYNC_THREADS {
+                recorder.record_hle_call(
+                    BINK_DLL,
+                    "BinkStartAsyncThread",
+                    HleCallDisposition::Handled,
+                );
+                return false;
+            }
             self.async_threads_active.push(thread_index);
         }
         recorder.record_hle_call(
@@ -417,13 +490,44 @@ impl VideoBridgeRuntime {
                 "BinkOpen requires non-zero dimensions and total_frames",
             ));
         }
-        let handle = BinkHandle(self.next_id);
-        self.next_id += 1;
-        let label = opts.label.clone();
+        if opts.width > MAX_VIDEO_DIM || opts.height > MAX_VIDEO_DIM {
+            return Err(AlError::invalid_input(
+                "hle::video_bridge",
+                format!(
+                    "BinkOpen dimensions {}x{} exceed max {MAX_VIDEO_DIM}",
+                    opts.width, opts.height
+                ),
+            ));
+        }
+        if opts.fps_den == 0 {
+            return Err(AlError::invalid_input(
+                "hle::video_bridge",
+                "BinkOpen requires non-zero fps_den",
+            ));
+        }
+        if self.sessions.len() >= MAX_BINK_SESSIONS {
+            return Err(AlError::invalid_input(
+                "hle::video_bridge",
+                format!("BinkOpen active session cap {MAX_BINK_SESSIONS} reached"),
+            ));
+        }
+        let mut id = self.next_id;
+        if id == 0 {
+            id = 1;
+        }
+        while self.sessions.contains_key(&BinkHandle(id)) {
+            id = id.wrapping_add(1);
+            if id == 0 {
+                id = 1;
+            }
+        }
+        let handle = BinkHandle(id);
+        self.next_id = id.wrapping_add(1).max(1);
+        let label = truncate_label(&opts.label, MAX_BINK_LABEL_BYTES);
         self.sessions.insert(
             handle,
             BinkSessionState {
-                label: opts.label,
+                label: label.clone(),
                 width: opts.width,
                 height: opts.height,
                 current_frame: 1,
@@ -468,11 +572,19 @@ impl VideoBridgeRuntime {
                 format!("unknown BinkHandle {}", handle.0),
             )
         })?;
-        let y_bytes = u64::from(s.width) * u64::from(s.height);
+        let y_bytes = u64::from(s.width)
+            .checked_mul(u64::from(s.height))
+            .ok_or_else(|| AlError::invalid_input("hle::video_bridge", "Y plane size overflow"))?;
         let chroma_bytes = y_bytes / 4;
         let alpha_bytes = if s.has_alpha { y_bytes } else { 0 };
         let frame_count = 2u32;
-        let total = (y_bytes + chroma_bytes * 2 + alpha_bytes) * u64::from(frame_count);
+        let per_frame = y_bytes
+            .checked_add(chroma_bytes.saturating_mul(2))
+            .and_then(|v| v.checked_add(alpha_bytes))
+            .ok_or_else(|| AlError::invalid_input("hle::video_bridge", "frame buffer overflow"))?;
+        let total = per_frame
+            .checked_mul(u64::from(frame_count))
+            .ok_or_else(|| AlError::invalid_input("hle::video_bridge", "total buffer overflow"))?;
         recorder.record_hle_call(
             BINK_DLL,
             "BinkGetFrameBuffersInfo",
@@ -762,6 +874,15 @@ impl VideoBridgeRuntime {
                 ),
             ));
         }
+        if s.pts_queue.len() >= MAX_QUEUED_VIDEO_FRAMES {
+            return Err(AlError::invalid_input(
+                "hle::video_bridge",
+                format!(
+                    "video session {} PTS queue cap {MAX_QUEUED_VIDEO_FRAMES} reached",
+                    handle.0
+                ),
+            ));
+        }
 
         let sha = decoded.sha256_hex.clone();
         let pts_us = decoded.pts_us;
@@ -777,16 +898,14 @@ impl VideoBridgeRuntime {
         fields.insert("bink_handle".to_owned(), TelemetryValue::U64(handle.0));
         fields.insert("pts_us".to_owned(), TelemetryValue::U64(pts_us));
         fields.insert("sha256_hex".to_owned(), TelemetryValue::Str(sha.clone()));
+        let sha_short = sha.get(..16).unwrap_or(&sha);
         recorder.emit_event(
             SubsystemDomain::Hle,
             "hle.video_frame_decoded",
             None,
             format!(
-                "BT.709 decoded {}x{} pts={}us sha256={}",
-                s.width,
-                s.height,
-                pts_us,
-                &sha[..16]
+                "BT.709 decoded {}x{} pts={}us sha256={sha_short}",
+                s.width, s.height, pts_us
             ),
             fields,
         );

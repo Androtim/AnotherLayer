@@ -5,6 +5,12 @@ use crate::{discover_gamepads, EvdevCalibration, EvdevReader, XInputGamepad};
 use al_core::AlError;
 use std::path::Path;
 
+/// Maximum raw evdev events processed in a single poll batch before forcing a snapshot resync.
+pub const MAX_EVDEV_POLL_BATCH_EVENTS: usize = 4_096;
+/// Maximum discovered evdev device nodes examined per hotplug scan.
+#[cfg(any(target_os = "linux", test))]
+const MAX_EVDEV_DISCOVERED_DEVICES: usize = 64;
+
 #[derive(Debug)]
 struct Reports {
     tracker: EvdevGamepadTracker,
@@ -21,7 +27,10 @@ impl Reports {
         snapshot: impl FnOnce() -> Result<(EvdevGamepadTracker, EvdevCalibration), AlError>,
         mut on_report: impl FnMut(XInputGamepad),
     ) -> Result<usize, AlError> {
-        for event in events {
+        let truncated = events.len() > MAX_EVDEV_POLL_BATCH_EVENTS;
+        let batch = &events[..events.len().min(MAX_EVDEV_POLL_BATCH_EVENTS)];
+        let mut resynced = false;
+        for event in batch {
             if self.dropped {
                 if (event.event_type, event.code) != (EV_SYN, SYN_REPORT) {
                     continue;
@@ -30,6 +39,7 @@ impl Reports {
                 self.dropped = false;
                 on_report(self.calibration.map(&self.tracker.state()));
                 // The snapshot is newer than the whole batch, including events after this sync.
+                resynced = true;
                 break;
             }
             if (event.event_type, event.code) == (EV_SYN, SYN_DROPPED) {
@@ -47,7 +57,56 @@ impl Reports {
                 }
             }
         }
-        Ok(events.len())
+        if truncated && !resynced {
+            self.dropped = true;
+            self.has_input = false;
+        }
+        Ok(batch.len())
+    }
+}
+
+/// Cross-platform report accumulator wrapping the evdev `SYN_REPORT` / `SYN_DROPPED`
+/// state machine so callers and tests can drive calibrated reports without `/dev/input`.
+#[derive(Debug)]
+pub struct EvdevReportAccumulator {
+    reports: Reports,
+}
+
+impl EvdevReportAccumulator {
+    #[must_use]
+    pub fn new(tracker: EvdevGamepadTracker, calibration: EvdevCalibration) -> Self {
+        Self {
+            reports: Reports {
+                tracker,
+                calibration,
+                dropped: false,
+                has_input: false,
+            },
+        }
+    }
+
+    pub fn consume(
+        &mut self,
+        events: &[LinuxInputEvent],
+        snapshot: impl FnOnce() -> Result<(EvdevGamepadTracker, EvdevCalibration), AlError>,
+        on_report: impl FnMut(XInputGamepad),
+    ) -> Result<usize, AlError> {
+        self.reports.consume(events, snapshot, on_report)
+    }
+
+    #[must_use]
+    pub fn state(&self) -> XInputGamepad {
+        self.reports.calibration.map(&self.reports.tracker.state())
+    }
+
+    #[must_use]
+    pub fn calibration(&self) -> &EvdevCalibration {
+        &self.reports.calibration
+    }
+
+    #[must_use]
+    pub const fn is_dropped(&self) -> bool {
+        self.reports.dropped
     }
 }
 
@@ -226,11 +285,16 @@ mod live {
             }
             #[cfg(not(target_os = "linux"))]
             {
+                if index >= XINPUT_MAX_SLOTS {
+                    return;
+                }
                 let index = index as u32;
                 if !input.is_connected(index) {
                     input.set_connected(index, true);
                 }
-                self.packet = input.push_input(index, state).unwrap();
+                if let Ok(packet) = input.push_input(index, state) {
+                    self.packet = packet;
+                }
             }
         }
     }
@@ -360,12 +424,15 @@ mod live {
             {
                 return;
             }
-            self.next_scan = Some(now + Duration::from_secs(1));
+            self.next_scan = now.checked_add(Duration::from_secs(1));
             // Only keep failures from the most recent scan. Disappearing nodes and
             // successful binds reset suppression, even if an event number is reused.
             #[cfg(target_os = "linux")]
             let previous = std::mem::take(&mut self.failures);
-            for info in (self.discover)() {
+            for info in (self.discover)()
+                .into_iter()
+                .take(MAX_EVDEV_DISCOVERED_DEVICES)
+            {
                 let Some(index) = self.slots.iter().position(Option::is_none) else {
                     break;
                 };
@@ -388,7 +455,9 @@ mod live {
                                     info.node.display()
                                 ));
                             }
-                            self.failures.insert(info.event_number, reason);
+                            if self.failures.len() < MAX_EVDEV_DISCOVERED_DEVICES {
+                                self.failures.insert(info.event_number, reason);
+                            }
                         }
                         #[cfg(not(target_os = "linux"))]
                         let _ = reason;
