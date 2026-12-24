@@ -280,7 +280,7 @@ fn decode_ico_dib(entry: &[u8]) -> Result<DecodedImage, i32> {
 }
 
 /// Decodes all entries of an ICO (type 1) or CUR (type 2) container into `32bppBGRA` frames.
-pub(crate) fn decode_ico(data: &[u8]) -> Result<Vec<DecodedImage>, i32> {
+pub fn decode_ico(data: &[u8]) -> Result<Vec<DecodedImage>, i32> {
     if data.len() > crate::wic_com::WIC_MAX_INPUT_BYTES {
         return Err(E_OUTOFMEMORY);
     }
@@ -750,7 +750,7 @@ fn decompress_tiff_lzw(src: &[u8], expected_len: usize) -> Result<Vec<u8>, i32> 
                     cur = prefix[usize::from(cur)];
                 }
                 k = first_char[usize::from(code)];
-            } else if code == next_code {
+            } else if code == next_code && next_code < 4095 {
                 k = first_char[usize::from(prev)];
                 stack[0] = k;
                 stack_len = 1;
@@ -828,6 +828,10 @@ fn undo_horizontal_predictor(
     bps: u16,
     le: bool,
 ) -> Result<(), i32> {
+    let needed = rows.checked_mul(row_bytes).ok_or(WINCODEC_ERR_BADIMAGE)?;
+    if buf.len() < needed {
+        return Err(WINCODEC_ERR_BADIMAGE);
+    }
     match bps {
         8 => {
             for r in 0..rows {
@@ -839,7 +843,12 @@ fn undo_horizontal_predictor(
             Ok(())
         }
         16 => {
-            let total_samples = row_width_px * samples;
+            let total_samples = row_width_px
+                .checked_mul(samples)
+                .ok_or(WINCODEC_ERR_BADIMAGE)?;
+            if total_samples.checked_mul(2).map_or(true, |b| b > row_bytes) {
+                return Err(WINCODEC_ERR_BADIMAGE);
+            }
             for r in 0..rows {
                 let row = &mut buf[r * row_bytes..(r + 1) * row_bytes];
                 for s in samples..total_samples {
@@ -932,6 +941,7 @@ fn decode_tiff_page(
     data: &[u8],
     le: bool,
     tags: &TiffTags,
+    decompressed_budget: &mut usize,
 ) -> Result<(DecodedImage, f64, f64), i32> {
     let width = tags.width.ok_or(WINCODEC_ERR_BADHEADER)?;
     let height = tags.height.ok_or(WINCODEC_ERR_BADHEADER)?;
@@ -1076,6 +1086,18 @@ fn decode_tiff_page(
     if total_samples_bytes > WIC_MAX_DECODED_BYTES {
         return Err(E_OUTOFMEMORY);
     }
+    if is_tiled {
+        let total_tile_bytes = chunk_row_bytes
+            .checked_mul(chunk_h)
+            .and_then(|tile_bytes| tile_bytes.checked_mul(expected_chunks))
+            .ok_or(E_OUTOFMEMORY)?;
+        if decompressed_budget
+            .checked_add(total_tile_bytes)
+            .map_or(true, |b| b > WIC_MAX_DECODED_BYTES.saturating_mul(2))
+        {
+            return Err(E_OUTOFMEMORY);
+        }
+    }
     let mut assembled = vec![0u8; total_samples_bytes];
 
     let planes = if tags.planar_config == 1 { 1 } else { spp };
@@ -1094,6 +1116,12 @@ fn decode_tiff_page(
                 .checked_mul(actual_chunk_h)
                 .ok_or(E_OUTOFMEMORY)?;
             if expected_len > WIC_MAX_DECODED_BYTES {
+                return Err(E_OUTOFMEMORY);
+            }
+            *decompressed_budget = decompressed_budget
+                .checked_add(expected_len)
+                .ok_or(E_OUTOFMEMORY)?;
+            if *decompressed_budget > WIC_MAX_DECODED_BYTES.saturating_mul(2) {
                 return Err(E_OUTOFMEMORY);
             }
 
@@ -1216,7 +1244,7 @@ fn decode_tiff_page(
 }
 
 /// Decodes all pages of a TIFF container along with per-page `(dpi_x, dpi_y)`.
-pub(crate) fn decode_tiff_with_dpi(data: &[u8]) -> Result<Vec<(DecodedImage, f64, f64)>, i32> {
+pub fn decode_tiff_with_dpi(data: &[u8]) -> Result<Vec<(DecodedImage, f64, f64)>, i32> {
     if data.len() > crate::wic_com::WIC_MAX_INPUT_BYTES {
         return Err(E_OUTOFMEMORY);
     }
@@ -1239,6 +1267,7 @@ pub(crate) fn decode_tiff_with_dpi(data: &[u8]) -> Result<Vec<(DecodedImage, f64
     let mut visited = BTreeSet::new();
     let mut pages = Vec::new();
     let mut cumulative_bytes = 0usize;
+    let mut decompressed_budget = 0usize;
 
     while ifd_off != 0 {
         if pages.len() >= TIFF_MAX_PAGES {
@@ -1248,7 +1277,7 @@ pub(crate) fn decode_tiff_with_dpi(data: &[u8]) -> Result<Vec<(DecodedImage, f64
             return Err(WINCODEC_ERR_BADHEADER);
         }
         let (tags, next_ifd) = parse_ifd(&reader, ifd_off)?;
-        let (img, dpi_x, dpi_y) = decode_tiff_page(data, le, &tags)?;
+        let (img, dpi_x, dpi_y) = decode_tiff_page(data, le, &tags, &mut decompressed_budget)?;
         cumulative_bytes = cumulative_bytes
             .checked_add(img.pixels.len())
             .ok_or(E_OUTOFMEMORY)?;

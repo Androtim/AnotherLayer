@@ -24,6 +24,8 @@ pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 /// Maximum allowed guest path length in bytes (matching Win32 extended path cap).
 pub const MAX_VFS_PATH_LEN: usize = 32_767;
+/// Maximum single `read_file` / `read_file_at` buffer allocation (256 MiB).
+pub const MAX_VFS_READ_BYTES: usize = 256 * 1024 * 1024;
 const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
 
 /// Opaque Win64-compatible virtual file handle.
@@ -339,11 +341,11 @@ impl VfsRouter {
         }
 
         let mut normalized = guest_path.replace('\\', "/");
-        if normalized.starts_with("//") {
+        if normalized.starts_with("//") || is_nt_namespace_prefix(&normalized) {
             return Err(AlError::new(
                 ErrorKind::PolicyViolation,
                 "hle::vfs",
-                format!("mixed-slash UNC or device path `{guest_path}` rejected"),
+                format!("UNC or NT device path `{guest_path}` rejected"),
             ));
         }
         let has_drive_prefix = normalized.len() >= 2
@@ -365,11 +367,11 @@ impl VfsRouter {
                 }
                 let cwd_norm = cwd.replace('\\', "/");
                 let cwd_trim = cwd_norm.trim_end_matches('/');
-                if cwd_trim.starts_with("//") {
+                if cwd_trim.starts_with("//") || is_nt_namespace_prefix(cwd_trim) {
                     return Err(AlError::new(
                         ErrorKind::PolicyViolation,
                         "hle::vfs",
-                        "UNC or device guest_cwd rejected",
+                        "UNC or NT device guest_cwd rejected",
                     ));
                 }
                 if !cwd_trim.is_empty() {
@@ -612,8 +614,10 @@ impl VfsRouter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pos = guard.cursor;
+        let remaining = guard.size.saturating_sub(pos);
+        let alloc_len = max_bytes.min(remaining.min(MAX_VFS_READ_BYTES as u64) as usize);
         guard.file.seek(SeekFrom::Start(pos))?;
-        let mut buf = vec![0u8; max_bytes];
+        let mut buf = vec![0u8; alloc_len];
         let n = read_exact_or_eof(&mut guard.file, &mut buf)?;
         buf.truncate(n);
         guard.cursor = guard.cursor.saturating_add(n as u64);
@@ -643,17 +647,20 @@ impl VfsRouter {
     ) -> Result<Vec<u8>, AlError> {
         let start = Instant::now();
         let entry = self.lookup_entry(handle)?;
-        let mut buf = vec![0u8; max_bytes];
-        let n = {
+        let (mut buf, n) = {
             let mut guard = entry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _ = (&guard.guest_path, &guard.host_path);
+            let remaining = guard.size.saturating_sub(offset);
+            let alloc_len = max_bytes.min(remaining.min(MAX_VFS_READ_BYTES as u64) as usize);
+            let mut buf = vec![0u8; alloc_len];
             let saved_cursor = guard.cursor;
             guard.file.seek(SeekFrom::Start(offset))?;
             let read_res = read_exact_or_eof(&mut guard.file, &mut buf);
             let _ = guard.file.seek(SeekFrom::Start(saved_cursor));
-            read_res?
+            let n = read_res?;
+            (buf, n)
         };
         buf.truncate(n);
 
@@ -915,6 +922,16 @@ fn metadata_to_attr_data(meta: &fs::Metadata) -> VfsFileAttributeData {
 
 /// Splits a Win32 search pattern into `(guest_dir, wildcard_pattern)`.
 pub fn split_guest_dir_and_pattern(raw_pattern: &str) -> Result<(String, String), AlError> {
+    if raw_pattern.len() > MAX_VFS_PATH_LEN {
+        return Err(AlError::new(
+            ErrorKind::PolicyViolation,
+            "hle::vfs",
+            format!(
+                "FindFirstFile pattern length {} exceeds limit {MAX_VFS_PATH_LEN}",
+                raw_pattern.len()
+            ),
+        ));
+    }
     let norm = raw_pattern.trim().replace('\\', "/");
     if norm.is_empty() || norm.contains('\0') {
         return Err(AlError::invalid_input(
@@ -929,6 +946,15 @@ pub fn split_guest_dir_and_pattern(raw_pattern: &str) -> Result<(String, String)
             format!("unmounted relative search pattern `{raw_pattern}` rejected"),
         ));
     };
+    if pat.contains(':')
+        || (!pat.is_empty() && pat != "." && pat.trim_matches(['.', ' ']).is_empty())
+    {
+        return Err(AlError::new(
+            ErrorKind::PolicyViolation,
+            "hle::vfs",
+            format!("unsafe search pattern `{raw_pattern}` rejected"),
+        ));
+    }
     let clean_dir = if dir.ends_with(':') {
         format!("{dir}/")
     } else if dir.is_empty() {
@@ -993,8 +1019,20 @@ fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> 
     Ok(total)
 }
 
+fn is_nt_namespace_prefix(norm_slash_path: &str) -> bool {
+    let Some(rest) = norm_slash_path.strip_prefix('/') else {
+        return false;
+    };
+    let first_seg = rest.split('/').next().unwrap_or("");
+    first_seg == "?"
+        || first_seg == "??"
+        || first_seg.eq_ignore_ascii_case("device")
+        || first_seg.eq_ignore_ascii_case("dosdevices")
+        || first_seg.eq_ignore_ascii_case("global??")
+}
+
 /// Returns `true` if a path segment refers to a reserved Win32 DOS device name
-/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`), accounting for
+/// (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM1`..`COM9`, `LPT1`..`LPT9`), accounting for
 /// ASCII case-insensitivity, extensions, and trailing dots/spaces.
 #[must_use]
 pub fn is_reserved_win32_device_name(seg: &str) -> bool {
@@ -1005,11 +1043,13 @@ pub fn is_reserved_win32_device_name(seg: &str) -> bool {
         .unwrap_or("")
         .trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
-    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || matches!(
-            upper.as_bytes(),
-            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
-        )
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || matches!(
+        upper.as_bytes(),
+        [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+    )
 }
 
 /// Normalizes a VFS mount prefix (`T:\` or `/content`) and reports whether it is a drive mount.
@@ -1048,8 +1088,14 @@ pub fn normalize_mount_prefix(raw: &str) -> Result<(String, bool), AlError> {
         return Ok((stripped.to_ascii_lowercase(), true));
     }
     if let Some(rest) = stripped.strip_prefix('/') {
+        if is_nt_namespace_prefix(stripped) {
+            return Err(AlError::invalid_input(
+                "hle::vfs",
+                format!("NT namespace mount prefix `{raw}` rejected"),
+            ));
+        }
         for seg in rest.split('/') {
-            if seg.is_empty() || seg.trim_matches(['.', ' ']).is_empty() {
+            if seg.is_empty() || seg.trim_matches(['.', ' ']).is_empty() || seg.contains(':') {
                 return Err(AlError::invalid_input(
                     "hle::vfs",
                     format!("invalid segment in mount prefix `{raw}`"),
@@ -1191,9 +1237,12 @@ pub fn pack_dir_info_entries(
     for (idx, entry) in entries.iter().enumerate().skip(cursor) {
         let name_units: Vec<u16> = entry.file_name.encode_utf16().collect();
         let name_bytes = name_units.len() * 2;
-        let entry_end = offset
-            .saturating_add(header_size)
-            .saturating_add(name_bytes);
+        let Some(entry_end) = offset
+            .checked_add(header_size)
+            .and_then(|v| v.checked_add(name_bytes))
+        else {
+            return DirPackResult::BufferTooSmall;
+        };
         if entry_end > out_buf.len() {
             if written_count == 0 {
                 return DirPackResult::BufferTooSmall;

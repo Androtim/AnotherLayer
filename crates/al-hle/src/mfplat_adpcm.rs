@@ -220,7 +220,7 @@ pub fn decode_ms_adpcm_block(
     let total_samples = target_frames
         .checked_mul(ch)
         .ok_or(crate::d3d12_com::E_OUTOFMEMORY)?;
-    if total_samples.saturating_mul(2) > MF_MAX_BUFFER_BYTES {
+    if out.len().saturating_add(total_samples).saturating_mul(2) > MF_MAX_BUFFER_BYTES {
         return Err(crate::d3d12_com::E_OUTOFMEMORY);
     }
     out.reserve(total_samples);
@@ -362,7 +362,7 @@ pub fn decode_ima_adpcm_block(
     let total_samples = target_frames
         .checked_mul(ch)
         .ok_or(crate::d3d12_com::E_OUTOFMEMORY)?;
-    if total_samples.saturating_mul(2) > MF_MAX_BUFFER_BYTES {
+    if out.len().saturating_add(total_samples).saturating_mul(2) > MF_MAX_BUFFER_BYTES {
         return Err(crate::d3d12_com::E_OUTOFMEMORY);
     }
     out.reserve(total_samples);
@@ -573,6 +573,9 @@ impl ParsedCompressedWav {
         if fmt.len() < 16 {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
+        if data.len() > MF_MAX_BUFFER_BYTES {
+            return Err(crate::d3d12_com::E_OUTOFMEMORY);
+        }
         let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
         let sample_rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
         let avg_bytes_per_sec = u32::from_le_bytes([fmt[8], fmt[9], fmt[10], fmt[11]]);
@@ -613,6 +616,11 @@ impl ParsedCompressedWav {
                 if samples_per_block < 2 || num_coef == 0 || num_coef > MAX_MS_ADPCM_COEFS {
                     return Err(MF_E_INVALIDMEDIATYPE);
                 }
+                let max_per_block = 2usize.saturating_add(
+                    ((usize::from(block_align) - header_bytes).saturating_mul(2))
+                        / usize::from(channels),
+                );
+                let samples_per_block = samples_per_block.min(max_per_block);
                 let coef_bytes = num_coef.saturating_mul(4);
                 let required_len = 22usize
                     .checked_add(coef_bytes)
@@ -648,7 +656,7 @@ impl ParsedCompressedWav {
                     if spb == 0 {
                         max_per_block
                     } else {
-                        spb
+                        spb.min(max_per_block)
                     }
                 } else {
                     max_per_block
@@ -751,7 +759,8 @@ impl ParsedCompressedWav {
         if self.sample_rate == 0 {
             return 0;
         }
-        ((self.total_frames as u128 * 10_000_000u128) / u128::from(self.sample_rate)) as u64
+        ((self.total_frames as u128 * 10_000_000u128) / u128::from(self.sample_rate))
+            .min(u64::MAX as u128) as u64
     }
 
     /// Populates an `IMFMediaType` store with the native compressed WAV format.
@@ -843,6 +852,9 @@ impl ParsedCompressedWav {
                 samples_per_block, ..
             }
             | CompressedWavCodec::ImaAdpcm { samples_per_block } => {
+                if *samples_per_block == 0 {
+                    return self.num_blocks;
+                }
                 (target_frame / *samples_per_block).min(self.num_blocks)
             }
         }
@@ -851,7 +863,7 @@ impl ParsedCompressedWav {
     /// Returns the 100-nanosecond timestamp of the next sample at `cursor`, or `None` at EOS.
     #[must_use]
     pub fn sample_timestamp_100ns(&self, cursor: usize) -> Option<i64> {
-        if cursor >= self.num_blocks {
+        if cursor >= self.num_blocks || self.sample_rate == 0 {
             return None;
         }
         let start_frame = match &self.codec {
@@ -859,12 +871,17 @@ impl ParsedCompressedWav {
             CompressedWavCodec::MsAdpcm {
                 samples_per_block, ..
             }
-            | CompressedWavCodec::ImaAdpcm { samples_per_block } => cursor * *samples_per_block,
+            | CompressedWavCodec::ImaAdpcm { samples_per_block } => {
+                cursor.checked_mul(*samples_per_block)?
+            }
         };
         if start_frame >= self.total_frames {
             return None;
         }
-        Some(((start_frame as u128 * 10_000_000u128) / u128::from(self.sample_rate)) as i64)
+        Some(
+            ((start_frame as u128 * 10_000_000u128) / u128::from(self.sample_rate))
+                .min(i64::MAX as u128) as i64,
+        )
     }
 
     /// Decodes the next chunk or ADPCM block starting at `cursor`.
@@ -878,6 +895,9 @@ impl ParsedCompressedWav {
     ) -> Result<Option<DecodedWavChunk>, i32> {
         if cursor >= self.num_blocks {
             return Ok(None);
+        }
+        if self.sample_rate == 0 || self.channels == 0 || self.block_align == 0 {
+            return Err(MF_E_INVALIDMEDIATYPE);
         }
         let align = usize::from(self.block_align);
         let ch = usize::from(self.channels);
@@ -911,9 +931,10 @@ impl ParsedCompressedWav {
                         pcm.push(mulaw_to_pcm16(b));
                     }
                 }
-                let ts = ((cursor as u128 * 10_000_000u128) / u128::from(self.sample_rate)) as i64;
-                let dur =
-                    ((take_frames as u128 * 10_000_000u128) / u128::from(self.sample_rate)) as i64;
+                let ts = ((cursor as u128 * 10_000_000u128) / u128::from(self.sample_rate))
+                    .min(i64::MAX as u128) as i64;
+                let dur = ((take_frames as u128 * 10_000_000u128) / u128::from(self.sample_rate))
+                    .min(i64::MAX as u128) as i64;
                 Ok(Some(DecodedWavChunk {
                     data: encode_samples(&pcm, out_fmt),
                     timestamp_100ns: ts,
@@ -925,7 +946,9 @@ impl ParsedCompressedWav {
                 samples_per_block,
                 coefs,
             } => {
-                let start_frame = cursor * *samples_per_block;
+                let start_frame = cursor
+                    .checked_mul(*samples_per_block)
+                    .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
                 let remaining_frames = self.total_frames.saturating_sub(start_frame);
                 if remaining_frames == 0 {
                     return Ok(None);
@@ -939,13 +962,15 @@ impl ParsedCompressedWav {
                     .get(block_start..block_end)
                     .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
                 let target_frames = (*samples_per_block).min(remaining_frames);
+                let decode_frames = target_frames.max(2);
                 let mut pcm = Vec::new();
-                decode_ms_adpcm_block(block_slice, self.channels, target_frames, coefs, &mut pcm)?;
+                decode_ms_adpcm_block(block_slice, self.channels, decode_frames, coefs, &mut pcm)?;
+                pcm.truncate(target_frames.saturating_mul(ch));
                 let frames_decoded = pcm.len() / ch;
-                let ts =
-                    ((start_frame as u128 * 10_000_000u128) / u128::from(self.sample_rate)) as i64;
+                let ts = ((start_frame as u128 * 10_000_000u128) / u128::from(self.sample_rate))
+                    .min(i64::MAX as u128) as i64;
                 let dur = ((frames_decoded as u128 * 10_000_000u128) / u128::from(self.sample_rate))
-                    as i64;
+                    .min(i64::MAX as u128) as i64;
                 Ok(Some(DecodedWavChunk {
                     data: encode_samples(&pcm, out_fmt),
                     timestamp_100ns: ts,
@@ -954,7 +979,9 @@ impl ParsedCompressedWav {
                 }))
             }
             CompressedWavCodec::ImaAdpcm { samples_per_block } => {
-                let start_frame = cursor * *samples_per_block;
+                let start_frame = cursor
+                    .checked_mul(*samples_per_block)
+                    .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
                 let remaining_frames = self.total_frames.saturating_sub(start_frame);
                 if remaining_frames == 0 {
                     return Ok(None);
@@ -971,10 +998,10 @@ impl ParsedCompressedWav {
                 let mut pcm = Vec::new();
                 decode_ima_adpcm_block(block_slice, self.channels, target_frames, &mut pcm)?;
                 let frames_decoded = pcm.len() / ch;
-                let ts =
-                    ((start_frame as u128 * 10_000_000u128) / u128::from(self.sample_rate)) as i64;
+                let ts = ((start_frame as u128 * 10_000_000u128) / u128::from(self.sample_rate))
+                    .min(i64::MAX as u128) as i64;
                 let dur = ((frames_decoded as u128 * 10_000_000u128) / u128::from(self.sample_rate))
-                    as i64;
+                    .min(i64::MAX as u128) as i64;
                 Ok(Some(DecodedWavChunk {
                     data: encode_samples(&pcm, out_fmt),
                     timestamp_100ns: ts,

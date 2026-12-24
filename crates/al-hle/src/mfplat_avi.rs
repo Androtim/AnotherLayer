@@ -33,6 +33,7 @@ use std::sync::Arc;
 const MAX_AVI_LIST_DEPTH: usize = 16;
 const MAX_AVI_STREAMS: usize = 64;
 const MAX_AVI_CHUNKS: usize = 1_000_000;
+const MAX_AVI_MOVI_LISTS: usize = 64;
 const AVIIF_KEYFRAME: u32 = 0x0000_0010;
 const MF_VIDEO_INTERLACE_PROGRESSIVE: u32 = 2;
 
@@ -914,6 +915,9 @@ pub fn parse_avi(bytes: &[u8]) -> Result<ParsedAvi, i32> {
                     avih_opt = Some(avih);
                     raw_streams = streams;
                 } else if &list_type == b"movi" {
+                    if movi_fourcc_offsets.len() >= MAX_AVI_MOVI_LISTS {
+                        return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+                    }
                     movi_fourcc_offsets.push(data_start);
                     scan_movi_list(bytes, data_start + 4, data_end, 0, &mut movi_records)?;
                 }
@@ -1010,11 +1014,13 @@ pub fn parse_avi(bytes: &[u8]) -> Result<ParsedAvi, i32> {
                 }
                 let dur = if !samples.is_empty() {
                     ((samples.len() as u128 * u128::from(fps_den) * 10_000_000u128)
-                        / u128::from(fps_num)) as u64
+                        / u128::from(fps_num))
+                    .min(u64::MAX as u128) as u64
                 } else {
                     let frames = decl.header.length.max(avih.total_frames);
                     ((u128::from(frames) * u128::from(fps_den) * 10_000_000u128)
-                        / u128::from(fps_num)) as u64
+                        / u128::from(fps_num))
+                    .min(u64::MAX as u128) as u64
                 };
                 max_duration_100ns = max_duration_100ns.max(dur);
                 parsed_streams.push(AviStreamInfo::Video {
@@ -1101,9 +1107,11 @@ pub fn parse_avi(bytes: &[u8]) -> Result<ParsedAvi, i32> {
                         }
                         let chunk_frames = (aligned_len / usize::from(effective_align)) as u64;
                         let ts = ((u128::from(cum_frames) * 10_000_000u128)
-                            / u128::from(sample_rate)) as i64;
+                            / u128::from(sample_rate))
+                        .min(i64::MAX as u128) as i64;
                         let dur = ((u128::from(chunk_frames) * 10_000_000u128)
-                            / u128::from(sample_rate)) as i64;
+                            / u128::from(sample_rate))
+                        .min(i64::MAX as u128) as i64;
                         cum_frames = cum_frames.saturating_add(chunk_frames);
                         samples.push(DemuxedSample {
                             offset: ch.payload_offset,
@@ -1114,7 +1122,7 @@ pub fn parse_avi(bytes: &[u8]) -> Result<ParsedAvi, i32> {
                         });
                     }
                     let dur = ((u128::from(cum_frames) * 10_000_000u128) / u128::from(sample_rate))
-                        as u64;
+                        .min(u64::MAX as u128) as u64;
                     max_duration_100ns = max_duration_100ns.max(dur);
                     parsed_streams.push(AviStreamInfo::PcmAudio {
                         subtype,
@@ -1133,12 +1141,15 @@ pub fn parse_avi(bytes: &[u8]) -> Result<ParsedAvi, i32> {
                     let rate = decl.header.rate;
                     for (i, ch) in chunks.iter().filter(|c| &c.kind == b"wb").enumerate() {
                         let dur = if decl.header.sample_size == 0 && scale > 0 && rate > 0 {
-                            ((u128::from(scale) * 10_000_000u128) / u128::from(rate)) as i64
+                            ((u128::from(scale) * 10_000_000u128) / u128::from(rate))
+                                .min(i64::MAX as u128) as i64
                         } else if avg_bytes_per_sec > 0 {
                             ((ch.payload_size as u128 * 10_000_000u128)
-                                / u128::from(avg_bytes_per_sec)) as i64
+                                / u128::from(avg_bytes_per_sec))
+                            .min(i64::MAX as u128) as i64
                         } else if scale > 0 && rate > 0 {
-                            ((u128::from(scale) * 10_000_000u128) / u128::from(rate)) as i64
+                            ((u128::from(scale) * 10_000_000u128) / u128::from(rate))
+                                .min(i64::MAX as u128) as i64
                         } else {
                             0
                         };

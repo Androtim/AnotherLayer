@@ -164,6 +164,9 @@ impl<'a> JpegBitReader<'a> {
         if nbits == 0 {
             return Ok(0);
         }
+        if nbits > 15 {
+            return Err(WINCODEC_ERR_BADIMAGE);
+        }
         let v = self.read_bits(nbits)? as i32;
         let vt = 1i32 << (nbits - 1);
         if v < vt {
@@ -413,7 +416,7 @@ fn decode_scan(entropy: &[u8], spec: &ScanSpec<'_>) -> Result<(usize, Vec<u8>), 
                 dc_pred[comp_idx] = dc_pred[comp_idx].wrapping_add(diff);
 
                 let mut coeffs = [0i32; 64];
-                coeffs[0] = dc_pred[comp_idx] * i32::from(qtable[0]);
+                coeffs[0] = dc_pred[comp_idx].saturating_mul(i32::from(qtable[0]));
                 let mut has_ac = false;
 
                 let mut k = 1usize;
@@ -442,7 +445,7 @@ fn decode_scan(entropy: &[u8], spec: &ScanSpec<'_>) -> Result<(usize, Vec<u8>), 
                         }
                         let val = reader.receive_extend(s)?;
                         if val != 0 {
-                            coeffs[ZIGZAG[k]] = val * i32::from(qtable[k]);
+                            coeffs[ZIGZAG[k]] = val.saturating_mul(i32::from(qtable[k]));
                             has_ac = true;
                         }
                         k += 1;
@@ -867,7 +870,7 @@ fn finalize_progressive_image(
             let mut has_ac = false;
             for k in 0..64 {
                 let zz = ZIGZAG[k];
-                let v = raw[zz].wrapping_mul(i32::from(qt[k]));
+                let v = raw[zz].saturating_mul(i32::from(qt[k]));
                 deq[zz] = v;
                 if k > 0 && v != 0 {
                     has_ac = true;
@@ -929,7 +932,7 @@ fn finalize_progressive_image(
 }
 
 /// Decodes baseline (`SOF0`) and progressive (`SOF2`) JPEG bytes into a [`DecodedImage`] (`Gray8` or `Rgb24`).
-pub(crate) fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, i32> {
+pub fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, i32> {
     const JPEG_MAX_PROGRESSIVE_SCANS: usize = 256;
     if data.len() > crate::wic_com::WIC_MAX_INPUT_BYTES {
         return Err(crate::d3d12_com::E_OUTOFMEMORY);
@@ -971,15 +974,17 @@ pub(crate) fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, i32> {
             _ => {}
         }
 
-        if pos + 2 > data.len() {
+        let seg_hdr_end = pos.checked_add(2).ok_or(WINCODEC_ERR_BADIMAGE)?;
+        if seg_hdr_end > data.len() {
             return Err(WINCODEC_ERR_BADIMAGE);
         }
         let seg_len = usize::from(u16::from_be_bytes([data[pos], data[pos + 1]]));
-        if seg_len < 2 || pos + seg_len > data.len() {
+        let seg_end = pos.checked_add(seg_len).ok_or(WINCODEC_ERR_BADIMAGE)?;
+        if seg_len < 2 || seg_end > data.len() {
             return Err(WINCODEC_ERR_BADIMAGE);
         }
-        let payload = &data[pos + 2..pos + seg_len];
-        pos += seg_len;
+        let payload = &data[seg_hdr_end..seg_end];
+        pos = seg_end;
 
         match marker {
             0xDB => parse_dqt(payload, &mut quant_tables)?,

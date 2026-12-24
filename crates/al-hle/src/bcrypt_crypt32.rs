@@ -59,6 +59,8 @@ const DPAPI_KDF_LABEL: &[u8] = b"AL-DPAPI-AES256GCM-v1";
 
 /// Maximum allowable DPAPI payload size (64 MiB).
 pub const MAX_DPAPI_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of subidentifier arcs accepted in a single DER OID.
+const MAX_DER_OID_ARCS: usize = 128;
 
 // ---- Win64 CryptoAPI ABI Structs ----
 
@@ -555,13 +557,20 @@ pub fn dpapi_protect(
     entropy: &[u8],
     flags: u32,
 ) -> Result<Vec<u8>, CryptoError> {
-    if plaintext.len() > MAX_DPAPI_PAYLOAD_BYTES {
+    let descr_byte_len = description_utf16
+        .len()
+        .checked_mul(2)
+        .ok_or(CryptoError::InvalidInputLength)?;
+    let combined_len = descr_byte_len
+        .checked_add(plaintext.len())
+        .ok_or(CryptoError::InvalidInputLength)?;
+    if combined_len > MAX_DPAPI_PAYLOAD_BYTES {
         return Err(CryptoError::InvalidInputLength);
     }
     let mut nonce = [0u8; DPAPI_NONCE_LEN];
     fill_os_csprng(&mut nonce).map_err(|_| CryptoError::InvalidParameter)?;
 
-    let mut descr_bytes = Vec::with_capacity(description_utf16.len() * 2);
+    let mut descr_bytes = Vec::with_capacity(descr_byte_len);
     for &unit in description_utf16 {
         descr_bytes.extend_from_slice(&unit.to_le_bytes());
     }
@@ -624,6 +633,9 @@ pub fn dpapi_unprotect(
     let expected_ct_len = descr_len
         .checked_add(pt_len)
         .ok_or(CryptoError::InvalidInputLength)?;
+    if expected_ct_len > MAX_DPAPI_PAYLOAD_BYTES {
+        return Err(CryptoError::InvalidInputLength);
+    }
     let expected_total = DPAPI_HEADER_LEN
         .checked_add(expected_ct_len)
         .and_then(|v| v.checked_add(DPAPI_TAG_LEN))
@@ -641,6 +653,9 @@ pub fn dpapi_unprotect(
     let aes_key = aes_key?;
 
     let combined = aes_gcm_decrypt(&aes_key, &nonce, header, ciphertext, tag)?;
+    if combined.len() != expected_ct_len {
+        return Err(CryptoError::InvalidInputLength);
+    }
     let (descr_bytes, pt_bytes) = combined.split_at(descr_len);
     let mut description_utf16 = Vec::with_capacity(descr_len / 2);
     for pair in descr_bytes.chunks_exact(2) {
@@ -725,7 +740,7 @@ pub fn encode_der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Decodes a DER base-128 unsigned subidentifier, rejecting non-minimal encodings.
+/// Decodes a DER base-128 unsigned subidentifier, rejecting non-minimal encodings and `u64` overflow.
 fn decode_base128(bytes: &[u8], idx: &mut usize) -> Option<u64> {
     if *idx >= bytes.len() || bytes[*idx] == 0x80 {
         return None;
@@ -734,7 +749,7 @@ fn decode_base128(bytes: &[u8], idx: &mut usize) -> Option<u64> {
     while *idx < bytes.len() {
         let b = bytes[*idx];
         *idx += 1;
-        val = val.checked_shl(7)?.checked_add(u64::from(b & 0x7F))?;
+        val = val.checked_mul(128)?.checked_add(u64::from(b & 0x7F))?;
         if (b & 0x80) == 0 {
             return Some(val);
         }
@@ -759,9 +774,14 @@ pub fn decode_der_oid(bytes: &[u8]) -> Option<String> {
         (2u64, first - 80)
     };
     let mut out = format!("{arc0}.{arc1}");
+    let mut arcs = 2usize;
     while i < bytes.len() {
+        if arcs >= MAX_DER_OID_ARCS {
+            return None;
+        }
         let val = decode_base128(bytes, &mut i)?;
         let _ = write!(out, ".{val}");
+        arcs += 1;
     }
     Some(out)
 }
@@ -1032,7 +1052,7 @@ impl ParsedX509Cert {
         let first = parse_der_tlv(cur)?;
         let (version, serial_tlv) = if first.tag == 0xA0 {
             let ver_tlv = parse_der_tlv(first.value)?;
-            if ver_tlv.tag != 0x02 || ver_tlv.value.len() != 1 {
+            if ver_tlv.tag != 0x02 || ver_tlv.value.len() != 1 || !ver_tlv.rest.is_empty() {
                 return None;
             }
             let ver = u32::from(ver_tlv.value[0]);
