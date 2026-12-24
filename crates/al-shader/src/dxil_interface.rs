@@ -2259,7 +2259,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
             let prim_collides = self.module.prim_outputs.iter().any(|po| {
-                let is_cull = po.sys_val_kind == 25
+                let is_cull = matches!(po.sys_val_kind, 25 | 30)
                     || po.semantic_name.eq_ignore_ascii_case("SV_CULLPRIMITIVE");
                 let is_pid =
                     po.sys_val_kind == 7 || po.semantic_name.eq_ignore_ascii_case("SV_PRIMITIVEID");
@@ -2283,7 +2283,7 @@ impl<'a> DxilSpirvCtx<'a> {
             });
             let mut next_prim_loc = max_vert_end;
             for prim_out in &self.module.prim_outputs {
-                let is_cull = prim_out.sys_val_kind == 25
+                let is_cull = matches!(prim_out.sys_val_kind, 25 | 30)
                     || prim_out
                         .semantic_name
                         .eq_ignore_ascii_case("SV_CULLPRIMITIVE");

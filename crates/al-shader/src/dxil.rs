@@ -12760,11 +12760,31 @@ impl<'a> DxilSpirvCtx<'a> {
                     // Bitwise comparison guarantees termination even when a lane holds NaN.
                     self.spv.cap(CAP_GROUP_NON_UNIFORM);
                     self.spv.cap(CAP_GROUP_NON_UNIFORM_BALLOT);
-                    let (cmp_val, _) = self.resolve_val_scalar(
+                    let (raw_val, raw_ty) = self.resolve_val_scalar(
                         args.get(1).copied().unwrap_or(0),
                         func_values,
-                        Some(self.t_u32),
+                        None,
                     );
+                    let cmp_ty = if self.type_bit_width(raw_ty) == 64 {
+                        self.ensure_u64_type()
+                    } else {
+                        self.t_u32
+                    };
+                    let cmp_val = if raw_ty == cmp_ty {
+                        raw_val
+                    } else if self.type_bit_width(raw_ty) == 16 {
+                        let u16_ty = self.ensure_u16_type();
+                        let raw_u16 = self.bitcast_to(u16_ty, raw_val, raw_ty);
+                        let ext = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_U_CONVERT,
+                            &[self.t_u32, ext, raw_u16],
+                        );
+                        ext
+                    } else {
+                        self.bitcast_to(cmp_ty, raw_val, raw_ty)
+                    };
                     let ptr_fn_v4u = self.ptr_type(SC_FUNCTION, self.t_v4u32);
                     let res_var = self.spv.alloc();
                     SpvEmitter::inst(
@@ -12799,7 +12819,7 @@ impl<'a> DxilSpirvCtx<'a> {
                     SpvEmitter::inst(
                         &mut self.spv.body,
                         OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
-                        &[self.t_u32, cur, scope, cmp_val],
+                        &[cmp_ty, cur, scope, cmp_val],
                     );
                     let eq = self.spv.alloc();
                     SpvEmitter::inst(
@@ -13830,7 +13850,8 @@ impl<'a> DxilSpirvCtx<'a> {
             });
         let is_cull = is_primitive
             && sig.is_some_and(|s| {
-                s.sys_val_kind == 25 || s.semantic_name.eq_ignore_ascii_case("SV_CULLPRIMITIVE")
+                matches!(s.sys_val_kind, 25 | 30)
+                    || s.semantic_name.eq_ignore_ascii_case("SV_CULLPRIMITIVE")
             });
         let is_prim_id = is_primitive
             && sig.is_some_and(|s| {
