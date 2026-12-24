@@ -1524,7 +1524,9 @@ impl SpvInst {
                 | OP_COMPOSITE_INSERT
                 | OP_COPY_OBJECT
                 | OP_TRANSPOSE
-                | OP_SAMPLED_IMAGE
+                // Note: OP_SAMPLED_IMAGE is intentionally excluded from cross-block GVN/CSE:
+                // SPIR-V requires every OpSampledImage to reside in the exact same basic block
+                // as all of its consumers (VUID-StandaloneSpirv-OpSampledImage-06671).
                 | OP_IMAGE
                 | OP_IMAGE_QUERY_SAMPLES
                 | OP_IMAGE_SPARSE_TEXELS_RESIDENT
@@ -3705,7 +3707,6 @@ fn canonicalize_gvn_key(op: u16, ty: u32, ops: &[u32], glsl_ext_id: Option<u32>)
         | OP_COMPOSITE_INSERT
         | OP_COPY_OBJECT
         | OP_TRANSPOSE
-        | OP_SAMPLED_IMAGE
         | OP_IMAGE
         | OP_IMAGE_QUERY_SAMPLES
         | OP_CONVERT_F_TO_U
