@@ -3731,9 +3731,9 @@ cli7_abi_fn!(pub hle_nt_query_object(
                 };
                 if n > 0 && (n as usize) < path_buf.len() {
                     let s = String::from_utf16_lossy(&path_buf[..n as usize]);
-                    format!(r"\??\{}", s.trim_start_matches(r"\\?\"))
+                    super::human_cpp_batch19::format_nt_object_name(&s)
                 } else {
-                    r"\Device\HarddiskVolume1".to_owned()
+                    super::human_cpp_batch19::FALLBACK_NT_VOLUME_NAME.to_owned()
                 }
             } else {
                 "File".to_owned()

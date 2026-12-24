@@ -31,6 +31,7 @@ const INVALID_HANDLE_VAL: usize = usize::MAX;
 const VOLUME_SEARCH_BASE: usize = 0xC700_0001;
 
 const ERROR_PATH_NOT_FOUND: u32 = 3;
+const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_NO_MORE_FILES: u32 = 18;
 const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
 const ERROR_MORE_DATA: u32 = 234;
@@ -160,6 +161,11 @@ impl CliBatch4State {
         {
             hook(err);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_error_value(&self) -> u32 {
+        self.last_error_fallback.load(Ordering::Acquire)
     }
 
     fn record_call(&self, dll: &str, sym: &str, disp: HleCallDisposition) {
@@ -428,10 +434,10 @@ cli4_abi_fn!(pub hle_get_volume_path_name_w(
         st.set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let stripped = trimmed
-        .strip_prefix("\\\\?\\")
-        .or_else(|| trimmed.strip_prefix("\\\\.\\"))
-        .unwrap_or(trimmed);
+    let Some(stripped) = super::human_cpp_batch19::unwrap_volume_query_path(trimmed) else {
+        st.set_last_error(ERROR_ACCESS_DENIED);
+        return 0;
+    };
     let root = match stripped.as_bytes() {
         [drive, b':', ..] if drive.is_ascii_alphabetic() => {
             format!("{}:\\", (*drive as char).to_ascii_uppercase())

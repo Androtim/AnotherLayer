@@ -99,6 +99,7 @@ pub mod human_cpp_batch15;
 pub mod human_cpp_batch16;
 pub mod human_cpp_batch17;
 pub mod human_cpp_batch18;
+pub mod human_cpp_batch19;
 pub mod human_cpp_batch2;
 pub mod human_cpp_batch3;
 pub mod human_cpp_batch4;
@@ -1739,6 +1740,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             .or_else(|| human_cpp_batch16::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch17::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch18::classify_export(&canonical, name))
+            .or_else(|| human_cpp_batch19::classify_export(&canonical, name))
             .or_else(|| gdiplus_vec::classify_export(&canonical, name))
             .or_else(|| wezterm_ext::classify_export(&canonical, name))
             .or_else(|| uv_ext::classify_export(&canonical, name)),
@@ -1898,6 +1900,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| human_cpp_batch16::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch17::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch18::lookup_export(&canonical, sym_name))
+                .or_else(|| human_cpp_batch19::lookup_export(&canonical, sym_name))
                 .or_else(|| wezterm_ext::lookup_export(&canonical, sym_name))
         }
         "ws2_32.dll" | "wsock32.dll" => godot_batch4::lookup_export(&canonical, sym_name)

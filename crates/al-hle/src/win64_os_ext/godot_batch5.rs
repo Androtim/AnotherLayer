@@ -1920,21 +1920,10 @@ fn sanitize_dos_device_prefix(raw: &str) -> Option<&str> {
     if raw.contains('\0') {
         return None;
     }
-    if let Some(after) = raw.strip_prefix(r"\\?\") {
-        let bytes = after.as_bytes();
-        if bytes.len() >= 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && (bytes[2] == b'\\' || bytes[2] == b'/')
-        {
-            return Some(after);
-        }
-        return None;
+    if raw.trim().is_empty() {
+        return Some(raw);
     }
-    if raw.starts_with(r"\\") || raw.starts_with("//") {
-        return None;
-    }
-    Some(raw)
+    super::human_cpp_batch18::unwrap_local_path_or_none(raw)
 }
 
 unsafe fn read_wunits_bounded(ptr: *const u16, max_units: usize) -> Option<Vec<u16>> {
