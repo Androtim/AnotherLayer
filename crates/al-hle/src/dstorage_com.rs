@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 const COM_MAGIC: u32 = 0x4453_544F; // "DSTO"
 const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
@@ -543,6 +543,51 @@ struct QueueState {
     first_error: Option<(i32, u32, DStorageRequestRaw, Option<String>)>,
 }
 
+#[derive(Debug)]
+struct QueueSlot {
+    state: Mutex<QueueState>,
+    worker_done_cv: Condvar,
+    closed: AtomicBool,
+}
+
+impl QueueSlot {
+    fn new(state: QueueState) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(state),
+            worker_done_cv: Condvar::new(),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    /// Marks the queue closed, drops unexecuted commands, and waits for any
+    /// active worker thread on this queue to exit so guest destination memory
+    /// is never written after `Close()` or final `Release()`.
+    fn close_and_drain(&self, take_error_event: bool) -> u64 {
+        self.closed.store(true, Ordering::Release);
+        let mut q = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.closed = true;
+        q.pending.clear();
+        q.submitted_batches.clear();
+        while q.worker_active {
+            q = self
+                .worker_done_cv
+                .wait(q)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        q.in_flight = 0;
+        if take_error_event {
+            let h = q.error_event_handle;
+            q.error_event_handle = 0;
+            h
+        } else {
+            0
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct BridgeState {
     next_id: u64,
@@ -550,7 +595,7 @@ struct BridgeState {
     staging_buffer_size: u32,
     files: BTreeMap<u64, Arc<Mutex<OpenFileEntry>>>,
     status_arrays: BTreeMap<u64, Arc<StatusArrayEntry>>,
-    queues: BTreeMap<u64, Arc<Mutex<QueueState>>>,
+    queues: BTreeMap<u64, Arc<QueueSlot>>,
 }
 
 /// Shared worker context cloned into async queue tasks without holding `AsyncWorkerPool`,
@@ -870,20 +915,22 @@ win64_abi_fn!(ds_add_ref(this: *mut DStorageComObject) -> u32 {
 });
 
 win64_abi_fn!(ds_release(this: *mut DStorageComObject) -> u32 {
-    let Some(obj) = valid_obj(this) else {
-        return 0;
-    };
-    let mut cur = obj.ref_count.load(Ordering::Acquire);
-    let prev = loop {
-        if cur == 0 {
+    let prev = {
+        let Some(obj) = valid_obj(this) else {
             return 0;
-        }
-        match obj
-            .ref_count
-            .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => break cur,
-            Err(next) => cur = next,
+        };
+        let mut cur = obj.ref_count.load(Ordering::Acquire);
+        loop {
+            if cur == 0 {
+                return 0;
+            }
+            match obj
+                .ref_count
+                .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break cur,
+                Err(next) => cur = next,
+            }
         }
     };
     if prev == 1 {
@@ -919,19 +966,8 @@ win64_abi_fn!(ds_release(this: *mut DStorageComObject) -> u32 {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .queues
                     .remove(&boxed.id);
-                if let Some(q_arc) = removed {
-                    let ev = {
-                        let mut q = q_arc
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        q.closed = true;
-                        q.pending.clear();
-                        q.submitted_batches.clear();
-                        q.in_flight = 0;
-                        let h = q.error_event_handle;
-                        q.error_event_handle = 0;
-                        h
-                    };
+                if let Some(q_slot) = removed {
+                    let ev = q_slot.close_and_drain(true);
                     if ev != 0 {
                         if let Some(thr) = &boxed.bridge.threading {
                             let _ = thr.close_handle(ev, &boxed.bridge.recorder);
@@ -1006,7 +1042,7 @@ win64_abi_fn!(ds_factory_create_queue(
         None => obj.bridge.alloc_id() | 0x4556_0000,
     };
     let id = obj.bridge.alloc_id();
-    let q_state = Arc::new(Mutex::new(QueueState {
+    let q_state = QueueSlot::new(QueueState {
         desc,
         pending: VecDeque::with_capacity(desc.capacity as usize),
         submitted_batches: VecDeque::new(),
@@ -1017,7 +1053,7 @@ win64_abi_fn!(ds_factory_create_queue(
         error_event_handle: err_ev,
         error_count: 0,
         first_error: None,
-    }));
+    });
     obj.bridge
         .state
         .lock()
@@ -1427,16 +1463,32 @@ fn parse_queued_request(raw: &DStorageRequestRaw) -> QueuedCommand {
     }
 }
 
-fn dispatch_queue_batch(
-    bridge: &Arc<DStorageComBridge>,
-    queue_id: u64,
-    q_arc: Arc<Mutex<QueueState>>,
-) {
+fn dispatch_queue_batch(bridge: &Arc<DStorageComBridge>, queue_id: u64, q_slot: Arc<QueueSlot>) {
+    struct WorkerActiveGuard {
+        q_slot: Arc<QueueSlot>,
+        cleared: bool,
+    }
+
+    impl Drop for WorkerActiveGuard {
+        fn drop(&mut self) {
+            if !self.cleared {
+                let mut q = self
+                    .q_slot
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                q.worker_active = false;
+                self.q_slot.worker_done_cv.notify_all();
+            }
+        }
+    }
+
     // Spec: DirectStorage `IDStorageQueue` commands (including `EnqueueStatus`, `EnqueueSignal`,
     // and `EnqueueSetEvent`) must execute in strict FIFO submission order per queue, and errors
     // from an earlier auto-submitted batch must propagate to the next `EnqueueStatus` entry.
     let (batch_count, capacity, should_spawn) = {
-        let mut q = q_arc
+        let mut q = q_slot
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if q.closed || q.pending.is_empty() {
@@ -1467,150 +1519,167 @@ fn dispatch_queue_batch(
         return;
     }
     let b = bridge.worker_ctx();
-    bridge.worker_pool.submit(Box::new(move || loop {
-        let batch = {
-            let mut q = q_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if q.closed {
-                q.submitted_batches.clear();
-                q.in_flight = 0;
-                q.worker_active = false;
-                return;
-            }
-            match q.submitted_batches.pop_front() {
-                Some(next) => next,
-                None => {
+    bridge.worker_pool.submit(Box::new(move || {
+        let mut guard = WorkerActiveGuard {
+            q_slot: Arc::clone(&q_slot),
+            cleared: false,
+        };
+        loop {
+            let batch = {
+                let mut q = q_slot
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if q.closed || q_slot.closed.load(Ordering::Acquire) {
+                    q.submitted_batches.clear();
+                    q.in_flight = 0;
                     q.worker_active = false;
+                    q_slot.worker_done_cv.notify_all();
+                    guard.cleared = true;
                     return;
                 }
-            }
-        };
-        let cur_count = batch.len();
-        let mut streamed_bytes = 0u64;
-        for cmd in &batch {
-            match cmd {
-                QueuedCommand::Request {
-                    raw,
-                    compression,
-                    source,
-                    dest,
-                } => {
-                    let res = execute_dstorage_request(
-                        &b,
-                        *compression,
-                        raw.uncompressed_size,
+                match q.submitted_batches.pop_front() {
+                    Some(next) => next,
+                    None => {
+                        q.worker_active = false;
+                        q_slot.worker_done_cv.notify_all();
+                        guard.cleared = true;
+                        return;
+                    }
+                }
+            };
+            let cur_count = batch.len();
+            let mut streamed_bytes = 0u64;
+            for cmd in &batch {
+                if q_slot.closed.load(Ordering::Acquire) {
+                    break;
+                }
+                match cmd {
+                    QueuedCommand::Request {
+                        raw,
+                        compression,
                         source,
                         dest,
-                    );
-                    match res {
-                        Ok(n) => {
-                            streamed_bytes = streamed_bytes.saturating_add(n as u64);
-                            b.bytes_streamed.fetch_add(n as u64, Ordering::Relaxed);
-                        }
-                        Err(hr) => {
-                            let failed_filename = match source {
-                                QueuedSource::File { file_id, .. } => b
+                    } => {
+                        let res = execute_dstorage_request(
+                            &b,
+                            *compression,
+                            raw.uncompressed_size,
+                            source,
+                            dest,
+                        );
+                        match res {
+                            Ok(n) => {
+                                streamed_bytes = streamed_bytes.saturating_add(n as u64);
+                                b.bytes_streamed.fetch_add(n as u64, Ordering::Relaxed);
+                            }
+                            Err(hr) => {
+                                let failed_filename = match source {
+                                    QueuedSource::File { file_id, .. } => b
+                                        .state
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .files
+                                        .get(file_id)
+                                        .cloned()
+                                        .map(|f| {
+                                            f.lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                .guest_path
+                                                .clone()
+                                        }),
+                                    _ => None,
+                                };
+                                b.error_count.fetch_add(1, Ordering::Relaxed);
+                                let mut q = q_slot
                                     .state
                                     .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .files
-                                    .get(file_id)
-                                    .cloned()
-                                    .map(|f| {
-                                        f.lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                            .guest_path
-                                            .clone()
-                                    }),
-                                _ => None,
-                            };
-                            b.error_count.fetch_add(1, Ordering::Relaxed);
-                            let mut q = q_arc
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if q.pending_status_hr == S_OK {
-                                q.pending_status_hr = hr;
-                            }
-                            q.error_count = q.error_count.saturating_add(1);
-                            if q.first_error.is_none() {
-                                q.first_error = Some((hr, 0, *raw, failed_filename));
-                            }
-                            let ev = q.error_event_handle;
-                            drop(q);
-                            if ev != 0 {
-                                if let Some(thr) = &b.threading {
-                                    let _ = thr.set_event(ev, &b.recorder);
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if q.pending_status_hr == S_OK {
+                                    q.pending_status_hr = hr;
+                                }
+                                q.error_count = q.error_count.saturating_add(1);
+                                if q.first_error.is_none() {
+                                    q.first_error = Some((hr, 0, *raw, failed_filename));
+                                }
+                                let ev = q.error_event_handle;
+                                drop(q);
+                                if ev != 0 {
+                                    if let Some(thr) = &b.threading {
+                                        let _ = thr.set_event(ev, &b.recorder);
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                QueuedCommand::Signal { fence_id, value } => {
-                    if let Some(d3d12) = &b.d3d12 {
-                        let _ = d3d12.signal_fence_by_id(*fence_id, *value);
-                        b.fence_signals.fetch_add(1, Ordering::Relaxed);
+                    QueuedCommand::Signal { fence_id, value } => {
+                        if let Some(d3d12) = &b.d3d12 {
+                            let _ = d3d12.signal_fence_by_id(*fence_id, *value);
+                            b.fence_signals.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
-                }
-                QueuedCommand::Status { array_id, index } => {
-                    let arr = b
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .status_arrays
-                        .get(array_id)
-                        .cloned();
-                    if let Some(a) = arr {
-                        if let Some(slot) = a.slots.get(*index as usize) {
-                            let status_hr = {
-                                let mut q = q_arc
+                    QueuedCommand::Status { array_id, index } => {
+                        let arr = b
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .status_arrays
+                            .get(array_id)
+                            .cloned();
+                        if let Some(a) = arr {
+                            if let Some(slot) = a.slots.get(*index as usize) {
+                                let status_hr = {
+                                    let mut q = q_slot
+                                        .state
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    let hr = q.pending_status_hr;
+                                    q.pending_status_hr = S_OK;
+                                    hr
+                                };
+                                *slot
+                                    .hresult
                                     .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                let hr = q.pending_status_hr;
-                                q.pending_status_hr = S_OK;
-                                hr
-                            };
-                            *slot
-                                .hresult
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = status_hr;
-                            slot.completed.store(true, Ordering::Release);
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) = status_hr;
+                                slot.completed.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    QueuedCommand::SetEvent { event_handle } => {
+                        if let Some(thr) = &b.threading {
+                            let _ = thr.set_event(*event_handle, &b.recorder);
                         }
                     }
                 }
-                QueuedCommand::SetEvent { event_handle } => {
-                    if let Some(thr) = &b.threading {
-                        let _ = thr.set_event(*event_handle, &b.recorder);
-                    }
-                }
             }
-        }
-        let mut q = q_arc
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        q.in_flight = q.in_flight.saturating_sub(cur_count);
-        drop(q);
+            let mut q = q_slot
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.in_flight = q.in_flight.saturating_sub(cur_count);
+            drop(q);
 
-        let mut fields = BTreeMap::new();
-        fields.insert("queue_id".to_owned(), TelemetryValue::U64(queue_id));
-        fields.insert("commands".to_owned(), TelemetryValue::U64(cur_count as u64));
-        fields.insert(
-            "bytes_streamed".to_owned(),
-            TelemetryValue::U64(streamed_bytes),
-        );
-        fields.insert(
-            "capacity".to_owned(),
-            TelemetryValue::U64(u64::from(capacity)),
-        );
-        b.recorder.emit_event(
-            SubsystemDomain::Hle,
-            "hle.dstorage_submit",
-            None,
-            format!(
-                "IDStorageQueue::Submit(q={queue_id}, cmds={cur_count}, bytes={streamed_bytes})"
-            ),
-            fields,
-        );
+            let mut fields = BTreeMap::new();
+            fields.insert("queue_id".to_owned(), TelemetryValue::U64(queue_id));
+            fields.insert("commands".to_owned(), TelemetryValue::U64(cur_count as u64));
+            fields.insert(
+                "bytes_streamed".to_owned(),
+                TelemetryValue::U64(streamed_bytes),
+            );
+            fields.insert(
+                "capacity".to_owned(),
+                TelemetryValue::U64(u64::from(capacity)),
+            );
+            b.recorder.emit_event(
+                SubsystemDomain::Hle,
+                "hle.dstorage_submit",
+                None,
+                format!(
+                    "IDStorageQueue::Submit(q={queue_id}, cmds={cur_count}, bytes={streamed_bytes})"
+                ),
+                fields,
+            );
+        }
     }));
 }
 
@@ -1722,7 +1791,7 @@ fn execute_dstorage_request(
 }
 
 fn push_cmd_and_maybe_autosubmit(obj: &DStorageComObject, cmd: QueuedCommand) {
-    let q_arc = obj
+    let q_slot = obj
         .bridge
         .state
         .lock()
@@ -1730,11 +1799,12 @@ fn push_cmd_and_maybe_autosubmit(obj: &DStorageComObject, cmd: QueuedCommand) {
         .queues
         .get(&obj.id)
         .cloned();
-    let Some(q_arc) = q_arc else {
+    let Some(q_slot) = q_slot else {
         return;
     };
     let (flush_cmd, should_submit) = {
-        let mut q = q_arc
+        let mut q = q_slot
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if q.closed {
@@ -1751,9 +1821,10 @@ fn push_cmd_and_maybe_autosubmit(obj: &DStorageComObject, cmd: QueuedCommand) {
         }
     };
     if let Some(cmd) = flush_cmd {
-        dispatch_queue_batch(&obj.bridge, obj.id, Arc::clone(&q_arc));
+        dispatch_queue_batch(&obj.bridge, obj.id, Arc::clone(&q_slot));
         let submit_after = {
-            let mut q = q_arc
+            let mut q = q_slot
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if q.closed {
@@ -1765,10 +1836,10 @@ fn push_cmd_and_maybe_autosubmit(obj: &DStorageComObject, cmd: QueuedCommand) {
             (cap >= 2 && q.pending.len() >= half) || q.pending.len() >= cap
         };
         if submit_after {
-            dispatch_queue_batch(&obj.bridge, obj.id, q_arc);
+            dispatch_queue_batch(&obj.bridge, obj.id, q_slot);
         }
     } else if should_submit {
-        dispatch_queue_batch(&obj.bridge, obj.id, q_arc);
+        dispatch_queue_batch(&obj.bridge, obj.id, q_slot);
     }
 }
 
@@ -1894,8 +1965,11 @@ win64_abi_fn!(ds_queue_cancel_with_tag(
         .queues
         .get(&obj.id)
         .cloned();
-    if let Some(q_arc) = q_arc {
-        let mut q = q_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(q_slot) = q_arc {
+        let mut q = q_slot
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         q.pending.retain(|cmd| match cmd {
             QueuedCommand::Request { raw, .. } => (raw.cancellation_tag & mask) != (value & mask),
             _ => true,
@@ -1910,7 +1984,7 @@ win64_abi_fn!(ds_queue_close(this: *mut DStorageComObject) -> () {
     if obj.kind != DStorageComKind::Queue {
         return;
     }
-    let q_arc = obj
+    let q_slot = obj
         .bridge
         .state
         .lock()
@@ -1918,12 +1992,8 @@ win64_abi_fn!(ds_queue_close(this: *mut DStorageComObject) -> () {
         .queues
         .get(&obj.id)
         .cloned();
-    if let Some(q_arc) = q_arc {
-        let mut q = q_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        q.closed = true;
-        q.pending.clear();
-        q.submitted_batches.clear();
-        q.in_flight = 0;
+    if let Some(q_slot) = q_slot {
+        let _ = q_slot.close_and_drain(false);
     }
 });
 
@@ -1934,7 +2004,7 @@ win64_abi_fn!(ds_queue_get_error_event(this: *mut DStorageComObject) -> u64 {
     if obj.kind != DStorageComKind::Queue {
         return 0;
     }
-    let q_arc = obj
+    let q_slot = obj
         .bridge
         .state
         .lock()
@@ -1942,8 +2012,13 @@ win64_abi_fn!(ds_queue_get_error_event(this: *mut DStorageComObject) -> u64 {
         .queues
         .get(&obj.id)
         .cloned();
-    q_arc
-        .map(|q| q.lock().unwrap_or_else(std::sync::PoisonError::into_inner).error_event_handle)
+    q_slot
+        .map(|q| {
+            q.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .error_event_handle
+        })
         .unwrap_or(0)
 });
 
@@ -1960,7 +2035,7 @@ win64_abi_fn!(ds_queue_retrieve_error_record(
     if obj.kind != DStorageComKind::Queue {
         return;
     }
-    let q_arc = obj
+    let q_slot = obj
         .bridge
         .state
         .lock()
@@ -1968,8 +2043,11 @@ win64_abi_fn!(ds_queue_retrieve_error_record(
         .queues
         .get(&obj.id)
         .cloned();
-    if let Some(q_arc) = q_arc {
-        let mut q = q_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(q_slot) = q_slot {
+        let mut q = q_slot
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (hr, cmd_ty, req, fname) = q
             .first_error
             .take()
@@ -2014,7 +2092,7 @@ win64_abi_fn!(ds_queue_query(
     if obj.kind != DStorageComKind::Queue {
         return;
     }
-    let q_arc = obj
+    let q_slot = obj
         .bridge
         .state
         .lock()
@@ -2022,8 +2100,11 @@ win64_abi_fn!(ds_queue_query(
         .queues
         .get(&obj.id)
         .cloned();
-    if let Some(q_arc) = q_arc {
-        let q = q_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(q_slot) = q_slot {
+        let q = q_slot
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let used = q.pending.len().saturating_add(q.in_flight);
         let empty = (q.desc.capacity as usize).saturating_sub(used) as u32;
         let half = ((q.desc.capacity as usize) / 2).max(1);

@@ -632,6 +632,8 @@ fn entry810_fuzz_1000_dstorage_gdeflate_and_queue_ops() {
         let f_query: AbiQuery = ds_vslot(queue, 11);
 
         let mut dst_buf = vec![0u8; 512];
+        let dst_ptr = dst_buf.as_mut_ptr() as usize as u64;
+        let dst_len = dst_buf.len() as u64;
         for i in 0..1000usize {
             let r = rng.next_u64();
             let len = (r as usize) % 256;
@@ -680,13 +682,7 @@ fn entry810_fuzz_1000_dstorage_gdeflate_and_queue_ops() {
                     [0, r & 0xFFFF_FFFF, 0]
                 },
                 destination_words: if use_valid_mem {
-                    [
-                        dst_buf.as_mut_ptr() as usize as u64,
-                        dst_buf.len() as u64,
-                        0,
-                        0,
-                        0,
-                    ]
+                    [dst_ptr, dst_len, 0, 0, 0]
                 } else {
                     [0, r & 0xFFFF_FFFF, 0, 0, 0]
                 },
@@ -712,8 +708,106 @@ fn entry810_fuzz_1000_dstorage_gdeflate_and_queue_ops() {
             }
         }
         f_submit(queue);
-        f_rel(status);
         f_rel(queue);
+        f_rel(status);
+        f_rel(factory);
+        drop(dst_buf);
+    }
+    assert_eq!(ds.leaked_com_object_count(), 0);
+}
+
+#[test]
+fn entry843_dstorage_queue_close_and_release_drain_in_flight_memory_writes() {
+    let rec = recorder("entry843-dstorage-drain");
+    let next_h = Arc::new(AtomicU64::new(0x9000));
+    let vfs = Arc::new(VfsRouter::new(Arc::clone(&next_h)));
+    let thr = Arc::new(ThreadingRuntime::new(next_h));
+    let ds = DStorageComBridge::new(vfs, Some(Arc::clone(&thr)), None, rec);
+
+    type AbiRel = abi_fn!(fn(*mut DStorageComObject) -> u32);
+    type AbiCreateQ = abi_fn!(
+        fn(*mut DStorageComObject, *const DStorageQueueDesc, *const Guid, *mut *mut c_void) -> i32
+    );
+    type AbiEnqReq = abi_fn!(fn(*mut DStorageComObject, *const DStorageRequestRaw) -> ());
+    type AbiSubmit = abi_fn!(fn(*mut DStorageComObject) -> ());
+    type AbiClose = abi_fn!(fn(*mut DStorageComObject) -> ());
+
+    unsafe {
+        let mut factory_raw = ptr::null_mut();
+        assert_eq!(
+            dstorage_get_factory_com(&ds, &IID_IDSTORAGE_FACTORY, &mut factory_raw),
+            S_OK
+        );
+        let factory = factory_raw.cast::<DStorageComObject>();
+        let f_rel: AbiRel = ds_vslot(factory, 2);
+        let f_create_q: AbiCreateQ = ds_vslot(factory, 3);
+
+        let desc = DStorageQueueDesc {
+            source_type: DSTORAGE_REQUEST_SOURCE_MEMORY,
+            capacity: 64,
+            ..Default::default()
+        };
+        let src_payload = vec![0x5Au8; 512];
+
+        // Hammer both Close() and direct Release() while a batch of Memory->Memory
+        // copies is actively in flight, immediately freeing the destination buffer
+        // and reusing heap slots of the exact same size to catch any late writes.
+        for iter in 0..64usize {
+            let mut q_raw = ptr::null_mut();
+            assert_eq!(
+                f_create_q(factory, &desc, &IID_IDSTORAGE_QUEUE1, &mut q_raw),
+                S_OK
+            );
+            let queue = q_raw.cast::<DStorageComObject>();
+            let f_enq_req: AbiEnqReq = ds_vslot(queue, 3);
+            let f_submit: AbiSubmit = ds_vslot(queue, 6);
+            let f_close: AbiClose = ds_vslot(queue, 8);
+
+            let mut dst_buf = vec![0u8; 512];
+            let req = DStorageRequestRaw {
+                options: DStorageRequestOptions {
+                    compression_and_reserved: 0,
+                    source_and_dest_flags: DSTORAGE_REQUEST_SOURCE_MEMORY
+                        | (DSTORAGE_REQUEST_DESTINATION_MEMORY << 1),
+                },
+                source_words: [
+                    src_payload.as_ptr() as usize as u64,
+                    src_payload.len() as u64,
+                    0,
+                ],
+                destination_words: [
+                    dst_buf.as_mut_ptr() as usize as u64,
+                    dst_buf.len() as u64,
+                    0,
+                    0,
+                    0,
+                ],
+                uncompressed_size: src_payload.len() as u32,
+                ..Default::default()
+            };
+            for _ in 0..48 {
+                f_enq_req(queue, &req);
+            }
+            f_submit(queue);
+
+            if (iter & 1) == 0 {
+                f_close(queue);
+                drop(dst_buf);
+                f_rel(queue);
+            } else {
+                f_rel(queue);
+                drop(dst_buf);
+            }
+
+            // Reallocate and verify sentinel bytes remain untouched (no late UAF writes).
+            let canary = vec![0xA5u8; 512];
+            std::thread::yield_now();
+            assert!(
+                canary.iter().all(|&b| b == 0xA5),
+                "late worker write corrupted reallocated heap buffer on iter {iter}"
+            );
+        }
+
         f_rel(factory);
     }
     assert_eq!(ds.leaked_com_object_count(), 0);
