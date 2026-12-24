@@ -725,6 +725,16 @@ pub fn parse_manifest_info(xml: &str) -> Result<ApplicationManifestInfo, AlError
         let lt = i + rel_lt;
         let rest = &bytes[lt..];
 
+        // Count every XML construct (comments, CDATA, PIs, declarations, and tags)
+        // against the tag cap to prevent construct-flooding DoS.
+        tag_count = tag_count.saturating_add(1);
+        if tag_count > MAX_MANIFEST_XML_TAGS {
+            return Err(AlError::parse(
+                "pe64::manifest",
+                format!("manifest XML tag count exceeds safety cap ({MAX_MANIFEST_XML_TAGS})"),
+            ));
+        }
+
         // XML comment: <!-- ... -->
         if rest.starts_with(b"<!--") {
             let body_start = lt + 4;
@@ -771,14 +781,6 @@ pub fn parse_manifest_info(xml: &str) -> Result<ApplicationManifestInfo, AlError
         }
 
         // Normal start or end tag
-        tag_count = tag_count.saturating_add(1);
-        if tag_count > MAX_MANIFEST_XML_TAGS {
-            return Err(AlError::parse(
-                "pe64::manifest",
-                format!("manifest XML tag count exceeds safety cap ({MAX_MANIFEST_XML_TAGS})"),
-            ));
-        }
-
         let gt = find_tag_close(bytes, lt + 1)?;
         let inside = clean[lt + 1..gt].trim();
         if inside.is_empty() {
@@ -957,6 +959,12 @@ fn find_tag_close(bytes: &[u8], start: usize) -> Result<usize, AlError> {
             None => match b {
                 b'"' | b'\'' => quote = Some(b),
                 b'>' => return Ok(i),
+                b'<' => {
+                    return Err(AlError::parse(
+                        "pe64::manifest",
+                        "unexpected '<' inside XML tag in RT_MANIFEST",
+                    ));
+                }
                 _ => {}
             },
         }
@@ -1365,6 +1373,12 @@ fn extract_manifest_utf8_with_backing(
             format!("RT_MANIFEST payload is not valid UTF-8: {err}"),
         )
     })?;
+    if text.as_bytes().contains(&0) {
+        return Err(AlError::parse(
+            "pe64::resources",
+            "RT_MANIFEST payload contains interior NUL byte",
+        ));
+    }
     let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     Ok(Some(trimmed.to_owned()))
 }
@@ -1655,6 +1669,12 @@ fn read_dir_string_u16(
     total_units: &mut usize,
 ) -> Result<String, AlError> {
     let len_units = read_u16_checked(rsrc, offset)? as usize;
+    if len_units == 0 {
+        return Err(AlError::parse(
+            "pe64::resources",
+            format!("empty resource name string at 0x{offset:x}"),
+        ));
+    }
     if len_units > MAX_RESOURCE_STRING_UNITS {
         return Err(AlError::parse(
             "pe64::resources",
@@ -1692,7 +1712,14 @@ fn read_dir_string_u16(
     *total_units = next_total;
     let mut units = Vec::with_capacity(len_units);
     for idx in 0..len_units {
-        units.push(read_u16_checked(rsrc, chars_start + idx * 2)?);
+        let unit = read_u16_checked(rsrc, chars_start + idx * 2)?;
+        if unit == 0 {
+            return Err(AlError::parse(
+                "pe64::resources",
+                format!("resource name at 0x{offset:x} contains interior NUL code unit"),
+            ));
+        }
+        units.push(unit);
     }
     String::from_utf16(&units).map_err(|_| {
         AlError::parse(

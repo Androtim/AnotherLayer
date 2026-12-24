@@ -177,6 +177,9 @@ pub const SECTION_HEADER_SIZE: usize = 40;
 /// Byte size of one `IMAGE_IMPORT_DESCRIPTOR` entry.
 pub const IMPORT_DESCRIPTOR_SIZE: usize = 20;
 const MAX_DATA_DIRECTORIES: usize = 16;
+/// Maximum number of PE section headers accepted by [`Pe64Image::parse`].
+pub const MAX_PE_SECTIONS: usize = 1024;
+const MAX_OVERLAPPING_SECTION_PAIRS: usize = 4096;
 const MAX_IMPORT_DESCRIPTORS: usize = 4096;
 const MAX_THUNKS_PER_DLL: usize = 65_536;
 pub(crate) const MAX_TOTAL_IMPORT_SYMBOLS: usize = 262_144;
@@ -423,6 +426,12 @@ impl Pe64Image {
 
         let sec_table_offset = opt_offset + opt_size;
         let sec_count = coff.number_of_sections as usize;
+        if sec_count > MAX_PE_SECTIONS {
+            return Err(AlError::parse(
+                "pe64",
+                format!("section count {sec_count} exceeds safety cap ({MAX_PE_SECTIONS})"),
+            ));
+        }
         let sec_table_bytes = sec_count
             .checked_mul(SECTION_HEADER_SIZE)
             .ok_or_else(|| AlError::parse("pe64", "section table size overflow"))?;
@@ -605,23 +614,37 @@ impl Pe64Image {
     /// Returns pairs of sections whose non-empty virtual spans overlap.
     #[must_use]
     pub fn overlapping_sections(&self) -> Vec<(&SectionHeader, &SectionHeader)> {
-        let mut overlaps = Vec::new();
-        for (i, a) in self.sections.iter().enumerate() {
-            let a_span = u64::from(a.mapped_span());
-            if a_span == 0 {
-                continue;
-            }
-            let a_start = u64::from(a.virtual_address);
-            let a_end = a_start.saturating_add(a_span);
-            for b in &self.sections[i + 1..] {
-                let b_span = u64::from(b.mapped_span());
-                if b_span == 0 {
-                    continue;
+        let mut intervals: Vec<(u64, u64, usize)> = self
+            .sections
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, s)| {
+                let span = u64::from(s.mapped_span());
+                if span == 0 {
+                    return None;
                 }
-                let b_start = u64::from(b.virtual_address);
-                let b_end = b_start.saturating_add(b_span);
-                if a_start < b_end && b_start < a_end {
-                    overlaps.push((a, b));
+                let start = u64::from(s.virtual_address);
+                let end = start.saturating_add(span);
+                Some((start, end, idx))
+            })
+            .collect();
+        intervals.sort_unstable_by_key(|&(start, end, idx)| (start, end, idx));
+
+        let mut overlaps = Vec::new();
+        for i in 0..intervals.len() {
+            let (_a_start, a_end, a_idx) = intervals[i];
+            for &(b_start, _b_end, b_idx) in &intervals[i + 1..] {
+                if b_start >= a_end {
+                    break;
+                }
+                let (lo, hi) = if a_idx < b_idx {
+                    (a_idx, b_idx)
+                } else {
+                    (b_idx, a_idx)
+                };
+                overlaps.push((&self.sections[lo], &self.sections[hi]));
+                if overlaps.len() >= MAX_OVERLAPPING_SECTION_PAIRS {
+                    return overlaps;
                 }
             }
         }
@@ -663,6 +686,9 @@ impl Pe64Image {
         }
 
         // Validate every section's virtual and raw bounds before allocating `image_len` bytes.
+        let hdr_copy = (self.optional.size_of_headers as usize)
+            .min(bytes.len())
+            .min(image_len);
         let mut copy_plans = Vec::with_capacity(self.sections.len());
         let mut virtual_va_ranges: Vec<(usize, usize)> = Vec::with_capacity(self.sections.len());
         for sec in &self.sections {
@@ -670,6 +696,15 @@ impl Pe64Image {
             let virt_len = sec.virtual_size as usize;
             let raw_len = sec.size_of_raw_data as usize;
             if virt_len > 0 {
+                if va_start < hdr_copy {
+                    return Err(AlError::parse(
+                        "pe64",
+                        format!(
+                            "section {} virtual address 0x{va_start:x} overlaps PE headers (0x{hdr_copy:x})",
+                            sec.name
+                        ),
+                    ));
+                }
                 let va_virt_end = va_start.checked_add(virt_len).ok_or_else(|| {
                     AlError::parse(
                         "pe64",
@@ -717,6 +752,15 @@ impl Pe64Image {
                 ));
             }
             if virt_len == 0 && copy_len > 0 {
+                if va_start < hdr_copy {
+                    return Err(AlError::parse(
+                        "pe64",
+                        format!(
+                            "section {} virtual address 0x{va_start:x} overlaps PE headers (0x{hdr_copy:x})",
+                            sec.name
+                        ),
+                    ));
+                }
                 virtual_va_ranges.push((va_start, va_end));
             }
             copy_plans.push((raw_start..raw_end, va_start..va_end));
@@ -739,9 +783,6 @@ impl Pe64Image {
         }
 
         let mut mapped = try_alloc_zeroed(image_len, "pe64", "mapped image buffer")?;
-        let hdr_copy = (self.optional.size_of_headers as usize)
-            .min(bytes.len())
-            .min(image_len);
         mapped[..hdr_copy].copy_from_slice(&bytes[..hdr_copy]);
 
         for (src_range, dst_range) in copy_plans {
@@ -890,6 +931,12 @@ fn parse_imports(
             .ok_or_else(|| AlError::parse("pe64", "import DLL name offset overflow"))?
             .min(bytes.len());
         let dll_name = read_c_string(&bytes[..dll_name_end], dll_name_off)?;
+        if dll_name.is_empty() {
+            return Err(AlError::parse(
+                "pe64",
+                "import descriptor has empty DLL name",
+            ));
+        }
         charge_import_name_bytes(&mut total_name_bytes, dll_name.len(), "pe64")?;
 
         let thunk_table_rva = if original_first_thunk_rva != 0 {
@@ -1069,6 +1116,12 @@ pub(crate) fn parse_thunk_table64(
                 .checked_add(2)
                 .ok_or_else(|| AlError::parse("pe64", "import hint/name offset overflow"))?;
             let name = read_c_string(&bytes[..hint_end], name_off)?;
+            if name.is_empty() {
+                return Err(AlError::parse(
+                    "pe64",
+                    "import hint/name entry has empty symbol name",
+                ));
+            }
             charge_import_name_bytes(total_name_bytes, name.len(), "pe64")?;
             charge_import_symbol_budget(total_symbols, "pe64")?;
             symbols.push(ImportSymbol::ByName { hint, name });

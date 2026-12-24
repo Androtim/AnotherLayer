@@ -312,6 +312,15 @@ fn resolve_unwind_info_with_offset(
     mut rf: RuntimeFunction,
 ) -> Result<(usize, UnwindInfoHeader), AlError> {
     const MAX_INDIRECTION_DEPTH: usize = 16;
+    if rf.end_rva < rf.begin_rva {
+        return Err(AlError::parse(
+            "pe64::pdata",
+            format!(
+                "RUNTIME_FUNCTION has end_rva 0x{:08x} < begin_rva 0x{:08x}",
+                rf.end_rva, rf.begin_rva
+            ),
+        ));
+    }
     let mut visited = [0usize; MAX_INDIRECTION_DEPTH];
     for hop in 0..MAX_INDIRECTION_DEPTH {
         if (rf.unwind_info_rva & 1) == 0 {
@@ -658,7 +667,7 @@ pub fn scan_pdata_amd_isa(
         };
         let sec_raw_end_rva = sec.virtual_address.saturating_add(sec.size_of_raw_data);
         let clamped_end_rva = end_rva.min(sec_raw_end_rva);
-        let len = (clamped_end_rva - begin_rva) as usize;
+        let len = clamped_end_rva.saturating_sub(begin_rva) as usize;
         if len == 0 {
             continue;
         }
@@ -694,7 +703,8 @@ fn scan_x64_code_range(code: &[u8], base_rva: u32, report: &mut PdataIsaScanRepo
     let mut offset = 0usize;
     while offset < code.len() {
         let decoded = decode_x64_instruction(&code[offset..]);
-        let step = decoded.len.max(1);
+        let step_usize = usize::from(decoded.len.max(1)).min(code.len() - offset);
+        let step = step_usize as u8;
         report.instructions_decoded += 1;
         if decoded.is_fallback {
             report.decode_fallback_bytes += u64::from(step);
@@ -704,11 +714,11 @@ fn scan_x64_code_range(code: &[u8], base_rva: u32, report: &mut PdataIsaScanRepo
             report.detected_sites.push(DetectedAmdInsn {
                 rva,
                 len: step,
-                raw_bytes: code[offset..offset + usize::from(step)].to_vec(),
+                raw_bytes: code[offset..offset + step_usize].to_vec(),
                 detail,
             });
         }
-        offset += usize::from(step);
+        offset += step_usize;
     }
 }
 
@@ -811,7 +821,9 @@ pub fn rewrite_amd_isa_in_mapped_image(
                                     let short_disp =
                                         i64::from(relay_rva) - (i64::from(site.rva) + 2);
                                     let relay_end = relay_off.saturating_add(7);
-                                    if !ranges_overlap(relay_off, relay_end, stub_off, stub_end) {
+                                    if relay_end <= mapped_image.len()
+                                        && !ranges_overlap(relay_off, relay_end, stub_off, stub_end)
+                                    {
                                         if let (Ok(call_rel32), Ok(back_rel8), Ok(short_rel8)) = (
                                             i32::try_from(call_disp),
                                             i8::try_from(back_disp),
@@ -941,7 +953,9 @@ fn find_nearby_slack_7b(mapped: &[u8], site_rva: u32, site_len: u8) -> Option<u3
             .iter()
             .all(|&b| b == 0xCC || b == 0x90)
         {
-            return Some(cand as u32);
+            if let Ok(cand_u32) = u32::try_from(cand) {
+                return Some(cand_u32);
+            }
         }
     }
     None

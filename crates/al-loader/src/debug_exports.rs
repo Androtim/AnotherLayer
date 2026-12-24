@@ -777,10 +777,10 @@ pub fn parse_forwarder_string(raw: &str) -> Result<(String, ForwardedSymbol), Al
             format!("forwarder string `{raw}` missing '.' separator"),
         ));
     };
-    if dll.is_empty() || sym.is_empty() {
+    if dll.is_empty() || sym.is_empty() || dll.starts_with('.') || dll.ends_with('.') {
         return Err(AlError::parse(
             "pe64::exports",
-            format!("forwarder string `{raw}` has empty DLL or symbol component"),
+            format!("forwarder string `{raw}` has invalid or empty DLL/symbol component"),
         ));
     }
     if !raw.is_ascii()
@@ -985,6 +985,12 @@ fn parse_export_directory_with_backing(
                 "pe64::exports",
                 "export symbol name",
             )?;
+            if sym_name.is_empty() {
+                return Err(AlError::parse(
+                    "pe64::exports",
+                    format!("AddressOfNames[{idx}] points to an empty symbol name"),
+                ));
+            }
             charge_export_name_bytes(&mut total_name_bytes, sym_name.len())?;
             let eat_idx = usize::from(read_u16_checked(ords_slice, idx * 2)?);
             if eat_idx >= eat.len() {

@@ -1143,11 +1143,20 @@ pub fn parse_icon_image_info(data: &[u8]) -> Result<IconImageInfo, AlError> {
                 "PNG RT_ICON declares zero width or height",
             ));
         }
-        let channels: u16 = match color_type {
-            0 | 3 => 1,
-            2 => 3,
-            4 => 2,
-            6 => 4,
+        if width > MAX_BITMAP_WIDTH || height > MAX_BITMAP_HEIGHT {
+            return Err(AlError::parse(
+                "pe64::icon",
+                format!(
+                    "PNG RT_ICON dimensions {width}x{height} exceed safety cap ({MAX_BITMAP_WIDTH}x{MAX_BITMAP_HEIGHT})"
+                ),
+            ));
+        }
+        let (channels, valid_depth): (u16, bool) = match color_type {
+            0 => (1, matches!(bit_depth, 1 | 2 | 4 | 8 | 16)),
+            2 => (3, matches!(bit_depth, 8 | 16)),
+            3 => (1, matches!(bit_depth, 1 | 2 | 4 | 8)),
+            4 => (2, matches!(bit_depth, 8 | 16)),
+            6 => (4, matches!(bit_depth, 8 | 16)),
             other => {
                 return Err(AlError::parse(
                     "pe64::icon",
@@ -1155,13 +1164,13 @@ pub fn parse_icon_image_info(data: &[u8]) -> Result<IconImageInfo, AlError> {
                 ));
             }
         };
-        let bit_count = u16::from(bit_depth) * channels;
-        if bit_count == 0 {
+        if !valid_depth {
             return Err(AlError::parse(
                 "pe64::icon",
-                "PNG RT_ICON declares zero bit depth",
+                format!("invalid PNG bit depth {bit_depth} for color type {color_type} in RT_ICON"),
             ));
         }
+        let bit_count = u16::from(bit_depth) * channels;
         return Ok(IconImageInfo {
             format: IconImageFormat::Png,
             width,
@@ -1205,6 +1214,18 @@ pub fn parse_icon_image_info(data: &[u8]) -> Result<IconImageInfo, AlError> {
             format!("DIB RT_ICON width {bi_width} must be positive"),
         ));
     }
+    if (bi_width as u32) > MAX_BITMAP_WIDTH {
+        return Err(AlError::parse(
+            "pe64::icon",
+            format!("DIB RT_ICON width {bi_width} exceeds safety cap ({MAX_BITMAP_WIDTH})"),
+        ));
+    }
+    if bi_height == i32::MIN {
+        return Err(AlError::parse(
+            "pe64::icon",
+            "DIB RT_ICON height i32::MIN is invalid",
+        ));
+    }
     let abs_height = bi_height.unsigned_abs();
     if abs_height < 2 {
         return Err(AlError::parse(
@@ -1214,6 +1235,14 @@ pub fn parse_icon_image_info(data: &[u8]) -> Result<IconImageInfo, AlError> {
     }
     // In Win32 RT_ICON DIBs, biHeight equals 2 * icon_height (color XOR bitmap + 1-bpp AND mask).
     let display_height = abs_height / 2;
+    if display_height > MAX_BITMAP_HEIGHT {
+        return Err(AlError::parse(
+            "pe64::icon",
+            format!(
+                "DIB RT_ICON display height {display_height} exceeds safety cap ({MAX_BITMAP_HEIGHT})"
+            ),
+        ));
+    }
 
     Ok(IconImageInfo {
         format: IconImageFormat::Dib,
@@ -1684,6 +1713,14 @@ pub fn decode_manifest_xml(xml: &str) -> Result<DecodedManifest, AlError> {
         let lt = cursor + rel_lt;
         let rest = &bytes[lt..];
 
+        tag_count = tag_count.saturating_add(1);
+        if tag_count > MAX_MANIFEST_XML_TAGS {
+            return Err(AlError::parse(
+                "pe64::manifest",
+                format!("manifest XML tag count exceeds safety cap ({MAX_MANIFEST_XML_TAGS})"),
+            ));
+        }
+
         if rest.starts_with(b"<!--") {
             let body_start = lt + 4;
             let Some(rel_end) = bytes[body_start..].windows(3).position(|w| w == b"-->") else {
@@ -1724,14 +1761,6 @@ pub fn decode_manifest_xml(xml: &str) -> Result<DecodedManifest, AlError> {
             let gt = find_xml_tag_close_quoted(bytes, lt + 2)?;
             cursor = gt + 1;
             continue;
-        }
-
-        tag_count = tag_count.saturating_add(1);
-        if tag_count > MAX_MANIFEST_XML_TAGS {
-            return Err(AlError::parse(
-                "pe64::manifest",
-                format!("manifest XML tag count exceeds safety cap ({MAX_MANIFEST_XML_TAGS})"),
-            ));
         }
 
         let gt = find_xml_tag_close_quoted(bytes, lt + 1)?;
@@ -1915,17 +1944,7 @@ pub fn extract_decoded_manifest(
     let Some(entry) = select_preferred_manifest_entry(&entries) else {
         return Ok(None);
     };
-    let Some((_, data)) = find_resource_data(
-        image_bytes,
-        rsrc_rva,
-        rsrc_size,
-        entry.res_type.clone(),
-        entry.res_name.clone(),
-        entry.data.language,
-    )?
-    else {
-        return Ok(None);
-    };
+    let data = crate::resources::read_resource_data(image_bytes, &entry.data)?;
     decode_manifest(data).map(Some)
 }
 
@@ -1938,16 +1957,7 @@ pub fn extract_decoded_manifest_in_pe(
     let Some(entry) = select_preferred_manifest_entry(&entries) else {
         return Ok(None);
     };
-    let Some((_, data)) = find_resource_data_in_pe(
-        bytes,
-        pe,
-        entry.res_type.clone(),
-        entry.res_name.clone(),
-        entry.data.language,
-    )?
-    else {
-        return Ok(None);
-    };
+    let data = crate::resources::read_resource_data_in_pe(bytes, pe, &entry.data)?;
     decode_manifest(data).map(Some)
 }
 
