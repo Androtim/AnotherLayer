@@ -216,6 +216,17 @@ pub(super) fn decode_register_handle_and_resource<'a>(
                     resource,
                 ));
             }
+            if class == DxilResClass::Sampler {
+                return Ok((
+                    DxilLoweredVal::SamplerArrayHandle {
+                        space,
+                        base_reg: r.reg,
+                        index_val_id,
+                        non_uniform,
+                    },
+                    resource,
+                ));
+            }
         }
         // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_descriptor_range
         // An unbounded buffer SRV includes the last register even when starting at t0.
@@ -239,6 +250,8 @@ pub(super) struct ResolvedDxilResourceSlots {
     pub(super) tex_array_non_uniform: BTreeSet<(u32, u32)>,
     pub(super) accel_slots: BTreeSet<(u32, u32)>,
     pub(super) samp_slots: BTreeSet<(u32, u32)>,
+    pub(super) samp_array_slots: BTreeSet<(u32, u32)>,
+    pub(super) samp_array_non_uniform: BTreeSet<(u32, u32)>,
     // A buffer inferred from a call without dx.resources has no declared shape.
     pub(super) srv_buf_slots: BTreeMap<(u32, u32), (u32, Option<u32>)>, // (space, reg) -> (stride_bytes, shape)
     pub(super) srv_buf_array_slots: BTreeMap<(u32, u32), (u32, Option<u32>)>,
@@ -420,6 +433,19 @@ pub(super) fn resolve_dxil_resource_slots_scoped(
                         slots.cb_array_non_uniform.insert(key);
                     }
                 }
+                DxilLoweredVal::SamplerArrayHandle {
+                    space,
+                    base_reg,
+                    non_uniform,
+                    ..
+                } => {
+                    let key = (space, base_reg);
+                    slots.samp_slots.remove(&key);
+                    slots.samp_array_slots.insert(key);
+                    if non_uniform {
+                        slots.samp_array_non_uniform.insert(key);
+                    }
+                }
                 DxilLoweredVal::BufferArrayHandle {
                     class,
                     space,
@@ -569,6 +595,7 @@ pub(super) struct DxilBindingPlan {
     pub(super) srv_buf: BTreeMap<(u32, u32), u32>,
     pub(super) srv_buf_array: BTreeMap<(u32, u32), u32>,
     pub(super) samp: BTreeMap<(u32, u32), u32>,
+    pub(super) samp_array: BTreeMap<(u32, u32), u32>,
     pub(super) uav_buf: BTreeMap<(u32, u32), u32>,
     pub(super) uav_buf_array: BTreeMap<(u32, u32), u32>,
     pub(super) uav_img: BTreeMap<(u32, u32), u32>,
@@ -672,6 +699,17 @@ pub(super) fn build_dxil_binding_plan(
     for &(space, reg) in &slots.samp_slots {
         let spv_b = assign(space, reg, 16, spirv_binding_for_sampler);
         plan.samp.insert((space, reg), spv_b);
+        plan.bindings.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::Sampler,
+            register: reg,
+            space,
+            spirv_binding: spv_b,
+            vec4_count_or_stride: 0,
+        });
+    }
+    for &(space, reg) in &slots.samp_array_slots {
+        let spv_b = assign(space, reg, 16, spirv_binding_for_sampler);
+        plan.samp_array.insert((space, reg), spv_b);
         plan.bindings.push(DxbcSpirvBinding {
             kind: DxbcBindingKind::Sampler,
             register: reg,

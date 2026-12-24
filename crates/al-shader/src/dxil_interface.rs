@@ -25,6 +25,8 @@ impl<'a> DxilSpirvCtx<'a> {
         let tex_array_non_uniform = std::mem::take(&mut slots.tex_array_non_uniform);
         let accel_slots = std::mem::take(&mut slots.accel_slots);
         let samp_slots = std::mem::take(&mut slots.samp_slots);
+        let samp_array_slots = std::mem::take(&mut slots.samp_array_slots);
+        let samp_array_non_uniform = std::mem::take(&mut slots.samp_array_non_uniform);
         let srv_buf_slots = std::mem::take(&mut slots.srv_buf_slots);
         let srv_buf_array_slots = std::mem::take(&mut slots.srv_buf_array_slots);
         let srv_buf_array_non_uniform = std::mem::take(&mut slots.srv_buf_array_non_uniform);
@@ -36,8 +38,10 @@ impl<'a> DxilSpirvCtx<'a> {
         let uav_img_array_non_uniform = std::mem::take(&mut slots.uav_img_array_non_uniform);
         let uav_counter_slots = std::mem::take(&mut slots.uav_counter_slots);
         let (rov_uavs, coherent_uavs) = self.module.uav_rov_and_coherent_slots();
+        // DXIL kDxilShaderFlagsTag bit 18 (0x4_0000) is Raster Ordered UAVs (ROVs).
+        // (Bit 4 / 0x10 is EnableRawAndStructuredBuffers, which must NOT trigger pixel interlock.)
         let uses_rov_interlock = self.module.stage == ShaderStage::Fragment
-            && (!rov_uavs.is_empty() || (self.module.shader_flags & 0x10) != 0);
+            && (!rov_uavs.is_empty() || (self.module.shader_flags & 0x4_0000) != 0);
         self.uses_rov_interlock = uses_rov_interlock;
         let mut scan_handles: BTreeMap<usize, (DxilResClass, u32, u32)> = BTreeMap::new();
         let mut atomic_uav_imgs: BTreeMap<(u32, u32), bool> = BTreeMap::new();
@@ -796,11 +800,14 @@ impl<'a> DxilSpirvCtx<'a> {
             !srv_buf_array_non_uniform.is_empty() || !uav_buf_array_non_uniform.is_empty();
         let uses_uav_img_arrays = !uav_img_array_slots.is_empty();
         let non_uniform_uav_img_arrays = !uav_img_array_non_uniform.is_empty();
+        let uses_samp_arrays = !samp_array_slots.is_empty();
+        let non_uniform_samp_arrays = !samp_array_non_uniform.is_empty();
         if bindless.uses_any()
             || uses_tex_arrays
             || uses_cb_arrays
             || uses_buf_arrays
             || uses_uav_img_arrays
+            || uses_samp_arrays
         {
             self.spv.ext("SPV_EXT_descriptor_indexing");
             if bindless.non_uniform_tex_or_smp
@@ -812,13 +819,17 @@ impl<'a> DxilSpirvCtx<'a> {
                 || non_uniform_cb_arrays
                 || non_uniform_buf_arrays
                 || non_uniform_uav_img_arrays
+                || non_uniform_samp_arrays
             {
                 self.spv.cap(CAP_SHADER_NON_UNIFORM);
             }
             self.spv.cap(CAP_RUNTIME_DESCRIPTOR_ARRAY);
-            if uses_bindless_tex || uses_bindless_sampler || uses_tex_arrays {
+            if uses_bindless_tex || uses_bindless_sampler || uses_tex_arrays || uses_samp_arrays {
                 self.spv.cap(CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING);
-                if bindless.non_uniform_tex_or_smp || non_uniform_tex_arrays {
+                if bindless.non_uniform_tex_or_smp
+                    || non_uniform_tex_arrays
+                    || non_uniform_samp_arrays
+                {
                     self.spv.cap(CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING);
                 }
             }
@@ -920,7 +931,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
         }
-        if uses_bindless_sampler {
+        if uses_bindless_sampler || uses_samp_arrays {
             let t_rt_smp = self.spv.alloc();
             SpvEmitter::inst(
                 &mut self.spv.types_globals,
@@ -928,17 +939,32 @@ impl<'a> DxilSpirvCtx<'a> {
                 &[t_rt_smp, self.t_sampler],
             );
             let ptr_rt_smp = self.ptr_type(SC_UNIFORM_CONSTANT, t_rt_smp);
-            let var_id = self.spv.alloc();
-            SpvEmitter::inst(
-                &mut self.spv.types_globals,
-                OP_VARIABLE,
-                &[ptr_rt_smp, var_id, SC_UNIFORM_CONSTANT],
-            );
-            self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
-            self.spv
-                .dec(var_id, DEC_BINDING, &[SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY]);
-            self.bindless_sampler_var = Some(var_id);
-            iface_vars.push(var_id);
+            for key in samp_array_slots {
+                let var_id = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_rt_smp, var_id, SC_UNIFORM_CONSTANT],
+                );
+                self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
+                let spv_b = plan.samp_array.get(&key).copied().unwrap_or(48);
+                self.spv.dec(var_id, DEC_BINDING, &[spv_b]);
+                self.sampler_array_vars.insert(key, var_id);
+                iface_vars.push(var_id);
+            }
+            if uses_bindless_sampler {
+                let var_id = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_rt_smp, var_id, SC_UNIFORM_CONSTANT],
+                );
+                self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
+                self.spv
+                    .dec(var_id, DEC_BINDING, &[SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY]);
+                self.bindless_sampler_var = Some(var_id);
+                iface_vars.push(var_id);
+            }
         }
         for (key, (shape, elem_type)) in uav_img_array_slots {
             let t_simg = self.get_image_type(elem_type, shape, true, 0);

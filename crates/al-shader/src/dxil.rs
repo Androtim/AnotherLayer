@@ -200,6 +200,12 @@ enum DxilLoweredVal {
         index_val_id: usize,
         non_uniform: bool,
     },
+    SamplerArrayHandle {
+        space: u32,
+        base_reg: u32,
+        index_val_id: usize,
+        non_uniform: bool,
+    },
     NonSparseResidencyStatus,
     BindlessHandle {
         is_sampler_heap: bool,
@@ -547,6 +553,7 @@ struct DxilSpirvCtx<'a> {
     uav_img_vars: BTreeMap<(u32, u32), (u32, u32, u32, u32)>,
     uav_img_array_vars: BTreeMap<(u32, u32), (u32, u32, u32, u32)>,
     sampler_vars: BTreeMap<(u32, u32), u32>,
+    sampler_array_vars: BTreeMap<(u32, u32), u32>,
     srv_buf_vars: BTreeMap<(u32, u32), (u32, u32, Option<u32>)>,
     srv_buf_array_vars: BTreeMap<(u32, u32), (u32, u32, Option<u32>)>,
     uav_buf_vars: BTreeMap<(u32, u32), (u32, u32, Option<u32>)>,
@@ -820,6 +827,7 @@ impl<'a> DxilSpirvCtx<'a> {
             uav_img_vars: BTreeMap::new(),
             uav_img_array_vars: BTreeMap::new(),
             sampler_vars: BTreeMap::new(),
+            sampler_array_vars: BTreeMap::new(),
             srv_buf_vars: BTreeMap::new(),
             srv_buf_array_vars: BTreeMap::new(),
             uav_buf_vars: BTreeMap::new(),
@@ -3275,6 +3283,7 @@ impl<'a> DxilSpirvCtx<'a> {
             | DxilLoweredVal::TextureArrayHandle { .. }
             | DxilLoweredVal::BufferArrayHandle { .. }
             | DxilLoweredVal::CbvArrayHandle { .. }
+            | DxilLoweredVal::SamplerArrayHandle { .. }
             | DxilLoweredVal::BindlessHandle { .. }
             | DxilLoweredVal::NonSparseResidencyStatus
             | DxilLoweredVal::RayQuery => DxilSpillSlot::None,
@@ -4621,6 +4630,29 @@ impl<'a> DxilSpirvCtx<'a> {
                 let smp = self.spv.alloc();
                 SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_sampler, smp, s_var]);
                 Some((smp, false))
+            }
+            Some(DxilLoweredVal::SamplerArrayHandle {
+                space,
+                base_reg,
+                index_val_id,
+                non_uniform,
+            }) => {
+                let &arr_var = self.sampler_array_vars.get(&(space, base_reg))?;
+                let rel_idx = self.resolve_array_rel_idx(index_val_id, base_reg, func_values);
+                let ptr_ty = self.ptr_type(SC_UNIFORM_CONSTANT, self.t_sampler);
+                let ptr = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_ty, ptr, arr_var, rel_idx],
+                );
+                let smp = self.spv.alloc();
+                SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_sampler, smp, ptr]);
+                if non_uniform {
+                    self.spv.dec(ptr, DEC_NON_UNIFORM, &[]);
+                    self.spv.dec(smp, DEC_NON_UNIFORM, &[]);
+                }
+                Some((smp, non_uniform))
             }
             Some(DxilLoweredVal::BindlessHandle {
                 is_sampler_heap: true,
