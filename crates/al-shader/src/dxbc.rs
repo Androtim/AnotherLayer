@@ -29,11 +29,18 @@ const MAX_CHUNK_COUNT: usize = 64;
 const MAX_CONTAINER_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOTAL_CHUNK_PAYLOAD_BYTES: usize = MAX_CONTAINER_BYTES * 2;
 const MAX_SIG_ELEMENTS: usize = 1024;
+const MAX_SIG_STRING_BYTES: usize = 256 * 1024;
 const MAX_RDEF_ENTRIES: usize = 8192;
 const MAX_RDEF_STRING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RDAT_RECORDS: usize = 4096;
 const MAX_RDAT_DECODED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RDAT_EXPORTS: usize = 65_536;
+const MAX_ROOT_SIGNATURE_PARAMS: usize = 256;
+const MAX_ROOT_SIGNATURE_RANGES: usize = 4096;
+const MAX_ROOT_SIGNATURE_SAMPLERS: usize = 256;
+const MAX_PSV0_RESOURCES: usize = 4096;
+const MAX_PSV0_TABLE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PSV0_SEMANTIC_INDICES: usize = 65_536;
 const MAX_SM5_INSTRUCTIONS: usize = 65_536;
 
 // SM4/SM5 (`d3d10TokenizedProgramFormat` / `d3d11TokenizedProgramFormat`) opcode numbers.
@@ -626,6 +633,126 @@ pub enum DxilRdatSubobjectKind {
     },
 }
 
+/// Descriptor range inside a `D3D12_ROOT_DESCRIPTOR_TABLE` / `D3D12_ROOT_DESCRIPTOR_TABLE1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DxbcDescriptorRange {
+    pub range_type: u32,
+    pub num_descriptors: u32,
+    pub base_shader_register: u32,
+    pub register_space: u32,
+    pub flags: u32,
+    pub offset_in_descriptors_from_table_start: u32,
+}
+
+/// Typed root parameter decoded from a serialized `RTS0` root signature (v1.0 or v1.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DxbcRootParameterKind {
+    DescriptorTable {
+        ranges: Vec<DxbcDescriptorRange>,
+    },
+    Constants32Bit {
+        shader_register: u32,
+        register_space: u32,
+        num_32bit_values: u32,
+    },
+    Cbv {
+        shader_register: u32,
+        register_space: u32,
+        flags: u32,
+    },
+    Srv {
+        shader_register: u32,
+        register_space: u32,
+        flags: u32,
+    },
+    Uav {
+        shader_register: u32,
+        register_space: u32,
+        flags: u32,
+    },
+}
+
+/// Root parameter entry in a serialized `RTS0` root signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DxbcRootParameter {
+    pub shader_visibility: u32,
+    pub kind: DxbcRootParameterKind,
+}
+
+/// Static sampler entry in a serialized `RTS0` root signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DxbcStaticSampler {
+    pub filter: u32,
+    pub address_u: u32,
+    pub address_v: u32,
+    pub address_w: u32,
+    pub mip_lod_bias_bits: u32,
+    pub max_anisotropy: u32,
+    pub comparison_func: u32,
+    pub border_color: u32,
+    pub min_lod_bits: u32,
+    pub max_lod_bits: u32,
+    pub shader_register: u32,
+    pub register_space: u32,
+    pub shader_visibility: u32,
+}
+
+/// Parsed serialized D3D12 Root Signature (`RTS0` chunk or DXR `RDAT` embedded root signature).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DxbcRootSignature {
+    pub version: u32,
+    pub flags: u32,
+    pub parameters: Vec<DxbcRootParameter>,
+    pub static_samplers: Vec<DxbcStaticSampler>,
+}
+
+/// Resource binding record decoded from a DXIL `PSV0` chunk (`PSVResourceBindInfo0`/`1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DxilPsv0ResourceBindInfo {
+    pub res_type: u32,
+    pub space: u32,
+    pub lower_bound: u32,
+    pub upper_bound: u32,
+    pub res_kind: u32,
+    pub res_flags: u32,
+}
+
+/// Signature element decoded from a DXIL `PSV0` chunk (`PSVSignatureElement0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DxilPsv0SignatureElement {
+    pub semantic_name: String,
+    pub semantic_indexes: Vec<u32>,
+    pub rows: u8,
+    pub start_row: u8,
+    pub cols_and_start: u8,
+    pub semantic_kind: u8,
+    pub component_type: u8,
+    pub interpolation_mode: u8,
+    pub dynamic_mask_and_stream: u8,
+}
+
+/// Pipeline State Validation metadata decoded from a DXIL `PSV0` chunk (v0/v1/v2/v3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DxilPsv0Info {
+    pub runtime_info_size: u32,
+    pub stage_info_words: [u32; 4],
+    pub min_wave_lane_count: u32,
+    pub max_wave_lane_count: u32,
+    pub shader_stage: Option<u8>,
+    pub uses_view_id: bool,
+    pub sig_input_elements: u8,
+    pub sig_output_elements: u8,
+    pub sig_patch_const_or_prim_elements: u8,
+    pub sig_input_vectors: u8,
+    pub sig_output_vectors: [u8; 4],
+    pub num_threads: Option<[u32; 3]>,
+    pub entry_function_name: Option<String>,
+    pub resources: Vec<DxilPsv0ResourceBindInfo>,
+    pub input_elements: Vec<DxilPsv0SignatureElement>,
+    pub output_elements: Vec<DxilPsv0SignatureElement>,
+    pub patch_const_or_prim_elements: Vec<DxilPsv0SignatureElement>,
+}
+
 /// Parsed `DXBC` shader container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DxbcContainer {
@@ -636,6 +763,7 @@ pub struct DxbcContainer {
     pub chunks: Vec<DxbcChunk>,
     pub input_signature: Vec<DxbcSignatureElement>,
     pub output_signature: Vec<DxbcSignatureElement>,
+    pub patch_constant_signature: Vec<DxbcSignatureElement>,
     pub constant_buffers: Vec<DxbcConstantBufferDesc>,
     pub resource_bindings: Vec<DxbcResourceBindingDesc>,
     pub creator: Option<String>,
@@ -1472,11 +1600,21 @@ pub fn parse_rdat_subobjects_payload(payload: &[u8]) -> Result<Vec<DxilRdatSubob
             }
             7 | 8 => {
                 let target_name = read_c_str(string_buf, w0 as usize)?;
+                decoded_bytes = decoded_bytes.saturating_add(target_name.len());
+                if decoded_bytes > MAX_RDAT_DECODED_BYTES {
+                    return Err(AlError::parse(
+                        "shader::dxbc",
+                        "DXIL RDAT decoded payload exceeds memory safety limit",
+                    ));
+                }
                 let mut exports = Vec::new();
                 let idx_pos = w1 as usize;
                 if let Some(&exp_count) = index_arrays.get(idx_pos) {
                     let count = exp_count as usize;
-                    let avail = index_arrays.get(idx_pos + 1..).unwrap_or(&[]);
+                    let start = idx_pos.checked_add(1).ok_or_else(|| {
+                        AlError::parse("shader::dxbc", "DXIL RDAT IndexArrays offset overflow")
+                    })?;
+                    let avail = index_arrays.get(start..).unwrap_or(&[]);
                     if count > avail.len() {
                         return Err(AlError::parse(
                             "shader::dxbc",
@@ -1502,6 +1640,11 @@ pub fn parse_rdat_subobjects_payload(payload: &[u8]) -> Result<Vec<DxilRdatSubob
                             exports.push(exp_name);
                         }
                     }
+                } else if w1 != 0 {
+                    return Err(AlError::parse(
+                        "shader::dxbc",
+                        "DXIL RDAT SubobjectToExportsAssociation index offset out of bounds",
+                    ));
                 }
                 DxilRdatSubobjectKind::SubobjectToExportsAssociation {
                     subobject_to_associate: target_name,
@@ -1516,17 +1659,656 @@ pub fn parse_rdat_subobjects_payload(payload: &[u8]) -> Result<Vec<DxilRdatSubob
                 max_trace_recursion_depth: w0.max(1),
                 flags: if kind_raw == 12 { w1 } else { 0 },
             },
-            11 => DxilRdatSubobjectKind::HitGroup {
-                hit_group_type: w0,
-                any_hit_export: non_empty_c_str(string_buf, w1 as usize)?,
-                closest_hit_export: non_empty_c_str(string_buf, w2 as usize)?,
-                intersection_export: non_empty_c_str(string_buf, w3 as usize)?,
-            },
+            11 => {
+                let any_hit_export = non_empty_c_str(string_buf, w1 as usize)?;
+                let closest_hit_export = non_empty_c_str(string_buf, w2 as usize)?;
+                let intersection_export = non_empty_c_str(string_buf, w3 as usize)?;
+                for s in [&any_hit_export, &closest_hit_export, &intersection_export]
+                    .into_iter()
+                    .flatten()
+                {
+                    decoded_bytes = decoded_bytes.saturating_add(s.len());
+                    if decoded_bytes > MAX_RDAT_DECODED_BYTES {
+                        return Err(AlError::parse(
+                            "shader::dxbc",
+                            "DXIL RDAT decoded payload exceeds memory safety limit",
+                        ));
+                    }
+                }
+                DxilRdatSubobjectKind::HitGroup {
+                    hit_group_type: w0,
+                    any_hit_export,
+                    closest_hit_export,
+                    intersection_export,
+                }
+            }
             _ => continue,
         };
         out.push(DxilRdatSubobject { name, kind });
     }
     Ok(out)
+}
+
+/// Parses a serialized D3D12 Root Signature (`RTS0` chunk or DXR `RDAT` embedded root signature)
+/// supporting both `D3D_ROOT_SIGNATURE_VERSION_1_0` (1) and `D3D_ROOT_SIGNATURE_VERSION_1_1` (2).
+// Spec: https://learn.microsoft.com/en-us/windows/win32/direct3d12/root-signature-versions
+pub fn parse_rts0_payload(payload: &[u8]) -> Result<DxbcRootSignature, AlError> {
+    if payload.len() > MAX_CONTAINER_BYTES {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            format!("RTS0 payload exceeds 16 MiB cap ({} bytes)", payload.len()),
+        ));
+    }
+    if payload.len() < 24 {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            "RTS0 payload shorter than 24-byte header",
+        ));
+    }
+    let version = read_u32_le(payload, 0)?;
+    if version != 1 && version != 2 {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            format!("unsupported RTS0 root signature version {version}"),
+        ));
+    }
+    let num_parameters = read_u32_le(payload, 4)? as usize;
+    let params_off = read_u32_le(payload, 8)? as usize;
+    let num_static_samplers = read_u32_le(payload, 12)? as usize;
+    let samplers_off = read_u32_le(payload, 16)? as usize;
+    let flags = read_u32_le(payload, 20)?;
+
+    if num_parameters > MAX_ROOT_SIGNATURE_PARAMS {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            format!("RTS0 parameter count {num_parameters} exceeds limit"),
+        ));
+    }
+    if num_static_samplers > MAX_ROOT_SIGNATURE_SAMPLERS {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            format!("RTS0 static sampler count {num_static_samplers} exceeds limit"),
+        ));
+    }
+
+    let mut parameters = Vec::with_capacity(num_parameters);
+    if num_parameters > 0 {
+        let params_end = num_parameters
+            .checked_mul(12)
+            .and_then(|v| params_off.checked_add(v))
+            .ok_or_else(|| AlError::parse("shader::dxbc", "RTS0 parameter table overflow"))?;
+        if params_off < 24 || params_end > payload.len() {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                "RTS0 parameter table exceeds payload bounds",
+            ));
+        }
+        let mut total_ranges = 0usize;
+        for idx in 0..num_parameters {
+            let base = params_off + idx * 12;
+            let param_type = read_u32_le(payload, base)?;
+            let shader_visibility = read_u32_le(payload, base + 4)?;
+            if shader_visibility > 7 {
+                return Err(AlError::parse(
+                    "shader::dxbc",
+                    format!("RTS0 parameter[{idx}] invalid shader visibility {shader_visibility}"),
+                ));
+            }
+            let data_off = read_u32_le(payload, base + 8)? as usize;
+            if data_off < 24 || data_off > payload.len() {
+                return Err(AlError::parse(
+                    "shader::dxbc",
+                    format!("RTS0 parameter[{idx}] payload offset {data_off} out of bounds"),
+                ));
+            }
+            let kind = match param_type {
+                0 => {
+                    let hdr_end = data_off.checked_add(8).ok_or_else(|| {
+                        AlError::parse("shader::dxbc", "RTS0 table offset overflow")
+                    })?;
+                    if hdr_end > payload.len() {
+                        return Err(AlError::parse(
+                            "shader::dxbc",
+                            "RTS0 descriptor table header exceeds payload bounds",
+                        ));
+                    }
+                    let num_ranges = read_u32_le(payload, data_off)? as usize;
+                    let ranges_off = read_u32_le(payload, data_off + 4)? as usize;
+                    total_ranges = total_ranges.saturating_add(num_ranges);
+                    if total_ranges > MAX_ROOT_SIGNATURE_RANGES {
+                        return Err(AlError::parse(
+                            "shader::dxbc",
+                            "RTS0 cumulative descriptor range count exceeds limit",
+                        ));
+                    }
+                    let range_stride = if version == 2 { 24 } else { 20 };
+                    let mut ranges = Vec::with_capacity(num_ranges);
+                    if num_ranges > 0 {
+                        let ranges_end = num_ranges
+                            .checked_mul(range_stride)
+                            .and_then(|v| ranges_off.checked_add(v))
+                            .ok_or_else(|| {
+                                AlError::parse(
+                                    "shader::dxbc",
+                                    "RTS0 descriptor range table overflow",
+                                )
+                            })?;
+                        if ranges_off < 24 || ranges_end > payload.len() {
+                            return Err(AlError::parse(
+                                "shader::dxbc",
+                                "RTS0 descriptor range table exceeds payload bounds",
+                            ));
+                        }
+                        for r_idx in 0..num_ranges {
+                            let rb = ranges_off + r_idx * range_stride;
+                            let range_type = read_u32_le(payload, rb)?;
+                            if range_type > 3 {
+                                return Err(AlError::parse(
+                                    "shader::dxbc",
+                                    format!("RTS0 invalid descriptor range type {range_type}"),
+                                ));
+                            }
+                            let num_descriptors = read_u32_le(payload, rb + 4)?;
+                            let base_shader_register = read_u32_le(payload, rb + 8)?;
+                            let register_space = read_u32_le(payload, rb + 12)?;
+                            let (r_flags, offset_in_table) = if version == 2 {
+                                (
+                                    read_u32_le(payload, rb + 16)?,
+                                    read_u32_le(payload, rb + 20)?,
+                                )
+                            } else {
+                                (0, read_u32_le(payload, rb + 16)?)
+                            };
+                            ranges.push(DxbcDescriptorRange {
+                                range_type,
+                                num_descriptors,
+                                base_shader_register,
+                                register_space,
+                                flags: r_flags,
+                                offset_in_descriptors_from_table_start: offset_in_table,
+                            });
+                        }
+                    }
+                    DxbcRootParameterKind::DescriptorTable { ranges }
+                }
+                1 => {
+                    let end = data_off.checked_add(12).ok_or_else(|| {
+                        AlError::parse("shader::dxbc", "RTS0 constants offset overflow")
+                    })?;
+                    if end > payload.len() {
+                        return Err(AlError::parse(
+                            "shader::dxbc",
+                            "RTS0 32-bit constants payload exceeds bounds",
+                        ));
+                    }
+                    DxbcRootParameterKind::Constants32Bit {
+                        shader_register: read_u32_le(payload, data_off)?,
+                        register_space: read_u32_le(payload, data_off + 4)?,
+                        num_32bit_values: read_u32_le(payload, data_off + 8)?,
+                    }
+                }
+                2..=4 => {
+                    let desc_size = if version == 2 { 12 } else { 8 };
+                    let end = data_off.checked_add(desc_size).ok_or_else(|| {
+                        AlError::parse("shader::dxbc", "RTS0 root descriptor offset overflow")
+                    })?;
+                    if end > payload.len() {
+                        return Err(AlError::parse(
+                            "shader::dxbc",
+                            "RTS0 root descriptor payload exceeds bounds",
+                        ));
+                    }
+                    let shader_register = read_u32_le(payload, data_off)?;
+                    let register_space = read_u32_le(payload, data_off + 4)?;
+                    let d_flags = if version == 2 {
+                        read_u32_le(payload, data_off + 8)?
+                    } else {
+                        0
+                    };
+                    match param_type {
+                        2 => DxbcRootParameterKind::Cbv {
+                            shader_register,
+                            register_space,
+                            flags: d_flags,
+                        },
+                        3 => DxbcRootParameterKind::Srv {
+                            shader_register,
+                            register_space,
+                            flags: d_flags,
+                        },
+                        _ => DxbcRootParameterKind::Uav {
+                            shader_register,
+                            register_space,
+                            flags: d_flags,
+                        },
+                    }
+                }
+                _ => {
+                    return Err(AlError::parse(
+                        "shader::dxbc",
+                        format!("unknown RTS0 root parameter type {param_type}"),
+                    ));
+                }
+            };
+            parameters.push(DxbcRootParameter {
+                shader_visibility,
+                kind,
+            });
+        }
+    }
+
+    let mut static_samplers = Vec::with_capacity(num_static_samplers);
+    if num_static_samplers > 0 {
+        let samplers_end = num_static_samplers
+            .checked_mul(52)
+            .and_then(|v| samplers_off.checked_add(v))
+            .ok_or_else(|| AlError::parse("shader::dxbc", "RTS0 static sampler table overflow"))?;
+        if samplers_off < 24 || samplers_end > payload.len() {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                "RTS0 static sampler table exceeds payload bounds",
+            ));
+        }
+        for idx in 0..num_static_samplers {
+            let sb = samplers_off + idx * 52;
+            let shader_visibility = read_u32_le(payload, sb + 48)?;
+            if shader_visibility > 7 {
+                return Err(AlError::parse(
+                    "shader::dxbc",
+                    format!("RTS0 static sampler[{idx}] invalid visibility {shader_visibility}"),
+                ));
+            }
+            static_samplers.push(DxbcStaticSampler {
+                filter: read_u32_le(payload, sb)?,
+                address_u: read_u32_le(payload, sb + 4)?,
+                address_v: read_u32_le(payload, sb + 8)?,
+                address_w: read_u32_le(payload, sb + 12)?,
+                mip_lod_bias_bits: read_u32_le(payload, sb + 16)?,
+                max_anisotropy: read_u32_le(payload, sb + 20)?,
+                comparison_func: read_u32_le(payload, sb + 24)?,
+                border_color: read_u32_le(payload, sb + 28)?,
+                min_lod_bits: read_u32_le(payload, sb + 32)?,
+                max_lod_bits: read_u32_le(payload, sb + 36)?,
+                shader_register: read_u32_le(payload, sb + 40)?,
+                register_space: read_u32_le(payload, sb + 44)?,
+                shader_visibility,
+            });
+        }
+    }
+
+    Ok(DxbcRootSignature {
+        version,
+        flags,
+        parameters,
+        static_samplers,
+    })
+}
+
+/// Extracts and parses an embedded `RTS0` root signature chunk from a `DXBC` container, if present.
+pub fn parse_dxbc_root_signature(dxbc_bytes: &[u8]) -> Result<Option<DxbcRootSignature>, AlError> {
+    let container = parse_dxbc_container(dxbc_bytes)?;
+    let mut rts0_chunk = None;
+    for chunk in &container.chunks {
+        if &chunk.fourcc == b"RTS0" {
+            if rts0_chunk.is_some() {
+                return Err(AlError::parse(
+                    "shader::dxbc",
+                    "duplicate RTS0 chunk in DXBC container",
+                ));
+            }
+            rts0_chunk = Some(chunk);
+        }
+    }
+    match rts0_chunk {
+        Some(chunk) => Ok(Some(parse_rts0_payload(&chunk.payload)?)),
+        None => Ok(None),
+    }
+}
+
+/// Parses a DXIL `PSV0` (Pipeline State Validation) chunk payload (v0/v1/v2/v3).
+// Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DxilContainer/DxilPipelineStateValidation.h
+pub fn parse_psv0_payload(payload: &[u8]) -> Result<DxilPsv0Info, AlError> {
+    if payload.len() > MAX_CONTAINER_BYTES {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            format!("PSV0 chunk exceeds 16 MiB cap ({} bytes)", payload.len()),
+        ));
+    }
+    if payload.len() < 4 {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            "PSV0 chunk shorter than 4-byte runtime_info_size header",
+        ));
+    }
+    let runtime_info_size = read_u32_le(payload, 0)? as usize;
+    if runtime_info_size < 24 {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            format!("PSV0 runtime_info_size {runtime_info_size} < 24"),
+        ));
+    }
+    let mut cursor = 4usize
+        .checked_add(runtime_info_size)
+        .ok_or_else(|| AlError::parse("shader::dxbc", "PSV0 runtime_info_size overflow"))?;
+    if cursor > payload.len() {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            "PSV0 runtime info extends past chunk bounds",
+        ));
+    }
+
+    let stage_info_words = [
+        read_u32_le(payload, 4)?,
+        read_u32_le(payload, 8)?,
+        read_u32_le(payload, 12)?,
+        read_u32_le(payload, 16)?,
+    ];
+    let min_wave_lane_count = read_u32_le(payload, 20)?;
+    let max_wave_lane_count = read_u32_le(payload, 24)?;
+
+    let mut shader_stage = None;
+    let mut uses_view_id = false;
+    let mut sig_input_elements = 0u8;
+    let mut sig_output_elements = 0u8;
+    let mut sig_patch_const_or_prim_elements = 0u8;
+    let mut sig_input_vectors = 0u8;
+    let mut sig_output_vectors = [0u8; 4];
+    let mut num_threads = None;
+    let mut entry_name_off = None;
+
+    if runtime_info_size >= 36 {
+        shader_stage = Some(payload[28]);
+        uses_view_id = payload[29] != 0;
+        sig_input_elements = payload[32];
+        sig_output_elements = payload[33];
+        sig_patch_const_or_prim_elements = payload[34];
+        sig_input_vectors = payload[35];
+        sig_output_vectors = [payload[36], payload[37], payload[38], payload[39]];
+    }
+    if runtime_info_size >= 48 {
+        num_threads = Some([
+            read_u32_le(payload, 40)?,
+            read_u32_le(payload, 44)?,
+            read_u32_le(payload, 48)?,
+        ]);
+    }
+    if runtime_info_size >= 52 {
+        entry_name_off = Some(read_u32_le(payload, 52)?);
+    }
+
+    if payload.len().saturating_sub(cursor) < 4 {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            "PSV0 missing resource_count field",
+        ));
+    }
+    let resource_count = read_u32_le(payload, cursor)? as usize;
+    cursor += 4;
+    if resource_count > MAX_PSV0_RESOURCES {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            format!("PSV0 resource_count {resource_count} exceeds limit"),
+        ));
+    }
+
+    let mut resources = Vec::with_capacity(resource_count);
+    if resource_count > 0 {
+        if payload.len().saturating_sub(cursor) < 4 {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                "PSV0 missing resource_bind_info_size field",
+            ));
+        }
+        let res_bind_size = read_u32_le(payload, cursor)? as usize;
+        cursor += 4;
+        if res_bind_size < 16 {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                format!("PSV0 resource_bind_info_size {res_bind_size} < 16"),
+            ));
+        }
+        let res_table_end = resource_count
+            .checked_mul(res_bind_size)
+            .and_then(|v| cursor.checked_add(v))
+            .ok_or_else(|| AlError::parse("shader::dxbc", "PSV0 resource table overflow"))?;
+        if res_table_end > payload.len() {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                "PSV0 resource table exceeds chunk bounds",
+            ));
+        }
+        for idx in 0..resource_count {
+            let rb = cursor + idx * res_bind_size;
+            let res_type = read_u32_le(payload, rb)?;
+            let space = read_u32_le(payload, rb + 4)?;
+            let lower_bound = read_u32_le(payload, rb + 8)?;
+            let upper_bound = read_u32_le(payload, rb + 12)?;
+            let (res_kind, res_flags) = if res_bind_size >= 24 {
+                (
+                    read_u32_le(payload, rb + 16)?,
+                    read_u32_le(payload, rb + 20)?,
+                )
+            } else {
+                (0, 0)
+            };
+            resources.push(DxilPsv0ResourceBindInfo {
+                res_type,
+                space,
+                lower_bound,
+                upper_bound,
+                res_kind,
+                res_flags,
+            });
+        }
+        cursor = res_table_end;
+    }
+
+    let mut entry_function_name = None;
+    let mut input_elements = Vec::new();
+    let mut output_elements = Vec::new();
+    let mut patch_const_or_prim_elements = Vec::new();
+
+    if runtime_info_size >= 36 && cursor < payload.len() {
+        if payload.len().saturating_sub(cursor) < 4 {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                "PSV0 truncated string_table_size",
+            ));
+        }
+        let string_table_size = read_u32_le(payload, cursor)? as usize;
+        cursor += 4;
+        if string_table_size > MAX_PSV0_TABLE_BYTES {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                format!("PSV0 string_table_size {string_table_size} exceeds limit"),
+            ));
+        }
+        let str_end = cursor
+            .checked_add(string_table_size)
+            .ok_or_else(|| AlError::parse("shader::dxbc", "PSV0 string table overflow"))?;
+        if str_end > payload.len() {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                "PSV0 string table exceeds chunk bounds",
+            ));
+        }
+        let string_table = &payload[cursor..str_end];
+        cursor = str_end;
+
+        if let Some(off) = entry_name_off {
+            if !string_table.is_empty() {
+                entry_function_name = non_empty_c_str(string_table, off as usize)?;
+            }
+        }
+
+        if payload.len().saturating_sub(cursor) < 4 {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                "PSV0 truncated semantic_index_table_entries",
+            ));
+        }
+        let sem_idx_count = read_u32_le(payload, cursor)? as usize;
+        cursor += 4;
+        if sem_idx_count > MAX_PSV0_SEMANTIC_INDICES {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                format!("PSV0 semantic_index_table_entries {sem_idx_count} exceeds limit"),
+            ));
+        }
+        let sem_idx_end = sem_idx_count
+            .checked_mul(4)
+            .and_then(|v| cursor.checked_add(v))
+            .ok_or_else(|| AlError::parse("shader::dxbc", "PSV0 semantic index table overflow"))?;
+        if sem_idx_end > payload.len() {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                "PSV0 semantic index table exceeds chunk bounds",
+            ));
+        }
+        let mut semantic_index_table = Vec::with_capacity(sem_idx_count);
+        for i in 0..sem_idx_count {
+            semantic_index_table.push(read_u32_le(payload, cursor + i * 4)?);
+        }
+        cursor = sem_idx_end;
+
+        let total_sig_elems = sig_input_elements as usize
+            + sig_output_elements as usize
+            + sig_patch_const_or_prim_elements as usize;
+        if total_sig_elems > 0 {
+            if payload.len().saturating_sub(cursor) < 4 {
+                return Err(AlError::parse(
+                    "shader::dxbc",
+                    "PSV0 truncated sig_element_size",
+                ));
+            }
+            let sig_elem_size = read_u32_le(payload, cursor)? as usize;
+            cursor += 4;
+            if sig_elem_size < 16 {
+                return Err(AlError::parse(
+                    "shader::dxbc",
+                    format!("PSV0 sig_element_size {sig_elem_size} < 16"),
+                ));
+            }
+            let sig_end = total_sig_elems
+                .checked_mul(sig_elem_size)
+                .and_then(|v| cursor.checked_add(v))
+                .ok_or_else(|| AlError::parse("shader::dxbc", "PSV0 signature table overflow"))?;
+            if sig_end > payload.len() {
+                return Err(AlError::parse(
+                    "shader::dxbc",
+                    "PSV0 signature table exceeds chunk bounds",
+                ));
+            }
+            let mut decoded_str_bytes = 0usize;
+            let mut decode_sig_elem = |idx: usize| -> Result<DxilPsv0SignatureElement, AlError> {
+                let eb = cursor + idx * sig_elem_size;
+                let name_off = read_u32_le(payload, eb)? as usize;
+                let idx_off = read_u32_le(payload, eb + 4)? as usize;
+                let rows = payload[eb + 8];
+                let start_row = payload[eb + 9];
+                let cols_and_start = payload[eb + 10];
+                let semantic_kind = payload[eb + 11];
+                let component_type = payload[eb + 12];
+                let interpolation_mode = payload[eb + 13];
+                let dynamic_mask_and_stream = payload[eb + 14];
+
+                let semantic_name = if string_table.is_empty() && name_off == 0 {
+                    String::new()
+                } else {
+                    read_c_str(string_table, name_off)?
+                };
+                decoded_str_bytes = decoded_str_bytes.saturating_add(semantic_name.len());
+                if decoded_str_bytes > MAX_SIG_STRING_BYTES {
+                    return Err(AlError::parse(
+                        "shader::dxbc",
+                        "PSV0 signature semantic string budget exceeded",
+                    ));
+                }
+                let semantic_indexes = if rows == 0 || semantic_index_table.is_empty() {
+                    Vec::new()
+                } else {
+                    let row_end = idx_off.checked_add(rows as usize).ok_or_else(|| {
+                        AlError::parse("shader::dxbc", "PSV0 semantic index range overflow")
+                    })?;
+                    let slice = semantic_index_table.get(idx_off..row_end).ok_or_else(|| {
+                        AlError::parse(
+                            "shader::dxbc",
+                            "PSV0 semantic index range exceeds semantic_index_table",
+                        )
+                    })?;
+                    slice.to_vec()
+                };
+                Ok(DxilPsv0SignatureElement {
+                    semantic_name,
+                    semantic_indexes,
+                    rows,
+                    start_row,
+                    cols_and_start,
+                    semantic_kind,
+                    component_type,
+                    interpolation_mode,
+                    dynamic_mask_and_stream,
+                })
+            };
+
+            let in_cnt = sig_input_elements as usize;
+            let out_cnt = sig_output_elements as usize;
+            let pc_cnt = sig_patch_const_or_prim_elements as usize;
+            input_elements.reserve(in_cnt);
+            for i in 0..in_cnt {
+                input_elements.push(decode_sig_elem(i)?);
+            }
+            output_elements.reserve(out_cnt);
+            for i in 0..out_cnt {
+                output_elements.push(decode_sig_elem(in_cnt + i)?);
+            }
+            patch_const_or_prim_elements.reserve(pc_cnt);
+            for i in 0..pc_cnt {
+                patch_const_or_prim_elements.push(decode_sig_elem(in_cnt + out_cnt + i)?);
+            }
+        }
+    }
+
+    Ok(DxilPsv0Info {
+        runtime_info_size: runtime_info_size as u32,
+        stage_info_words,
+        min_wave_lane_count,
+        max_wave_lane_count,
+        shader_stage,
+        uses_view_id,
+        sig_input_elements,
+        sig_output_elements,
+        sig_patch_const_or_prim_elements,
+        sig_input_vectors,
+        sig_output_vectors,
+        num_threads,
+        entry_function_name,
+        resources,
+        input_elements,
+        output_elements,
+        patch_const_or_prim_elements,
+    })
+}
+
+/// Extracts and parses a `PSV0` (Pipeline State Validation) chunk from a `DXBC` container, if present.
+pub fn parse_dxil_psv0(dxbc_bytes: &[u8]) -> Result<Option<DxilPsv0Info>, AlError> {
+    let container = parse_dxbc_container(dxbc_bytes)?;
+    let mut psv0_chunk = None;
+    for chunk in &container.chunks {
+        if &chunk.fourcc == b"PSV0" {
+            if psv0_chunk.is_some() {
+                return Err(AlError::parse(
+                    "shader::dxbc",
+                    "duplicate PSV0 chunk in DXBC container",
+                ));
+            }
+            psv0_chunk = Some(chunk);
+        }
+    }
+    match psv0_chunk {
+        Some(chunk) => Ok(Some(parse_psv0_payload(&chunk.payload)?)),
+        None => Ok(None),
+    }
 }
 
 /// Parses a standard Microsoft `DXBC` container and extracts `ISGN`/`OSGN`/`RDEF`/`SHEX`/`SHDR`/`DXIL`.
@@ -1639,6 +2421,7 @@ pub fn parse_dxbc_container(bytes: &[u8]) -> Result<DxbcContainer, AlError> {
 
     let mut input_signature = Vec::new();
     let mut output_signature = Vec::new();
+    let mut patch_constant_signature = Vec::new();
     let mut constant_buffers = Vec::new();
     let mut resource_bindings = Vec::new();
     let mut creator = None;
@@ -1647,6 +2430,7 @@ pub fn parse_dxbc_container(bytes: &[u8]) -> Result<DxbcContainer, AlError> {
 
     let mut saw_isgn = false;
     let mut saw_osgn = false;
+    let mut saw_pcsg = false;
     let mut saw_rdef = false;
     for chunk in &chunks {
         match &chunk.fourcc {
@@ -1675,6 +2459,17 @@ pub fn parse_dxbc_container(bytes: &[u8]) -> Result<DxbcContainer, AlError> {
                     _ => 24,
                 };
                 output_signature = parse_signature_chunk(&chunk.payload, stride)?;
+            }
+            b"PCSG" | b"PSG1" => {
+                if saw_pcsg {
+                    return Err(AlError::parse(
+                        "shader::dxbc",
+                        "duplicate patch constant signature chunk (PCSG/PSG1) in DXBC container",
+                    ));
+                }
+                saw_pcsg = true;
+                let stride = if &chunk.fourcc == b"PSG1" { 32 } else { 24 };
+                patch_constant_signature = parse_signature_chunk(&chunk.payload, stride)?;
             }
             b"RDEF" => {
                 if saw_rdef {
@@ -1719,6 +2514,7 @@ pub fn parse_dxbc_container(bytes: &[u8]) -> Result<DxbcContainer, AlError> {
         chunks,
         input_signature,
         output_signature,
+        patch_constant_signature,
         constant_buffers,
         resource_bindings,
         creator,
@@ -1727,14 +2523,38 @@ pub fn parse_dxbc_container(bytes: &[u8]) -> Result<DxbcContainer, AlError> {
     })
 }
 
+/// Parses a raw DXBC signature chunk payload (`ISGN`/`OSGN`/`PCSG` stride=24, `OSG5` stride=28,
+/// `ISG1`/`OSG1`/`PSG1` stride=32) with strict bounds and string-budget enforcement.
+pub fn parse_dxbc_signature_payload(
+    payload: &[u8],
+    default_stride: usize,
+) -> Result<Vec<DxbcSignatureElement>, AlError> {
+    if !matches!(default_stride, 24 | 28 | 32) {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            format!("invalid signature element stride {default_stride}"),
+        ));
+    }
+    parse_signature_chunk(payload, default_stride)
+}
+
 fn parse_signature_chunk(
     payload: &[u8],
     default_stride: usize,
 ) -> Result<Vec<DxbcSignatureElement>, AlError> {
+    if payload.len() > MAX_CONTAINER_BYTES {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            format!(
+                "ISGN/OSGN/PCSG chunk exceeds 16 MiB cap ({} bytes)",
+                payload.len()
+            ),
+        ));
+    }
     if payload.len() < 8 {
         return Err(AlError::parse(
             "shader::dxbc",
-            "ISGN/OSGN chunk shorter than 8-byte header",
+            "ISGN/OSGN/PCSG chunk shorter than 8-byte header",
         ));
     }
     let elem_count = read_u32_le(payload, 0)? as usize;
@@ -1745,17 +2565,17 @@ fn parse_signature_chunk(
     if elem_count > MAX_SIG_ELEMENTS {
         return Err(AlError::parse(
             "shader::dxbc",
-            format!("ISGN/OSGN element count {elem_count} exceeds {MAX_SIG_ELEMENTS} limit"),
+            format!("ISGN/OSGN/PCSG element count {elem_count} exceeds {MAX_SIG_ELEMENTS} limit"),
         ));
     }
     if header_off < 8 || header_off > payload.len() {
         return Err(AlError::parse(
             "shader::dxbc",
-            "ISGN/OSGN element offset out of bounds",
+            "ISGN/OSGN/PCSG element offset out of bounds",
         ));
     }
     // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-sm5
-    // OSG5 (28 B): Stream(4) + 24 B base; ISG1/OSG1 (32 B): Stream(4) + 24 B base + MinPrecision(4).
+    // OSG5 (28 B): Stream(4) + 24 B base; ISG1/OSG1/PSG1 (32 B): Stream(4) + 24 B base + MinPrecision(4).
     let extra_prefix = match default_stride {
         28 | 32 => 4,
         _ => 0,
@@ -1763,19 +2583,27 @@ fn parse_signature_chunk(
     let table_bytes = elem_count
         .checked_mul(default_stride)
         .and_then(|v| header_off.checked_add(v))
-        .ok_or_else(|| AlError::parse("shader::dxbc", "ISGN/OSGN size overflow"))?;
+        .ok_or_else(|| AlError::parse("shader::dxbc", "ISGN/OSGN/PCSG size overflow"))?;
     if table_bytes > payload.len() {
         return Err(AlError::parse(
             "shader::dxbc",
-            "ISGN/OSGN element table exceeds chunk bounds",
+            "ISGN/OSGN/PCSG element table exceeds chunk bounds",
         ));
     }
 
     let mut out = Vec::with_capacity(elem_count);
+    let mut total_string_bytes = 0usize;
     for idx in 0..elem_count {
         let base = header_off + idx * default_stride + extra_prefix;
         let name_off = read_u32_le(payload, base)? as usize;
         let semantic_name = read_c_str(payload, name_off)?;
+        total_string_bytes = total_string_bytes.saturating_add(semantic_name.len());
+        if total_string_bytes > MAX_SIG_STRING_BYTES {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                "ISGN/OSGN/PCSG semantic string budget exceeded",
+            ));
+        }
         let semantic_index = read_u32_le(payload, base + 4)?;
         let system_value_type = read_u32_le(payload, base + 8)?;
         let component_type = read_u32_le(payload, base + 12)?;
