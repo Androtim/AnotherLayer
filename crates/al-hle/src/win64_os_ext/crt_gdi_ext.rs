@@ -293,13 +293,14 @@ impl CrtGdiSandboxState {
     }
 
     fn resolve_guest_to_host(&self, raw_path: &str) -> Result<PathBuf, i32> {
-        let trimmed = raw_path
-            .trim()
-            .trim_start_matches(r"\\?\")
-            .trim_start_matches(r"\??\");
-        if trimmed.is_empty() {
-            return Err(EINVAL);
-        }
+        let trimmed =
+            super::human_cpp_batch17::unwrap_extended_local_path(raw_path).map_err(|err| {
+                if err == ENOENT {
+                    EINVAL
+                } else {
+                    err
+                }
+            })?;
         if let Some(hooks) = active_hooks() {
             if let Some(p) = (hooks.resolve_host_path)(trimmed) {
                 return Ok(p);

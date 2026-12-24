@@ -1319,11 +1319,13 @@ ucrt_abi_fn!(pub hle_crt_stat64(path: *const u8, buffer: *mut CrtStat64) -> i32 
         st.set_errno(EINVAL);
         return -1;
     }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        st.set_errno(ENOENT);
-        return -1;
-    }
+    let trimmed = match super::human_cpp_batch17::unwrap_extended_local_path(&raw) {
+        Ok(p) => p,
+        Err(err) => {
+            st.set_errno(err);
+            return -1;
+        }
+    };
     let stripped = if trimmed.len() > 3 && (trimmed.ends_with('\\') || trimmed.ends_with('/')) {
         &trimmed[..trimmed.len() - 1]
     } else {

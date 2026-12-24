@@ -442,35 +442,8 @@ impl CliBatch2State {
     }
 
     pub(super) fn resolve_host_path(&self, raw_path: &str) -> Result<PathBuf, i32> {
-        let mut trimmed = raw_path.trim();
-        if trimmed.is_empty() || trimmed.contains('\0') {
-            return Err(ENOENT);
-        }
-        // Unwrap Win32 extended-length path prefixes (`\\?\` / `//?/`) used by tools such as
-        // `protoc.exe`, while continuing to reject `\\?\UNC\...`, plain UNC/device paths, and `..`.
-        if let Some(rest) = trimmed
-            .strip_prefix(r"\\?\")
-            .or_else(|| trimmed.strip_prefix("//?/"))
-        {
-            if rest.is_empty()
-                || rest.starts_with("\\\\")
-                || rest.starts_with("//")
-                || (rest.len() >= 4
-                    && rest.as_bytes()[..3].eq_ignore_ascii_case(b"UNC")
-                    && matches!(rest.as_bytes()[3], b'\\' | b'/'))
-            {
-                return Err(EACCES);
-            }
-            trimmed = rest;
-        }
-        if trimmed.starts_with("\\\\") || trimmed.starts_with("//") || trimmed.starts_with("\\??\\")
-        {
-            return Err(EACCES);
-        }
+        let trimmed = super::human_cpp_batch17::unwrap_extended_local_path(raw_path)?;
         let norm = trimmed.replace('\\', "/");
-        if norm.split('/').any(|seg| seg == "..") {
-            return Err(EACCES);
-        }
         if let Some(hooks) = active_hooks() {
             return (hooks.resolve_host_path)(trimmed).ok_or(EACCES);
         }

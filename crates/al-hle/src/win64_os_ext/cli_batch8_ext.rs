@@ -2059,19 +2059,26 @@ cli8_abi_fn!(pub hle_crt_stdio_common_vswprintf(
 cli8_abi_fn!(pub hle_crt_wopen(filename: *const u16, oflag: i32, pmode: i32) -> i32 {
     let st = &default_os_ext().cli_batch8_ext;
     st.record_call(UCRTBASE_DLL, "_wopen", HleCallDisposition::Handled);
-    let Some(path) = (unsafe { read_wstr_bounded(filename, 4096) }).filter(|s| !s.is_empty())
+    let Some(raw_path) = (unsafe { read_wstr_bounded(filename, 4096) }).filter(|s| !s.is_empty())
     else {
         st.set_errno(EINVAL);
         return -1;
     };
+    let path = match super::human_cpp_batch17::unwrap_extended_local_path(&raw_path) {
+        Ok(p) => p,
+        Err(err) => {
+            st.set_errno(err);
+            return -1;
+        }
+    };
     if let Some(hooks) = active_hooks() {
-        return (hooks.crt_open_wide)(&path, oflag, pmode);
+        return (hooks.crt_open_wide)(path, oflag, pmode);
     }
     let Some(vfs) = st.vfs() else {
         st.set_errno(EACCES);
         return -1;
     };
-    let Ok((_root, host)) = vfs.resolve_guest_path(&path) else {
+    let Ok((_root, host)) = vfs.resolve_guest_path(path) else {
         st.set_errno(EACCES);
         return -1;
     };

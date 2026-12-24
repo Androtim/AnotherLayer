@@ -715,18 +715,15 @@ impl GodotMsvcrtGdiFinalState {
     }
 
     fn resolve_guest_to_host(&self, raw_path: &str) -> Result<PathBuf, i32> {
-        let trimmed = raw_path.trim();
-        if trimmed.is_empty() || trimmed.contains('\0') {
-            return Err(EINVAL);
-        }
-        if trimmed.starts_with("\\\\") || trimmed.starts_with("//") || trimmed.starts_with("\\??\\")
-        {
-            return Err(EACCES);
-        }
+        let trimmed =
+            super::human_cpp_batch17::unwrap_extended_local_path(raw_path).map_err(|err| {
+                if err == ENOENT {
+                    EINVAL
+                } else {
+                    err
+                }
+            })?;
         let norm = trimmed.replace('\\', "/");
-        if norm.split('/').any(|seg| seg == "..") {
-            return Err(EACCES);
-        }
         if let Some(hooks) = active_hooks() {
             if let Some(p) = (hooks.resolve_host_path)(trimmed) {
                 return Ok(p);
