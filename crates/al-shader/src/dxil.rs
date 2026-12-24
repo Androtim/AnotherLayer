@@ -45,6 +45,9 @@ mod dxil_parse;
 pub use dxil_parse::DxilLibraryEntryDesc;
 use dxil_parse::*;
 
+#[path = "dxil_inline.rs"]
+mod dxil_inline;
+
 #[path = "dxil_bindings.rs"]
 mod dxil_bindings;
 pub(crate) use dxil_bindings::extract_dxil_bitcode_slice;
@@ -13878,6 +13881,14 @@ impl<'a> DxilSpirvCtx<'a> {
             && sig.is_some_and(|s| {
                 s.sys_val_kind == 1 || s.semantic_name.eq_ignore_ascii_case("SV_POSITION")
             });
+        let is_clip_out = !is_primitive
+            && sig.is_some_and(|s| {
+                s.sys_val_kind == 2 || s.semantic_name.eq_ignore_ascii_case("SV_CLIPDISTANCE")
+            });
+        let is_cull_out = !is_primitive
+            && sig.is_some_and(|s| {
+                s.sys_val_kind == 3 || s.semantic_name.eq_ignore_ascii_case("SV_CULLDISTANCE")
+            });
         let is_cull = is_primitive
             && sig.is_some_and(|s| {
                 matches!(s.sys_val_kind, 25 | 30)
@@ -14003,6 +14014,48 @@ impl<'a> DxilSpirvCtx<'a> {
                     &mut self.spv.body,
                     OP_ACCESS_CHAIN,
                     &[ptr_out_f32, elem_ptr, pos_var, elem_idx, c0, col_c],
+                );
+                SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[elem_ptr, v_f]);
+            }
+        } else if is_clip_out {
+            if let Some(cv) = self.out_clip_dist_var {
+                let base_off = self
+                    .out_clip_dist_offsets
+                    .get(&sig_id)
+                    .copied()
+                    .unwrap_or(0);
+                let cols = sig.map_or(1, |s| s.cols.max(1));
+                let idx = base_off
+                    .saturating_add(row.saturating_mul(cols))
+                    .saturating_add(col)
+                    .min(self.out_clip_dist_count.saturating_sub(1));
+                let c0 = self.const_u32(0);
+                let idx_c = self.const_u32(idx);
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_out_f32, elem_ptr, cv, elem_idx, c0, idx_c],
+                );
+                SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[elem_ptr, v_f]);
+            }
+        } else if is_cull_out {
+            if let Some(cv) = self.out_cull_dist_var {
+                let base_off = self
+                    .out_cull_dist_offsets
+                    .get(&sig_id)
+                    .copied()
+                    .unwrap_or(0);
+                let cols = sig.map_or(1, |s| s.cols.max(1));
+                let idx = base_off
+                    .saturating_add(row.saturating_mul(cols))
+                    .saturating_add(col)
+                    .min(self.out_cull_dist_count.saturating_sub(1));
+                let c0 = self.const_u32(0);
+                let idx_c = self.const_u32(idx);
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_out_f32, elem_ptr, cv, elem_idx, c0, idx_c],
                 );
                 SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[elem_ptr, v_f]);
             }

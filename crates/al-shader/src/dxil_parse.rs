@@ -846,6 +846,7 @@ pub(super) struct ExtractedDxilMeta {
     pub(super) resources: Vec<DxilResDesc>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn extract_dxil_metadata(
     header_hint: Option<(ShaderStage, u8, u8)>,
     container_inputs: &[DxbcSignatureElement],
@@ -854,6 +855,7 @@ pub(super) fn extract_dxil_metadata(
     values: &[LlvmValue],
     metadata: &[MetadataItem],
     named_metadata: &BTreeMap<String, Vec<usize>>,
+    target_export: Option<&str>,
 ) -> ExtractedDxilMeta {
     let mut stage = header_hint.map_or(ShaderStage::Fragment, |h| h.0);
     let mut sm_major = header_hint.map_or(6, |h| h.1);
@@ -903,10 +905,34 @@ pub(super) fn extract_dxil_metadata(
                 continue;
             };
             let ep_fn_id = md_as_func_val_id(metadata, ep.first().copied().flatten());
-            if entry_fn_val_id.is_none() {
+            let ep_names = ep_fn_id.map(|fn_vid| {
+                let raw_name = values
+                    .get(fn_vid)
+                    .and_then(|v| v.name.clone())
+                    .unwrap_or_else(|| format!("entry_{fn_vid}"));
+                let raw_export = md_as_str(metadata, ep.get(1).copied().flatten())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&raw_name);
+                let export_name = demangle_dxil_export_name(raw_export);
+                (fn_vid, raw_name, export_name)
+            });
+            let matches_target = match target_export {
+                Some(target) => ep_names.as_ref().is_some_and(|(_, raw_name, export_name)| {
+                    export_name == target || raw_name == target
+                }),
+                None => true,
+            };
+            if matches_target && (target_export.is_some() || entry_fn_val_id.is_none()) {
                 entry_fn_val_id = ep_fn_id;
             }
-            if inputs.is_empty() && outputs.is_empty() {
+            if matches_target
+                && (target_export.is_some() || (inputs.is_empty() && outputs.is_empty()))
+            {
+                if target_export.is_some() {
+                    inputs.clear();
+                    outputs.clear();
+                    prim_outputs.clear();
+                }
                 if let Some(sigs) = md_as_node(metadata, ep.get(2).copied().flatten()) {
                     if let Some(in_list) = md_as_node(metadata, sigs.first().copied().flatten()) {
                         for &item in in_list {
@@ -941,7 +967,31 @@ pub(super) fn extract_dxil_metadata(
                 let mut i = 0usize;
                 while i + 1 < props.len() {
                     let tag = md_as_int(metadata, values, props[i]);
-                    if tag == Some(0) {
+                    if tag == Some(8) {
+                        // DXIL kDxilShaderKindTag (always parsed so lib_entries has accurate stage)
+                        if let Some(sk) = md_as_int(metadata, values, props[i + 1]) {
+                            ep_shader_kind = match sk {
+                                0 => Some(ShaderStage::Fragment),
+                                1 => Some(ShaderStage::Vertex),
+                                2 => Some(ShaderStage::Geometry),
+                                3 => Some(ShaderStage::Hull),
+                                4 => Some(ShaderStage::Domain),
+                                5 => Some(ShaderStage::Compute),
+                                7 => Some(ShaderStage::RayGeneration),
+                                8 => Some(ShaderStage::Intersection),
+                                9 => Some(ShaderStage::AnyHit),
+                                10 => Some(ShaderStage::ClosestHit),
+                                11 => Some(ShaderStage::Miss),
+                                12 => Some(ShaderStage::Callable),
+                                13 => Some(ShaderStage::Mesh),
+                                14 => Some(ShaderStage::Amplification),
+                                _ => None,
+                            };
+                        }
+                    } else if !matches_target {
+                        i += 2;
+                        continue;
+                    } else if tag == Some(0) {
                         // DXIL kDxilShaderFlagsTag (64-bit bitmask; bit 3 = 0x8 is EarlyDepthStencil)
                         if let Some(flags) = md_as_int(metadata, values, props[i + 1]) {
                             shader_flags |= flags as u64;
@@ -1060,27 +1110,6 @@ pub(super) fn extract_dxil_metadata(
                                 instance_count,
                             });
                         }
-                    } else if tag == Some(8) {
-                        // DXIL kDxilShaderKindTag (Raytracing pipeline stage kinds)
-                        if let Some(sk) = md_as_int(metadata, values, props[i + 1]) {
-                            ep_shader_kind = match sk {
-                                0 => Some(ShaderStage::Fragment),
-                                1 => Some(ShaderStage::Vertex),
-                                2 => Some(ShaderStage::Geometry),
-                                3 => Some(ShaderStage::Hull),
-                                4 => Some(ShaderStage::Domain),
-                                5 => Some(ShaderStage::Compute),
-                                7 => Some(ShaderStage::RayGeneration),
-                                8 => Some(ShaderStage::Intersection),
-                                9 => Some(ShaderStage::AnyHit),
-                                10 => Some(ShaderStage::ClosestHit),
-                                11 => Some(ShaderStage::Miss),
-                                12 => Some(ShaderStage::Callable),
-                                13 => Some(ShaderStage::Mesh),
-                                14 => Some(ShaderStage::Amplification),
-                                _ => None,
-                            };
-                        }
                     } else if tag == Some(9) {
                         // DXIL kDxilMSStateTag: !{!{wg_x, wg_y, wg_z}, maxVerts, maxPrims, outTopology, payloadBytes}
                         if let Some(ms) = md_as_node(metadata, props[i + 1]) {
@@ -1145,15 +1174,7 @@ pub(super) fn extract_dxil_metadata(
                     i += 2;
                 }
             }
-            if let Some(fn_vid) = ep_fn_id {
-                let raw_name = values
-                    .get(fn_vid)
-                    .and_then(|v| v.name.clone())
-                    .unwrap_or_else(|| format!("entry_{fn_vid}"));
-                let raw_export = md_as_str(metadata, ep.get(1).copied().flatten())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&raw_name);
-                let export_name = demangle_dxil_export_name(raw_export);
+            if let Some((fn_vid, raw_name, export_name)) = ep_names {
                 let ep_stage = ep_shader_kind.unwrap_or(stage);
                 lib_entries.push(DxilLibraryEntryMeta {
                     fn_val_id: fn_vid,
@@ -2729,6 +2750,7 @@ pub(super) fn parse_dxil_module_for_entry(
         &values,
         &metadata,
         &named_metadata,
+        target_export,
     );
 
     if let Some(target_name) = target_export {
@@ -2755,6 +2777,15 @@ pub(super) fn parse_dxil_module_for_entry(
             ),
         ));
     }
+    let other_export_fn_ids: std::collections::BTreeSet<usize> = if target_export.is_some() {
+        lib_entries
+            .iter()
+            .filter(|e| Some(e.fn_val_id) != entry_fn_val_id)
+            .map(|e| e.fn_val_id)
+            .collect()
+    } else {
+        std::collections::BTreeSet::new()
+    };
     let mut parsed_fns = Vec::new();
     let mut total_fn_values = 0usize;
     for (idx, blk) in fn_blocks.into_iter().enumerate() {
@@ -2768,7 +2799,7 @@ pub(super) fn parse_dxil_module_for_entry(
             .get(fn_val_id)
             .and_then(|v| v.name.clone())
             .unwrap_or_else(|| format!("fn_{idx}"));
-        if target_export.is_some() && Some(fn_val_id) != entry_fn_val_id {
+        if other_export_fn_ids.contains(&fn_val_id) {
             continue;
         }
         let pf = parse_function_block(
@@ -2790,18 +2821,34 @@ pub(super) fn parse_dxil_module_for_entry(
         parsed_fns.push(pf);
     }
 
-    let patch_constant_function = hs_state
+    let mut patch_constant_function = hs_state
         .and_then(|hs| hs.patch_const_fn_val_id)
         .and_then(|pcf_id| parsed_fns.iter().find(|f| f.fn_val_id == pcf_id).cloned());
-    let entry_function = if let Some(target_id) = entry_fn_val_id {
+    let mut entry_function = if let Some(target_id) = entry_fn_val_id {
         parsed_fns
             .iter()
             .find(|f| f.fn_val_id == target_id)
             .cloned()
-            .or_else(|| parsed_fns.into_iter().next())
+            .or_else(|| parsed_fns.first().cloned())
     } else {
-        parsed_fns.into_iter().next()
+        parsed_fns.first().cloned()
     };
+
+    let pcf_val_id = patch_constant_function.as_ref().map(|f| f.fn_val_id);
+    let entry_val_id = entry_function.as_ref().map(|f| f.fn_val_id);
+    let helpers: Vec<ParsedFunction> = parsed_fns
+        .into_iter()
+        .filter(|f| Some(f.fn_val_id) != entry_val_id && Some(f.fn_val_id) != pcf_val_id)
+        .collect();
+    if !helpers.is_empty() {
+        let mod_vals_len = values.len();
+        if let Some(ref mut ef) = entry_function {
+            super::dxil_inline::inline_helper_calls(ef, &helpers, mod_vals_len)?;
+        }
+        if let Some(ref mut pcf) = patch_constant_function {
+            super::dxil_inline::inline_helper_calls(pcf, &helpers, mod_vals_len)?;
+        }
+    }
 
     if entry_function.is_none() && target_export.is_some() {
         return Err(AlError::parse(

@@ -2199,6 +2199,10 @@ impl<'a> DxilSpirvCtx<'a> {
             for outp in &self.module.outputs {
                 let is_pos = outp.sys_val_kind == 1
                     || outp.semantic_name.eq_ignore_ascii_case("SV_POSITION");
+                let is_clip_out = outp.sys_val_kind == 2
+                    || outp.semantic_name.eq_ignore_ascii_case("SV_CLIPDISTANCE");
+                let is_cull_out = outp.sys_val_kind == 3
+                    || outp.semantic_name.eq_ignore_ascii_case("SV_CULLDISTANCE");
                 if is_pos {
                     if self.out_pos_var.is_none() {
                         let t_per_vtx = self.spv.alloc();
@@ -2222,6 +2226,18 @@ impl<'a> DxilSpirvCtx<'a> {
                         self.out_pos_var = Some(v);
                         iface_vars.push(v);
                     }
+                } else if is_clip_out {
+                    let off = self.out_clip_dist_count;
+                    self.out_clip_dist_offsets.insert(outp.sig_id, off);
+                    let elems = outp.rows.max(1).saturating_mul(outp.cols.max(1));
+                    self.out_clip_dist_count =
+                        self.out_clip_dist_count.saturating_add(elems).min(8);
+                } else if is_cull_out {
+                    let off = self.out_cull_dist_count;
+                    self.out_cull_dist_offsets.insert(outp.sig_id, off);
+                    let elems = outp.rows.max(1).saturating_mul(outp.cols.max(1));
+                    self.out_cull_dist_count =
+                        self.out_cull_dist_count.saturating_add(elems).min(8);
                 } else {
                     for r in 0..outp.rows.max(1) {
                         let loc = outp.start_row.saturating_add(r);
@@ -2244,13 +2260,63 @@ impl<'a> DxilSpirvCtx<'a> {
                     }
                 }
             }
+            if self.out_clip_dist_count > 0 && self.out_clip_dist_var.is_none() {
+                self.spv.cap(CAP_CLIP_DISTANCE);
+                let arr_ty = self.array_type(self.t_f32, self.out_clip_dist_count);
+                let t_blk = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.types_globals,
+                    OP_TYPE_STRUCT,
+                    &[t_blk, arr_ty],
+                );
+                self.spv.dec(t_blk, DEC_BLOCK, &[]);
+                self.spv
+                    .member_dec(t_blk, 0, DEC_BUILTIN, &[BUILTIN_CLIP_DISTANCE]);
+                let outer_arr = self.array_type(t_blk, max_verts);
+                let ptr_ty = self.ptr_type(SC_OUTPUT, outer_arr);
+                let v = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_ty, v, SC_OUTPUT],
+                );
+                self.out_clip_dist_var = Some(v);
+                iface_vars.push(v);
+            }
+            if self.out_cull_dist_count > 0 && self.out_cull_dist_var.is_none() {
+                self.spv.cap(CAP_CULL_DISTANCE);
+                let arr_ty = self.array_type(self.t_f32, self.out_cull_dist_count);
+                let t_blk = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.types_globals,
+                    OP_TYPE_STRUCT,
+                    &[t_blk, arr_ty],
+                );
+                self.spv.dec(t_blk, DEC_BLOCK, &[]);
+                self.spv
+                    .member_dec(t_blk, 0, DEC_BUILTIN, &[BUILTIN_CULL_DISTANCE]);
+                let outer_arr = self.array_type(t_blk, max_verts);
+                let ptr_ty = self.ptr_type(SC_OUTPUT, outer_arr);
+                let v = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_ty, v, SC_OUTPUT],
+                );
+                self.out_cull_dist_var = Some(v);
+                iface_vars.push(v);
+            }
             let mut created_prim_locs = BTreeSet::new();
             let mut used_vert_locs = BTreeSet::new();
             let mut max_vert_end = 0u32;
             for outp in &self.module.outputs {
                 let is_pos = outp.sys_val_kind == 1
                     || outp.semantic_name.eq_ignore_ascii_case("SV_POSITION");
-                if !is_pos {
+                let is_clip_out = outp.sys_val_kind == 2
+                    || outp.semantic_name.eq_ignore_ascii_case("SV_CLIPDISTANCE");
+                let is_cull_out = outp.sys_val_kind == 3
+                    || outp.semantic_name.eq_ignore_ascii_case("SV_CULLDISTANCE");
+                if !is_pos && !is_clip_out && !is_cull_out {
                     for r in 0..outp.rows.max(1) {
                         let l = outp.start_row.saturating_add(r);
                         used_vert_locs.insert(l);
