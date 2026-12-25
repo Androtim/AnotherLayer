@@ -9749,6 +9749,21 @@ fn statusbar_multipart_parts_and_text_a_w() {
         assert_eq!(ret >> 16, 0x0100);
         assert_eq!(String::from_utf16_lossy(&wbuf[..8]), "Items: 3");
         assert_eq!(wbuf[8], 0);
+        // Normal Win32 callers pass only the part index (high word 0):
+        // SB_GETTEXTW must still write the full null-terminated string.
+        let mut plain_wbuf = vec![0u16; 32];
+        let plain_ret = dispatch_builtin_control_message(
+            &env,
+            hwnd,
+            0x040D,
+            1,
+            plain_wbuf.as_mut_ptr() as i64,
+            true,
+        );
+        assert_eq!(plain_ret & 0xFFFF, 8);
+        assert_eq!(plain_ret >> 16, 0x0100);
+        assert_eq!(String::from_utf16_lossy(&plain_wbuf[..8]), "Items: 3");
+        assert_eq!(plain_wbuf[8], 0);
         assert_eq!(
             dispatch_builtin_control_message(&env, hwnd, 0x040C, 0, 0, true),
             5
@@ -9778,6 +9793,21 @@ fn statusbar_multipart_parts_and_text_a_w() {
         );
         assert_eq!(&abuf[..2], b"OK");
         assert_eq!(abuf[2], 0);
+        // SB_GETTEXTA with only the part index in wParam also writes full text.
+        let mut plain_abuf = [0u8; 16];
+        assert_eq!(
+            dispatch_builtin_control_message(
+                &env,
+                hwnd,
+                0x0402,
+                2,
+                plain_abuf.as_mut_ptr() as i64,
+                false
+            ),
+            2
+        );
+        assert_eq!(&plain_abuf[..2], b"OK");
+        assert_eq!(plain_abuf[2], 0);
         assert_eq!(
             dispatch_builtin_control_message(&env, hwnd, 0x0403, 2, 0, false),
             2
@@ -9822,6 +9852,20 @@ fn statusbar_multipart_parts_and_text_a_w() {
             dispatch_builtin_control_message(&env, hwnd, 0x040C, 0xFF, 0, true),
             7
         );
+        let mut simple_buf = vec![0u16; 32];
+        assert_eq!(
+            dispatch_builtin_control_message(
+                &env,
+                hwnd,
+                0x040D,
+                0xFF,
+                simple_buf.as_mut_ptr() as i64,
+                true
+            ),
+            7
+        );
+        assert_eq!(String::from_utf16_lossy(&simple_buf[..7]), "Loading");
+        assert_eq!(simple_buf[7], 0);
     }
 
     linux_statusbar_states()
@@ -9898,20 +9942,37 @@ fn listview_set_get_subitem_text_delete_and_next_item() {
         let get_sub = lvitem(0, 1, wbuf.as_mut_ptr() as usize, 32);
         assert_eq!(
             dispatch_builtin_control_message(&env, hwnd, 0x1073, 0, get_sub.as_ptr() as i64, true),
-            1
+            4
         );
         assert_eq!(String::from_utf16_lossy(&wbuf[..4]), "SubA");
         assert_eq!(wbuf[4], 0);
 
-        // LVM_GETITEMTEXTA on column 0
+        // LVM_GETITEMTEXTA on column 0 returns characters copied (excluding NUL).
         let mut abuf = [0u8; 16];
         let get_a = lvitem(0, 0, abuf.as_mut_ptr() as usize, 16);
         assert_eq!(
             dispatch_builtin_control_message(&env, hwnd, 0x102D, 0, get_a.as_ptr() as i64, false),
-            1
+            5
         );
         assert_eq!(&abuf[..5], b"Alpha");
         assert_eq!(abuf[5], 0);
+
+        // Truncated buffer capacity: only cch_max - 1 characters are copied.
+        let mut short_buf = [0u8; 16];
+        let get_short = lvitem(0, 0, short_buf.as_mut_ptr() as usize, 3);
+        assert_eq!(
+            dispatch_builtin_control_message(
+                &env,
+                hwnd,
+                0x102D,
+                0,
+                get_short.as_ptr() as i64,
+                false
+            ),
+            2
+        );
+        assert_eq!(&short_buf[..2], b"Al");
+        assert_eq!(short_buf[2], 0);
 
         // LVM_SETITEM (LVIF_STATE) + LVM_GETNEXTITEM (LVNI_SELECTED)
         let mut set_state = [0u8; 64];
@@ -9944,7 +10005,7 @@ fn listview_set_get_subitem_text_delete_and_next_item() {
         let get_beta = lvitem(0, 0, wbuf2.as_mut_ptr() as usize, 32);
         assert_eq!(
             dispatch_builtin_control_message(&env, hwnd, 0x1073, 0, get_beta.as_ptr() as i64, true),
-            1
+            4
         );
         assert_eq!(String::from_utf16_lossy(&wbuf2[..4]), "Beta");
         assert_eq!(

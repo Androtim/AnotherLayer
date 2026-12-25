@@ -15846,9 +15846,12 @@ unsafe fn query_listview_dispinfo_text(
     try_query(prefer_wide)
 }
 
-unsafe fn write_guest_lv_text(dst: usize, cap: i32, text: &str, is_w: bool) {
+/// Writes a NUL-terminated string into a guest buffer with capacity `cap`
+/// characters (or bytes for ANSI), returning the number of characters/bytes
+/// copied excluding the terminator.
+unsafe fn write_guest_lv_text(dst: usize, cap: i32, text: &str, is_w: bool) -> usize {
     if dst < 0x10000 || dst == usize::MAX || dst > 0x0000_7FFF_FFFF_FFFF || cap <= 0 {
-        return;
+        return 0;
     }
     let max_n = (cap as usize).saturating_sub(1);
     if is_w {
@@ -15859,13 +15862,34 @@ unsafe fn write_guest_lv_text(dst: usize, cap: i32, text: &str, is_w: bool) {
             ptr::write_unaligned(out.add(i), *ch);
         }
         ptr::write_unaligned(out.add(n), 0);
+        n
     } else {
         let bytes = text.as_bytes();
         let n = bytes.len().min(max_n);
         let out = dst as *mut u8;
         ptr::copy_nonoverlapping(bytes.as_ptr(), out, n);
         ptr::write_unaligned(out.add(n), 0);
+        n
     }
+}
+
+/// Win32 callers normally pass only the part index in `wParam` for
+/// `SB_GETTEXTA/W` (high word 0), without a buffer capacity. When no capacity
+/// is supplied, write the full stored text (bounded to what `SB_SETTEXT*`
+/// accepts) into the valid destination pointer.
+fn statusbar_write_text(dst: usize, wparam: u64, text: &str, is_w: bool) {
+    let cap_from_wparam = ((wparam >> 16) & 0xFFFF) as i32;
+    let cap = if cap_from_wparam > 0 {
+        cap_from_wparam
+    } else {
+        let len = if is_w {
+            text.encode_utf16().count()
+        } else {
+            text.len()
+        };
+        (len + 1).min(4096) as i32
+    };
+    unsafe { write_guest_lv_text(dst, cap, text, is_w) };
 }
 
 fn statusbar_text_for_part(hwnd: u64, part_idx: usize) -> Option<(String, u16)> {
@@ -16618,8 +16642,7 @@ unsafe fn dispatch_builtin_control_message(
                     return 0;
                 };
                 if msg == 0x0402 {
-                    let cap = ((wparam >> 16) & 0xFFFF) as i32;
-                    write_guest_lv_text(lparam as usize, cap, &text, false);
+                    statusbar_write_text(lparam as usize, wparam, &text, false);
                 }
                 return statusbar_text_result(&text, flags, false);
             }
@@ -16717,8 +16740,7 @@ unsafe fn dispatch_builtin_control_message(
                         return 0;
                     };
                     if msg == 0x040D {
-                        let cap = ((wparam >> 16) & 0xFFFF) as i32;
-                        write_guest_lv_text(lparam as usize, cap, &text, true);
+                        statusbar_write_text(lparam as usize, wparam, &text, true);
                     }
                     return statusbar_text_result(&text, flags, true);
                 }
@@ -17584,8 +17606,10 @@ unsafe fn dispatch_builtin_control_message(
                         } else {
                             String::new()
                         };
-                        write_guest_lv_text(psz_text, cch_max, &text, is_w);
-                        return 1;
+                        // Per Win32, LVM_GETITEMTEXT returns the number of
+                        // characters copied, excluding the trailing NUL.
+                        let copied = write_guest_lv_text(psz_text, cch_max, &text, is_w);
+                        return copied as isize;
                     }
                 }
             }
