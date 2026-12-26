@@ -423,6 +423,46 @@ fn default_output_matrix(src_ch: usize, dst_ch: usize) -> Vec<f32> {
     matrix
 }
 
+/// Frame count after a linear sample-rate conversion, rounded to nearest with
+/// a minimum of one frame for non-empty input.
+fn resampled_frame_count(frames: usize, dst_sr: u32, src_sr: u32) -> usize {
+    if frames == 0 || src_sr == 0 || dst_sr == 0 || dst_sr == src_sr {
+        return frames;
+    }
+    let n = (frames as u64 * u64::from(dst_sr) + u64::from(src_sr) / 2) / u64::from(src_sr);
+    n.max(1) as usize
+}
+
+/// Linearly resamples interleaved `f32` frames from `src_sr` to `dst_sr`.
+fn resample_frames(
+    input: &[f32],
+    src_ch: usize,
+    src_frames: usize,
+    src_sr: u32,
+    dst_sr: u32,
+) -> Vec<f32> {
+    let needed = src_frames.saturating_mul(src_ch);
+    if src_sr == dst_sr || src_frames == 0 || src_ch == 0 {
+        return input[..needed.min(input.len())].to_vec();
+    }
+    let dst_frames = resampled_frame_count(src_frames, dst_sr, src_sr);
+    let step = f64::from(src_sr) / f64::from(dst_sr);
+    let last = src_frames - 1;
+    let mut out = Vec::with_capacity(dst_frames.saturating_mul(src_ch));
+    for i in 0..dst_frames {
+        let pos = i as f64 * step;
+        let a = (pos as usize).min(last);
+        let b = (a + 1).min(last);
+        let t = (pos - a as f64) as f32;
+        for c in 0..src_ch {
+            let s0 = input[a * src_ch + c];
+            let s1 = input[b * src_ch + c];
+            out.push(s0 + (s1 - s0) * t);
+        }
+    }
+    out
+}
+
 fn validate_filter_params(p: &XAudio2FilterParameters) -> bool {
     p.filter_type <= XAUDIO2_FILTER_HIGH_PASS_ONE_POLE
         && p.frequency.is_finite()
@@ -1070,6 +1110,9 @@ impl EngineState {
                 }
                 VoiceKind::Submix => {
                     active_sub = active_sub.saturating_add(1);
+                    if v.sample_rate != master_sr {
+                        active_resamp = active_resamp.saturating_add(1);
+                    }
                 }
                 VoiceKind::Mastering => {}
             }
@@ -1107,7 +1150,9 @@ impl EngineState {
         out_interleaved[..total_samples].fill(0.0);
 
         // Prepare zeroed accumulation buffers for submix + mastering voices.
-        let mut submix_order: Vec<(u32, u64)> = Vec::new();
+        // Each submix accumulates at its own input sample rate; source voices
+        // render at the mastering rate (see `route_buffer` for per-send SRC).
+        let mut submix_order: Vec<(u32, u64, usize)> = Vec::new();
         let mut source_order: Vec<u64> = Vec::new();
         for (&id, v) in &mut self.voices {
             match v.kind {
@@ -1117,10 +1162,11 @@ impl EngineState {
                     }
                 }
                 VoiceKind::Submix => {
-                    let len = frames.saturating_mul(v.channels as usize);
+                    let sub_frames = resampled_frame_count(frames, v.sample_rate, master_sr);
+                    let len = sub_frames.saturating_mul(v.channels as usize);
                     v.mix_accum.resize(len, 0.0);
                     v.mix_accum.fill(0.0);
-                    submix_order.push((v.processing_stage, id));
+                    submix_order.push((v.processing_stage, id, sub_frames));
                 }
                 VoiceKind::Mastering => {
                     let len = frames.saturating_mul(v.channels as usize);
@@ -1267,15 +1313,16 @@ impl EngineState {
                 });
             }
 
-            self.route_buffer(src_id, &rendered, src_ch, frames, &sends);
+            self.route_buffer(src_id, &rendered, src_ch, frames, master_sr, &sends);
         }
 
         // Step 2: process submix voices in ascending ProcessingStage order.
-        for (_stage, sub_id) in submix_order {
-            let Some((sub_ch, use_filter, filter_params, vol, ch_vols, mut buf)) =
+        for (_stage, sub_id, sub_frames) in submix_order {
+            let Some((sub_sr, sub_ch, use_filter, filter_params, vol, ch_vols, mut buf)) =
                 self.voices.get_mut(&sub_id).map(|v| {
                     let b = std::mem::take(&mut v.mix_accum);
                     (
+                        v.sample_rate,
                         v.channels as usize,
                         (v.creation_flags & XAUDIO2_VOICE_USEFILTER) != 0,
                         v.filter_params,
@@ -1297,10 +1344,10 @@ impl EngineState {
                 continue;
             }
             if let Some(sub) = self.voices.get_mut(&sub_id) {
-                for f in 0..frames {
+                for f in 0..sub_frames {
                     for c in 0..sub_ch {
                         let idx = f * sub_ch + c;
-                        let mut sample = buf[idx];
+                        let mut sample = buf.get(idx).copied().unwrap_or(0.0);
                         if use_filter {
                             if let Some(fs) = sub.filter_state.get_mut(c) {
                                 sample = fs.process(sample, &filter_params);
@@ -1311,7 +1358,7 @@ impl EngineState {
                     }
                 }
             }
-            self.route_buffer(sub_id, &buf, sub_ch, frames, &sends);
+            self.route_buffer(sub_id, &buf, sub_ch, sub_frames, sub_sr, &sends);
             if let Some(sub) = self.voices.get_mut(&sub_id) {
                 buf.fill(0.0);
                 sub.mix_accum = buf;
@@ -1339,17 +1386,29 @@ impl EngineState {
         src_id: u64,
         src_buf: &[f32],
         src_ch: usize,
-        frames: usize,
+        src_frames: usize,
+        src_sr: u32,
         sends: &[SendRoute],
     ) {
         for (send_idx, send) in sends.iter().enumerate() {
             let dest_id = send.dest_id;
-            let Some(dst_ch) = self.voices.get(&dest_id).map(|v| v.channels as usize) else {
+            let Some((dst_ch, dst_sr)) = self
+                .voices
+                .get(&dest_id)
+                .map(|v| (v.channels as usize, v.sample_rate))
+            else {
                 continue;
             };
-            if dst_ch == 0 {
+            if dst_ch == 0 || dst_sr == 0 || src_sr == 0 || src_frames == 0 {
                 continue;
             }
+            let frames = resampled_frame_count(src_frames, dst_sr, src_sr);
+            let resampled = if dst_sr == src_sr {
+                None
+            } else {
+                Some(resample_frames(src_buf, src_ch, src_frames, src_sr, dst_sr))
+            };
+            let src_converted: &[f32] = resampled.as_deref().unwrap_or(src_buf);
             let mut tmp = vec![0.0f32; frames * dst_ch];
             let m_src = send.matrix_src_ch;
             let m_dst = send.matrix_dst_ch;
@@ -1370,7 +1429,7 @@ impl EngineState {
                     let mut acc = 0.0f32;
                     let row = d * src_ch;
                     for s in 0..src_ch {
-                        acc += src_buf[s_base + s] * matrix[row + s];
+                        acc += src_converted[s_base + s] * matrix[row + s];
                     }
                     tmp[d_base + d] = acc;
                 }
@@ -6070,6 +6129,279 @@ mod tests {
 
             let _ = (voice_vtbl(sv).flush_source_buffers)(sv);
             (voice_vtbl(sv).destroy_voice)(sv);
+            (voice_vtbl(master).destroy_voice)(master);
+            assert_eq!((xa2_vtbl(xa2).release)(xa2), 0);
+        }
+    }
+
+    #[test]
+    fn xaudio2_non_48k_source_rates_resample_and_report_samples_played() {
+        unsafe {
+            for rate in [22_050u32, 44_100, 96_000] {
+                let mut xa2: *mut c_void = ptr::null_mut();
+                assert_eq!(
+                    hle_xaudio2_create(&mut xa2, 0, XAUDIO2_DEFAULT_PROCESSOR),
+                    S_OK
+                );
+                let mut master: *mut c_void = ptr::null_mut();
+                assert_eq!(
+                    (xa2_vtbl(xa2).create_mastering_voice)(
+                        xa2,
+                        &mut master,
+                        2,
+                        48_000,
+                        0,
+                        ptr::null(),
+                        ptr::null(),
+                        0
+                    ),
+                    S_OK
+                );
+                let fmt = make_wave_fmt(WAVE_FORMAT_IEEE_FLOAT, 1, rate, 32);
+                let mut sv: *mut c_void = ptr::null_mut();
+                assert_eq!(
+                    (xa2_vtbl(xa2).create_source_voice)(
+                        xa2,
+                        &mut sv,
+                        &fmt,
+                        0,
+                        2.0,
+                        ptr::null_mut(),
+                        ptr::null(),
+                        ptr::null()
+                    ),
+                    S_OK
+                );
+
+                // ~10.4 ms of constant 0.25 mono float at `rate`, enough to
+                // cover 484 frames at 48 kHz even for the 22.05 kHz source.
+                let src_frames = (u64::from(rate) * 500 / 48_000) as usize;
+                let pcm: Vec<u8> = (0..src_frames)
+                    .flat_map(|_| 0.25f32.to_le_bytes())
+                    .collect();
+                let buf = XAudio2Buffer {
+                    audio_bytes: pcm.len() as u32,
+                    p_audio_data: pcm.as_ptr(),
+                    ..XAudio2Buffer::default()
+                };
+                assert_eq!(
+                    (voice_vtbl(sv).submit_source_buffer)(sv, &buf, ptr::null()),
+                    S_OK
+                );
+                assert_eq!((voice_vtbl(sv).start)(sv, 0, XAUDIO2_COMMIT_NOW), S_OK);
+
+                let mut out = [0.0f32; 484 * 2];
+                assert_eq!(render_frames(xa2, &mut out), 484);
+                for (f, pair) in out.chunks_exact(2).enumerate() {
+                    assert!(
+                        (pair[0] - 0.25).abs() < 1e-4 && (pair[1] - 0.25).abs() < 1e-4,
+                        "rate={rate} frame={f} L={} R={}",
+                        pair[0],
+                        pair[1]
+                    );
+                }
+                let mut st = XAudio2VoiceState::default();
+                (voice_vtbl(sv).get_state)(sv, &mut st, 0);
+                let queued = st.buffers_queued;
+                let played = st.samples_played;
+                let expected_played = (484u64 * u64::from(rate)) / 48_000;
+                assert!(queued <= 1, "rate={rate} queued={queued}");
+                assert!(
+                    played + 2 >= expected_played && played <= src_frames as u64,
+                    "rate={rate} samples_played={played} expected~{expected_played}"
+                );
+
+                (voice_vtbl(sv).destroy_voice)(sv);
+                (voice_vtbl(master).destroy_voice)(master);
+                assert_eq!((xa2_vtbl(xa2).release)(xa2), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn xaudio2_non_48k_submix_rate_conversion_and_mono_stereo_routing() {
+        unsafe {
+            let mut xa2: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_xaudio2_create(&mut xa2, 0, XAUDIO2_DEFAULT_PROCESSOR),
+                S_OK
+            );
+            let mut master: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (xa2_vtbl(xa2).create_mastering_voice)(
+                    xa2,
+                    &mut master,
+                    2,
+                    48_000,
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                    0
+                ),
+                S_OK
+            );
+
+            // Two submix voices with distinct input rates:
+            // sub_22k (1ch, 22.05 kHz, stage 0) -> sub_44k (2ch, 44.1 kHz, stage 1) -> master (2ch, 48 kHz).
+            let mut sub_44k: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (xa2_vtbl(xa2).create_submix_voice)(
+                    xa2,
+                    &mut sub_44k,
+                    2,
+                    44_100,
+                    0,
+                    1,
+                    ptr::null(),
+                    ptr::null()
+                ),
+                S_OK
+            );
+            let send_22_to_44 = XAudio2SendDescriptor {
+                flags: 0,
+                p_output_voice: sub_44k,
+            };
+            let sends_22 = XAudio2VoiceSends {
+                send_count: 1,
+                p_sends: &send_22_to_44,
+            };
+            let mut sub_22k: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (xa2_vtbl(xa2).create_submix_voice)(
+                    xa2,
+                    &mut sub_22k,
+                    1,
+                    22_050,
+                    0,
+                    0,
+                    &sends_22,
+                    ptr::null()
+                ),
+                S_OK
+            );
+
+            // Mono 22.05 kHz source routed through both submixes (mono -> stereo upmix).
+            let send_to_sub_22k = XAudio2SendDescriptor {
+                flags: 0,
+                p_output_voice: sub_22k,
+            };
+            let sends_mono = XAudio2VoiceSends {
+                send_count: 1,
+                p_sends: &send_to_sub_22k,
+            };
+            let fmt_22k_mono = make_wave_fmt(WAVE_FORMAT_IEEE_FLOAT, 1, 22_050, 32);
+            let mut sv_mono: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (xa2_vtbl(xa2).create_source_voice)(
+                    xa2,
+                    &mut sv_mono,
+                    &fmt_22k_mono,
+                    0,
+                    2.0,
+                    ptr::null_mut(),
+                    &sends_mono,
+                    ptr::null()
+                ),
+                S_OK
+            );
+
+            // Stereo 96 kHz source routed directly into the 44.1 kHz submix.
+            let send_to_sub_44k = XAudio2SendDescriptor {
+                flags: 0,
+                p_output_voice: sub_44k,
+            };
+            let sends_96k = XAudio2VoiceSends {
+                send_count: 1,
+                p_sends: &send_to_sub_44k,
+            };
+            let fmt_96k_stereo = make_wave_fmt(WAVE_FORMAT_IEEE_FLOAT, 2, 96_000, 32);
+            let mut sv_96k: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                (xa2_vtbl(xa2).create_source_voice)(
+                    xa2,
+                    &mut sv_96k,
+                    &fmt_96k_stereo,
+                    0,
+                    2.0,
+                    ptr::null_mut(),
+                    &sends_96k,
+                    ptr::null()
+                ),
+                S_OK
+            );
+
+            let mono_pcm: Vec<u8> = (0..2_205).flat_map(|_| 0.25f32.to_le_bytes()).collect();
+            let buf_mono = XAudio2Buffer {
+                audio_bytes: mono_pcm.len() as u32,
+                p_audio_data: mono_pcm.as_ptr(),
+                ..XAudio2Buffer::default()
+            };
+            assert_eq!(
+                (voice_vtbl(sv_mono).submit_source_buffer)(sv_mono, &buf_mono, ptr::null()),
+                S_OK
+            );
+            let stereo_pcm: Vec<u8> = (0..9_600)
+                .flat_map(|_| {
+                    [0.1f32.to_le_bytes(), (-0.1f32).to_le_bytes()]
+                        .into_iter()
+                        .flatten()
+                })
+                .collect();
+            let buf_96k = XAudio2Buffer {
+                audio_bytes: stereo_pcm.len() as u32,
+                p_audio_data: stereo_pcm.as_ptr(),
+                ..XAudio2Buffer::default()
+            };
+            assert_eq!(
+                (voice_vtbl(sv_96k).submit_source_buffer)(sv_96k, &buf_96k, ptr::null()),
+                S_OK
+            );
+            assert_eq!(
+                (voice_vtbl(sv_mono).start)(sv_mono, 0, XAUDIO2_COMMIT_NOW),
+                S_OK
+            );
+            assert_eq!(
+                (voice_vtbl(sv_96k).start)(sv_96k, 0, XAUDIO2_COMMIT_NOW),
+                S_OK
+            );
+
+            // L = 0.25 (mono upmix) + 0.1 = 0.35, R = 0.25 - 0.1 = 0.15.
+            let mut out = [0.0f32; 128 * 2];
+            assert_eq!(render_frames(xa2, &mut out), 128);
+            for (f, pair) in out.chunks_exact(2).enumerate() {
+                assert!(
+                    (pair[0] - 0.35).abs() < 1e-4 && (pair[1] - 0.15).abs() < 1e-4,
+                    "frame={f} L={} R={}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+
+            let mut perf = XAudio2PerformanceData::default();
+            (xa2_vtbl(xa2).get_performance_data)(xa2, &mut perf);
+            let active_source_voice_count = perf.active_source_voice_count;
+            let active_submix_voice_count = perf.active_submix_voice_count;
+            let active_resampler_count = perf.active_resampler_count;
+            assert_eq!(active_source_voice_count, 2);
+            assert_eq!(active_submix_voice_count, 2);
+            assert!(
+                active_resampler_count >= 3,
+                "resamplers={active_resampler_count}"
+            );
+
+            // Submix gain applies after rate conversion and channel upmix.
+            assert_eq!(
+                (voice_vtbl(sub_44k).set_volume)(sub_44k, 0.5, XAUDIO2_COMMIT_NOW),
+                S_OK
+            );
+            assert_eq!(render_frames(xa2, &mut out), 128);
+            assert!((out[0] - 0.175).abs() < 1e-4, "L={}", out[0]);
+            assert!((out[1] - 0.075).abs() < 1e-4, "R={}", out[1]);
+
+            (voice_vtbl(sv_mono).destroy_voice)(sv_mono);
+            (voice_vtbl(sv_96k).destroy_voice)(sv_96k);
+            (voice_vtbl(sub_22k).destroy_voice)(sub_22k);
+            (voice_vtbl(sub_44k).destroy_voice)(sub_44k);
             (voice_vtbl(master).destroy_voice)(master);
             assert_eq!((xa2_vtbl(xa2).release)(xa2), 0);
         }
