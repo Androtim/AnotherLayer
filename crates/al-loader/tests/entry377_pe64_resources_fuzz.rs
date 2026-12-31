@@ -857,8 +857,7 @@ fn entry377_targeted_malformed_and_overflow_edge_cases() {
     assert!(parse_group_icon(&bad_grp).is_err());
 
     let min_height_dib = build_dib_icon_sample(16, i32::MIN, 32);
-    let parsed_min = parse_icon_image_info(&min_height_dib).unwrap();
-    assert_eq!(parsed_min.height, (i32::MIN.unsigned_abs()) / 2);
+    assert!(parse_icon_image_info(&min_height_dib).is_err());
 
     let bad_png = build_png_icon_sample(0, 16, 8, 6);
     assert!(parse_icon_image_info(&bad_png).is_err());

@@ -527,15 +527,14 @@ fn hardening_resource_string_aliasing_and_unmatched_manifest_close_rejected() {
 
 #[test]
 fn hardening_icon_i32_min_height_and_trampoline_overlap_and_illegal_vex_prefix() {
-    // 1. DIB RT_ICON with biHeight == i32::MIN computes unsigned_abs() safely without overflow.
+    // 1. DIB RT_ICON with biHeight == i32::MIN is rejected cleanly without overflow or panic.
     let mut dib = vec![0u8; BITMAPINFOHEADER_SIZE];
     put_u32(&mut dib, 0, BITMAPINFOHEADER_SIZE as u32);
     put_u32(&mut dib, 4, 16);
     put_u32(&mut dib, 8, i32::MIN as u32);
     put_u16(&mut dib, 12, 1);
     put_u16(&mut dib, 14, 32);
-    let parsed_dib = parse_icon_image_info(&dib).expect("i32::MIN biHeight must not panic");
-    assert_eq!(parsed_dib.height, i32::MIN.unsigned_abs() / 2);
+    assert!(parse_icon_image_info(&dib).is_err());
 
     // 2. Illegal mandatory prefix (66/F2/F3/F0) before VEX/EVEX triggers fallback_1 safely.
     for prefix in [0x66u8, 0xF2, 0xF3, 0xF0] {
