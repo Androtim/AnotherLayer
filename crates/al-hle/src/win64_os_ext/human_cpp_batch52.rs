@@ -359,7 +359,7 @@ mod tests {
         let valid_path: Vec<u16> = "\\Processor(_Total)\\% Processor Time\0"
             .encode_utf16()
             .collect();
-        let bad_path: Vec<u16> = "Processor".encode_utf16().collect();
+        let bad_path: Vec<u16> = "Processor\0".encode_utf16().collect();
         let empty_path: Vec<u16> = "\0".encode_utf16().collect();
 
         unsafe {
