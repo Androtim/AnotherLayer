@@ -286,6 +286,7 @@ const CAP_SHADER_VIEWPORT_INDEX: u32 = 70;
 const CAP_STENCIL_EXPORT_EXT: u32 = 5013;
 const CAP_RAY_QUERY_KHR: u32 = 4472;
 const CAP_MULTI_VIEW: u32 = 4439;
+const CAP_DRAW_PARAMETERS: u32 = 4427;
 const CAP_MESH_SHADING_EXT: u32 = 5283;
 const CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR: u32 = 5288;
 const CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT: u32 = 5254;
@@ -384,6 +385,8 @@ const BUILTIN_SUBGROUP_SIZE: u32 = 36;
 const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
 const BUILTIN_VERTEX_INDEX: u32 = 42;
 const BUILTIN_INSTANCE_INDEX: u32 = 43;
+const BUILTIN_BASE_VERTEX: u32 = 4424;
+const BUILTIN_BASE_INSTANCE: u32 = 4425;
 const BUILTIN_FRAG_STENCIL_REF_EXT: u32 = 5014;
 const BUILTIN_BARY_COORD_KHR: u32 = 5286;
 
@@ -3218,7 +3221,9 @@ struct LowerCtx<'a> {
     out_sample_mask_var: Option<u32>,
     out_stencil_ref_var: Option<u32>,
     in_vertex_id: Option<u32>,
+    in_base_vertex: Option<u32>,
     in_instance_id: Option<u32>,
+    in_base_instance: Option<u32>,
     in_view_id: Option<u32>,
     in_gs_instance_id: Option<u32>,
     in_global_id: Option<u32>,
@@ -3479,7 +3484,9 @@ impl<'a> LowerCtx<'a> {
             out_sample_mask_var: None,
             out_stencil_ref_var: None,
             in_vertex_id: None,
+            in_base_vertex: None,
             in_instance_id: None,
+            in_base_instance: None,
             in_view_id: None,
             in_gs_instance_id: None,
             in_global_id: None,
@@ -4535,6 +4542,7 @@ impl<'a> LowerCtx<'a> {
             iface_vars.push(v);
         }
         if self.decls.uses_vertex_id.is_some() {
+            self.b.cap(CAP_DRAW_PARAMETERS);
             let v = self.b.alloc();
             SpvBuilder::push_inst(
                 &mut self.b.types_globals,
@@ -4544,8 +4552,19 @@ impl<'a> LowerCtx<'a> {
             self.b.dec(v, DEC_BUILTIN, &[BUILTIN_VERTEX_INDEX]);
             self.in_vertex_id = Some(v);
             iface_vars.push(v);
+
+            let bv = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_in_u32, bv, SC_INPUT],
+            );
+            self.b.dec(bv, DEC_BUILTIN, &[BUILTIN_BASE_VERTEX]);
+            self.in_base_vertex = Some(bv);
+            iface_vars.push(bv);
         }
         if self.decls.uses_instance_id.is_some() {
+            self.b.cap(CAP_DRAW_PARAMETERS);
             let v = self.b.alloc();
             SpvBuilder::push_inst(
                 &mut self.b.types_globals,
@@ -4555,6 +4574,16 @@ impl<'a> LowerCtx<'a> {
             self.b.dec(v, DEC_BUILTIN, &[BUILTIN_INSTANCE_INDEX]);
             self.in_instance_id = Some(v);
             iface_vars.push(v);
+
+            let bi = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_in_u32, bi, SC_INPUT],
+            );
+            self.b.dec(bi, DEC_BUILTIN, &[BUILTIN_BASE_INSTANCE]);
+            self.in_base_instance = Some(bi);
+            iface_vars.push(bi);
         }
 
         if self.decls.uses_view_id.is_some() {
@@ -6026,7 +6055,19 @@ impl<'a> LowerCtx<'a> {
             if let Some((vreg, mask)) = self.decls.uses_vertex_id {
                 if vreg == reg {
                     if let Some(vid_var) = self.in_vertex_id {
-                        let v = self.load(self.t_u32, vid_var);
+                        let raw_v = self.load(self.t_u32, vid_var);
+                        let v = if let Some(bv_var) = self.in_base_vertex {
+                            let bv = self.load(self.t_u32, bv_var);
+                            let sub = self.b.alloc();
+                            SpvBuilder::push_inst(
+                                &mut self.b.body,
+                                OP_I_SUB,
+                                &[self.t_u32, sub, raw_v, bv],
+                            );
+                            sub
+                        } else {
+                            raw_v
+                        };
                         let lanes = [
                             if (mask & 1) != 0 {
                                 CachedLane::from_u32(v)
@@ -6065,7 +6106,19 @@ impl<'a> LowerCtx<'a> {
             if let Some((ireg, mask)) = self.decls.uses_instance_id {
                 if ireg == reg {
                     if let Some(iid_var) = self.in_instance_id {
-                        let v = self.load(self.t_u32, iid_var);
+                        let raw_v = self.load(self.t_u32, iid_var);
+                        let v = if let Some(bi_var) = self.in_base_instance {
+                            let bi = self.load(self.t_u32, bi_var);
+                            let sub = self.b.alloc();
+                            SpvBuilder::push_inst(
+                                &mut self.b.body,
+                                OP_I_SUB,
+                                &[self.t_u32, sub, raw_v, bi],
+                            );
+                            sub
+                        } else {
+                            raw_v
+                        };
                         let lanes = [
                             if (mask & 1) != 0 {
                                 CachedLane::from_u32(v)
