@@ -836,3 +836,127 @@ fn alr2_roundtrip_large_sgpr_smem_mimg_null_root_sig_and_reused_sgpr_quad() {
     }
     assert_eq!(bridge.leaked_com_object_count(), 0);
 }
+
+#[test]
+fn alr2_compute_shader_with_nested_shared_merge_branches_validates() {
+    use al_shader::Rdna2Operand;
+    let bridge = make_alr2_test_bridge();
+    let dev = bridge.alloc_com(ComObjectKind::D3d12Device, 1);
+
+    // Wave64 compute shader with nested SCC/VCC guards and an if/else-if/else cascade
+    // all converging on the same epilogue block (exercising unique OpSelectionMerge
+    // trampoline insertion and OpPhi predecessor consistency).
+    let mut enc = Rdna2Encoder::new();
+    enc.buffer_load_dword(1, 0, 0, 0);
+    enc.v_mov_b32(2, Rdna2Operand::InlineFloatBits(0x3F80_0000));
+    enc.s_cmp_eq_i32(Rdna2Operand::Sgpr(0), Rdna2Operand::InlineInt(0));
+    let br_early = enc.s_cbranch_scc1(0);
+    enc.v_cmp_gt_f32(Rdna2Operand::InlineFloatBits(0), 1);
+    let br_vcc = enc.s_cbranch_vccz(0);
+    enc.v_add_f32(2, Rdna2Operand::Vgpr(2), 1);
+    enc.s_cmp_eq_i32(Rdna2Operand::Sgpr(0), Rdna2Operand::InlineInt(2));
+    let br_inner = enc.s_cbranch_scc0(0);
+    enc.v_mul_f32(2, Rdna2Operand::Vgpr(2), 1);
+    let epilogue = enc.current_word_offset();
+    enc.patch_sopp_branch(br_early, epilogue);
+    enc.patch_sopp_branch(br_vcc, epilogue);
+    enc.patch_sopp_branch(br_inner, epilogue);
+    enc.buffer_store_dword(2, 0, 4, 0);
+    enc.s_endpgm();
+
+    let blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_CS,
+        ALR2_WAVE_64,
+        [64, 1, 1],
+        0,
+        &enc.finish(),
+    );
+
+    // 1. Null root signature path.
+    let mut desc_null = [0u64; 5];
+    desc_null[0] = 0;
+    desc_null[1] = blob.as_ptr() as usize as u64;
+    desc_null[2] = blob.len() as u64;
+    let mut pso_null: *mut GuestComObject = ptr::null_mut();
+    let hr_null = unsafe {
+        d3d12_dev_create_compute_pso_impl(
+            dev,
+            desc_null.as_ptr().cast::<c_void>(),
+            ptr::null(),
+            &mut pso_null,
+        )
+    };
+    assert_eq!(hr_null, S_OK);
+    assert!(!pso_null.is_null());
+    {
+        let pso_id = unsafe { (*pso_null).id };
+        let st = bridge.state.lock().unwrap();
+        let entry = st.psos.get(&pso_id).expect("shared-merge CS PSO entry");
+        let words = entry.cs_spirv.as_ref().expect("compiled CS SPIR-V");
+        assert_eq!(words[0], SPIRV_MAGIC);
+        assert_eq!(words[1], SPIRV_VERSION_1_5);
+        let rep = validate_spirv(words).expect("SPIR-V validates with unique merge targets");
+        assert_eq!(rep.execution_model, EXEC_MODEL_GL_COMPUTE);
+        assert!(rep.selection_merge_count >= 3);
+    }
+
+    // 2. Explicit root signature path.
+    let rs = bridge.alloc_com(ComObjectKind::D3d12RootSignature, 1);
+    let rs_id = unsafe { (*rs).id };
+    {
+        let mut st = bridge.state.lock().unwrap();
+        st.parsed_root_sigs.insert(
+            rs_id,
+            ParsedRootSignature {
+                params: vec![
+                    ParsedRootParam::Descriptor {
+                        kind: 3, // SRV t0
+                        shader_reg: 0,
+                        reg_space: 0,
+                        visibility: 0,
+                    },
+                    ParsedRootParam::Descriptor {
+                        kind: 4, // UAV u0
+                        shader_reg: 0,
+                        reg_space: 0,
+                        visibility: 0,
+                    },
+                ],
+                static_samplers: Vec::new(),
+            },
+        );
+    }
+    let mut desc_rs = [0u64; 5];
+    desc_rs[0] = rs as usize as u64;
+    desc_rs[1] = blob.as_ptr() as usize as u64;
+    desc_rs[2] = blob.len() as u64;
+    let mut pso_rs: *mut GuestComObject = ptr::null_mut();
+    let hr_rs = unsafe {
+        d3d12_dev_create_compute_pso_impl(
+            dev,
+            desc_rs.as_ptr().cast::<c_void>(),
+            ptr::null(),
+            &mut pso_rs,
+        )
+    };
+    assert_eq!(hr_rs, S_OK);
+    assert!(!pso_rs.is_null());
+    {
+        let pso_id = unsafe { (*pso_rs).id };
+        let st = bridge.state.lock().unwrap();
+        let entry = st.psos.get(&pso_id).expect("shared-merge RS CS PSO entry");
+        let words = entry.cs_spirv.as_ref().expect("compiled CS SPIR-V");
+        let rep = validate_spirv(words).expect("SPIR-V validates with explicit root signature");
+        assert_eq!(rep.execution_model, EXEC_MODEL_GL_COMPUTE);
+        assert!(rep.selection_merge_count >= 3);
+    }
+
+    unsafe {
+        raw_iunknown_release(pso_rs as usize);
+        raw_iunknown_release(pso_null as usize);
+        raw_iunknown_release(rs as usize);
+        raw_iunknown_release(dev as usize);
+    }
+    assert_eq!(bridge.leaked_com_object_count(), 0);
+}

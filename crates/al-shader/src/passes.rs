@@ -5,10 +5,11 @@
 //! 4. CFG Structurization (`OpSelectionMerge` / `OpLoopMerge` readiness)
 
 use crate::ir::{
-    IrBlock, IrInst, IrOp, IrTerminator, IrType, ShaderModule, ShaderStage, StageTag, ValueId,
+    BlockId, IrBlock, IrInst, IrOp, IrTerminator, IrType, ShaderModule, ShaderStage, StageTag,
+    ValueId,
 };
 use al_core::{AlError, FlightRecorder, SubsystemDomain, TelemetryValue};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Target GPU subgroup width for Wave64 legalization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -606,7 +607,8 @@ pub fn structurize_cfg(module: &mut ShaderModule) -> Result<(), AlError> {
                     }
                     let ipdom =
                         find_nearest_common_reachable(&succs, blk_id, *true_target, *false_target);
-                    *merge_block = Some(ipdom.or(fallback_merge).unwrap_or(*false_target));
+                    let fallback = fallback_merge.filter(|&fb| fb != blk_id);
+                    *merge_block = Some(ipdom.or(fallback).unwrap_or(*false_target));
                 }
                 merges += 1;
             }
@@ -616,9 +618,356 @@ pub fn structurize_cfg(module: &mut ShaderModule) -> Result<(), AlError> {
             IrTerminator::Branch(_) | IrTerminator::Return => {}
         }
     }
+    deduplicate_merge_targets(module);
     module.cfg_structurized = true;
     module.telemetry.cfg_merges_inserted += merges;
     Ok(())
+}
+
+fn merge_target_of(term: &IrTerminator) -> Option<BlockId> {
+    match term {
+        IrTerminator::CondBranch { merge_block, .. } => *merge_block,
+        IrTerminator::LoopBranch { merge_block, .. }
+        | IrTerminator::LoopHeaderBranch { merge_block, .. } => Some(*merge_block),
+        IrTerminator::Branch(_) | IrTerminator::Return => None,
+    }
+}
+
+fn set_merge_target(term: &mut IrTerminator, new_merge: BlockId) {
+    match term {
+        IrTerminator::CondBranch { merge_block, .. } => *merge_block = Some(new_merge),
+        IrTerminator::LoopBranch { merge_block, .. }
+        | IrTerminator::LoopHeaderBranch { merge_block, .. } => *merge_block = new_merge,
+        IrTerminator::Branch(_) | IrTerminator::Return => {}
+    }
+}
+
+fn build_cfg_maps(
+    blocks: &[IrBlock],
+) -> (
+    BTreeMap<BlockId, Vec<BlockId>>,
+    BTreeMap<BlockId, Vec<BlockId>>,
+) {
+    let mut succs: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
+    let mut preds: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
+    for blk in blocks {
+        let mut s = Vec::new();
+        match &blk.terminator {
+            IrTerminator::Branch(t) => s.push(*t),
+            IrTerminator::CondBranch {
+                true_target,
+                false_target,
+                ..
+            }
+            | IrTerminator::LoopBranch {
+                true_target,
+                false_target,
+                ..
+            } => {
+                s.push(*true_target);
+                if *false_target != *true_target {
+                    s.push(*false_target);
+                }
+            }
+            IrTerminator::LoopHeaderBranch { target, .. } => s.push(*target),
+            IrTerminator::Return => {}
+        }
+        for &target in &s {
+            preds.entry(target).or_default().push(blk.id);
+        }
+        succs.insert(blk.id, s);
+    }
+    (succs, preds)
+}
+
+fn compute_dominators(
+    blocks: &[IrBlock],
+    succs: &BTreeMap<BlockId, Vec<BlockId>>,
+    preds: &BTreeMap<BlockId, Vec<BlockId>>,
+) -> (BTreeSet<BlockId>, BTreeMap<BlockId, BTreeSet<BlockId>>) {
+    let mut reachable = BTreeSet::new();
+    let mut dom: BTreeMap<BlockId, BTreeSet<BlockId>> = BTreeMap::new();
+    let Some(entry) = blocks.first().map(|b| b.id) else {
+        return (reachable, dom);
+    };
+
+    let mut queue = std::collections::VecDeque::new();
+    reachable.insert(entry);
+    queue.push_back(entry);
+    while let Some(cur) = queue.pop_front() {
+        if let Some(nexts) = succs.get(&cur) {
+            for &nxt in nexts {
+                if reachable.insert(nxt) {
+                    queue.push_back(nxt);
+                }
+            }
+        }
+    }
+
+    let mut entry_dom = BTreeSet::new();
+    entry_dom.insert(entry);
+    dom.insert(entry, entry_dom);
+    for &b in &reachable {
+        if b != entry {
+            dom.insert(b, reachable.clone());
+        }
+    }
+
+    let reachable_order: Vec<BlockId> = blocks
+        .iter()
+        .map(|b| b.id)
+        .filter(|id| *id != entry && reachable.contains(id))
+        .collect();
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &reachable_order {
+            let mut rpreds = preds
+                .get(&b)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|p| reachable.contains(p));
+            let Some(first_pred) = rpreds.next() else {
+                continue;
+            };
+            let mut new_dom = dom[&first_pred].clone();
+            for p in rpreds {
+                let p_dom = &dom[&p];
+                new_dom.retain(|d| p_dom.contains(d));
+            }
+            new_dom.insert(b);
+            if new_dom != dom[&b] {
+                dom.insert(b, new_dom);
+                changed = true;
+            }
+        }
+    }
+
+    (reachable, dom)
+}
+
+/// Ensures every `OpSelectionMerge` and `OpLoopMerge` header in `module` targets a unique,
+/// header-dominated merge block (SPIR-V 1.5 Structured Control Flow).
+///
+/// When multiple merge headers share a convergence block `T` (for example nested `if` chains,
+/// `if / else-if / else` cascades, sibling branches, or loop exits sharing a guard target), or
+/// when a reachable merge target is not dominated by its header, this pass inserts a dedicated
+/// trampoline merge block `M` (`OpLabel M; OpBranch T`) for the innermost/non-dominating header,
+/// redirects edges from that header's construct to `M`, and splits any `OpPhi` instructions in `T`
+/// so all `OpPhi` incoming block labels remain exact.
+fn deduplicate_merge_targets(module: &mut ShaderModule) {
+    loop {
+        let mut target_headers: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
+        for blk in &module.blocks {
+            if let Some(target) = merge_target_of(&blk.terminator) {
+                target_headers.entry(target).or_default().push(blk.id);
+            }
+        }
+        if target_headers.is_empty() {
+            break;
+        }
+
+        let (succs, preds) = build_cfg_maps(&module.blocks);
+        let (reachable, dom) = compute_dominators(&module.blocks, &succs, &preds);
+
+        let conflict = target_headers.into_iter().find(|(target, headers)| {
+            headers.len() > 1
+                || headers.contains(target)
+                || (reachable.contains(target)
+                    && headers
+                        .iter()
+                        .any(|h| !dom.get(target).is_some_and(|d| d.contains(h))))
+        });
+        let Some((target, mut headers)) = conflict else {
+            break;
+        };
+
+        let block_pos: BTreeMap<BlockId, usize> = module
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
+
+        // Process unreachable and innermost (deepest dominator depth) headers first so the
+        // outermost dominating header can retain `target` directly.
+        headers.sort_by(|a, b| {
+            let a_reach = reachable.contains(a);
+            let b_reach = reachable.contains(b);
+            a_reach
+                .cmp(&b_reach)
+                .then_with(|| {
+                    let a_depth = dom.get(a).map_or(0, BTreeSet::len);
+                    let b_depth = dom.get(b).map_or(0, BTreeSet::len);
+                    b_depth.cmp(&a_depth)
+                })
+                .then_with(|| {
+                    let a_pos = block_pos.get(a).copied().unwrap_or(0);
+                    let b_pos = block_pos.get(b).copied().unwrap_or(0);
+                    b_pos.cmp(&a_pos)
+                })
+        });
+
+        let hdr = headers[0];
+        insert_merge_trampoline(module, hdr, target, &succs, &reachable, &dom);
+    }
+}
+
+fn insert_merge_trampoline(
+    module: &mut ShaderModule,
+    header: BlockId,
+    old_target: BlockId,
+    succs: &BTreeMap<BlockId, Vec<BlockId>>,
+    reachable: &BTreeSet<BlockId>,
+    dom: &BTreeMap<BlockId, BTreeSet<BlockId>>,
+) -> BlockId {
+    let without_target = bfs_distances(succs, header, old_target);
+    let in_construct: BTreeSet<BlockId> = if reachable.contains(&header) {
+        without_target
+            .keys()
+            .copied()
+            .filter(|b| dom.get(b).is_some_and(|d| d.contains(&header)))
+            .collect()
+    } else {
+        without_target
+            .keys()
+            .copied()
+            .filter(|b| !reachable.contains(b))
+            .collect()
+    };
+
+    let trampoline_id = BlockId(
+        module
+            .blocks
+            .iter()
+            .map(|b| b.id.0)
+            .max()
+            .map_or(0, |m| m + 1),
+    );
+
+    let mut redirected_preds = BTreeSet::new();
+    for blk in &mut module.blocks {
+        if !in_construct.contains(&blk.id) {
+            continue;
+        }
+        let mut redirected = false;
+        match &mut blk.terminator {
+            IrTerminator::Branch(t) => {
+                if *t == old_target {
+                    *t = trampoline_id;
+                    redirected = true;
+                }
+            }
+            IrTerminator::CondBranch {
+                true_target,
+                false_target,
+                ..
+            }
+            | IrTerminator::LoopBranch {
+                true_target,
+                false_target,
+                ..
+            } => {
+                if *true_target == old_target {
+                    *true_target = trampoline_id;
+                    redirected = true;
+                }
+                if *false_target == old_target {
+                    *false_target = trampoline_id;
+                    redirected = true;
+                }
+            }
+            IrTerminator::LoopHeaderBranch { target, .. } => {
+                if *target == old_target {
+                    *target = trampoline_id;
+                    redirected = true;
+                }
+            }
+            IrTerminator::Return => {}
+        }
+        if redirected {
+            redirected_preds.insert(blk.id);
+        }
+    }
+
+    if let Some(hdr_blk) = module.blocks.iter_mut().find(|b| b.id == header) {
+        set_merge_target(&mut hdr_blk.terminator, trampoline_id);
+    }
+
+    let mut trampoline_ops = Vec::new();
+    let trampoline_term = if redirected_preds.is_empty() {
+        IrTerminator::Return
+    } else {
+        if let Some(target_idx) = module.blocks.iter().position(|b| b.id == old_target) {
+            let mut next_val = module.next_value_id;
+            for inst in &mut module.blocks[target_idx].ops {
+                if let IrOp::Phi { incoming } = &mut inst.op {
+                    let mut moved = Vec::new();
+                    let mut kept = Vec::new();
+                    for &(pred, val) in incoming.iter() {
+                        if redirected_preds.contains(&pred) {
+                            moved.push((pred, val));
+                        } else {
+                            kept.push((pred, val));
+                        }
+                    }
+                    if !moved.is_empty() {
+                        let first_val = moved[0].1;
+                        if moved.iter().all(|&(_, v)| v == first_val) {
+                            kept.push((trampoline_id, first_val));
+                        } else {
+                            let phi_val = ValueId(next_val);
+                            next_val += 1;
+                            trampoline_ops.push(IrInst {
+                                result: Some(phi_val),
+                                ty: inst.ty,
+                                op: IrOp::Phi { incoming: moved },
+                                stage_tag: inst.stage_tag,
+                            });
+                            kept.push((trampoline_id, phi_val));
+                        }
+                    }
+                    *incoming = kept;
+                }
+            }
+            module.next_value_id = next_val;
+        }
+        IrTerminator::Branch(old_target)
+    };
+
+    let h_pos = module
+        .blocks
+        .iter()
+        .position(|b| b.id == header)
+        .unwrap_or(0);
+    let t_pos = module
+        .blocks
+        .iter()
+        .position(|b| b.id == old_target)
+        .unwrap_or(module.blocks.len());
+    let max_pred_pos = redirected_preds
+        .iter()
+        .filter_map(|p| module.blocks.iter().position(|b| b.id == *p))
+        .max()
+        .unwrap_or(h_pos);
+    let insert_pos = if !redirected_preds.is_empty() && t_pos > h_pos && t_pos > max_pred_pos {
+        t_pos
+    } else {
+        module.blocks.len()
+    };
+
+    module.blocks.insert(
+        insert_pos,
+        IrBlock {
+            id: trampoline_id,
+            label: format!("merge_trampoline_{}", trampoline_id.0),
+            ops: trampoline_ops,
+            terminator: trampoline_term,
+        },
+    );
+    trampoline_id
 }
 
 fn bfs_distances(
@@ -952,5 +1301,128 @@ mod tests {
             assert_eq!(b64, b32);
             assert_eq!(q64, q32);
         }
+    }
+
+    #[test]
+    fn structurize_cfg_deduplicates_sibling_and_diverging_fallback_merges() {
+        // Build an IR module with:
+        // - b0: CondBranch -> b1 or b3 (outer if/else)
+        // - b1: CondBranch -> b2 or b5 (inner branch 1 converging on b5)
+        // - b2: Branch -> b5
+        // - b3: CondBranch -> b4 or b5 (inner branch 2 converging on b5)
+        // - b4: Branch -> b5
+        // - b5: Phi merging values from b1, b2, b3, b4, then CondBranch -> b6 or b7
+        // - b6: Return
+        // - b7: CondBranch -> b8 or b9 (second diverging branch hitting fallback_merge)
+        // - b8: Return
+        // - b9: Return
+        let mut m = ShaderModule::new(
+            "sibling_and_diverging_merges",
+            ShaderStage::Compute,
+            [32, 1, 1],
+            Vec::new(),
+        );
+        let b0 = BlockId(0);
+        let c0 = m.push_op(b0, IrType::Bool, IrOp::ConstBool(true), StageTag::Shared);
+        let v1 = m.push_op(b0, IrType::F32, IrOp::ConstF32(1.0), StageTag::Shared);
+        let v2 = m.push_op(b0, IrType::F32, IrOp::ConstF32(2.0), StageTag::Shared);
+        let v3 = m.push_op(b0, IrType::F32, IrOp::ConstF32(3.0), StageTag::Shared);
+        let v4 = m.push_op(b0, IrType::F32, IrOp::ConstF32(4.0), StageTag::Shared);
+        m.blocks[0].terminator = IrTerminator::CondBranch {
+            cond: c0,
+            true_target: BlockId(1),
+            false_target: BlockId(3),
+            merge_block: None,
+        };
+
+        let make_block = |id: u32, ops: Vec<IrInst>, term: IrTerminator| IrBlock {
+            id: BlockId(id),
+            label: format!("b{id}"),
+            ops,
+            terminator: term,
+        };
+        m.blocks.push(make_block(
+            1,
+            Vec::new(),
+            IrTerminator::CondBranch {
+                cond: c0,
+                true_target: BlockId(2),
+                false_target: BlockId(5),
+                merge_block: None,
+            },
+        ));
+        m.blocks
+            .push(make_block(2, Vec::new(), IrTerminator::Branch(BlockId(5))));
+        m.blocks.push(make_block(
+            3,
+            Vec::new(),
+            IrTerminator::CondBranch {
+                cond: c0,
+                true_target: BlockId(4),
+                false_target: BlockId(5),
+                merge_block: None,
+            },
+        ));
+        m.blocks
+            .push(make_block(4, Vec::new(), IrTerminator::Branch(BlockId(5))));
+        let phi_id = m.alloc_value();
+        m.blocks.push(make_block(
+            5,
+            vec![IrInst {
+                result: Some(phi_id),
+                ty: IrType::F32,
+                op: IrOp::Phi {
+                    incoming: vec![
+                        (BlockId(1), v1),
+                        (BlockId(2), v2),
+                        (BlockId(3), v3),
+                        (BlockId(4), v4),
+                    ],
+                },
+                stage_tag: StageTag::Shared,
+            }],
+            IrTerminator::CondBranch {
+                cond: c0,
+                true_target: BlockId(6),
+                false_target: BlockId(7),
+                merge_block: None,
+            },
+        ));
+        m.blocks
+            .push(make_block(6, Vec::new(), IrTerminator::Return));
+        m.blocks.push(make_block(
+            7,
+            Vec::new(),
+            IrTerminator::CondBranch {
+                cond: c0,
+                true_target: BlockId(8),
+                false_target: BlockId(9),
+                merge_block: None,
+            },
+        ));
+        m.blocks
+            .push(make_block(8, Vec::new(), IrTerminator::Return));
+        m.blocks
+            .push(make_block(9, Vec::new(), IrTerminator::Return));
+
+        structurize_cfg(&mut m).expect("structurize_cfg succeeds");
+
+        // Every merge target across all blocks must be strictly unique.
+        let mut seen_merges = BTreeSet::new();
+        for blk in &m.blocks {
+            if let Some(target) = merge_target_of(&blk.terminator) {
+                assert_ne!(target, blk.id, "merge target must not equal header");
+                assert!(
+                    seen_merges.insert(target),
+                    "duplicate merge target {target:?} in block {:?}",
+                    blk.id
+                );
+            }
+        }
+        assert!(seen_merges.len() >= 5);
+
+        // Emit SPIR-V 1.5 and verify the built-in SPIR-V validator accepts all Phis and merges.
+        let compiled = crate::spirv::emit_spirv(&m).expect("emit_spirv validates cleanly");
+        assert!(compiled.validation.selection_merge_count >= 5);
     }
 }

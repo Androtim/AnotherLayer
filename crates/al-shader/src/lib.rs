@@ -1638,4 +1638,177 @@ mod tests {
                 )
         }));
     }
+
+    fn collect_spirv_merge_targets(words: &[u32]) -> Vec<(u16, u32)> {
+        const OP_LOOP_MERGE: u16 = 246;
+        const OP_SELECTION_MERGE: u16 = 247;
+        let mut out = Vec::new();
+        let mut idx = 5usize;
+        while idx < words.len() {
+            let wc = (words[idx] >> 16) as usize;
+            let op = (words[idx] & 0xFFFF) as u16;
+            if wc == 0 || idx + wc > words.len() {
+                break;
+            }
+            if matches!(op, OP_SELECTION_MERGE | OP_LOOP_MERGE) && wc >= 2 {
+                out.push((op, words[idx + 1]));
+            }
+            idx += wc;
+        }
+        out
+    }
+
+    #[test]
+    fn rdna2_nested_and_cascade_branches_emit_unique_selection_merge_targets() {
+        let bindings = || {
+            vec![
+                BindingDesc {
+                    set: 0,
+                    binding: 0,
+                    kind: BindingKind::StorageBufferF32 { readonly: true },
+                    name: "src".to_owned(),
+                },
+                BindingDesc {
+                    set: 0,
+                    binding: 1,
+                    kind: BindingKind::StorageBufferF32 { readonly: false },
+                    name: "dst".to_owned(),
+                },
+            ]
+        };
+
+        // 1. Nested sequential guards (SCC + VCC) converging on the same target block
+        //    with VGPR mutations on every path so OpPhi splitting is exercised.
+        let mut nested = Rdna2Encoder::new();
+        nested.buffer_load_dword(1, 0, 0, 0);
+        nested.v_mov_b32(2, Rdna2Operand::InlineFloatBits(0x3F80_0000)); // 1.0
+        nested.s_cmp_eq_i32(Rdna2Operand::Sgpr(0), Rdna2Operand::InlineInt(0));
+        let br_outer = nested.s_cbranch_scc1(0);
+        nested.v_add_f32(2, Rdna2Operand::Vgpr(2), 1);
+        nested.v_cmp_gt_f32(Rdna2Operand::InlineFloatBits(0), 1);
+        let br_inner = nested.s_cbranch_vccz(0);
+        nested.v_add_f32(2, Rdna2Operand::Vgpr(2), 1);
+        let merge_nested = nested.current_word_offset();
+        nested.patch_sopp_branch(br_outer, merge_nested);
+        nested.patch_sopp_branch(br_inner, merge_nested);
+        nested.buffer_store_dword(2, 0, 4, 0);
+        nested.s_endpgm();
+
+        let compiled_nested = compile_rdna2_to_spirv(
+            "nested_shared_merge_cs",
+            ShaderStage::Compute,
+            [64, 1, 1],
+            bindings(),
+            &nested.finish(),
+            WaveTarget::Wave64,
+            None,
+        )
+        .expect("nested branches sharing a merge target must compile to valid SPIR-V 1.5");
+        assert!(compiled_nested.spirv.validation.selection_merge_count >= 2);
+        let nested_targets = collect_spirv_merge_targets(&compiled_nested.spirv.words);
+        let unique_nested: std::collections::BTreeSet<u32> =
+            nested_targets.iter().map(|&(_, t)| t).collect();
+        assert_eq!(unique_nested.len(), nested_targets.len());
+
+        // 2. Multi-branch if / else-if / else cascade + early branch to function epilogue.
+        let mut cascade = Rdna2Encoder::new();
+        cascade.buffer_load_dword(1, 0, 0, 0);
+        cascade.v_mov_b32(2, Rdna2Operand::InlineFloatBits(0x3F80_0000));
+        cascade.s_cmp_eq_i32(Rdna2Operand::Sgpr(0), Rdna2Operand::InlineInt(0));
+        let br_early_exit = cascade.s_cbranch_scc1(0);
+        cascade.s_cmp_eq_i32(Rdna2Operand::Sgpr(0), Rdna2Operand::InlineInt(1));
+        let br_elif1 = cascade.s_cbranch_scc0(0);
+        cascade.v_add_f32(2, Rdna2Operand::Vgpr(2), 1);
+        let jmp_end1 = cascade.s_branch(0);
+        let elif1_off = cascade.current_word_offset();
+        cascade.patch_sopp_branch(br_elif1, elif1_off);
+        cascade.s_cmp_eq_i32(Rdna2Operand::Sgpr(0), Rdna2Operand::InlineInt(2));
+        let br_elif2 = cascade.s_cbranch_scc0(0);
+        cascade.v_mul_f32(2, Rdna2Operand::Vgpr(2), 1);
+        let jmp_end2 = cascade.s_branch(0);
+        let else_off = cascade.current_word_offset();
+        cascade.patch_sopp_branch(br_elif2, else_off);
+        cascade.v_sub_f32(2, Rdna2Operand::Vgpr(2), 1);
+        let epilogue = cascade.current_word_offset();
+        cascade.patch_sopp_branch(br_early_exit, epilogue);
+        cascade.patch_sopp_branch(jmp_end1, epilogue);
+        cascade.patch_sopp_branch(jmp_end2, epilogue);
+        cascade.buffer_store_dword(2, 0, 4, 0);
+        cascade.s_endpgm();
+
+        let compiled_cascade = compile_rdna2_to_spirv(
+            "cascade_epilogue_merge_cs",
+            ShaderStage::Compute,
+            [64, 1, 1],
+            bindings(),
+            &cascade.finish(),
+            WaveTarget::Wave32,
+            None,
+        )
+        .expect("if/else-if/else cascade + early epilogue branch must compile cleanly");
+        assert!(compiled_cascade.spirv.validation.selection_merge_count >= 3);
+        let cascade_targets = collect_spirv_merge_targets(&compiled_cascade.spirv.words);
+        let unique_cascade: std::collections::BTreeSet<u32> =
+            cascade_targets.iter().map(|&(_, t)| t).collect();
+        assert_eq!(unique_cascade.len(), cascade_targets.len());
+    }
+
+    #[test]
+    fn rdna2_while_loop_with_guard_and_early_break_has_unique_merge_targets() {
+        let mut enc = Rdna2Encoder::new();
+        enc.buffer_load_dword(1, 0, 0, 0);
+        enc.v_mov_b32(2, Rdna2Operand::InlineFloatBits(0));
+        enc.s_mov_b32(16, Rdna2Operand::InlineInt(0));
+        // Outer guard skips directly to loop exit.
+        enc.s_cmp_eq_i32(Rdna2Operand::Sgpr(0), Rdna2Operand::InlineInt(0));
+        let br_guard = enc.s_cbranch_scc1(0);
+        // While-loop header branching to exit when s16 >= 4.
+        let loop_hdr = enc.current_word_offset();
+        enc.s_cmp_lt_u32(Rdna2Operand::Sgpr(16), Rdna2Operand::InlineInt(4));
+        let br_loop_exit = enc.s_cbranch_scc0(0);
+        // Early break inside loop body also targeting the same exit block.
+        enc.v_cmp_gt_f32(Rdna2Operand::InlineFloatBits(0), 1);
+        let br_early_break = enc.s_cbranch_vccz(0);
+        enc.v_add_f32(2, Rdna2Operand::Vgpr(2), 1);
+        enc.s_add_u32(16, Rdna2Operand::Sgpr(16), Rdna2Operand::InlineInt(1));
+        let back = enc.s_branch(0);
+        enc.patch_sopp_branch(back, loop_hdr);
+        let exit_off = enc.current_word_offset();
+        enc.patch_sopp_branch(br_guard, exit_off);
+        enc.patch_sopp_branch(br_loop_exit, exit_off);
+        enc.patch_sopp_branch(br_early_break, exit_off);
+        enc.buffer_store_dword(2, 0, 4, 0);
+        enc.s_endpgm();
+
+        let bindings = vec![
+            BindingDesc {
+                set: 0,
+                binding: 0,
+                kind: BindingKind::StorageBufferF32 { readonly: true },
+                name: "src".to_owned(),
+            },
+            BindingDesc {
+                set: 0,
+                binding: 1,
+                kind: BindingKind::StorageBufferF32 { readonly: false },
+                name: "dst".to_owned(),
+            },
+        ];
+
+        let compiled = compile_rdna2_to_spirv(
+            "while_guard_break_cs",
+            ShaderStage::Compute,
+            [64, 1, 1],
+            bindings,
+            &enc.finish(),
+            WaveTarget::Wave64,
+            None,
+        )
+        .expect("while loop with guard + early break sharing exit must compile cleanly");
+        assert!(compiled.spirv.validation.loop_merge_count >= 1);
+        assert!(compiled.spirv.validation.selection_merge_count >= 2);
+        let targets = collect_spirv_merge_targets(&compiled.spirv.words);
+        let unique: std::collections::BTreeSet<u32> = targets.iter().map(|&(_, t)| t).collect();
+        assert_eq!(unique.len(), targets.len());
+    }
 }
