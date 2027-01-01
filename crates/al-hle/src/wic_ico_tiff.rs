@@ -558,10 +558,16 @@ fn parse_ifd(reader: &TiffReader<'_>, ifd_off: usize) -> Result<(TiffTags, usize
         predictor: 1,
         ..Default::default()
     };
+    const TIFF_MAX_IFD_CUMULATIVE_VALUES: usize = 262_144;
+    let mut seen_tags = std::collections::BTreeSet::new();
+    let mut cumulative_values = 0usize;
 
     for i in 0..count {
         let base = entries_start + i * 12;
         let tag = reader.read_u16(base)?;
+        if !seen_tags.insert(tag) {
+            return Err(WINCODEC_ERR_BADHEADER);
+        }
         let field_type = reader.read_u16(base + 2)?;
         let val_count = reader.read_u32(base + 4)?;
         let mut raw_val = [0u8; 4];
@@ -581,7 +587,14 @@ fn parse_ifd(reader: &TiffReader<'_>, ifd_off: usize) -> Result<(TiffTags, usize
             let v = to_u32_first(r, e)?;
             u16::try_from(v).map_err(|_| WINCODEC_ERR_BADHEADER)
         };
-        let to_usize_vec = |r: &TiffReader<'_>, e: &IfdEntry| -> Result<Vec<usize>, i32> {
+        let mut to_usize_vec = |r: &TiffReader<'_>, e: &IfdEntry| -> Result<Vec<usize>, i32> {
+            let elem_count = usize::try_from(e.count).map_err(|_| WINCODEC_ERR_BADHEADER)?;
+            cumulative_values = cumulative_values
+                .checked_add(elem_count)
+                .ok_or(WINCODEC_ERR_BADHEADER)?;
+            if cumulative_values > TIFF_MAX_IFD_CUMULATIVE_VALUES {
+                return Err(WINCODEC_ERR_BADHEADER);
+            }
             let vals = r.read_entry_ints(e, TIFF_MAX_TAG_VALUES)?;
             vals.into_iter()
                 .map(|v| usize::try_from(v).map_err(|_| WINCODEC_ERR_BADHEADER))

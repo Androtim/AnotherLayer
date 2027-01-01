@@ -683,6 +683,10 @@ pub struct DerTlv<'a> {
 #[must_use]
 pub fn parse_der_tlv(input: &[u8]) -> Option<DerTlv<'_>> {
     let &tag = input.first()?;
+    // Reject ASN.1 high-tag-number form (multi-octet tags, X.690 §8.1.2.4).
+    if (tag & 0x1F) == 0x1F {
+        return None;
+    }
     let &len_byte = input.get(1)?;
     let (header_len, value_len) = if (len_byte & 0x80) == 0 {
         (2usize, len_byte as usize)
@@ -835,7 +839,7 @@ pub fn encode_spki_der(
     }
     let alg_id_tlv = encode_der_tlv(0x30, &alg_seq_body);
 
-    if unused_bits > 7 {
+    if unused_bits > 7 || (pub_key_bytes.is_empty() && unused_bits != 0) {
         return None;
     }
     let mut bit_body = Vec::with_capacity(1 + pub_key_bytes.len());
@@ -1041,7 +1045,7 @@ impl ParsedX509Cert {
     #[must_use]
     pub fn parse(der: &[u8]) -> Option<Self> {
         let cert_seq = parse_der_tlv(der)?;
-        if cert_seq.tag != 0x30 {
+        if cert_seq.tag != 0x30 || !cert_seq.rest.is_empty() {
             return None;
         }
         let tbs_seq = parse_der_tlv(cert_seq.value)?;
@@ -1056,12 +1060,15 @@ impl ParsedX509Cert {
                 return None;
             }
             let ver = u32::from(ver_tlv.value[0]);
+            if ver > 2 {
+                return None;
+            }
             let ser = parse_der_tlv(first.rest)?;
             (ver, ser)
         } else {
             (0u32, first)
         };
-        if serial_tlv.tag != 0x02 {
+        if serial_tlv.tag != 0x02 || serial_tlv.value.is_empty() {
             return None;
         }
         cur = serial_tlv.rest;
@@ -1089,9 +1096,11 @@ impl ParsedX509Cert {
         }
         let nb_tlv = parse_der_tlv(validity_seq.value)?;
         let na_tlv = parse_der_tlv(nb_tlv.rest)?;
-        let not_before_filetime =
-            parse_asn1_time_to_filetime(nb_tlv.tag, nb_tlv.value).unwrap_or(0);
-        let not_after_filetime = parse_asn1_time_to_filetime(na_tlv.tag, na_tlv.value).unwrap_or(0);
+        if !na_tlv.rest.is_empty() {
+            return None;
+        }
+        let not_before_filetime = parse_asn1_time_to_filetime(nb_tlv.tag, nb_tlv.value)?;
+        let not_after_filetime = parse_asn1_time_to_filetime(na_tlv.tag, na_tlv.value)?;
         cur = validity_seq.rest;
 
         let subject_seq = parse_der_tlv(cur)?;
@@ -1101,38 +1110,22 @@ impl ParsedX509Cert {
         let subject_rdns = parse_name_rdns(subject_seq.value);
         cur = subject_seq.rest;
 
-        let (spki_alg_oid, spki_alg_params, spki_key_bytes, spki_unused_bits, spki_der) =
-            if let Some(spki_seq) = parse_der_tlv(cur).filter(|t| t.tag == 0x30) {
-                let mut alg_oid = String::new();
-                let mut alg_params = Vec::new();
-                let mut key_bytes = Vec::new();
-                let mut unused = 0u32;
-                if let Some(alg_seq) = parse_der_tlv(spki_seq.value).filter(|t| t.tag == 0x30) {
-                    if let Some(oid_tlv) = parse_der_tlv(alg_seq.value).filter(|t| t.tag == 0x06) {
-                        alg_oid = decode_der_oid(oid_tlv.value).unwrap_or_default();
-                        if !oid_tlv.rest.is_empty() {
-                            alg_params = oid_tlv.rest.to_vec();
-                        }
-                    }
-                    if let Some(bit_tlv) = parse_der_tlv(alg_seq.rest).filter(|t| t.tag == 0x03) {
-                        if let Some((&u, rest)) = bit_tlv.value.split_first() {
-                            if u <= 7 {
-                                unused = u32::from(u);
-                                key_bytes = rest.to_vec();
-                            }
-                        }
-                    }
-                }
-                (
-                    alg_oid,
-                    alg_params,
-                    key_bytes,
-                    unused,
-                    spki_seq.total.to_vec(),
-                )
-            } else {
-                (String::new(), Vec::new(), Vec::new(), 0, Vec::new())
-            };
+        let spki_seq = parse_der_tlv(cur).filter(|t| t.tag == 0x30)?;
+        let alg_seq = parse_der_tlv(spki_seq.value).filter(|t| t.tag == 0x30)?;
+        let oid_tlv = parse_der_tlv(alg_seq.value).filter(|t| t.tag == 0x06)?;
+        let spki_alg_oid = decode_der_oid(oid_tlv.value)?;
+        let spki_alg_params = oid_tlv.rest.to_vec();
+        let bit_tlv = parse_der_tlv(alg_seq.rest).filter(|t| t.tag == 0x03)?;
+        if !bit_tlv.rest.is_empty() {
+            return None;
+        }
+        let (&u, rest) = bit_tlv.value.split_first()?;
+        if u > 7 || (rest.is_empty() && u != 0) {
+            return None;
+        }
+        let spki_unused_bits = u32::from(u);
+        let spki_key_bytes = rest.to_vec();
+        let spki_der = spki_seq.total.to_vec();
 
         Some(Self {
             version,

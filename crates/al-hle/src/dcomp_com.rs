@@ -192,6 +192,7 @@ struct DcompTargetState {
 
 #[derive(Debug, Clone)]
 struct DcompVisualState {
+    com_alive: bool,
     content_ptr: usize,
     content_is_addrefed_swapchain: bool,
     parent: Option<u64>,
@@ -208,6 +209,7 @@ struct DcompVisualState {
 impl Default for DcompVisualState {
     fn default() -> Self {
         Self {
+            com_alive: true,
             content_ptr: 0,
             content_is_addrefed_swapchain: false,
             parent: None,
@@ -221,6 +223,95 @@ impl Default for DcompVisualState {
             visible: true,
         }
     }
+}
+
+impl Drop for DcompPayload {
+    fn drop(&mut self) {
+        let to_release = match self {
+            Self::Target { state, id } => {
+                let mut inner = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                inner.targets.remove(id);
+                prune_dead_visuals_locked(&mut inner)
+            }
+            Self::Visual { state, id } => {
+                let mut inner = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(v) = inner.visuals.get_mut(id) {
+                    v.com_alive = false;
+                }
+                prune_dead_visuals_locked(&mut inner)
+            }
+            _ => Vec::new(),
+        };
+        for ptr_val in to_release {
+            unsafe {
+                release_com_raw(ptr_val as *mut c_void);
+            }
+        }
+    }
+}
+
+fn prune_dead_visuals_locked(inner: &mut DcompMutableState) -> Vec<usize> {
+    let mut keep = BTreeSet::new();
+    let mut stack = Vec::new();
+    for t in inner.targets.values() {
+        if let Some(root) = t.pending_root {
+            stack.push(root);
+        }
+        if let Some(root) = t.committed_root {
+            stack.push(root);
+        }
+    }
+    for (&vid, v) in &inner.visuals {
+        if v.com_alive {
+            stack.push(vid);
+        }
+    }
+    while let Some(vid) = stack.pop() {
+        if !keep.insert(vid) {
+            continue;
+        }
+        if let Some(v) = inner.visuals.get(&vid) {
+            for &ch in &v.children {
+                stack.push(ch);
+            }
+        }
+    }
+    let dead_ids: Vec<u64> = inner
+        .visuals
+        .keys()
+        .copied()
+        .filter(|id| !keep.contains(id))
+        .collect();
+    if dead_ids.is_empty() {
+        return Vec::new();
+    }
+    let mut to_release = Vec::new();
+    for dead_id in &dead_ids {
+        if let Some(v) = inner.visuals.remove(dead_id) {
+            if let Some(parent_id) = v.parent {
+                if let Some(parent) = inner.visuals.get_mut(&parent_id) {
+                    parent.children.retain(|&c| c != *dead_id);
+                }
+            }
+            for child_id in v.children {
+                if let Some(child) = inner.visuals.get_mut(&child_id) {
+                    if child.parent == Some(*dead_id) {
+                        child.parent = None;
+                    }
+                }
+            }
+            if v.content_is_addrefed_swapchain && v.content_ptr != 0 {
+                to_release.push(v.content_ptr);
+            }
+        }
+    }
+    to_release
 }
 
 #[derive(Default)]
@@ -288,7 +379,10 @@ impl DcompDeviceState {
                         continue;
                     }
                     if let Some(vis) = inner.visuals.get(&vid) {
-                        if vis.content_ptr != 0 {
+                        if vis.content_is_addrefed_swapchain && vis.content_ptr != 0 {
+                            unsafe {
+                                addref_com_raw(vis.content_ptr as *mut c_void);
+                            }
                             out.push((vis.content_ptr, hwnd));
                         }
                         if depth < MAX_DCOMP_TREE_DEPTH {
@@ -306,6 +400,9 @@ impl DcompDeviceState {
         for (content_ptr, hwnd) in bindings {
             if unsafe { D3D12ComBridge::bind_swapchain_hwnd(content_ptr as *mut c_void, hwnd) } {
                 bound += 1;
+            }
+            unsafe {
+                release_com_raw(content_ptr as *mut c_void);
             }
         }
         self.record("IDCompositionDevice::Commit");
@@ -518,6 +615,9 @@ macro_rules! dcomp_fn {
 fn saturating_add_ref(ref_count: &AtomicU32) -> u32 {
     let mut cur = ref_count.load(Ordering::Relaxed);
     loop {
+        if cur == 0 {
+            return 0;
+        }
         let Some(next) = cur.checked_add(1) else {
             return u32::MAX;
         };
@@ -584,6 +684,9 @@ unsafe fn release_impl(this: *mut DcompComObject) -> u32 {
     loop {
         if cur == 0 {
             return 0;
+        }
+        if cur == u32::MAX {
+            return u32::MAX;
         }
         let next = cur - 1;
         match obj
@@ -872,16 +975,21 @@ unsafe fn target_set_root_impl(this: *mut DcompComObject, p_visual: *mut DcompCo
         }
         Some(*vid)
     };
-    let mut inner = state
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(t) = inner.targets.get_mut(id) {
-        t.pending_root = visual_id;
-    } else {
-        return E_INVALIDARG;
+    let to_release = {
+        let mut inner = state
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(t) = inner.targets.get_mut(id) {
+            t.pending_root = visual_id;
+        } else {
+            return E_INVALIDARG;
+        }
+        prune_dead_visuals_locked(&mut inner)
+    };
+    for ptr_val in to_release {
+        release_com_raw(ptr_val as *mut c_void);
     }
-    drop(inner);
     state.record("IDCompositionTarget::SetRoot");
     S_OK
 }
@@ -1528,10 +1636,39 @@ static VTBL_DCOMP_VISUAL3: ComVTable<34> = ComVTable([
     vis_visible as *const () as *const c_void, // 33: Visual3::SetVisible
 ]);
 
-static VTBL_DCOMP_GENERIC: ComVTable<3> = ComVTable([
-    dc_qi as *const () as *const c_void,
-    dc_ar as *const () as *const c_void,
-    dc_rl as *const () as *const c_void,
+static VTBL_DCOMP_GENERIC: ComVTable<32> = ComVTable([
+    dc_qi as *const () as *const c_void, // 0: QueryInterface
+    dc_ar as *const () as *const c_void, // 1: AddRef
+    dc_rl as *const () as *const c_void, // 2: Release
+    ok(),                                // 3
+    ok(),                                // 4
+    ok(),                                // 5
+    ok(),                                // 6
+    ok(),                                // 7
+    ok(),                                // 8
+    ok(),                                // 9
+    ok(),                                // 10
+    ok(),                                // 11
+    ok(),                                // 12
+    ok(),                                // 13
+    ok(),                                // 14
+    ok(),                                // 15
+    ok(),                                // 16
+    ok(),                                // 17
+    ok(),                                // 18
+    ok(),                                // 19
+    ok(),                                // 20
+    ok(),                                // 21
+    ok(),                                // 22
+    ok(),                                // 23
+    ok(),                                // 24
+    ok(),                                // 25
+    ok(),                                // 26
+    ok(),                                // 27
+    ok(),                                // 28
+    ok(),                                // 29
+    ok(),                                // 30
+    ok(),                                // 31
 ]);
 
 // ---- Exported Entrypoints (`dcomp.dll`) ----
@@ -2014,6 +2151,35 @@ mod tests {
             assert_eq!(release_impl(tgt), 0);
             assert_eq!(release_impl(dev), 0);
             assert!(weak_state.upgrade().is_none(), "dcomp state leaked in fuzz");
+        }
+    }
+
+    #[test]
+    fn entry854_refcount_saturation_pins_and_zero_does_not_resurrect() {
+        let zero_rc = AtomicU32::new(0);
+        assert_eq!(saturating_add_ref(&zero_rc), 0);
+        assert_eq!(zero_rc.load(Ordering::Relaxed), 0);
+
+        let mut dev_void: *mut c_void = ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                hle_dcomposition_create_device2(
+                    ptr::null_mut(),
+                    (&IID_IDCOMPOSITION_DESKTOP_DEVICE as *const Guid).cast(),
+                    &mut dev_void,
+                ),
+                S_OK
+            );
+            let dev = dev_void.cast::<DcompComObject>();
+            (*dev).ref_count.store(u32::MAX, Ordering::Relaxed);
+            // Saturated AddRef stays pinned at u32::MAX.
+            assert_eq!(add_ref_impl(dev), u32::MAX);
+            // Release on a saturated refcount stays pinned at u32::MAX and does NOT free.
+            assert_eq!(release_impl(dev), u32::MAX);
+            assert_eq!((*dev).ref_count.load(Ordering::Relaxed), u32::MAX);
+            // Reset to 1 so the test cleans up without leaking.
+            (*dev).ref_count.store(1, Ordering::Relaxed);
+            assert_eq!(release_impl(dev), 0);
         }
     }
 }

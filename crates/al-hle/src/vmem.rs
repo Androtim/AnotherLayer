@@ -729,10 +729,25 @@ impl GuestVmemManager {
                 ),
             ));
         }
-        let current_total_mapping_bytes: u64 = guard
-            .file_mappings
-            .values()
-            .fold(0u64, |acc, s| acc.saturating_add(s.max_size));
+        let mut seen_backings = std::collections::BTreeSet::new();
+        let mut current_total_mapping_bytes = 0u64;
+        for s in guard.file_mappings.values() {
+            if seen_backings.insert(Arc::as_ptr(&s.backing) as usize) {
+                current_total_mapping_bytes =
+                    current_total_mapping_bytes.saturating_add(s.max_size);
+            }
+        }
+        for reg in guard.regions.values() {
+            if let Some((backing, _)) = &reg.mapping_backing {
+                if seen_backings.insert(Arc::as_ptr(backing) as usize) {
+                    let len = backing
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .len() as u64;
+                    current_total_mapping_bytes = current_total_mapping_bytes.saturating_add(len);
+                }
+            }
+        }
         if current_total_mapping_bytes.saturating_add(aligned_max) > MAX_TOTAL_FILE_MAPPING_BYTES {
             return Err(AlError::new(
                 ErrorKind::BudgetExhausted,
@@ -780,6 +795,14 @@ impl GuestVmemManager {
                 "hle::vmem",
                 format!("MapViewOfFile3 offset 0x{offset:x} must be 64 KiB aligned"),
             ));
+        }
+        if let Some(a) = base_address {
+            if a != 0 && (a % GUEST_ALLOC_GRANULARITY) != 0 {
+                return Err(AlError::invalid_input(
+                    "hle::vmem",
+                    format!("MapViewOfFile3 base_address 0x{a:x} must be 64 KiB aligned"),
+                ));
+            }
         }
         let (prot, has_guard) = self.validate_wx_with_guard(page_protection)?;
         if has_guard {
@@ -1122,30 +1145,6 @@ impl GuestVmemManager {
                     fault_va: addr,
                     is_write: true,
                 })?;
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(&heap_id) = guard.ptr_to_heap.range(..=addr).next_back().map(|(_, h)| h) {
-            if let Some(heap) = guard.heaps.get_mut(&heap_id) {
-                if let Some((&alloc_base, meta)) = heap.allocs.range(..=addr).next_back() {
-                    if alloc_base
-                        .checked_add(meta.aligned_len)
-                        .is_some_and(|alloc_end| end_addr <= alloc_end)
-                    {
-                        let inner_off = (addr - alloc_base) as usize;
-                        let slab = &mut heap.slabs[meta.slab_idx];
-                        let s = meta.offset as usize + inner_off;
-                        if s.checked_add(data.len())
-                            .is_some_and(|e| e <= slab.data.len())
-                        {
-                            slab.data[s..s + data.len()].copy_from_slice(data);
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-        }
         let page_start = align_down(addr, GUEST_PAGE_SIZE);
         let page_end = align_up_checked(end_addr, GUEST_PAGE_SIZE).map_err(|_| {
             GuestMemoryFault::InvalidAddress {
@@ -1153,6 +1152,65 @@ impl GuestVmemManager {
                 is_write: true,
             }
         })?;
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let is_heap_slab =
+            {
+                let (_, region) = find_region_mut(&mut guard.regions, page_start, page_end)
+                    .map_err(|_| GuestMemoryFault::InvalidAddress {
+                        fault_va: addr,
+                        is_write: true,
+                    })?;
+                let start_idx = ((page_start - region.base) / GUEST_PAGE_SIZE) as usize;
+                let end_idx = ((page_end - region.base) / GUEST_PAGE_SIZE) as usize;
+                for (rel_idx, entry) in region.pages[start_idx..end_idx].iter_mut().enumerate() {
+                    let page_va = page_start + (rel_idx as u64) * GUEST_PAGE_SIZE;
+                    let fault_va = addr.max(page_va);
+                    if !entry.committed || !entry.protect.is_writable() {
+                        return Err(GuestMemoryFault::AccessViolation {
+                            fault_va,
+                            is_write: true,
+                        });
+                    }
+                    if entry.guard {
+                        // Windows PAGE_GUARD is one-shot: clearing the guard bit on first touch.
+                        entry.guard = false;
+                        return Err(GuestMemoryFault::GuardPage {
+                            fault_va,
+                            is_write: true,
+                        });
+                    }
+                }
+                region.is_heap_slab
+            };
+        if is_heap_slab {
+            if let Some(&heap_id) = guard.ptr_to_heap.range(..=addr).next_back().map(|(_, h)| h) {
+                if let Some(heap) = guard.heaps.get_mut(&heap_id) {
+                    if let Some((&alloc_base, meta)) = heap.allocs.range(..=addr).next_back() {
+                        if alloc_base
+                            .checked_add(meta.aligned_len)
+                            .is_some_and(|alloc_end| end_addr <= alloc_end)
+                        {
+                            let inner_off = (addr - alloc_base) as usize;
+                            let slab = &mut heap.slabs[meta.slab_idx];
+                            let s = meta.offset as usize + inner_off;
+                            if s.checked_add(data.len())
+                                .is_some_and(|e| e <= slab.data.len())
+                            {
+                                slab.data[s..s + data.len()].copy_from_slice(data);
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+            return Err(GuestMemoryFault::AccessViolation {
+                fault_va: addr,
+                is_write: true,
+            });
+        }
         let (_, region) =
             find_region_mut(&mut guard.regions, page_start, page_end).map_err(|_| {
                 GuestMemoryFault::InvalidAddress {
@@ -1160,26 +1218,6 @@ impl GuestVmemManager {
                     is_write: true,
                 }
             })?;
-        let start_idx = ((page_start - region.base) / GUEST_PAGE_SIZE) as usize;
-        let end_idx = ((page_end - region.base) / GUEST_PAGE_SIZE) as usize;
-        for (rel_idx, entry) in region.pages[start_idx..end_idx].iter_mut().enumerate() {
-            let page_va = page_start + (rel_idx as u64) * GUEST_PAGE_SIZE;
-            let fault_va = addr.max(page_va);
-            if !entry.committed || !entry.protect.is_writable() {
-                return Err(GuestMemoryFault::AccessViolation {
-                    fault_va,
-                    is_write: true,
-                });
-            }
-            if entry.guard {
-                // Windows PAGE_GUARD is one-shot: clearing the guard bit on first touch.
-                entry.guard = false;
-                return Err(GuestMemoryFault::GuardPage {
-                    fault_va,
-                    is_write: true,
-                });
-            }
-        }
         if let Some((backing, map_off)) = &region.mapping_backing {
             let rel_off = map_off
                 .checked_add(addr - region.base)
@@ -1241,27 +1279,6 @@ impl GuestVmemManager {
                 fault_va: addr,
                 is_write: false,
             })?;
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(&heap_id) = guard.ptr_to_heap.range(..=addr).next_back().map(|(_, h)| h) {
-            if let Some(heap) = guard.heaps.get(&heap_id) {
-                if let Some((&alloc_base, meta)) = heap.allocs.range(..=addr).next_back() {
-                    if alloc_base
-                        .checked_add(meta.aligned_len)
-                        .is_some_and(|alloc_end| end_addr <= alloc_end)
-                    {
-                        let inner_off = (addr - alloc_base) as usize;
-                        let slab = &heap.slabs[meta.slab_idx];
-                        let s = meta.offset as usize + inner_off;
-                        if s.checked_add(len).is_some_and(|e| e <= slab.data.len()) {
-                            return Ok(slab.data[s..s + len].to_vec());
-                        }
-                    }
-                }
-            }
-        }
         let page_start = align_down(addr, GUEST_PAGE_SIZE);
         let page_end = align_up_checked(end_addr, GUEST_PAGE_SIZE).map_err(|_| {
             GuestMemoryFault::InvalidAddress {
@@ -1269,6 +1286,61 @@ impl GuestVmemManager {
                 is_write: false,
             }
         })?;
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let is_heap_slab =
+            {
+                let (_, region) = find_region_mut(&mut guard.regions, page_start, page_end)
+                    .map_err(|_| GuestMemoryFault::InvalidAddress {
+                        fault_va: addr,
+                        is_write: false,
+                    })?;
+                let start_idx = ((page_start - region.base) / GUEST_PAGE_SIZE) as usize;
+                let end_idx = ((page_end - region.base) / GUEST_PAGE_SIZE) as usize;
+                for (rel_idx, entry) in region.pages[start_idx..end_idx].iter_mut().enumerate() {
+                    let page_va = page_start + (rel_idx as u64) * GUEST_PAGE_SIZE;
+                    let fault_va = addr.max(page_va);
+                    if !entry.committed || !entry.protect.is_readable() {
+                        return Err(GuestMemoryFault::AccessViolation {
+                            fault_va,
+                            is_write: false,
+                        });
+                    }
+                    if entry.guard {
+                        entry.guard = false;
+                        return Err(GuestMemoryFault::GuardPage {
+                            fault_va,
+                            is_write: false,
+                        });
+                    }
+                }
+                region.is_heap_slab
+            };
+        if is_heap_slab {
+            if let Some(&heap_id) = guard.ptr_to_heap.range(..=addr).next_back().map(|(_, h)| h) {
+                if let Some(heap) = guard.heaps.get(&heap_id) {
+                    if let Some((&alloc_base, meta)) = heap.allocs.range(..=addr).next_back() {
+                        if alloc_base
+                            .checked_add(meta.aligned_len)
+                            .is_some_and(|alloc_end| end_addr <= alloc_end)
+                        {
+                            let inner_off = (addr - alloc_base) as usize;
+                            let slab = &heap.slabs[meta.slab_idx];
+                            let s = meta.offset as usize + inner_off;
+                            if s.checked_add(len).is_some_and(|e| e <= slab.data.len()) {
+                                return Ok(slab.data[s..s + len].to_vec());
+                            }
+                        }
+                    }
+                }
+            }
+            return Err(GuestMemoryFault::AccessViolation {
+                fault_va: addr,
+                is_write: false,
+            });
+        }
         let (_, region) =
             find_region_mut(&mut guard.regions, page_start, page_end).map_err(|_| {
                 GuestMemoryFault::InvalidAddress {
@@ -1276,25 +1348,6 @@ impl GuestVmemManager {
                     is_write: false,
                 }
             })?;
-        let start_idx = ((page_start - region.base) / GUEST_PAGE_SIZE) as usize;
-        let end_idx = ((page_end - region.base) / GUEST_PAGE_SIZE) as usize;
-        for (rel_idx, entry) in region.pages[start_idx..end_idx].iter_mut().enumerate() {
-            let page_va = page_start + (rel_idx as u64) * GUEST_PAGE_SIZE;
-            let fault_va = addr.max(page_va);
-            if !entry.committed || !entry.protect.is_readable() {
-                return Err(GuestMemoryFault::AccessViolation {
-                    fault_va,
-                    is_write: false,
-                });
-            }
-            if entry.guard {
-                entry.guard = false;
-                return Err(GuestMemoryFault::GuardPage {
-                    fault_va,
-                    is_write: false,
-                });
-            }
-        }
         if let Some((backing, map_off)) = &region.mapping_backing {
             let rel_off = map_off
                 .checked_add(addr - region.base)
@@ -1475,6 +1528,13 @@ impl GuestVmemManager {
         if aligned_new <= old_meta.aligned_len {
             let slab = &mut hstate.slabs[old_meta.slab_idx];
             slab.shrink_in_place(old_meta.offset, old_meta.aligned_len, aligned_new);
+            if zero && bytes > old_meta.requested_len {
+                let z_start = old_meta.offset as usize + old_meta.requested_len as usize;
+                let z_end = old_meta.offset as usize + (bytes.min(aligned_new) as usize);
+                if z_start < z_end && z_end <= slab.data.len() {
+                    slab.data[z_start..z_end].fill(0);
+                }
+            }
             if let Some(m) = hstate.allocs.get_mut(&ptr) {
                 m.aligned_len = aligned_new;
                 m.requested_len = bytes;
@@ -1489,6 +1549,17 @@ impl GuestVmemManager {
             aligned_new,
             zero,
         ) {
+            if zero
+                && bytes > old_meta.requested_len
+                && old_meta.requested_len < old_meta.aligned_len
+            {
+                let slab = &mut hstate.slabs[old_meta.slab_idx];
+                let z_start = old_meta.offset as usize + old_meta.requested_len as usize;
+                let z_end = old_meta.offset as usize + (bytes.min(old_meta.aligned_len) as usize);
+                if z_start < z_end && z_end <= slab.data.len() {
+                    slab.data[z_start..z_end].fill(0);
+                }
+            }
             if let Some(m) = hstate.allocs.get_mut(&ptr) {
                 m.aligned_len = aligned_new;
                 m.requested_len = bytes;
@@ -2647,8 +2718,20 @@ fn heap_alloc_locked(
     let ptr = new_base + offset;
 
     let hstate = state.heaps.get_mut(&heap.0).expect("heap exists");
-    let slab_idx = hstate.slabs.len();
-    hstate.slabs.push(new_slab);
+    let slab_idx = if let Some(reused) = hstate
+        .slabs
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(i, s)| (s.size == 0).then_some(i))
+    {
+        hstate.slabs[reused] = new_slab;
+        reused
+    } else {
+        let idx = hstate.slabs.len();
+        hstate.slabs.push(new_slab);
+        idx
+    };
     hstate.allocs.insert(
         ptr,
         HeapAllocMeta {
@@ -2681,8 +2764,8 @@ fn heap_free_locked(state: &mut VmemState, heap: HeapHandle, ptr: u64) -> Result
     if meta.slab_idx > 0 && slab.live_count == 0 && slab.size > 0 {
         let base = slab.base;
         slab.size = 0;
-        slab.data.clear();
-        slab.free_blocks.clear();
+        slab.data = Vec::new();
+        slab.free_blocks = BTreeMap::new();
         let _ = virtual_free_locked(state, base, 0, MEM_RELEASE, true);
     }
     Ok(())

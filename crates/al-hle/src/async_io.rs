@@ -609,7 +609,7 @@ impl AsyncIoManager {
             None
         };
 
-        let (req_id, req) = {
+        let req_id = {
             let mut reqs = self
                 .requests
                 .lock()
@@ -622,6 +622,28 @@ impl AsyncIoManager {
                         "retained overlapped request cap ({MAX_PENDING_IO_REQUESTS}) reached (ERROR_NOT_ENOUGH_MEMORY={ERROR_NOT_ENOUGH_MEMORY})"
                     ),
                 ));
+            }
+            let (lock, cv) = &*self.work_queue;
+            let mut q = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if q.shutdown || q.tasks.len() >= MAX_PENDING_IO_REQUESTS {
+                let is_shutdown = q.shutdown;
+                return Err(if is_shutdown {
+                    AlError::new(
+                        ErrorKind::Io,
+                        "hle::async_io",
+                        "AsyncIoManager is shutting down",
+                    )
+                } else {
+                    AlError::new(
+                        ErrorKind::PolicyViolation,
+                        "hle::async_io",
+                        format!(
+                            "async I/O work queue cap ({MAX_PENDING_IO_REQUESTS}) reached (ERROR_NOT_ENOUGH_MEMORY={ERROR_NOT_ENOUGH_MEMORY})"
+                        ),
+                    )
+                });
             }
             let id = loop {
                 let candidate = self.next_handle.fetch_add(1, Ordering::Relaxed);
@@ -639,40 +661,8 @@ impl AsyncIoManager {
                 overlapped_ptr,
                 event_handle,
             ));
+            self.active_requests.fetch_add(1, Ordering::AcqRel);
             reqs.insert(req_id.0, Arc::clone(&req));
-            (req_id, req)
-        };
-        self.active_requests.fetch_add(1, Ordering::AcqRel);
-
-        {
-            let (lock, cv) = &*self.work_queue;
-            let mut q = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if q.shutdown || q.tasks.len() >= MAX_PENDING_IO_REQUESTS {
-                let is_shutdown = q.shutdown;
-                drop(q);
-                self.active_requests.fetch_sub(1, Ordering::AcqRel);
-                self.requests
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&req_id.0);
-                return Err(if is_shutdown {
-                    AlError::new(
-                        ErrorKind::Io,
-                        "hle::async_io",
-                        "AsyncIoManager is shutting down",
-                    )
-                } else {
-                    AlError::new(
-                        ErrorKind::PolicyViolation,
-                        "hle::async_io",
-                        format!(
-                            "async I/O work queue cap ({MAX_PENDING_IO_REQUESTS}) reached (ERROR_NOT_ENOUGH_MEMORY={ERROR_NOT_ENOUGH_MEMORY})"
-                        ),
-                    )
-                });
-            }
             q.tasks.push_back(AsyncReadTask {
                 request: req,
                 host_path,
@@ -683,7 +673,8 @@ impl AsyncIoManager {
                 recorder: recorder.clone(),
             });
             cv.notify_one();
-        }
+            req_id
+        };
 
         recorder.record_hle_call(
             "KERNEL32.dll",

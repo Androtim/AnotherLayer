@@ -26,6 +26,12 @@ pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 pub const MAX_VFS_PATH_LEN: usize = 32_767;
 /// Maximum single `read_file` / `read_file_at` buffer allocation (256 MiB).
 pub const MAX_VFS_READ_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum concurrent open VFS file handles.
+pub const MAX_VFS_OPEN_HANDLES: usize = 4_096;
+/// Maximum concurrent open VFS directory search handles.
+pub const MAX_VFS_FIND_HANDLES: usize = 1_024;
+/// Maximum directory entries materialized per search or enumeration snapshot.
+pub const MAX_VFS_FIND_ENTRIES: usize = 65_536;
 const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
 
 /// Opaque Win64-compatible virtual file handle.
@@ -552,8 +558,6 @@ impl VfsRouter {
             )
         })?;
         let size = file.metadata()?.len();
-        let handle_id = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        let handle = VfsHandle(handle_id);
 
         let entry = Arc::new(Mutex::new(VfsOpenFile {
             guest_path: guest_path.to_owned(),
@@ -562,10 +566,28 @@ impl VfsRouter {
             cursor: 0,
             size,
         }));
-        self.handles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(handle_id, entry);
+        let handle_id = {
+            let mut handles = self
+                .handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if handles.len() >= MAX_VFS_OPEN_HANDLES {
+                return Err(AlError::new(
+                    ErrorKind::PolicyViolation,
+                    "hle::vfs",
+                    format!("open VFS handle cap ({MAX_VFS_OPEN_HANDLES}) reached"),
+                ));
+            }
+            let id = loop {
+                let candidate = self.next_handle.fetch_add(1, Ordering::Relaxed);
+                if candidate != 0 && candidate != u64::MAX && !handles.contains_key(&candidate) {
+                    break candidate;
+                }
+            };
+            handles.insert(id, entry);
+            id
+        };
+        let handle = VfsHandle(handle_id);
 
         recorder.record_hle_call("KERNEL32.dll", sym, HleCallDisposition::Handled);
         let mut fields = BTreeMap::new();
@@ -818,6 +840,13 @@ impl VfsRouter {
                 continue;
             };
             let attr = metadata_to_attr_data(&meta);
+            if matches.len() >= MAX_VFS_FIND_ENTRIES {
+                return Err(AlError::new(
+                    ErrorKind::PolicyViolation,
+                    "hle::vfs",
+                    format!("directory enumeration cap ({MAX_VFS_FIND_ENTRIES}) exceeded"),
+                ));
+            }
             matches.push(VfsFindData {
                 file_name,
                 file_size: attr.file_size,
@@ -834,17 +863,34 @@ impl VfsRouter {
             return Ok(None);
         };
 
-        let handle_id = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        self.find_handles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                handle_id,
+        let handle_id = {
+            let mut find_handles = self
+                .find_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if find_handles.len() >= MAX_VFS_FIND_HANDLES {
+                return Err(AlError::new(
+                    ErrorKind::PolicyViolation,
+                    "hle::vfs",
+                    format!("open VFS find handle cap ({MAX_VFS_FIND_HANDLES}) reached"),
+                ));
+            }
+            let id = loop {
+                let candidate = self.next_handle.fetch_add(1, Ordering::Relaxed);
+                if candidate != 0 && candidate != u64::MAX && !find_handles.contains_key(&candidate)
+                {
+                    break candidate;
+                }
+            };
+            find_handles.insert(
+                id,
                 FindEnumeratorState {
                     entries: matches,
                     cursor: 1,
                 },
             );
+            id
+        };
 
         Ok(Some((VfsFindHandle(handle_id), first)))
     }
@@ -1148,12 +1194,30 @@ fn dir_entry_from_metadata(
 }
 
 /// Enumerates a host directory (including `.` and `..`, plus sorted child entries),
-/// optionally filtered by a case-insensitive Win32 wildcard `pattern`.
+/// optionally filtered by a case-insensitive Win32 wildcard `pattern`, jailed to `host_dir`.
 pub fn enumerate_host_dir_entries(
     host_dir: &Path,
     pattern: Option<&str>,
 ) -> std::io::Result<Vec<VfsDirEntry>> {
-    let dir_meta = fs::metadata(host_dir)?;
+    enumerate_host_dir_entries_in_sandbox(host_dir, host_dir, pattern)
+}
+
+/// Enumerates a host directory strictly inside `host_root`, clamping `".."` at `host_root`
+/// and skipping symlink children whose canonical targets escape `host_root`.
+pub fn enumerate_host_dir_entries_in_sandbox(
+    host_root: &Path,
+    host_dir: &Path,
+    pattern: Option<&str>,
+) -> std::io::Result<Vec<VfsDirEntry>> {
+    let canon_root = fs::canonicalize(host_root)?;
+    let canon_dir = fs::canonicalize(host_dir)?;
+    if !canon_dir.starts_with(&canon_root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "directory escapes sandbox root",
+        ));
+    }
+    let dir_meta = fs::metadata(&canon_dir)?;
     if !dir_meta.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1171,10 +1235,15 @@ pub fn enumerate_host_dir_entries(
         entries.push(dir_entry_from_metadata(".".to_owned(), &dir_meta, false, 1));
     }
     if matches_pat("..") {
-        let parent_meta = host_dir
-            .parent()
-            .and_then(|p| fs::metadata(p).ok())
-            .unwrap_or_else(|| dir_meta.clone());
+        let parent_meta = if canon_dir == canon_root {
+            dir_meta.clone()
+        } else {
+            canon_dir
+                .parent()
+                .filter(|p| p.starts_with(&canon_root))
+                .and_then(|p| fs::metadata(p).ok())
+                .unwrap_or_else(|| dir_meta.clone())
+        };
         entries.push(dir_entry_from_metadata(
             "..".to_owned(),
             &parent_meta,
@@ -1184,7 +1253,7 @@ pub fn enumerate_host_dir_entries(
     }
 
     let mut children = Vec::new();
-    let rd = fs::read_dir(host_dir)?;
+    let rd = fs::read_dir(&canon_dir)?;
     for (idx, item) in rd.enumerate() {
         let Ok(entry) = item else {
             continue;
@@ -1195,13 +1264,22 @@ pub fn enumerate_host_dir_entries(
         }
         let is_symlink = entry.file_type().is_ok_and(|ft| ft.is_symlink());
         let meta = if is_symlink {
-            fs::metadata(entry.path()).or_else(|_| fs::symlink_metadata(entry.path()))
+            let Ok(canon_child) = fs::canonicalize(entry.path()) else {
+                continue;
+            };
+            if !canon_child.starts_with(&canon_root) {
+                continue;
+            }
+            fs::metadata(&canon_child)
         } else {
             entry.metadata()
         };
         let Ok(meta) = meta else {
             continue;
         };
+        if children.len() >= MAX_VFS_FIND_ENTRIES {
+            break;
+        }
         children.push(dir_entry_from_metadata(
             file_name,
             &meta,

@@ -1141,15 +1141,30 @@ impl RecordCipher {
     }
 }
 
-/// Wraps a plaintext TLS record fragment with the 5-byte record header.
-#[must_use]
-pub fn frame_plaintext_record(content_type: ContentType, version: u16, payload: &[u8]) -> Vec<u8> {
+/// Fallibly wraps a plaintext TLS record fragment with the 5-byte record header,
+/// returning [`Tls13Error::RecordOverflow`] if `payload.len() > u16::MAX`.
+pub fn try_frame_plaintext_record(
+    content_type: ContentType,
+    version: u16,
+    payload: &[u8],
+) -> Result<Vec<u8>, Tls13Error> {
+    let len_u16 = u16::try_from(payload.len()).map_err(|_| Tls13Error::RecordOverflow)?;
     let mut out = Vec::with_capacity(TLS_RECORD_HEADER_LEN + payload.len());
     out.push(content_type as u8);
     out.extend_from_slice(&version.to_be_bytes());
-    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(&len_u16.to_be_bytes());
     out.extend_from_slice(payload);
-    out
+    Ok(out)
+}
+
+/// Wraps a plaintext TLS record fragment with the 5-byte record header.
+///
+/// # Panics
+/// Panics if `payload.len() > u16::MAX` (use [`try_frame_plaintext_record`] for untrusted lengths).
+#[must_use]
+pub fn frame_plaintext_record(content_type: ContentType, version: u16, payload: &[u8]) -> Vec<u8> {
+    try_frame_plaintext_record(content_type, version, payload)
+        .expect("TLS plaintext record payload exceeds u16::MAX")
 }
 
 /// Bounded streaming TLS record framer that splits arbitrary byte chunks into raw records.
@@ -2953,6 +2968,9 @@ pub struct Tls13ClientOutput {
     pub close_notify_received: bool,
 }
 
+const MAX_CONSECUTIVE_KEY_UPDATES: u32 = 32;
+const MAX_HANDSHAKE_CCS_RECORDS: u8 = 4;
+
 /// Pure-Rust RFC 8446 TLS 1.3 client state machine.
 #[derive(Debug)]
 pub struct Tls13Client {
@@ -2977,6 +2995,8 @@ pub struct Tls13Client {
     peer_leaf_key: Option<CertificatePublicKey>,
     peer_certs: Vec<Vec<u8>>,
     session_tickets: Vec<NewSessionTicket>,
+    consecutive_key_updates: u32,
+    handshake_ccs_count: u8,
 }
 
 impl Drop for Tls13Client {
@@ -3013,6 +3033,8 @@ impl Tls13Client {
             peer_leaf_key: None,
             peer_certs: Vec::new(),
             session_tickets: Vec::new(),
+            consecutive_key_updates: 0,
+            handshake_ccs_count: 0,
         }
     }
 
@@ -3246,6 +3268,12 @@ impl Tls13Client {
                     if body != [0x01] {
                         return Err(Tls13Error::DecodeError("invalid ChangeCipherSpec body"));
                     }
+                    self.handshake_ccs_count = self.handshake_ccs_count.saturating_add(1);
+                    if self.handshake_ccs_count > MAX_HANDSHAKE_CCS_RECORDS {
+                        return Err(Tls13Error::UnexpectedMessage(
+                            "excessive ChangeCipherSpec records",
+                        ));
+                    }
                     continue;
                 }
                 Some(_) => {
@@ -3272,12 +3300,18 @@ impl Tls13Client {
                     if payload != [0x01] {
                         return Err(Tls13Error::DecodeError("invalid ChangeCipherSpec body"));
                     }
+                    self.handshake_ccs_count = self.handshake_ccs_count.saturating_add(1);
+                    if self.handshake_ccs_count > MAX_HANDSHAKE_CCS_RECORDS {
+                        return Err(Tls13Error::UnexpectedMessage(
+                            "excessive ChangeCipherSpec records",
+                        ));
+                    }
                 }
                 ContentType::Alert => {
                     self.handle_alert(&payload, &mut out, keep_write_open)?;
                     // Spec: https://www.rfc-editor.org/rfc/rfc8446.html#section-6.1
                     // Ignore records following peer close_notify, even in this batch.
-                    if keep_write_open && out.close_notify_received {
+                    if out.close_notify_received {
                         self.framer.buf.clear();
                         break;
                     }
@@ -3288,6 +3322,7 @@ impl Tls13Client {
                             "application_data before handshake complete",
                         ));
                     }
+                    self.consecutive_key_updates = 0;
                     out.app_data.extend_from_slice(&payload);
                 }
                 ContentType::Handshake => {
@@ -3376,7 +3411,13 @@ impl Tls13Client {
                 self.handle_server_hello(full_msg, body, out)?;
             }
             (Tls13ClientState::WaitEncryptedExtensions, HandshakeType::EncryptedExtensions) => {
-                self.negotiated_alpn = parse_encrypted_extensions(body)?;
+                let alpn = parse_encrypted_extensions(body)?;
+                if let Some(ref proto) = alpn {
+                    if !self.config.alpn_protocols.iter().any(|p| p == proto) {
+                        return Err(Tls13Error::IllegalParameter);
+                    }
+                }
+                self.negotiated_alpn = alpn;
                 self.transcript.update(full_msg);
                 self.state = Tls13ClientState::WaitCertificate;
             }
@@ -3599,6 +3640,12 @@ impl Tls13Client {
                 "handshake message spans key change",
             ));
         }
+        self.consecutive_key_updates = self.consecutive_key_updates.saturating_add(1);
+        if self.consecutive_key_updates > MAX_CONSECUTIVE_KEY_UPDATES {
+            return Err(Tls13Error::UnexpectedMessage(
+                "excessive consecutive KeyUpdate messages",
+            ));
+        }
         let read_cipher = self.read_cipher.as_mut().ok_or(Tls13Error::InvalidState)?;
         read_cipher.rekey()?;
         self.server_app_traffic_secret = read_cipher.traffic_secret.clone();
@@ -3726,6 +3773,12 @@ impl SchannelTlsBridge {
             });
         }
         let out = self.client.process_incoming_bytes(input_token)?;
+        if self.client.state() == Tls13ClientState::Closed {
+            return Err(Tls13Error::PeerAlert(
+                AlertLevel::Warning,
+                AlertDescription::CloseNotify,
+            ));
+        }
         let status = if self.client.state() == Tls13ClientState::Connected {
             SchannelStepStatus::Complete
         } else {
@@ -5251,6 +5304,117 @@ mod tests {
             assert!(out.handshake_completed);
             assert_eq!(client.state(), Tls13ClientState::Connected);
         }
+    }
+
+    #[test]
+    fn entry854_trailing_bytes_after_close_notify_preserve_app_data() {
+        let chain = test_support::TestCaAndLeaf::new("example.test", &[], 0x54);
+        let mut cfg = Tls13ClientConfig::new("example.test");
+        cfg.trust_store = chain.trust_store.clone();
+        let mut client = Tls13Client::new(cfg);
+        let mut server =
+            test_support::LoopbackTlsServer::new(chain.leaf_priv, chain.leaf_cert, Vec::new());
+
+        let ch = client.build_client_hello().unwrap();
+        let (sf, _) = server.process_client_bytes(&ch);
+        let out_hs = client.process_incoming_bytes(&sf).unwrap();
+        assert!(out_hs.handshake_completed);
+        let _ = server.process_client_bytes(&out_hs.outbound_records);
+
+        // Batch: encrypted app_data + encrypted close_notify + corrupted trailing bytes.
+        let mut batch = server.send_app_data(b"hello-before-close");
+        batch.extend_from_slice(&server.send_close_notify());
+        batch.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x10, 0xDE, 0xAD, 0xBE, 0xEF]);
+
+        let out = client.process_incoming_bytes(&batch).unwrap();
+        assert_eq!(out.app_data, b"hello-before-close");
+        assert!(out.close_notify_received);
+        assert_eq!(client.state(), Tls13ClientState::Closed);
+    }
+
+    #[test]
+    fn entry854_unsolicited_and_unoffered_alpn_rejected() {
+        // Case 1: Client offered no ALPN, server returns "h2".
+        let mut cfg1 = Tls13ClientConfig::new("example.test");
+        cfg1.verify_peer_certificate = false;
+        cfg1.alpn_protocols.clear();
+        let mut client1 = Tls13Client::new(cfg1);
+        let srv_cfg1 = TestServerConfig {
+            suite: CipherSuite::TlsAes128GcmSha256,
+            group: NamedGroup::X25519,
+            send_hrr_first: false,
+            send_double_hrr: false,
+            tamper_cert_verify: false,
+            tamper_server_finished: false,
+            tamper_version: None,
+            alpn: Some(b"h2".to_vec()),
+            signing_key: TestServerSigningKey::new_p256(0x54),
+        };
+        let mut server1 = TestTls13Server::new(srv_cfg1);
+        let ch1 = client1.build_client_hello().unwrap();
+        let (flight1, _) = server1.process_client_bytes(&ch1);
+        let err1 = client1.process_incoming_bytes(&flight1).unwrap_err();
+        assert_eq!(err1, Tls13Error::IllegalParameter);
+
+        // Case 2: Client offered "http/1.1", server returns unoffered "h2".
+        let mut cfg2 = Tls13ClientConfig::new("example.test");
+        cfg2.verify_peer_certificate = false;
+        cfg2.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let mut client2 = Tls13Client::new(cfg2);
+        let srv_cfg2 = TestServerConfig {
+            suite: CipherSuite::TlsAes128GcmSha256,
+            group: NamedGroup::X25519,
+            send_hrr_first: false,
+            send_double_hrr: false,
+            tamper_cert_verify: false,
+            tamper_server_finished: false,
+            tamper_version: None,
+            alpn: Some(b"h2".to_vec()),
+            signing_key: TestServerSigningKey::new_p256(0x55),
+        };
+        let mut server2 = TestTls13Server::new(srv_cfg2);
+        let ch2 = client2.build_client_hello().unwrap();
+        let (flight2, _) = server2.process_client_bytes(&ch2);
+        let err2 = client2.process_incoming_bytes(&flight2).unwrap_err();
+        assert_eq!(err2, Tls13Error::IllegalParameter);
+    }
+
+    #[test]
+    fn entry854_key_update_flood_rejected_and_app_data_resets_counter() {
+        let chain = test_support::TestCaAndLeaf::new("example.test", &[], 0x54);
+        let mut cfg = Tls13ClientConfig::new("example.test");
+        cfg.trust_store = chain.trust_store.clone();
+        let mut client = Tls13Client::new(cfg);
+        let mut server =
+            test_support::LoopbackTlsServer::new(chain.leaf_priv, chain.leaf_cert, Vec::new());
+
+        let ch = client.build_client_hello().unwrap();
+        let (sf, _) = server.process_client_bytes(&ch);
+        let out_hs = client.process_incoming_bytes(&sf).unwrap();
+        assert!(out_hs.handshake_completed);
+        let _ = server.process_client_bytes(&out_hs.outbound_records);
+
+        // 16 KeyUpdates, then 1 ApplicationData resets the counter.
+        for _ in 0..16 {
+            let ku = server.request_key_update();
+            let out = client.process_incoming_bytes(&ku).unwrap();
+            assert!(out.key_updated);
+            let _ = server.process_client_bytes(&out.outbound_records);
+        }
+        let app = server.send_app_data(b"reset");
+        let out_app = client.process_incoming_bytes(&app).unwrap();
+        assert_eq!(out_app.app_data, b"reset");
+
+        // Now 32 consecutive KeyUpdates succeed, and the 33rd is rejected.
+        for _ in 0..MAX_CONSECUTIVE_KEY_UPDATES {
+            let ku = server.request_key_update();
+            let out = client.process_incoming_bytes(&ku).unwrap();
+            assert!(out.key_updated);
+            let _ = server.process_client_bytes(&out.outbound_records);
+        }
+        let ku_overflow = server.request_key_update();
+        let err = client.process_incoming_bytes(&ku_overflow).unwrap_err();
+        assert!(matches!(err, Tls13Error::UnexpectedMessage(_)));
     }
 }
 

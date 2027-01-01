@@ -449,13 +449,16 @@ impl VehManager {
             guard.iter().map(|e| Arc::clone(&e.callback)).collect()
         };
 
+        let initially_noncontinuable = (record.exception_flags & EXCEPTION_NONCONTINUABLE) != 0;
         let mut invoked = 0usize;
         for (idx, cb) in snapshot.iter().enumerate() {
             invoked += 1;
             let mut ptrs = GuestExceptionPointers { record, context };
             let disposition = cb(&mut ptrs);
             if disposition == EXCEPTION_CONTINUE_EXECUTION {
-                if (ptrs.record.exception_flags & EXCEPTION_NONCONTINUABLE) != 0 {
+                if initially_noncontinuable
+                    || (ptrs.record.exception_flags & EXCEPTION_NONCONTINUABLE) != 0
+                {
                     return VehDispatchResult::NoncontinuableViolation { handler_index: idx };
                 }
                 self.continued_count.fetch_add(1, Ordering::Relaxed);
