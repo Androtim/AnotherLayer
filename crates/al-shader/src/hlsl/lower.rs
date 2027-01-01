@@ -285,7 +285,7 @@ pub(crate) struct Lowerer<'a> {
     eval_depth: usize,
 }
 
-const MAX_LOWER_DEPTH: usize = 24;
+const MAX_LOWER_DEPTH: usize = 48;
 
 pub(crate) fn is_64bit_scalar(s: ScalarTy) -> bool {
     matches!(s, ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64)
