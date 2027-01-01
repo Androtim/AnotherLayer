@@ -783,6 +783,7 @@ const MAX_VALID_GUEST_PTR: usize = usize::MAX;
 
 const MAX_DWRITE_FONT_SIZE: f32 = 16_384.0;
 const MAX_DWRITE_GLYPH_INDICES_BATCH: u32 = 65_536;
+const DWRITE_MAX_TEXT_RANGE_OVERRIDES: usize = 4_096;
 
 #[inline]
 fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
@@ -3923,7 +3924,7 @@ impl TextLayoutState {
 
     fn recompute_layout(&mut self) {
         let base_font = self.format.resolve_font();
-        let base_scale = self.format.font_size / f32::from(base_font.units_per_em);
+        let base_scale = self.format.font_size / f32::from(base_font.units_per_em.max(1));
         let default_asc = f32::from(base_font.metrics.ascent) * base_scale;
         let default_desc = f32::from(base_font.metrics.descent) * base_scale;
         let default_gap = f32::from(base_font.metrics.line_gap.max(0)) * base_scale;
@@ -3951,6 +3952,27 @@ impl TextLayoutState {
                     let end = (ov_end as usize).min(units.len()).max(i + 1);
                     let u_len = (end - i).min(u16::MAX as usize) as u16;
                     i += usize::from(u_len);
+                    let safe_io_width = if io_metrics.width.is_finite() {
+                        io_metrics.width.clamp(0.0, MAX_DWRITE_FONT_SIZE * 4.0)
+                    } else {
+                        0.0
+                    };
+                    let safe_io_metrics = DwriteInlineObjectMetrics {
+                        width: safe_io_width,
+                        height: if io_metrics.height.is_finite() {
+                            io_metrics.height.clamp(0.0, MAX_DWRITE_FONT_SIZE * 4.0)
+                        } else {
+                            0.0
+                        },
+                        baseline: if io_metrics.baseline.is_finite() {
+                            io_metrics
+                                .baseline
+                                .clamp(-MAX_DWRITE_FONT_SIZE * 4.0, MAX_DWRITE_FONT_SIZE * 4.0)
+                        } else {
+                            0.0
+                        },
+                        supports_sideways: io_metrics.supports_sideways,
+                    };
                     clusters.push(LayoutCluster {
                         utf16_start: start,
                         utf16_len: u_len,
@@ -3958,13 +3980,13 @@ impl TextLayoutState {
                         glyph_id: 0,
                         font: Arc::clone(&base_font),
                         font_size: self.format.font_size,
-                        width: io_metrics.width.max(0.0),
+                        width: safe_io_width,
                         is_whitespace: false,
                         is_newline: false,
                         can_wrap_after: true,
                         left: 0.0,
                         inline_object: Some(io_obj),
-                        inline_metrics: Some(io_metrics),
+                        inline_metrics: Some(safe_io_metrics),
                         drawing_effect: self.effective_drawing_effect_at(start),
                         oblique_sim: false,
                         underline: false,
@@ -4023,7 +4045,7 @@ impl TextLayoutState {
                     let (f, sz, st) = self.effective_style_and_requested_at(start);
                     let gid = f.glyph_index(cp);
                     let (adv, _) = f.h_metric(gid);
-                    let w = f32::from(adv) * (sz / f32::from(f.units_per_em));
+                    let w = f32::from(adv) * (sz / f32::from(f.units_per_em.max(1)));
                     let deco = self.effective_decorations_at(start);
                     let eff = self.effective_drawing_effect_at(start);
                     (f, sz, gid, w, st, deco, eff)
@@ -10179,7 +10201,13 @@ unsafe fn dw_tf_set_line_spacing_impl(
     line_spacing: f32,
     baseline: f32,
 ) -> i32 {
-    if method > 2 || !line_spacing.is_finite() || !baseline.is_finite() {
+    if method > 2
+        || !line_spacing.is_finite()
+        || !baseline.is_finite()
+        || line_spacing < 0.0
+        || line_spacing > MAX_DWRITE_FONT_SIZE
+        || baseline.abs() > MAX_DWRITE_FONT_SIZE
+    {
         return E_INVALIDARG;
     }
     with_format_mut(this, |tf| {
@@ -10388,6 +10416,13 @@ fn push_range_override(
     }
     ov.start = range.start_position;
     ov.end = range.start_position.saturating_add(range.length);
+    if tl.overrides.len() >= DWRITE_MAX_TEXT_RANGE_OVERRIDES {
+        let drop_n = tl
+            .overrides
+            .len()
+            .saturating_sub(DWRITE_MAX_TEXT_RANGE_OVERRIDES - 1);
+        tl.overrides.drain(0..drop_n);
+    }
     tl.overrides.push(ov);
     tl.invalidate();
 }
@@ -13031,7 +13066,7 @@ fn extract_layout_from_state(
                     None
                 };
                 if underline || strikethrough {
-                    let scale = em_size / f32::from(font.units_per_em);
+                    let scale = em_size / f32::from(font.units_per_em.max(1));
                     if underline {
                         let uy = base_y - f32::from(font.metrics.underline_position) * scale;
                         let ut = (f32::from(font.metrics.underline_thickness) * scale).max(1.0);

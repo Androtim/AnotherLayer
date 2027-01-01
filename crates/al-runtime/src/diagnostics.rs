@@ -73,21 +73,25 @@ impl GuestFaultDiagnostic {
     #[must_use]
     pub fn format_text(&self) -> String {
         let mut out = String::with_capacity(384);
-        let sig_part = self
-            .signal_name
-            .as_deref()
-            .map_or_else(String::new, |s| format!(" via {s}"));
+        let exc_name = redact_and_sanitize_diagnostic(&self.exception_name);
+        let sig_part = self.signal_name.as_deref().map_or_else(String::new, |s| {
+            format!(" via {}", redact_and_sanitize_diagnostic(s))
+        });
         let _ = writeln!(
             out,
-            "Unhandled guest fault: {} (0x{:08x}){sig_part}",
-            self.exception_name, self.exception_code
+            "Unhandled guest fault: {exc_name} (0x{:08x}){sig_part}",
+            self.exception_code
         );
 
-        let location = match (&self.module_name, self.module_rva) {
+        let location = match (self.module_name.as_deref(), self.module_rva) {
             (Some(mod_name), Some(rva)) => {
-                format!("{mod_name}+0x{rva:x} (RIP=0x{:016x})", self.rip)
+                let clean_mod = redact_and_sanitize_diagnostic(mod_name);
+                format!("{clean_mod}+0x{rva:x} (RIP=0x{:016x})", self.rip)
             }
-            (Some(mod_name), None) => format!("{mod_name} (RIP=0x{:016x})", self.rip),
+            (Some(mod_name), None) => {
+                let clean_mod = redact_and_sanitize_diagnostic(mod_name);
+                format!("{clean_mod} (RIP=0x{:016x})", self.rip)
+            }
             (None, _) => format!("<unmapped/external> (RIP=0x{:016x})", self.rip),
         };
         let _ = writeln!(out, "  Location: {location}");
@@ -103,7 +107,11 @@ impl GuestFaultDiagnostic {
         }
 
         if let Some(addr) = self.fault_addr {
-            let access = self.access_kind.as_deref().unwrap_or("access");
+            let access = self
+                .access_kind
+                .as_deref()
+                .map(redact_and_sanitize_diagnostic)
+                .unwrap_or_else(|| "access".to_owned());
             let hint = if addr < NULL_PAGE_LIMIT {
                 " (probable null-pointer dereference)"
             } else {
@@ -508,13 +516,26 @@ fn redact_secret_assignments(input: &str) -> String {
     out
 }
 
-/// Validates a CLI path argument: rejects empty, whitespace-only, leading `-`, or interior NUL.
+/// Maximum CLI path length in bytes (matching Win32 extended path limit).
+const MAX_CLI_PATH_BYTES: usize = 32_767;
+
+/// Validates a CLI path argument: rejects empty, whitespace-only, leading `-`, interior NUL,
+/// ASCII control characters, or paths exceeding `MAX_CLI_PATH_BYTES`.
 pub fn validate_cli_path(flag: &str, raw: &str) -> Result<PathBuf, String> {
     if raw.trim().is_empty() {
         return Err(format!("{flag} requires a non-empty path"));
     }
+    if raw.len() > MAX_CLI_PATH_BYTES {
+        return Err(format!(
+            "{flag} path length {} exceeds maximum allowed ({MAX_CLI_PATH_BYTES} bytes)",
+            raw.len()
+        ));
+    }
     if raw.contains('\0') {
         return Err(format!("{flag} path contains an invalid NUL byte"));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(format!("{flag} path contains invalid control characters"));
     }
     if raw.trim_start().starts_with('-') {
         return Err(format!(
@@ -525,13 +546,19 @@ pub fn validate_cli_path(flag: &str, raw: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(raw))
 }
 
-/// Returns `true` when `path` contains a `..` parent-directory traversal component.
+/// Returns `true` when `path` contains a `..` parent-directory traversal component
+/// under either POSIX (`/`) or Windows (`\`) path separators.
 #[must_use]
 pub fn path_has_parent_traversal(path: &Path) -> bool {
-    path.components().any(|component| {
+    if path.components().any(|component| {
         matches!(component, Component::ParentDir)
             || matches!(component, Component::Normal(seg) if seg == "..")
-    })
+    }) {
+        return true;
+    }
+    path.to_string_lossy()
+        .split(['/', '\\'])
+        .any(|seg| seg == "..")
 }
 
 /// Validates a CLI `--plugin-info <id>` argument, blocking traversal and path separators.

@@ -7209,15 +7209,43 @@ fn compute_subresource_footprint(desc: &D3d12ResourceDesc, sub: usize) -> Subres
     }
 }
 
+const MAX_D3D12_RESOURCE_MIP_LEVELS: u16 = 16;
+const MAX_D3D12_RESOURCE_ARRAY_SIZE: u16 = 2048;
+const MAX_D3D12_TEXTURE_DIM: u64 = 16_384;
+
+fn validate_d3d12_resource_desc(desc: &D3d12ResourceDesc) -> Result<(), i32> {
+    if desc.dimension == 0 || desc.dimension > 4 || desc.width == 0 {
+        return Err(E_INVALIDARG);
+    }
+    if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        if desc.width > MAX_BUFFER_RESOURCE_BYTES {
+            return Err(E_OUTOFMEMORY);
+        }
+        return Ok(());
+    }
+    if desc.dimension >= 2
+        && (desc.width > MAX_D3D12_TEXTURE_DIM
+            || u64::from(desc.height) > MAX_D3D12_TEXTURE_DIM
+            || desc.mip_levels > MAX_D3D12_RESOURCE_MIP_LEVELS
+            || desc.depth_or_array_size > MAX_D3D12_RESOURCE_ARRAY_SIZE)
+    {
+        return Err(E_INVALIDARG);
+    }
+    Ok(())
+}
+
 fn compute_resource_total_bytes(desc: &D3d12ResourceDesc) -> u64 {
     if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         return desc.width.max(64);
     }
-    let mips = usize::from(desc.mip_levels.max(1));
+    let mips = usize::from(desc.mip_levels.clamp(1, MAX_D3D12_RESOURCE_MIP_LEVELS));
     let slices = if desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         1usize
     } else {
-        usize::from(desc.depth_or_array_size.max(1))
+        usize::from(
+            desc.depth_or_array_size
+                .clamp(1, MAX_D3D12_RESOURCE_ARRAY_SIZE),
+        )
     };
     let num_sub = mips.saturating_mul(slices);
     let mut offset = 0u64;
@@ -11540,8 +11568,8 @@ unsafe fn d3d12_dev_create_committed_resource_core(
     let eff_heap_kind = effective_heap_kind(&heap);
     let host_upload_capable = heap_props_host_upload_capable(&heap, eff_heap_kind);
     let desc = ptr::read_unaligned(p_desc);
-    if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER && desc.width > MAX_BUFFER_RESOURCE_BYTES {
-        return E_OUTOFMEMORY;
+    if let Err(hr) = validate_d3d12_resource_desc(&desc) {
+        return hr;
     }
     let backing_len = resource_backing_len(&desc);
     let has_live_vk = obj
@@ -12900,8 +12928,12 @@ unsafe fn d3d12_dev_create_reserved_resource_core(
     pp_resource: *mut *mut GuestComObject,
     api_name: &str,
 ) -> i32 {
-    if pp_resource.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_resource) {
+        return if pp_resource.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_resource = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
@@ -17265,7 +17297,7 @@ unsafe fn d3d12_heap_get_cpu_start_impl(
     this: *mut GuestComObject,
     out: *mut D3d12CpuDescriptorHandle,
 ) -> *mut D3d12CpuDescriptorHandle {
-    if !out.is_null() {
+    if is_valid_mut_ptr(out) {
         let p = valid_obj(this)
             .and_then(|o| {
                 o.bridge

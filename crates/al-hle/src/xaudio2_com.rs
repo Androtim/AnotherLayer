@@ -43,6 +43,12 @@ const XAUDIO2_MAX_EFFECT_COUNT: usize = 32;
 const XAUDIO2_MAX_SEND_COUNT: usize = 64;
 /// Maximum byte size accepted for a single effect parameter block.
 const XAUDIO2_MAX_EFFECT_PARAM_BYTES: usize = 64 * 1024;
+/// Maximum simultaneous voices tracked by a single `IXAudio2` engine.
+const XAUDIO2_MAX_VOICES: usize = 1024;
+/// Maximum deferred `operation_set` commands buffered before `CommitChanges`.
+const XAUDIO2_MAX_PENDING_OPS: usize = 4096;
+/// Maximum engine callbacks registered on a single `IXAudio2` engine.
+const XAUDIO2_MAX_ENGINE_CALLBACKS: usize = 64;
 /// Default mastering output channel count.
 const DEFAULT_MASTERING_CHANNELS: u32 = 2;
 /// Default mastering output sample rate in Hz.
@@ -858,6 +864,14 @@ impl EngineState {
             },
             owned_buffer_bytes: 0,
         }
+    }
+
+    fn push_pending_op(&mut self, operation_set: u32, op: DeferredOp) -> i32 {
+        if self.pending_ops.len() >= XAUDIO2_MAX_PENDING_OPS {
+            return E_OUTOFMEMORY;
+        }
+        self.pending_ops.push((operation_set, op));
+        S_OK
     }
 
     fn alloc_voice_id(&mut self) -> u64 {
@@ -1687,6 +1701,9 @@ unsafe extern "win64" fn xa2_register_for_callbacks(
     let ptr_val = p_callback as usize;
     let mut g = obj.inner.lock();
     if !g.engine_callbacks.contains(&ptr_val) {
+        if g.engine_callbacks.len() >= XAUDIO2_MAX_ENGINE_CALLBACKS {
+            return E_OUTOFMEMORY;
+        }
         g.engine_callbacks.push(ptr_val);
     }
     S_OK
@@ -1733,6 +1750,9 @@ unsafe extern "win64" fn xa2_create_source_voice(
     };
 
     let mut g = obj.inner.lock();
+    if g.voices.len() >= XAUDIO2_MAX_VOICES {
+        return E_OUTOFMEMORY;
+    }
     let (sends, use_default) = match read_send_list(
         p_send_list,
         parsed_fmt.channels as usize,
@@ -1809,6 +1829,9 @@ unsafe extern "win64" fn xa2_create_submix_voice(
     };
 
     let mut g = obj.inner.lock();
+    if g.voices.len() >= XAUDIO2_MAX_VOICES {
+        return E_OUTOFMEMORY;
+    }
     let (sends, use_default) =
         match read_send_list(p_send_list, input_channels as usize, &obj.inner, None, &g) {
             Ok(res) => res,
@@ -2094,10 +2117,10 @@ unsafe extern "win64" fn voice_enable_effect(
     };
     if operation_set == XAUDIO2_COMMIT_NOW {
         g.apply_op(op);
+        S_OK
     } else {
-        g.pending_ops.push((operation_set, op));
+        g.push_pending_op(operation_set, op)
     }
-    S_OK
 }
 
 unsafe extern "win64" fn voice_disable_effect(
@@ -2124,10 +2147,10 @@ unsafe extern "win64" fn voice_disable_effect(
     };
     if operation_set == XAUDIO2_COMMIT_NOW {
         g.apply_op(op);
+        S_OK
     } else {
-        g.pending_ops.push((operation_set, op));
+        g.push_pending_op(operation_set, op)
     }
-    S_OK
 }
 
 unsafe extern "win64" fn voice_get_effect_state(
@@ -2139,7 +2162,7 @@ unsafe extern "win64" fn voice_get_effect_state(
         return;
     }
     let Some(obj) = as_voice(this) else {
-        *p_enabled = 0;
+        ptr::write_unaligned(p_enabled, 0);
         return;
     };
     let g = obj.inner.lock();
@@ -2148,7 +2171,7 @@ unsafe extern "win64" fn voice_get_effect_state(
         .get(&obj.voice_id)
         .and_then(|v| v.effects.get(effect_index as usize))
         .is_some_and(|e| e.enabled);
-    *p_enabled = i32::from(enabled);
+    ptr::write_unaligned(p_enabled, i32::from(enabled));
 }
 
 unsafe extern "win64" fn voice_set_effect_parameters(
@@ -2189,10 +2212,10 @@ unsafe extern "win64" fn voice_set_effect_parameters(
     };
     if operation_set == XAUDIO2_COMMIT_NOW {
         g.apply_op(op);
+        S_OK
     } else {
-        g.pending_ops.push((operation_set, op));
+        g.push_pending_op(operation_set, op)
     }
-    S_OK
 }
 
 unsafe extern "win64" fn voice_get_effect_parameters(
@@ -2257,10 +2280,10 @@ unsafe extern "win64" fn voice_set_filter_parameters(
     };
     if operation_set == XAUDIO2_COMMIT_NOW {
         g.apply_op(op);
+        S_OK
     } else {
-        g.pending_ops.push((operation_set, op));
+        g.push_pending_op(operation_set, op)
     }
-    S_OK
 }
 
 unsafe extern "win64" fn voice_get_filter_parameters(
@@ -2316,10 +2339,10 @@ unsafe extern "win64" fn voice_set_output_filter_parameters(
     };
     if operation_set == XAUDIO2_COMMIT_NOW {
         g.apply_op(op);
+        S_OK
     } else {
-        g.pending_ops.push((operation_set, op));
+        g.push_pending_op(operation_set, op)
     }
-    S_OK
 }
 
 unsafe extern "win64" fn voice_get_output_filter_parameters(
@@ -2371,10 +2394,10 @@ unsafe extern "win64" fn voice_set_volume(
     };
     if operation_set == XAUDIO2_COMMIT_NOW {
         g.apply_op(op);
+        S_OK
     } else {
-        g.pending_ops.push((operation_set, op));
+        g.push_pending_op(operation_set, op)
     }
-    S_OK
 }
 
 unsafe extern "win64" fn voice_get_volume(this: *mut c_void, p_volume: *mut f32) {
@@ -2382,11 +2405,14 @@ unsafe extern "win64" fn voice_get_volume(this: *mut c_void, p_volume: *mut f32)
         return;
     }
     let Some(obj) = as_voice(this) else {
-        *p_volume = 0.0;
+        ptr::write_unaligned(p_volume, 0.0);
         return;
     };
     let g = obj.inner.lock();
-    *p_volume = g.voices.get(&obj.voice_id).map_or(0.0, |v| v.volume);
+    ptr::write_unaligned(
+        p_volume,
+        g.voices.get(&obj.voice_id).map_or(0.0, |v| v.volume),
+    );
 }
 
 unsafe extern "win64" fn voice_set_channel_volumes(
@@ -2422,10 +2448,10 @@ unsafe extern "win64" fn voice_set_channel_volumes(
     };
     if operation_set == XAUDIO2_COMMIT_NOW {
         g.apply_op(op);
+        S_OK
     } else {
-        g.pending_ops.push((operation_set, op));
+        g.push_pending_op(operation_set, op)
     }
-    S_OK
 }
 
 unsafe extern "win64" fn voice_get_channel_volumes(
@@ -2525,10 +2551,10 @@ unsafe extern "win64" fn voice_set_output_matrix(
     };
     if operation_set == XAUDIO2_COMMIT_NOW {
         g.apply_op(op);
+        S_OK
     } else {
-        g.pending_ops.push((operation_set, op));
+        g.push_pending_op(operation_set, op)
     }
-    S_OK
 }
 
 unsafe extern "win64" fn voice_get_output_matrix(
@@ -2625,7 +2651,10 @@ unsafe extern "win64" fn src_start(this: *mut c_void, _flags: u32, operation_set
     if operation_set == XAUDIO2_COMMIT_NOW {
         g.apply_op(op);
     } else {
-        g.pending_ops.push((operation_set, op));
+        let hr = g.push_pending_op(operation_set, op);
+        if hr != S_OK {
+            return hr;
+        }
     }
     g.update_perf_data();
     S_OK
@@ -2648,7 +2677,10 @@ unsafe extern "win64" fn src_stop(this: *mut c_void, _flags: u32, operation_set:
     if operation_set == XAUDIO2_COMMIT_NOW {
         g.apply_op(op);
     } else {
-        g.pending_ops.push((operation_set, op));
+        let hr = g.push_pending_op(operation_set, op);
+        if hr != S_OK {
+            return hr;
+        }
     }
     g.update_perf_data();
     S_OK
@@ -2731,7 +2763,7 @@ unsafe extern "win64" fn src_submit_source_buffer(
             return XAUDIO2_E_INVALID_CALL;
         }
         match lb.checked_add(ll) {
-            Some(end) if end <= total_frames && end <= play_end => (lb, end),
+            Some(end) if end <= total_frames && end <= play_end && end > play_begin => (lb, end),
             _ => return XAUDIO2_E_INVALID_CALL,
         }
     } else {
@@ -2821,10 +2853,10 @@ unsafe extern "win64" fn src_exit_loop(this: *mut c_void, operation_set: u32) ->
     };
     if operation_set == XAUDIO2_COMMIT_NOW {
         g.apply_op(op);
+        S_OK
     } else {
-        g.pending_ops.push((operation_set, op));
+        g.push_pending_op(operation_set, op)
     }
-    S_OK
 }
 
 unsafe extern "win64" fn src_get_state(
@@ -2885,10 +2917,10 @@ unsafe extern "win64" fn src_set_frequency_ratio(
     };
     if operation_set == XAUDIO2_COMMIT_NOW {
         g.apply_op(op);
+        S_OK
     } else {
-        g.pending_ops.push((operation_set, op));
+        g.push_pending_op(operation_set, op)
     }
-    S_OK
 }
 
 unsafe extern "win64" fn src_get_frequency_ratio(this: *mut c_void, p_ratio: *mut f32) {
@@ -2896,14 +2928,16 @@ unsafe extern "win64" fn src_get_frequency_ratio(this: *mut c_void, p_ratio: *mu
         return;
     }
     let Some(obj) = as_voice(this) else {
-        *p_ratio = 1.0;
+        ptr::write_unaligned(p_ratio, 1.0);
         return;
     };
     let g = obj.inner.lock();
-    *p_ratio = g
-        .voices
-        .get(&obj.voice_id)
-        .map_or(1.0, |v| v.frequency_ratio);
+    ptr::write_unaligned(
+        p_ratio,
+        g.voices
+            .get(&obj.voice_id)
+            .map_or(1.0, |v| v.frequency_ratio),
+    );
 }
 
 unsafe extern "win64" fn src_set_source_sample_rate(
@@ -2952,7 +2986,7 @@ unsafe extern "win64" fn master_get_channel_mask(
     let Some(v) = g.voices.get(&obj.voice_id) else {
         return XAUDIO2_E_INVALID_CALL;
     };
-    *p_channel_mask = default_channel_mask(v.channels);
+    ptr::write_unaligned(p_channel_mask, default_channel_mask(v.channels));
     S_OK
 }
 

@@ -13,6 +13,10 @@ use std::sync::{Arc, Mutex};
 pub const WASAPI_SAMPLE_RATE_HZ: u32 = 48_000;
 /// Stereo channel count (`Left`, `Right`).
 pub const WASAPI_CHANNELS: usize = 2;
+/// Maximum stereo frame capacity accepted by [`CaptureAudioSink::new`] (anti-OOM cap).
+pub const MAX_CAPTURE_SINK_FRAMES: usize = 262_144;
+/// Maximum resampled 48 kHz stereo frames produced by a single [`mix_to_stereo_48k`] call.
+pub const MAX_RESAMPLED_STEREO_FRAMES: usize = 1_048_576;
 
 /// Cross-platform audio output sink interface driven by `AudioMixerEngine`.
 pub trait AudioSink: Send {
@@ -46,14 +50,15 @@ pub struct CaptureAudioSink {
 }
 
 impl CaptureAudioSink {
-    /// Creates a bounded 48 kHz stereo `CaptureAudioSink` holding `capacity_frames` stereo frames.
+    /// Creates a bounded 48 kHz stereo `CaptureAudioSink` holding `capacity_frames` stereo frames
+    /// (clamped to `[1, MAX_CAPTURE_SINK_FRAMES]`).
     #[must_use]
     pub fn new(capacity_frames: usize) -> Self {
-        let cap = capacity_frames.max(1);
+        let cap = capacity_frames.clamp(1, MAX_CAPTURE_SINK_FRAMES);
         Self {
             sample_rate_hz: WASAPI_SAMPLE_RATE_HZ,
             capacity_frames: cap,
-            ring: VecDeque::with_capacity(cap * WASAPI_CHANNELS),
+            ring: VecDeque::with_capacity(cap.saturating_mul(WASAPI_CHANNELS)),
             frames_written: 0,
             underrun_count: 0,
             overrun_count: 0,
@@ -554,10 +559,20 @@ pub fn decode_pcm_to_f32(
 pub fn mix_to_stereo_48k(input: &[f32], channels: usize, sample_rate_hz: u32, out: &mut Vec<f32>) {
     const MINUS_3_DB: f32 = std::f32::consts::FRAC_1_SQRT_2;
     out.clear();
-    if channels == 0 || sample_rate_hz == 0 || input.is_empty() {
+    if channels == 0
+        || channels > usize::from(MAX_SUPPORTED_AUDIO_CHANNELS)
+        || !(MIN_SUPPORTED_SAMPLE_RATE_HZ..=MAX_SUPPORTED_SAMPLE_RATE_HZ).contains(&sample_rate_hz)
+        || input.is_empty()
+    {
         return;
     }
-    let clean = |s: f32| if s.is_finite() { s } else { 0.0 };
+    let clean = |s: f32| {
+        if s.is_finite() {
+            s.clamp(-1.0e6, 1.0e6)
+        } else {
+            0.0
+        }
+    };
     let stereo: Vec<[f32; 2]> = input
         .chunks_exact(channels)
         .map(|f| match f.len() {
@@ -608,15 +623,19 @@ pub fn mix_to_stereo_48k(input: &[f32], channels: usize, sample_rate_hz: u32, ou
         return;
     }
     if sample_rate_hz == WASAPI_SAMPLE_RATE_HZ {
-        out.reserve(stereo.len() * WASAPI_CHANNELS);
-        for pair in &stereo {
+        let frames = stereo.len().min(MAX_RESAMPLED_STEREO_FRAMES);
+        out.reserve(frames * WASAPI_CHANNELS);
+        for pair in &stereo[..frames] {
             out.push(pair[0]);
             out.push(pair[1]);
         }
         return;
     }
-    let out_frames = (stereo.len() as u64 * u64::from(WASAPI_SAMPLE_RATE_HZ)
-        / u64::from(sample_rate_hz)) as usize;
+    let out_frames_u64 = (stereo.len() as u64).saturating_mul(u64::from(WASAPI_SAMPLE_RATE_HZ))
+        / u64::from(sample_rate_hz);
+    let out_frames = usize::try_from(out_frames_u64)
+        .unwrap_or(MAX_RESAMPLED_STEREO_FRAMES)
+        .min(MAX_RESAMPLED_STEREO_FRAMES);
     if out_frames == 0 {
         return;
     }
@@ -2398,9 +2417,12 @@ pub mod guest_wasapi {
         let mut stereo_48k = Vec::new();
         if num_frames_written > 0 {
             if (dw_flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 {
-                let out_frames = (u64::from(num_frames_written) * u64::from(WASAPI_SAMPLE_RATE_HZ)
-                    / u64::from(fmt.sample_rate_hz.max(1)))
-                    as usize;
+                let out_frames_u64 = u64::from(num_frames_written)
+                    .saturating_mul(u64::from(WASAPI_SAMPLE_RATE_HZ))
+                    / u64::from(fmt.sample_rate_hz.max(1));
+                let out_frames = usize::try_from(out_frames_u64)
+                    .unwrap_or(MAX_BUFFER_FRAMES)
+                    .min(MAX_BUFFER_FRAMES);
                 stereo_48k.resize(out_frames * WASAPI_CHANNELS, 0.0);
             } else {
                 let byte_len = (num_frames_written as usize) * usize::from(fmt.block_align);
@@ -2909,6 +2931,8 @@ pub mod winmm_waveout {
 
     const WAVECAPS_VOLUME: u32 = 0x0004;
     const WAVECAPS_LRVOLUME: u32 = 0x0008;
+    const MAX_WAVEOUT_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_WAVEOUT_QUEUE_SAMPLES: usize = 192_000 * WASAPI_CHANNELS;
 
     /// Win64 `WAVEHDR` layout (48 bytes on x86_64).
     #[repr(C)]
@@ -3389,6 +3413,9 @@ pub mod winmm_waveout {
         };
 
         let len = hdr.dw_buffer_length as usize;
+        if len > MAX_WAVEOUT_BUFFER_BYTES {
+            return MMSYSERR_INVALPARAM;
+        }
         if len > 0 && valid_ptr(hdr.lp_data) {
             let aligned = len - (len % usize::from(fmt.block_align));
             if aligned > 0 {
@@ -3414,7 +3441,9 @@ pub mod winmm_waveout {
                         let mut q = lock
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        q.stereo_48k.extend(stereo_48k);
+                        let free = MAX_WAVEOUT_QUEUE_SAMPLES.saturating_sub(q.stereo_48k.len());
+                        let push_n = stereo_48k.len().min(free);
+                        q.stereo_48k.extend(&stereo_48k[..push_n]);
                         drop(q);
                         cv.notify_one();
                     }

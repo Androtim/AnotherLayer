@@ -1594,8 +1594,13 @@ fn is_nul_device_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("NUL") || name.eq_ignore_ascii_case("nul:")
 }
 
+const MAX_GUEST_PATH_BYTES: usize = 32_767;
+
 fn normalize_guest_path(cwd: &str, raw: &str) -> Result<NormalizedGuestPath, ()> {
     let trimmed = raw.trim_end_matches('\0').trim();
+    if trimmed.len() > MAX_GUEST_PATH_BYTES || trimmed.contains('\0') {
+        return Err(());
+    }
     if trimmed.is_empty() {
         return Ok(if cwd.starts_with('/') {
             NormalizedGuestPath::Posix(cwd.to_owned())
@@ -1736,7 +1741,12 @@ fn resolve_normalized_to_host(env: &LinuxExecEnv, normalized: &NormalizedGuestPa
 
 fn normalize_backslash_posix_path(raw: &str) -> Result<String, ()> {
     let trimmed = raw.trim_end_matches('\0').trim();
-    if trimmed.is_empty() || trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_GUEST_PATH_BYTES
+        || trimmed.contains('\0')
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+    {
         return Err(());
     }
     if !trimmed.starts_with('\\') {

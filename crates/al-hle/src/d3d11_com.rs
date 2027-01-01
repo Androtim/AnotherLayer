@@ -7788,9 +7788,19 @@ unsafe fn ctx_map_impl(
     }
     res.mapped_mode = Some(map_type);
     let (off, rp, dp) = match res.meta {
-        D3d11ResourceMeta::Buffer { desc } => (0usize, desc.byte_width, desc.byte_width),
+        D3d11ResourceMeta::Buffer { desc } => {
+            if subresource != 0 {
+                res.mapped_mode = None;
+                return E_INVALIDARG;
+            }
+            (0usize, desc.byte_width, desc.byte_width)
+        }
         D3d11ResourceMeta::Texture3D { desc } => {
-            let mip = subresource.min(desc.mip_levels.max(1).saturating_sub(1));
+            if subresource >= desc.mip_levels.max(1) {
+                res.mapped_mode = None;
+                return E_INVALIDARG;
+            }
+            let mip = subresource;
             let mut off = 0usize;
             for m in 0..mip {
                 let pmw = mip_dim(desc.width, m);
@@ -7806,13 +7816,23 @@ unsafe fn ctx_map_impl(
             let dp = rp.saturating_mul(dxgi_format_row_count(desc.format, mh));
             (off, rp, dp)
         }
-        D3d11ResourceMeta::Texture2D { desc } => subresource_offset_and_pitch(
-            desc.width,
-            desc.height,
-            desc.mip_levels,
-            desc.format,
-            subresource,
-        ),
+        D3d11ResourceMeta::Texture2D { desc } => {
+            let total_subs = desc
+                .mip_levels
+                .max(1)
+                .saturating_mul(desc.array_size.max(1));
+            if subresource >= total_subs {
+                res.mapped_mode = None;
+                return E_INVALIDARG;
+            }
+            subresource_offset_and_pitch(
+                desc.width,
+                desc.height,
+                desc.mip_levels,
+                desc.format,
+                subresource,
+            )
+        }
     };
     if off >= res.cpu_bytes.len() {
         res.mapped_mode = None;

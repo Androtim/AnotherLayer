@@ -21,8 +21,8 @@ use crate::diagnostics::{
 };
 use crate::mapper::PageProtection;
 use al_core::{
-    build_info, sanitize_crash_text, sanitize_label, AlError, ErrorKind, FlightRecorder,
-    HostCpuFeatures, ProvenanceMetadata, RunKind, TelemetrySnapshot,
+    build_info, sanitize_label, AlError, ErrorKind, FlightRecorder, HostCpuFeatures,
+    ProvenanceMetadata, RunKind, TelemetrySnapshot,
 };
 use al_hle::{audit_imports, classify_import, resolve_ordinal_symbol, ImportResolution};
 use al_loader::{
@@ -797,7 +797,12 @@ pub fn find_exec_slack_rva(pe: &Pe64Image, mapped: &[u8]) -> Option<u32> {
     None
 }
 
+/// Maximum argument tokens parsed by [`parse_guest_args_string`].
+const MAX_GUEST_ARGS: usize = 4_096;
+
 /// Splits a shell-style `--guest-args` string into individual argument tokens.
+///
+/// Strips NUL bytes and caps the output at `MAX_GUEST_ARGS` tokens.
 #[must_use]
 pub fn parse_guest_args_string(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -807,6 +812,9 @@ pub fn parse_guest_args_string(raw: &str) -> Vec<String> {
     let mut chars = raw.chars().peekable();
 
     while let Some(c) = chars.next() {
+        if c == '\0' {
+            continue;
+        }
         match c {
             '"' => {
                 in_quotes = !in_quotes;
@@ -821,6 +829,9 @@ pub fn parse_guest_args_string(raw: &str) -> Vec<String> {
                 if has_token {
                     out.push(std::mem::take(&mut cur));
                     has_token = false;
+                    if out.len() >= MAX_GUEST_ARGS {
+                        return out;
+                    }
                 }
             }
             other => {
@@ -829,7 +840,7 @@ pub fn parse_guest_args_string(raw: &str) -> Vec<String> {
             }
         }
     }
-    if has_token {
+    if has_token && out.len() < MAX_GUEST_ARGS {
         out.push(cur);
     }
     out
@@ -2028,7 +2039,7 @@ fn detect_host_cpu_features() -> HostCpuFeatures {
 }
 
 fn escape_json(s: &str) -> String {
-    let clean = sanitize_crash_text(s);
+    let clean = redact_and_sanitize_diagnostic(s);
     let mut out = String::with_capacity(clean.len() + 8);
     for ch in clean.chars() {
         match ch {
