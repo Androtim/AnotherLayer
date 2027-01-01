@@ -2283,6 +2283,12 @@ mod x64_shared {
     //  mark to be placed in argv." Also: arguments are delimited by whitespace (space/tab); an empty
     //  argument is represented as "".
     fn append_win32_quoted_arg(cmd: &mut String, arg: &str) {
+        let clean: std::borrow::Cow<'_, str> = if arg.contains('\0') {
+            std::borrow::Cow::Owned(arg.replace('\0', ""))
+        } else {
+            std::borrow::Cow::Borrowed(arg)
+        };
+        let arg = clean.as_ref();
         let needs_quotes = arg.is_empty() || arg.chars().any(|c| c == ' ' || c == '\t' || c == '"');
         if !needs_quotes {
             cmd.push_str(arg);

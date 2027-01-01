@@ -619,6 +619,7 @@ pub struct SbtRegionLayout {
 impl SbtRegionLayout {
     /// Converts this section layout into a `VkStridedDeviceAddressRegionKHR` rooted at
     /// `buffer_base_bda` (which must already be aligned to `shaderGroupBaseAlignment`).
+    /// Returns a zeroed region if the address range would overflow `u64`.
     #[must_use]
     pub const fn to_vk_region(self, buffer_base_bda: u64) -> VkStridedDeviceAddressRegionKHR {
         if self.count == 0 || self.size == 0 || buffer_base_bda == 0 {
@@ -628,8 +629,22 @@ impl SbtRegionLayout {
                 size: 0,
             };
         }
+        let Some(device_address) = buffer_base_bda.checked_add(self.offset) else {
+            return VkStridedDeviceAddressRegionKHR {
+                device_address: 0,
+                stride: 0,
+                size: 0,
+            };
+        };
+        if device_address.checked_add(self.size).is_none() {
+            return VkStridedDeviceAddressRegionKHR {
+                device_address: 0,
+                stride: 0,
+                size: 0,
+            };
+        }
         VkStridedDeviceAddressRegionKHR {
-            device_address: buffer_base_bda.wrapping_add(self.offset),
+            device_address,
             stride: self.stride,
             size: self.size,
         }
@@ -874,6 +889,14 @@ pub fn map_sbt_region_to_vk_aligned(
     let min_stride = checked_align_up_u64(handle_size, handle_align)?;
     if is_raygen {
         let aligned_sz = checked_align_up_u64(size.max(min_stride), handle_align)?;
+        if device_address.checked_add(aligned_sz).is_none() {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!(
+                    "SBT raygen address range overflows u64 ({device_address:#x} + {aligned_sz:#x})"
+                ),
+            ));
+        }
         return Ok(VkStridedDeviceAddressRegionKHR {
             device_address,
             stride: aligned_sz,
@@ -901,15 +924,23 @@ pub fn map_sbt_region_to_vk_aligned(
         }
         stride
     };
+    let final_size = size.max(eff_stride);
+    if device_address.checked_add(final_size).is_none() {
+        return Err(AlError::invalid_input(
+            "rhi::d3d12_vk_exec",
+            format!("SBT address range overflows u64 ({device_address:#x} + {final_size:#x})"),
+        ));
+    }
     Ok(VkStridedDeviceAddressRegionKHR {
         device_address,
         stride: eff_stride,
-        size: size.max(eff_stride),
+        size: final_size,
     })
 }
 
 /// Maps a D3D12 `D3D12_GPU_VIRTUAL_ADDRESS_RANGE(_AND_STRIDE)` to a Vulkan
 /// `VkStridedDeviceAddressRegionKHR` using exact driver alignment rules.
+/// Returns a zeroed region if the address range would overflow `u64`.
 #[must_use]
 pub fn map_sbt_region_to_vk(
     buffer_base_bda: u64,
@@ -922,20 +953,30 @@ pub fn map_sbt_region_to_vk(
     if buffer_base_bda == 0 || size == 0 {
         return VkStridedDeviceAddressRegionKHR::default();
     }
+    let Some(device_address) = buffer_base_bda.checked_add(offset) else {
+        return VkStridedDeviceAddressRegionKHR::default();
+    };
     let min_stride = u64::from(handle_size.max(32));
     if is_raygen {
         let aligned_sz = size.max(min_stride);
+        if device_address.checked_add(aligned_sz).is_none() {
+            return VkStridedDeviceAddressRegionKHR::default();
+        }
         VkStridedDeviceAddressRegionKHR {
-            device_address: buffer_base_bda.wrapping_add(offset),
+            device_address,
             stride: aligned_sz,
             size: aligned_sz,
         }
     } else {
         let eff_stride = stride.max(min_stride);
+        let final_size = size.max(eff_stride);
+        if device_address.checked_add(final_size).is_none() {
+            return VkStridedDeviceAddressRegionKHR::default();
+        }
         VkStridedDeviceAddressRegionKHR {
-            device_address: buffer_base_bda.wrapping_add(offset),
+            device_address,
             stride: eff_stride,
-            size: size.max(eff_stride),
+            size: final_size,
         }
     }
 }
@@ -951,6 +992,13 @@ pub struct RtShaderGroupDesc {
     pub intersection_shader: u32,
 }
 
+/// Maximum shader stages permitted in a single RT PSO spec.
+pub const MAX_RT_SHADER_STAGES: usize = 65_536;
+/// Maximum hit groups permitted in a single RT PSO spec.
+pub const MAX_RT_HIT_GROUPS: usize = 65_536;
+/// Maximum TLAS instances allowed in a single host-patched instance upload (`256 MiB / 64 B`).
+const MAX_TLAS_INSTANCES: u32 = (MAX_SBT_BUFFER_BYTES / 64) as u32;
+
 /// Validates and builds Vulkan raytracing shader group descriptors from a `D3d12ExecRtPsoSpec`.
 pub fn build_rt_shader_group_descs(
     spec: &D3d12ExecRtPsoSpec,
@@ -961,9 +1009,44 @@ pub fn build_rt_shader_group_descs(
             "RT PSO spec contains no shader stages",
         ));
     }
+    if spec.shaders.len() > MAX_RT_SHADER_STAGES {
+        return Err(AlError::invalid_input(
+            "rhi::d3d12_vk_exec",
+            format!(
+                "RT PSO spec shader stage count {} exceeds safety cap {MAX_RT_SHADER_STAGES}",
+                spec.shaders.len()
+            ),
+        ));
+    }
+    if spec.hit_groups.len() > MAX_RT_HIT_GROUPS {
+        return Err(AlError::invalid_input(
+            "rhi::d3d12_vk_exec",
+            format!(
+                "RT PSO spec hit group count {} exceeds safety cap {MAX_RT_HIT_GROUPS}",
+                spec.hit_groups.len()
+            ),
+        ));
+    }
     let mut export_stage_map: BTreeMap<&str, (u32, D3d12ExecRtShaderStage)> = BTreeMap::new();
     for (idx, s) in spec.shaders.iter().enumerate() {
-        export_stage_map.insert(s.export_name.as_str(), (idx as u32, s.stage));
+        if s.export_name.trim().is_empty() {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!("RT PSO shader stage[{idx}] has empty export_name"),
+            ));
+        }
+        let stage_idx = u32::try_from(idx).map_err(|_| {
+            AlError::invalid_input("rhi::d3d12_vk_exec", "RT shader stage index exceeds u32")
+        })?;
+        if export_stage_map
+            .insert(s.export_name.as_str(), (stage_idx, s.stage))
+            .is_some()
+        {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!("duplicate RT PSO shader export `{}`", s.export_name),
+            ));
+        }
     }
 
     let mut groups: Vec<RtShaderGroupDesc> = Vec::new();
@@ -1286,13 +1369,13 @@ impl D3d12VkExecutor {
                         }),
                         D3d12ExecRtGeomSpec::Aabbs(a) => u64::from(a.aabb_count.max(1)),
                     })
-                    .sum::<u64>()
+                    .fold(0u64, u64::saturating_add)
                     .max(1)
             };
             return Ok(D3d12ExecRtPrebuildInfo {
-                result_data_max_size_bytes: (count * 256).max(4096),
-                scratch_data_size_bytes: (count * 256).max(4096),
-                update_scratch_data_size_bytes: (count * 128).max(2048),
+                result_data_max_size_bytes: count.saturating_mul(256).max(4096),
+                scratch_data_size_bytes: count.saturating_mul(256).max(4096),
+                update_scratch_data_size_bytes: count.saturating_mul(128).max(2048),
             });
         };
 
@@ -1359,11 +1442,13 @@ impl D3d12VkExecutor {
                 &mut sizes,
             );
         }
-        let align256 = |v: u64| v.div_ceil(256) * 256;
         Ok(D3d12ExecRtPrebuildInfo {
-            result_data_max_size_bytes: align256(sizes.acceleration_structure_size.max(256)),
-            scratch_data_size_bytes: align256(sizes.build_scratch_size.max(256)),
-            update_scratch_data_size_bytes: align256(sizes.update_scratch_size.max(256)),
+            result_data_max_size_bytes: align_up_u64(
+                sizes.acceleration_structure_size.max(256),
+                256,
+            ),
+            scratch_data_size_bytes: align_up_u64(sizes.build_scratch_size.max(256), 256),
+            update_scratch_data_size_bytes: align_up_u64(sizes.update_scratch_size.max(256), 256),
         })
     }
 
@@ -1894,7 +1979,18 @@ impl D3d12VkExecutor {
                 instance_blas_targets,
             } => {
                 let n = (*instance_count).max(1);
-                let byte_len = (n as usize) * 64;
+                if n > MAX_TLAS_INSTANCES {
+                    return Err(AlError::invalid_input(
+                        "rhi::d3d12_vk_exec",
+                        format!("TLAS instance_count {n} exceeds safety cap {MAX_TLAS_INSTANCES}"),
+                    ));
+                }
+                let byte_len = (n as usize).checked_mul(64).ok_or_else(|| {
+                    AlError::invalid_input(
+                        "rhi::d3d12_vk_exec",
+                        "TLAS instance buffer size overflow",
+                    )
+                })?;
                 let (inst_host, inst_buf, inst_buf_size) = self
                     .buffers
                     .get(instance_buf_id)

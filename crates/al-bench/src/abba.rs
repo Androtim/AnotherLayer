@@ -931,11 +931,15 @@ fn safe_mean(values: &[f64]) -> f64 {
 }
 
 /// Computes exact `(median, q1, q3, iqr)` using Tukey hinges (median of lower/upper halves).
+/// Non-finite (`NaN`/`Inf`) samples are ignored so callers always receive finite hinges.
 #[must_use]
 pub fn exact_median_and_quartiles(values: &[f64]) -> (f64, f64, f64, f64) {
-    let mut sorted = values.to_vec();
+    let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
     sorted.sort_by(f64::total_cmp);
     let n = sorted.len();
+    if n == 0 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
     let median = exact_median_sorted(&sorted);
     let (lower, upper) = if n % 2 == 0 {
         (&sorted[..n / 2], &sorted[n / 2..])

@@ -55,6 +55,13 @@ use std::ffi::c_void;
 use std::mem::zeroed;
 use std::ptr;
 
+/// Upper safety cap on the Vulkan streaming staging ring (`1 GiB`).
+pub const MAX_STREAMING_RING_BYTES: u64 = 1024 * 1024 * 1024;
+/// Upper safety cap on a single small-texture device slab (`64 MiB`).
+pub const MAX_SMALL_TEX_SLAB_BYTES: u64 = 64 * 1024 * 1024;
+/// Upper safety cap on the per-frame `HOST_CACHED` readback buffer (`256 MiB`).
+pub const MAX_READBACK_CAP_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Configuration for `VulkanStreamingEngine`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VulkanStreamingConfig {
@@ -62,6 +69,44 @@ pub struct VulkanStreamingConfig {
     pub reuse_pool_base_cap_bytes: u64,
     pub small_tex_slab_bytes: u64,
     pub per_frame_readback_cap_bytes: u64,
+}
+
+impl VulkanStreamingConfig {
+    /// Validates streaming ring, small-texture slab, and readback cap bounds before GPU allocation.
+    pub fn validate(&self) -> Result<(), AlError> {
+        if self.staging_ring_bytes == 0 || self.staging_ring_bytes > MAX_STREAMING_RING_BYTES {
+            return Err(AlError::invalid_input(
+                "rhi::vulkan_streaming",
+                format!(
+                    "staging_ring_bytes {} must be in 1..={MAX_STREAMING_RING_BYTES}",
+                    self.staging_ring_bytes
+                ),
+            ));
+        }
+        if self.small_tex_slab_bytes < SMALL_TEX_BLOCK_BYTES
+            || self.small_tex_slab_bytes > MAX_SMALL_TEX_SLAB_BYTES
+        {
+            return Err(AlError::invalid_input(
+                "rhi::vulkan_streaming",
+                format!(
+                    "small_tex_slab_bytes {} must be in {SMALL_TEX_BLOCK_BYTES}..={MAX_SMALL_TEX_SLAB_BYTES}",
+                    self.small_tex_slab_bytes
+                ),
+            ));
+        }
+        if self.per_frame_readback_cap_bytes == 0
+            || self.per_frame_readback_cap_bytes > MAX_READBACK_CAP_BYTES
+        {
+            return Err(AlError::invalid_input(
+                "rhi::vulkan_streaming",
+                format!(
+                    "per_frame_readback_cap_bytes {} must be in 1..={MAX_READBACK_CAP_BYTES}",
+                    self.per_frame_readback_cap_bytes
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for VulkanStreamingConfig {
@@ -330,6 +375,7 @@ impl<'dev> VulkanStreamingEngine<'dev> {
         config: VulkanStreamingConfig,
         recorder: Option<&FlightRecorder>,
     ) -> Result<Self, AlError> {
+        config.validate()?;
         let vk_dev = device.vk_device();
         let fns = device.device_fns();
 
@@ -825,7 +871,11 @@ impl<'dev> VulkanStreamingEngine<'dev> {
         recorder: Option<&FlightRecorder>,
     ) -> Result<u64, AlError> {
         let byte_len = data.len() as u64;
-        if byte_len == 0 || dst_offset.saturating_add(byte_len) > dst.size_bytes {
+        if byte_len == 0
+            || dst_offset
+                .checked_add(byte_len)
+                .map_or(true, |end| end > dst.size_bytes)
+        {
             return Err(AlError::invalid_input(
                 "rhi::vulkan_streaming",
                 "async buffer upload out of destination bounds",
@@ -868,7 +918,15 @@ impl<'dev> VulkanStreamingEngine<'dev> {
         rgba_pixels: &[u8],
         recorder: Option<&FlightRecorder>,
     ) -> Result<(VulkanSmallTextureHandle, u64), AlError> {
-        let expected_bytes = u64::from(width) * u64::from(height) * 4;
+        let Some(expected_bytes) = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return Err(AlError::invalid_input(
+                "rhi::vulkan_streaming",
+                "small texture dimensions overflow RGBA8 byte size",
+            ));
+        };
         if width == 0 || height == 0 || rgba_pixels.len() as u64 != expected_bytes {
             return Err(AlError::invalid_input(
                 "rhi::vulkan_streaming",
@@ -1196,7 +1254,15 @@ impl<'dev> VulkanStreamingEngine<'dev> {
         height: u32,
         rgba_pixels: &[u8],
     ) -> Result<(VulkanUnpooledTextureHandle, u64), AlError> {
-        let expected_bytes = u64::from(width) * u64::from(height) * 4;
+        let Some(expected_bytes) = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return Err(AlError::invalid_input(
+                "rhi::vulkan_streaming",
+                "unpooled texture dimensions overflow RGBA8 byte size",
+            ));
+        };
         if width == 0 || height == 0 || rgba_pixels.len() as u64 != expected_bytes {
             return Err(AlError::invalid_input(
                 "rhi::vulkan_streaming",
@@ -1402,15 +1468,20 @@ impl<'dev> VulkanStreamingEngine<'dev> {
         byte_len: u64,
         recorder: Option<&FlightRecorder>,
     ) -> Result<Vec<u8>, AlError> {
-        if byte_len == 0 || src_offset.saturating_add(byte_len) > src.size_bytes {
+        if byte_len == 0
+            || src_offset
+                .checked_add(byte_len)
+                .map_or(true, |end| end > src.size_bytes)
+        {
             return Err(AlError::invalid_input(
                 "rhi::vulkan_streaming",
                 "readback byte_len out of source buffer bounds",
             ));
         }
 
-        let projected = self.frame_readback_bytes.saturating_add(byte_len);
-        if projected > self.config.per_frame_readback_cap_bytes {
+        let projected = self.frame_readback_bytes.checked_add(byte_len);
+        if !matches!(projected, Some(p) if p <= self.config.per_frame_readback_cap_bytes) {
+            let projected_disp = projected.unwrap_or(u64::MAX);
             self.readback_cap_hits = self.readback_cap_hits.saturating_add(1);
             if let Some(rec) = recorder {
                 rec.record_dma_transfer(0, 0, true);
@@ -1439,11 +1510,12 @@ impl<'dev> VulkanStreamingEngine<'dev> {
                 ErrorKind::BudgetExhausted,
                 "rhi::vulkan_streaming",
                 format!(
-                    "per-frame HOST_CACHED readback cap exceeded ({projected} > {})",
+                    "per-frame HOST_CACHED readback cap exceeded ({projected_disp} > {})",
                     self.config.per_frame_readback_cap_bytes
                 ),
             ));
         }
+        let projected = projected.expect("checked_add succeeded");
 
         let cmd = self.alloc_transfer_cmd()?;
         let region: [u64; 3] = [src_offset, 0, byte_len];
@@ -1532,7 +1604,7 @@ impl<'dev> VulkanStreamingEngine<'dev> {
             ));
         }
 
-        if self.upload_ring_cursor + aligned > self.config.staging_ring_bytes {
+        if self.upload_ring_cursor.saturating_add(aligned) > self.config.staging_ring_bytes {
             self.upload_ring_cursor = 0;
         }
         let start = self.upload_ring_cursor;

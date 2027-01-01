@@ -561,11 +561,20 @@ pub fn path_has_parent_traversal(path: &Path) -> bool {
         .any(|seg| seg == "..")
 }
 
+/// Maximum CLI plugin identifier length in bytes.
+const MAX_PLUGIN_ID_BYTES: usize = 128;
+
 /// Validates a CLI `--plugin-info <id>` argument, blocking traversal and path separators.
 pub fn validate_plugin_id_arg(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("--plugin-info requires a non-empty plugin id".to_owned());
+    }
+    if raw.len() > MAX_PLUGIN_ID_BYTES {
+        return Err(format!(
+            "--plugin-info plugin id length {} exceeds maximum allowed ({MAX_PLUGIN_ID_BYTES} bytes)",
+            raw.len()
+        ));
     }
     if trimmed.starts_with('-') {
         return Err(format!(

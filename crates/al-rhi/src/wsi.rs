@@ -566,7 +566,10 @@ pub fn run_resize_smoke(
     // Wayland reports logical sizes; the swapchain is created at physical (scaled) pixels.
     let expected_physical = |w: u32, h: u32| -> (u32, u32) {
         if platform == WsiPlatform::LinuxWayland {
-            let scale = |v: u32| ((u64::from(v) * u64::from(scale_milli) + 500) / 1000) as u32;
+            let scale = |v: u32| {
+                (((u128::from(v) * u128::from(scale_milli)) + 500) / 1000).min(u128::from(u32::MAX))
+                    as u32
+            };
             (scale(w), scale(h))
         } else {
             (w, h)

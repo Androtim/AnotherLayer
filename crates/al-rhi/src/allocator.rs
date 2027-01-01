@@ -522,8 +522,12 @@ impl GpuResourceAllocator {
             (headroom_scale * pressure_scale).clamp(0.0, 1.0)
         };
 
-        self.effective_reuse_cap_bytes =
-            ((self.config.reuse_cache_ceiling_bytes as f64) * retention_scale).round() as u64;
+        let scaled = ((self.config.reuse_cache_ceiling_bytes as f64) * retention_scale).round();
+        self.effective_reuse_cap_bytes = if scaled.is_finite() && scaled >= 0.0 {
+            (scaled as u64).min(self.config.reuse_cache_ceiling_bytes)
+        } else {
+            0
+        };
 
         if let Some(rec) = recorder {
             rec.record_vram_budget_sample(
@@ -821,6 +825,23 @@ impl GpuResourceAllocator {
                 ),
             ));
         }
+        let Some(live_src) = self.live_dma_buffers.get(&src_upload.id) else {
+            return Err(AlError::invalid_input(
+                "rhi::dma",
+                format!("DMA upload source handle {} is not live", src_upload.id),
+            ));
+        };
+        if live_src.memory_class != src_upload.memory_class
+            || live_src.size_bytes != src_upload.size_bytes
+        {
+            return Err(AlError::invalid_input(
+                "rhi::dma",
+                format!(
+                    "DMA upload source handle {} metadata mismatch",
+                    src_upload.id
+                ),
+            ));
+        }
         if !matches!(
             dst_device.memory_class,
             TelemetryMemoryClass::DeviceLocal | TelemetryMemoryClass::TransientAliased
@@ -828,6 +849,26 @@ impl GpuResourceAllocator {
             return Err(AlError::invalid_input(
                 "rhi::dma",
                 "DMA upload destination must be DeviceLocal or TransientAliased",
+            ));
+        }
+        let Some(live_dst) = self.live_placed.get(&dst_device.id) else {
+            return Err(AlError::invalid_input(
+                "rhi::dma",
+                format!(
+                    "DMA upload destination handle {} is not live",
+                    dst_device.id
+                ),
+            ));
+        };
+        if live_dst.memory_class != dst_device.memory_class
+            || live_dst.requested_bytes != dst_device.requested_bytes
+        {
+            return Err(AlError::invalid_input(
+                "rhi::dma",
+                format!(
+                    "DMA upload destination handle {} metadata mismatch",
+                    dst_device.id
+                ),
             ));
         }
         if byte_len == 0
@@ -886,6 +927,26 @@ impl GpuResourceAllocator {
                 ),
             ));
         }
+        let Some(live_dst) = self.live_dma_buffers.get(&dst_readback.id) else {
+            return Err(AlError::invalid_input(
+                "rhi::dma",
+                format!(
+                    "DMA readback destination handle {} is not live",
+                    dst_readback.id
+                ),
+            ));
+        };
+        if live_dst.memory_class != dst_readback.memory_class
+            || live_dst.size_bytes != dst_readback.size_bytes
+        {
+            return Err(AlError::invalid_input(
+                "rhi::dma",
+                format!(
+                    "DMA readback destination handle {} metadata mismatch",
+                    dst_readback.id
+                ),
+            ));
+        }
         if !matches!(
             src_device.memory_class,
             TelemetryMemoryClass::DeviceLocal | TelemetryMemoryClass::TransientAliased
@@ -893,6 +954,23 @@ impl GpuResourceAllocator {
             return Err(AlError::invalid_input(
                 "rhi::dma",
                 "DMA readback source must be DeviceLocal or TransientAliased",
+            ));
+        }
+        let Some(live_src) = self.live_placed.get(&src_device.id) else {
+            return Err(AlError::invalid_input(
+                "rhi::dma",
+                format!("DMA readback source handle {} is not live", src_device.id),
+            ));
+        };
+        if live_src.memory_class != src_device.memory_class
+            || live_src.requested_bytes != src_device.requested_bytes
+        {
+            return Err(AlError::invalid_input(
+                "rhi::dma",
+                format!(
+                    "DMA readback source handle {} metadata mismatch",
+                    src_device.id
+                ),
             ));
         }
         if byte_len == 0
@@ -1002,6 +1080,9 @@ fn compute_size_bucket(requested_bytes: u64, effective_align: u64) -> Option<u64
 }
 
 fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    if !x.is_finite() || !edge0.is_finite() || !edge1.is_finite() {
+        return 0.0;
+    }
     let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
