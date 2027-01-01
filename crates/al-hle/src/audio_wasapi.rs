@@ -1112,7 +1112,8 @@ pub mod guest_wasapi {
 
     const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
     const AUDCLNT_SHAREMODE_EXCLUSIVE: u32 = 1;
-    const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0000_2000;
+    // Audiosessiontypes.h / AudioClient.h: AUDCLNT_STREAMFLAGS_LOOPBACK = 0x00020000.
+    const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0002_0000;
     const AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY: u32 = 0x0000_0001;
     const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x0000_0002;
     const DEVICE_STATE_ACTIVE: u32 = 0x0000_0001;
@@ -1366,6 +1367,8 @@ pub mod guest_wasapi {
                 let (l, r) = if silent { (0.0, 0.0) } else { (l, r) };
                 for ch in 0..usize::from(fmt.channels) {
                     interleaved.push(match ch {
+                        // Downmix stereo to mono by averaging both channels.
+                        0 if fmt.channels == 1 => (l + r) * 0.5,
                         0 => l,
                         1 => r,
                         _ => 0.0,
@@ -1433,13 +1436,22 @@ pub mod guest_wasapi {
                 .capture_packets
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let drop_n = (ring.len() + new_packets.len()).saturating_sub(CAPTURE_RING_MAX_PACKETS);
-            for _ in 0..drop_n {
+            let total = ring.len() + new_packets.len();
+            let drop_n = total.saturating_sub(CAPTURE_RING_MAX_PACKETS);
+            let drop_old = drop_n.min(ring.len());
+            for _ in 0..drop_old {
                 ring.pop_front();
             }
+            let drop_new = drop_n - drop_old;
+            if drop_new > 0 {
+                new_packets.drain(0..drop_new);
+            }
             if drop_n > 0 {
-                for packet in &mut new_packets {
-                    packet.flags |= AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY;
+                // WASAPI reports a discontinuity on the first packet after the gap.
+                if let Some(front) = ring.front_mut() {
+                    front.flags |= AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY;
+                } else if let Some(first) = new_packets.first_mut() {
+                    first.flags |= AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY;
                 }
             }
             ring.extend(new_packets);
@@ -5198,7 +5210,7 @@ mod tests {
         use super::guest_wasapi::{IID_IAUDIO_CAPTURE_CLIENT, IID_IAUDIO_RENDER_CLIENT};
         use crate::d3d12_com::{Guid, S_OK};
 
-        const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0000_2000;
+        const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0002_0000;
         const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
 
         type FnRelease = unsafe extern "win64" fn(*mut c_void) -> u32;
@@ -5396,8 +5408,9 @@ mod tests {
 
             let mut discontinuity_packets = 0usize;
             // 40 packets were pushed into a 32-packet ring, so the first 8 were dropped.
+            // WASAPI reports the discontinuity on the first surviving packet after the gap.
             let mut expected_pos = 8 * 48u64;
-            for _ in 0..32 {
+            for i in 0..32 {
                 let mut next = 0u32;
                 assert_eq!(get_next(cap, &mut next), S_OK);
                 assert_eq!(next, 48);
@@ -5420,13 +5433,25 @@ mod tests {
                 assert_eq!(frames, next);
                 assert_eq!(dev_pos, expected_pos);
                 expected_pos += u64::from(frames);
-                if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0 {
+                let is_discontinuity = (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0;
+                if i == 0 {
+                    assert!(
+                        is_discontinuity,
+                        "first surviving packet should report the discontinuity"
+                    );
+                } else {
+                    assert!(
+                        !is_discontinuity,
+                        "only the first surviving packet should report the discontinuity"
+                    );
+                }
+                if is_discontinuity {
                     discontinuity_packets += 1;
                 }
                 assert_eq!(rel_buf(cap, frames), S_OK);
             }
             assert_eq!(expected_pos, 40 * 48);
-            assert_eq!(discontinuity_packets, 8);
+            assert_eq!(discontinuity_packets, 1);
 
             assert_eq!((vtbl_entry::<FnRelease>(cap, 2))(cap), 0);
             assert_eq!((vtbl_entry::<FnRelease>(client, 2))(client), 0);
