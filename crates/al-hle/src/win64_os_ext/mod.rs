@@ -125,6 +125,7 @@ pub mod human_cpp_batch39;
 pub mod human_cpp_batch4;
 pub mod human_cpp_batch40;
 pub mod human_cpp_batch41;
+pub mod human_cpp_batch42;
 pub mod human_cpp_batch5;
 pub mod human_cpp_batch6;
 pub mod human_cpp_batch7;
@@ -1787,6 +1788,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             .or_else(|| human_cpp_batch39::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch40::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch41::classify_export(&canonical, name))
+            .or_else(|| human_cpp_batch42::classify_export(&canonical, name))
             .or_else(|| gdiplus_vec::classify_export(&canonical, name))
             .or_else(|| wezterm_ext::classify_export(&canonical, name))
             .or_else(|| uv_ext::classify_export(&canonical, name)),
@@ -2135,6 +2137,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| human_cpp_batch39::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch40::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch41::lookup_export(&canonical, sym_name))
+                .or_else(|| human_cpp_batch42::lookup_export(&canonical, sym_name))
                 .or_else(|| wezterm_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| uv_ext::lookup_export(&canonical, sym_name))
         }
@@ -2215,7 +2218,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| gui_apps_batch13::lookup_export(&canonical, sym_name))
             .or_else(|| human_cpp_batch8::lookup_export(&canonical, sym_name))
             .or_else(|| human_cpp_batch34::lookup_export(&canonical, sym_name))
-            .or_else(|| human_cpp_batch37::lookup_export(&canonical, sym_name)),
+            .or_else(|| human_cpp_batch37::lookup_export(&canonical, sym_name))
+            .or_else(|| human_cpp_batch42::lookup_export(&canonical, sym_name)),
         "opengl32.dll" => wgl_linux_bridge::lookup_export(&canonical, sym_name)
             .or_else(|| api_set_ext::lookup_export(&canonical, sym_name))
             .or_else(|| alacritty_ext::lookup_export(&canonical, sym_name))
