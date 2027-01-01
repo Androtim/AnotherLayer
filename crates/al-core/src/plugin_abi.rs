@@ -97,6 +97,28 @@ pub type AlPluginOnGuestStartFn = unsafe extern "C" fn(image_base: u64, image_si
 /// Optional guest lifecycle exit hook invoked when guest execution finishes (ABI v2).
 pub type AlPluginOnGuestExitFn = unsafe extern "C" fn(exit_code: i32);
 
+/// Optional VFS path redirect callback (ABI v2, `VFS_OVERLAY` capability).
+///
+/// Receives a UTF-8 guest path (`guest_path_utf8`, `guest_path_len`) and a caller-owned
+/// output buffer (`out_host_path_utf8`, `out_capacity`) for a UTF-8 host path redirect.
+///
+/// Return value:
+/// - `> 0` and `<= out_capacity`: number of UTF-8 bytes written to `out_host_path_utf8`.
+/// - `0`: no redirect for this path (fall through to next plugin or built-in VFS).
+/// - `> out_capacity`: required byte length hint for a single host buffer-resize retry.
+pub type AlPluginResolveVfsPathFn = unsafe extern "C" fn(
+    guest_path_utf8: *const u8,
+    guest_path_len: usize,
+    out_host_path_utf8: *mut u8,
+    out_capacity: usize,
+) -> usize;
+
+/// Base byte size of [`AlPluginVtableV2`] before Entry #963 appended `resolve_vfs_path`.
+///
+/// Plugins compiled against the Entry #962 ABI v2 layout set `struct_size` to this value
+/// (64 bytes on 64-bit targets) and remain 100% compatible with the extended v2 vtable.
+pub const AL_PLUGIN_VTABLE_V2_BASE_SIZE: usize = offset_of!(AlPluginVtableV2, resolve_vfs_path);
+
 /// Entry point exported by every v1 dynamic plugin library.
 ///
 /// Must populate `*out_info` and `*out_vtable` and return `0` on success.
@@ -136,11 +158,21 @@ impl AlPluginCapabilities {
     pub const IMPORT_PROVIDER: Self = Self(1 << 4);
     /// Generic runtime extension / guest lifecycle hook capability (ABI v2).
     pub const RUNTIME_EXT: Self = Self(1 << 5);
+    /// Virtual filesystem path overlay / redirect capability (ABI v2).
+    pub const VFS_OVERLAY: Self = Self(1 << 6);
+    /// Opt-in import override capability allowing replacement of built-in HLE exports (ABI v2).
+    pub const IMPORT_OVERRIDE: Self = Self(1 << 7);
     /// Bitwise union of all ABI v1 capabilities.
     pub const ALL_V1: Self =
         Self(Self::UPSCALER.0 | Self::OVERLAY.0 | Self::INPUT.0 | Self::TELEMETRY.0);
     /// Bitwise union of all known capabilities across ABI v1 and v2.
-    pub const ALL: Self = Self(Self::ALL_V1.0 | Self::IMPORT_PROVIDER.0 | Self::RUNTIME_EXT.0);
+    pub const ALL: Self = Self(
+        Self::ALL_V1.0
+            | Self::IMPORT_PROVIDER.0
+            | Self::RUNTIME_EXT.0
+            | Self::VFS_OVERLAY.0
+            | Self::IMPORT_OVERRIDE.0,
+    );
 
     /// Converts raw bits to [`AlPluginCapabilities`], returning `None` if unknown bits are set.
     #[must_use]
@@ -203,6 +235,8 @@ impl AlPluginCapabilities {
             "telemetry" => Ok(Self::TELEMETRY),
             "import_provider" => Ok(Self::IMPORT_PROVIDER),
             "runtime_ext" => Ok(Self::RUNTIME_EXT),
+            "vfs_overlay" => Ok(Self::VFS_OVERLAY),
+            "import_override" => Ok(Self::IMPORT_OVERRIDE),
             other => Err(AlError::invalid_input(
                 "core::plugin_abi",
                 format!("unknown plugin capability `{other}`"),
@@ -221,6 +255,8 @@ impl AlPluginCapabilities {
             (Self::TELEMETRY, "telemetry"),
             (Self::IMPORT_PROVIDER, "import_provider"),
             (Self::RUNTIME_EXT, "runtime_ext"),
+            (Self::VFS_OVERLAY, "vfs_overlay"),
+            (Self::IMPORT_OVERRIDE, "import_override"),
         ] {
             if self.contains(flag) {
                 names.push(label);
@@ -292,6 +328,8 @@ impl fmt::Display for AlPluginCapabilities {
             (Self::TELEMETRY, "TELEMETRY"),
             (Self::IMPORT_PROVIDER, "IMPORT_PROVIDER"),
             (Self::RUNTIME_EXT, "RUNTIME_EXT"),
+            (Self::VFS_OVERLAY, "VFS_OVERLAY"),
+            (Self::IMPORT_OVERRIDE, "IMPORT_OVERRIDE"),
         ];
         let mut first = true;
         for (flag, label) in flags {
@@ -423,8 +461,9 @@ impl AlPluginVtable {
 
 /// C-ABI v2 function pointer table populated by a plugin inside `al_plugin_describe_v2`.
 ///
-/// Strictly prefix-compatible with [`AlPluginVtable`], appending `resolve_import`,
-/// `on_guest_start`, and `on_guest_exit`.
+/// Strictly prefix-compatible with [`AlPluginVtable`] and with the Entry #962 base v2 layout
+/// ([`AL_PLUGIN_VTABLE_V2_BASE_SIZE`]), appending `resolve_import`, `on_guest_start`,
+/// `on_guest_exit`, and `resolve_vfs_path`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct AlPluginVtableV2 {
@@ -436,6 +475,7 @@ pub struct AlPluginVtableV2 {
     pub resolve_import: Option<AlPluginResolveImportFn>,
     pub on_guest_start: Option<AlPluginOnGuestStartFn>,
     pub on_guest_exit: Option<AlPluginOnGuestExitFn>,
+    pub resolve_vfs_path: Option<AlPluginResolveVfsPathFn>,
 }
 
 impl AlPluginVtableV2 {
@@ -451,6 +491,7 @@ impl AlPluginVtableV2 {
             resolve_import: None,
             on_guest_start: None,
             on_guest_exit: None,
+            resolve_vfs_path: None,
         }
     }
 
@@ -466,6 +507,7 @@ impl AlPluginVtableV2 {
             resolve_import: None,
             on_guest_start: None,
             on_guest_exit: None,
+            resolve_vfs_path: None,
         }
     }
 }
@@ -513,6 +555,12 @@ const _: () = assert!(offset_of!(AlPluginVtableV2, poll_input) == 4 * size_of::<
 const _: () = assert!(offset_of!(AlPluginVtableV2, resolve_import) == 5 * size_of::<usize>());
 const _: () = assert!(offset_of!(AlPluginVtableV2, on_guest_start) == 6 * size_of::<usize>());
 const _: () = assert!(offset_of!(AlPluginVtableV2, on_guest_exit) == 7 * size_of::<usize>());
+const _: () = assert!(
+    offset_of!(AlPluginVtableV2, resolve_vfs_path)
+        == offset_of!(AlPluginVtableV2, on_guest_exit) + size_of::<usize>()
+);
+const _: () =
+    assert!(AL_PLUGIN_VTABLE_V2_BASE_SIZE == offset_of!(AlPluginVtableV2, resolve_vfs_path));
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
@@ -522,7 +570,8 @@ const _: () = {
     assert!(align_of::<AlPluginInfo>() == 8);
     assert!(size_of::<AlPluginVtable>() == 40);
     assert!(align_of::<AlPluginVtable>() == 8);
-    assert!(size_of::<AlPluginVtableV2>() == 64);
+    assert!(AL_PLUGIN_VTABLE_V2_BASE_SIZE == 64);
+    assert!(size_of::<AlPluginVtableV2>() == 72);
     assert!(align_of::<AlPluginVtableV2>() == 8);
 };
 
@@ -661,12 +710,13 @@ pub unsafe fn validate_plugin_info_and_vtable_v2(
         ));
     }
 
-    let expected_vtable_size = size_of::<AlPluginVtableV2>() as u32;
-    if vtable.struct_size != expected_vtable_size {
+    let base_vtable_size = AL_PLUGIN_VTABLE_V2_BASE_SIZE as u32;
+    let full_vtable_size = size_of::<AlPluginVtableV2>() as u32;
+    if vtable.struct_size != base_vtable_size && vtable.struct_size != full_vtable_size {
         return Err(AlError::parse(
             "core::plugin_abi",
             format!(
-                "invalid AlPluginVtableV2 struct_size {} (expected {expected_vtable_size})",
+                "invalid AlPluginVtableV2 struct_size {} (expected {base_vtable_size} or {full_vtable_size})",
                 vtable.struct_size
             ),
         ));
@@ -1609,13 +1659,16 @@ mod tests {
             ErrorKind::Unsupported
         );
 
-        // ABI v2 manifest with import_provider + runtime_ext capabilities parses cleanly.
-        let v2_json = r#"{"id":"sample-ext","name":"Sample Ext","version":"2.0.0","abi_version":2,"entry_library":"sample_ext.dll","capabilities":["import_provider","runtime_ext"]}"#;
+        // ABI v2 manifest with import_provider + runtime_ext + vfs_overlay + import_override parses cleanly.
+        let v2_json = r#"{"id":"sample-ext","name":"Sample Ext","version":"2.0.0","abi_version":2,"entry_library":"sample_ext.dll","capabilities":["import_provider","runtime_ext","vfs_overlay","import_override"]}"#;
         let v2_manifest = PluginManifest::parse_str(v2_json).expect("valid v2 manifest");
         assert_eq!(v2_manifest.abi_version, AL_PLUGIN_ABI_V2);
         assert_eq!(
             v2_manifest.capabilities,
-            AlPluginCapabilities::IMPORT_PROVIDER | AlPluginCapabilities::RUNTIME_EXT
+            AlPluginCapabilities::IMPORT_PROVIDER
+                | AlPluginCapabilities::RUNTIME_EXT
+                | AlPluginCapabilities::VFS_OVERLAY
+                | AlPluginCapabilities::IMPORT_OVERRIDE
         );
 
         // Path traversal / absolute paths / slashes in entry_library.
@@ -1751,6 +1804,7 @@ mod tests {
             resolve_import: None,
             on_guest_start: None,
             on_guest_exit: None,
+            resolve_vfs_path: None,
         };
         // SAFETY: All pointers in `info_v2` point to static C strings.
         let validated_v2 = unsafe { validate_plugin_info_and_vtable_v2(&info_v2, &vtable_v2) }
@@ -1760,5 +1814,14 @@ mod tests {
             validated_v2.capabilities,
             AlPluginCapabilities::IMPORT_PROVIDER | AlPluginCapabilities::RUNTIME_EXT
         );
+
+        // Backward compatibility: Entry #962 base v2 vtable size (64 bytes on 64-bit) still validates.
+        let mut base_vtable_v2 = vtable_v2;
+        base_vtable_v2.struct_size = AL_PLUGIN_VTABLE_V2_BASE_SIZE as u32;
+        // SAFETY: All pointers in `info_v2` point to static C strings.
+        let validated_base =
+            unsafe { validate_plugin_info_and_vtable_v2(&info_v2, &base_vtable_v2) }
+                .expect("base v2 struct_size must remain valid");
+        assert_eq!(validated_base.abi_version, AL_PLUGIN_ABI_V2);
     }
 }

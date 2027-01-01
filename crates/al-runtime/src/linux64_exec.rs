@@ -416,6 +416,16 @@ impl HleExportLookup for LinuxHleLookup<'_> {
         resolve_linux_hle_target(self.env, canonical_dll, symbol_name)
     }
 
+    fn lookup_plugin_override(
+        &self,
+        canonical_dll: &str,
+        symbol_name: Option<&str>,
+        ordinal: u16,
+    ) -> Option<u64> {
+        self.env
+            .resolve_plugin_import_override(canonical_dll, canonical_dll, symbol_name, ordinal)
+    }
+
     fn lookup_plugin_export(
         &self,
         canonical_dll: &str,
@@ -1151,6 +1161,46 @@ impl LinuxExecEnv {
             .map(Arc::clone)
     }
 
+    fn resolve_plugin_import_override(
+        &self,
+        dll_name: &str,
+        canonical_dll: &str,
+        sym_name: Option<&str>,
+        ordinal: u16,
+    ) -> Option<u64> {
+        let reg = self.plugins.as_ref()?;
+        if !reg.allow_import_override() {
+            return None;
+        }
+        if let Some((ptr, _)) = reg.resolve_import_override(dll_name, sym_name, ordinal) {
+            return Some(ptr as usize as u64);
+        }
+        if !canonical_dll.eq_ignore_ascii_case(dll_name) {
+            if let Some((ptr, _)) = reg.resolve_import_override(canonical_dll, sym_name, ordinal) {
+                return Some(ptr as usize as u64);
+            }
+        }
+        None
+    }
+
+    fn resolve_plugin_vfs_path(&self, raw: &str, alt: Option<&str>) -> Option<PathBuf> {
+        let reg = self.plugins.as_ref()?;
+        if !reg.has_vfs_overlays() {
+            return None;
+        }
+        if let Some((host, _)) = reg.resolve_vfs_path(raw) {
+            return Some(host);
+        }
+        if let Some(other) = alt {
+            if other != raw {
+                if let Some((host, _)) = reg.resolve_vfs_path(other) {
+                    return Some(host);
+                }
+            }
+        }
+        None
+    }
+
     fn resolve_plugin_import(
         &self,
         dll_name: &str,
@@ -1841,6 +1891,14 @@ fn resolve_guest_path_adaptive(
 ) -> Result<(NormalizedGuestPath, PathBuf), ()> {
     let cwd = current_guest_cwd(env);
     let norm = normalize_guest_path(&cwd, raw)?;
+    let alt_str = match &norm {
+        NormalizedGuestPath::Win32 { canonical, .. } => Some(canonical.as_str()),
+        NormalizedGuestPath::Posix(p) => Some(p.as_str()),
+        NormalizedGuestPath::DeviceNull => None,
+    };
+    if let Some(override_host) = env.resolve_plugin_vfs_path(raw, alt_str) {
+        return Ok((norm, override_host));
+    }
     let host = resolve_normalized_to_host(env, &norm);
     // Win64 runtimes such as Go's `filepath` normalize POSIX paths (`/mnt/d/...`, `/tmp/...`)
     // into single-leading-backslash form (`\mnt\d\...`, `\tmp\...`) when building sibling temp
@@ -2538,6 +2596,44 @@ fn resolve_import_address_for_linux_staged(
     mut staged_thunks: Option<&mut Vec<(String, String, u64)>>,
 ) -> Result<(u64, bool), String> {
     let canonical = canonical_module_name(desc_dll_name);
+    if env
+        .plugins
+        .as_ref()
+        .is_some_and(|reg| reg.has_import_overrides())
+    {
+        let (plugin_sym, plugin_ord) = if let Some(ord_str) = sym_name.strip_prefix('#') {
+            if let Ok(ord) = ord_str.trim().parse::<u16>() {
+                (None, ord)
+            } else {
+                (Some(sym_name), 0u16)
+            }
+        } else {
+            (Some(sym_name), 0u16)
+        };
+        if let Some(plugin_addr) =
+            env.resolve_plugin_import_override(desc_dll_name, &canonical, plugin_sym, plugin_ord)
+        {
+            let ctr = env.alloc_counter(
+                desc_dll_name,
+                sym_name,
+                ExternalSymbolBindingKind::PluginProvided,
+            );
+            let addr = emit_counter_tail_jump(thunk_arena, ctr, plugin_addr).map_err(|e| {
+                format!("thunk emission failed for `{desc_dll_name}!{sym_name}`: {e}")
+            })?;
+            if let Some(ref mut staged) = staged_thunks {
+                staged.push((canonical.clone(), sym_name.to_owned(), addr));
+            } else {
+                env.hle_thunks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert((canonical.clone(), sym_name.to_owned()), addr);
+            }
+            env.ensure_plugin_hmod(&canonical);
+            env.plugin_provided_imports.fetch_add(1, Ordering::Relaxed);
+            return Ok((addr, false));
+        }
+    }
     if is_known_crt_data_export(&canonical, sym_name) {
         if let Some(data_addr) = hle_crt_data_addr_for(env, sym_name) {
             return Ok((data_addr, true));
@@ -11118,6 +11214,19 @@ fn enumerate_pattern_entries(
         }
         None => (".".to_owned(), norm.as_str()),
     };
+    if !file_pat.contains('*') && !file_pat.contains('?') {
+        if let Some(override_host) = env.resolve_plugin_vfs_path(raw_pattern, Some(&norm)) {
+            if let Ok(meta) = fs::metadata(&override_host) {
+                return Ok(vec![al_hle::VfsFindData {
+                    file_name: file_pat.to_owned(),
+                    file_size: meta.len(),
+                    file_attributes: metadata_to_win32_attrs(&meta),
+                    creation_time_100ns: system_time_to_filetime_100ns(meta.created().ok()),
+                    last_write_time_100ns: system_time_to_filetime_100ns(meta.modified().ok()),
+                }]);
+            }
+        }
+    }
     let host_dir = resolve_linux_path(env, &dir_owned);
     let mut matches = Vec::new();
     if file_pat == "." {
@@ -25393,6 +25502,9 @@ pub(super) fn run_native_linux64(
         "C:\\".to_owned()
     };
     vfs.set_guest_cwd(&initial_guest_cwd);
+    if let Some(overlay) = plugins.as_ref().and_then(|reg| reg.vfs_overlay_resolver()) {
+        vfs.set_overlay_resolver(Some(overlay));
+    }
     let cache_dir = resolve_cache_root().join("alsc");
     let shader_cache = Arc::new(LocalShaderCache::new(&cache_dir)?);
     let d3d12_com = D3D12ComBridge::new(

@@ -164,6 +164,19 @@ pub trait HleExportLookup {
     /// `al_hle::win64_os_ext::lookup_win64_os_export`) for `(canonical_dll, symbol_name)`.
     fn lookup_direct_export(&self, canonical_dll: &str, symbol_name: &str) -> Option<u64>;
 
+    /// Optional high-priority override lookup for opt-in ABI v2 `IMPORT_OVERRIDE` plugins.
+    ///
+    /// Queried before built-in pre-emitted thunks, forwarders, and direct HLE exports when
+    /// `allow_import_override` is explicitly enabled.
+    fn lookup_plugin_override(
+        &self,
+        _canonical_dll: &str,
+        _symbol_name: Option<&str>,
+        _ordinal: u16,
+    ) -> Option<u64> {
+        None
+    }
+
     /// Optional fallback lookup for ABI v2 `IMPORT_PROVIDER` plugins.
     fn lookup_plugin_export(
         &self,
@@ -550,6 +563,23 @@ pub fn resolve_runtime_export_detailed<'a, H: HleExportLookup + ?Sized>(
                 chain.push((canon_dll.clone(), current_symbol.clone()));
                 if !visited_hle_nodes.insert((canon_dll.clone(), current_symbol.clone())) {
                     return Err(ExportResolveError::CycleDetected);
+                }
+
+                // 0. Opt-in ABI v2 `IMPORT_OVERRIDE` plugin lookup takes priority over built-in HLE.
+                let (override_sym, override_ord, override_label) = match &current_symbol {
+                    ForwardedSymbol::Name(name) => (Some(name.as_str()), 0u16, name.clone()),
+                    ForwardedSymbol::Ordinal(ord) => (None, *ord, format!("#{ord}")),
+                };
+                if let Some(addr) =
+                    hle_lookup.lookup_plugin_override(&canon_dll, override_sym, override_ord)
+                {
+                    return Ok(ResolvedRuntimeExport::SyntheticHle {
+                        canonical_dll: canon_dll,
+                        symbol_name: override_label,
+                        address: addr,
+                        hops,
+                        chain,
+                    });
                 }
 
                 // 1. Pre-emitted counter thunks on the exact synthetic DLL preserve telemetry.

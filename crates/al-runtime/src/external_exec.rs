@@ -2760,6 +2760,66 @@ mod win64_exec {
         unsafe extern "win64" fn(usize, usize, u32, *const c_void, *mut c_void) -> *mut c_void;
     type FnSwitchToFiber = unsafe extern "win64" fn(*mut c_void);
     type FnDeleteFiber = unsafe extern "win64" fn(*mut c_void);
+    type FnCreateFileW = unsafe extern "win64" fn(
+        *const u16,
+        u32,
+        u32,
+        *mut c_void,
+        u32,
+        u32,
+        *mut c_void,
+    ) -> *mut c_void;
+    type FnCreateFileA = unsafe extern "win64" fn(
+        *const u8,
+        u32,
+        u32,
+        *mut c_void,
+        u32,
+        u32,
+        *mut c_void,
+    ) -> *mut c_void;
+    type FnGetFileAttributesW = unsafe extern "win64" fn(*const u16) -> u32;
+    type FnFindFirstFileW = unsafe extern "win64" fn(*const u16, *mut c_void) -> *mut c_void;
+    type FnNtCreateFile = unsafe extern "win64" fn(
+        *mut *mut c_void,
+        u32,
+        *mut Win64ObjectAttributes,
+        *mut c_void,
+        *mut i64,
+        u32,
+        u32,
+        u32,
+        u32,
+        *mut c_void,
+        u32,
+    ) -> i32;
+    type FnNtOpenFile = unsafe extern "win64" fn(
+        *mut *mut c_void,
+        u32,
+        *mut Win64ObjectAttributes,
+        *mut c_void,
+        u32,
+        u32,
+    ) -> i32;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Win64UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Win64ObjectAttributes {
+        length: u32,
+        root_directory: *mut c_void,
+        object_name: *mut Win64UnicodeString,
+        attributes: u32,
+        security_descriptor: *mut c_void,
+        security_quality_of_service: *mut c_void,
+    }
 
     #[derive(Default)]
     struct Win64KernelProcs {
@@ -2783,12 +2843,19 @@ mod win64_exec {
         create_fiber_ex: Option<FnCreateFiberEx>,
         switch_to_fiber: Option<FnSwitchToFiber>,
         delete_fiber: Option<FnDeleteFiber>,
+        create_file_w: Option<FnCreateFileW>,
+        create_file_a: Option<FnCreateFileA>,
+        get_file_attributes_w: Option<FnGetFileAttributesW>,
+        find_first_file_w: Option<FnFindFirstFileW>,
+        nt_create_file: Option<FnNtCreateFile>,
+        nt_open_file: Option<FnNtOpenFile>,
     }
 
     impl Win64KernelProcs {
         unsafe fn load() -> Self {
             let h_kb = LoadLibraryA(c"kernelbase.dll".as_ptr().cast::<u8>());
             let h_k32 = LoadLibraryA(c"kernel32.dll".as_ptr().cast::<u8>());
+            let h_nt = LoadLibraryA(c"ntdll.dll".as_ptr().cast::<u8>());
             macro_rules! ksym {
                 ($name:expr, $ty:ty) => {{
                     let mut p = if !h_kb.is_null() {
@@ -2799,6 +2866,20 @@ mod win64_exec {
                     if p.is_null() && !h_k32.is_null() {
                         p = GetProcAddress(h_k32, $name.as_ptr().cast::<u8>());
                     }
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(std::mem::transmute::<*const c_void, $ty>(p))
+                    }
+                }};
+            }
+            macro_rules! ntsym {
+                ($name:expr, $ty:ty) => {{
+                    let p = if !h_nt.is_null() {
+                        GetProcAddress(h_nt, $name.as_ptr().cast::<u8>())
+                    } else {
+                        ptr::null()
+                    };
                     if p.is_null() {
                         None
                     } else {
@@ -2839,6 +2920,12 @@ mod win64_exec {
                 create_fiber_ex: ksym!(c"CreateFiberEx", FnCreateFiberEx),
                 switch_to_fiber: ksym!(c"SwitchToFiber", FnSwitchToFiber),
                 delete_fiber: ksym!(c"DeleteFiber", FnDeleteFiber),
+                create_file_w: ksym!(c"CreateFileW", FnCreateFileW),
+                create_file_a: ksym!(c"CreateFileA", FnCreateFileA),
+                get_file_attributes_w: ksym!(c"GetFileAttributesW", FnGetFileAttributesW),
+                find_first_file_w: ksym!(c"FindFirstFileW", FnFindFirstFileW),
+                nt_create_file: ntsym!(c"NtCreateFile", FnNtCreateFile),
+                nt_open_file: ntsym!(c"NtOpenFile", FnNtOpenFile),
             }
         }
     }
@@ -2930,6 +3017,53 @@ mod win64_exec {
                 counter,
             });
             ptr
+        }
+
+        fn resolve_plugin_import_override(
+            &self,
+            dll_name: &str,
+            canonical_dll: &str,
+            sym_name: Option<&str>,
+            ordinal: u16,
+        ) -> Option<u64> {
+            let reg = self.plugins.as_ref()?;
+            if !reg.allow_import_override() {
+                return None;
+            }
+            if let Some((ptr, _)) = reg.resolve_import_override(dll_name, sym_name, ordinal) {
+                return Some(ptr as usize as u64);
+            }
+            if !canonical_dll.eq_ignore_ascii_case(dll_name) {
+                if let Some((ptr, _)) =
+                    reg.resolve_import_override(canonical_dll, sym_name, ordinal)
+                {
+                    return Some(ptr as usize as u64);
+                }
+            }
+            None
+        }
+
+        fn has_vfs_overlays(&self) -> bool {
+            self.plugins
+                .as_ref()
+                .is_some_and(|reg| reg.has_vfs_overlays())
+        }
+
+        fn resolve_plugin_vfs_path(&self, guest_path: &str) -> Option<PathBuf> {
+            let reg = self.plugins.as_ref()?;
+            if !reg.has_vfs_overlays() {
+                return None;
+            }
+            if let Some((host, _)) = reg.resolve_vfs_path(guest_path) {
+                return Some(host);
+            }
+            let norm = guest_path.replace('\\', "/");
+            if norm != guest_path {
+                if let Some((host, _)) = reg.resolve_vfs_path(&norm) {
+                    return Some(host);
+                }
+            }
+            None
         }
 
         fn resolve_plugin_import(
@@ -3716,6 +3850,19 @@ mod win64_exec {
             .any(|&v| v == (h_module as usize as u64));
 
         if let Some(canon) = identify_hmod_canonical(&env, h_module) {
+            let (plugin_sym, plugin_ord) = if (proc_name as usize) <= 0xFFFF {
+                (None, proc_name as usize as u16)
+            } else {
+                (Some(sym_label.as_str()), 0u16)
+            };
+            if let Some(plugin_addr) =
+                env.resolve_plugin_import_override(&canon, &canon, plugin_sym, plugin_ord)
+            {
+                env.recorder
+                    .record_hle_call(&canon, &sym_label, HleCallDisposition::Handled);
+                SetLastError(0);
+                return plugin_addr as usize as *const c_void;
+            }
             if matches!(
                 canon.as_str(),
                 "d3d12.dll" | "d3d12_x.dll" | "d3d12_xs.dll" | "d3d12core.dll"
@@ -3735,11 +3882,21 @@ mod win64_exec {
                 SetLastError(0);
                 return hle_addr as usize as *const c_void;
             }
-            let (plugin_sym, plugin_ord) = if (proc_name as usize) <= 0xFFFF {
-                (None, proc_name as usize as u16)
-            } else {
-                (Some(sym_label.as_str()), 0u16)
-            };
+            if env.has_vfs_overlays() {
+                if let Some(vfs_addr) = hle_vfs_overlay_target_addr_for(&canon, &sym_label) {
+                    env.recorder
+                        .record_hle_call(&canon, &sym_label, HleCallDisposition::Handled);
+                    SetLastError(0);
+                    return vfs_addr as usize as *const c_void;
+                }
+            }
+            if !is_syn {
+                let resolved = GetProcAddress(h_module, proc_name);
+                if !resolved.is_null() {
+                    SetLastError(0);
+                    return resolved;
+                }
+            }
             if let Some(plugin_addr) =
                 env.resolve_plugin_import(&canon, &canon, plugin_sym, plugin_ord)
             {
@@ -3748,10 +3905,8 @@ mod win64_exec {
                 SetLastError(0);
                 return plugin_addr as usize as *const c_void;
             }
-            if is_syn {
-                SetLastError(ERROR_PROC_NOT_FOUND);
-                return ptr::null();
-            }
+            SetLastError(ERROR_PROC_NOT_FOUND);
+            return ptr::null();
         } else if is_syn {
             SetLastError(ERROR_PROC_NOT_FOUND);
             return ptr::null();
@@ -4515,6 +4670,272 @@ mod win64_exec {
             }
         }
         ptr::null_mut()
+    }
+
+    unsafe extern "win64" fn hle_vfs_create_file_w(
+        file_name: *const u16,
+        desired_access: u32,
+        share_mode: u32,
+        sec_attrs: *mut c_void,
+        creation_disposition: u32,
+        flags_and_attrs: u32,
+        template_file: *mut c_void,
+    ) -> *mut c_void {
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return usize::MAX as *mut c_void;
+        };
+        let Some(f) = env.kernel_procs.create_file_w else {
+            return usize::MAX as *mut c_void;
+        };
+        if let Some(raw) = read_wstr(file_name) {
+            if let Some(redirected) = env.resolve_plugin_vfs_path(&raw) {
+                let wide = to_wide_z(&redirected.to_string_lossy());
+                return f(
+                    wide.as_ptr(),
+                    desired_access,
+                    share_mode,
+                    sec_attrs,
+                    creation_disposition,
+                    flags_and_attrs,
+                    template_file,
+                );
+            }
+        }
+        f(
+            file_name,
+            desired_access,
+            share_mode,
+            sec_attrs,
+            creation_disposition,
+            flags_and_attrs,
+            template_file,
+        )
+    }
+
+    unsafe extern "win64" fn hle_vfs_create_file_a(
+        file_name: *const u8,
+        desired_access: u32,
+        share_mode: u32,
+        sec_attrs: *mut c_void,
+        creation_disposition: u32,
+        flags_and_attrs: u32,
+        template_file: *mut c_void,
+    ) -> *mut c_void {
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return usize::MAX as *mut c_void;
+        };
+        if let Some(raw) = read_cstr(file_name) {
+            if let Some(redirected) = env.resolve_plugin_vfs_path(&raw) {
+                if let Some(fw) = env.kernel_procs.create_file_w {
+                    let wide = to_wide_z(&redirected.to_string_lossy());
+                    return fw(
+                        wide.as_ptr(),
+                        desired_access,
+                        share_mode,
+                        sec_attrs,
+                        creation_disposition,
+                        flags_and_attrs,
+                        template_file,
+                    );
+                }
+            }
+        }
+        let Some(fa) = env.kernel_procs.create_file_a else {
+            return usize::MAX as *mut c_void;
+        };
+        fa(
+            file_name,
+            desired_access,
+            share_mode,
+            sec_attrs,
+            creation_disposition,
+            flags_and_attrs,
+            template_file,
+        )
+    }
+
+    unsafe extern "win64" fn hle_vfs_get_file_attributes_w(file_name: *const u16) -> u32 {
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return u32::MAX;
+        };
+        let Some(f) = env.kernel_procs.get_file_attributes_w else {
+            return u32::MAX;
+        };
+        if let Some(raw) = read_wstr(file_name) {
+            if let Some(redirected) = env.resolve_plugin_vfs_path(&raw) {
+                let wide = to_wide_z(&redirected.to_string_lossy());
+                return f(wide.as_ptr());
+            }
+        }
+        f(file_name)
+    }
+
+    unsafe extern "win64" fn hle_vfs_find_first_file_w(
+        file_name: *const u16,
+        find_file_data: *mut c_void,
+    ) -> *mut c_void {
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return usize::MAX as *mut c_void;
+        };
+        let Some(f) = env.kernel_procs.find_first_file_w else {
+            return usize::MAX as *mut c_void;
+        };
+        if let Some(raw) = read_wstr(file_name) {
+            if !raw.contains('*') && !raw.contains('?') {
+                if let Some(redirected) = env.resolve_plugin_vfs_path(&raw) {
+                    let wide = to_wide_z(&redirected.to_string_lossy());
+                    return f(wide.as_ptr(), find_file_data);
+                }
+            }
+        }
+        f(file_name, find_file_data)
+    }
+
+    unsafe fn redirect_nt_object_attributes(
+        env: &ExternalExecEnv,
+        obj_attrs: *mut Win64ObjectAttributes,
+    ) -> Option<(Vec<u16>, Win64UnicodeString, Win64ObjectAttributes)> {
+        if obj_attrs.is_null() {
+            return None;
+        }
+        let orig = *obj_attrs;
+        if orig.object_name.is_null() {
+            return None;
+        }
+        let ustr = *orig.object_name;
+        if ustr.buffer.is_null() || ustr.length == 0 {
+            return None;
+        }
+        let units = (ustr.length as usize) / 2;
+        let slice = std::slice::from_raw_parts(ustr.buffer, units);
+        let raw = String::from_utf16_lossy(slice);
+        let stripped = raw.strip_prefix(r"\??\").unwrap_or(&raw);
+        let redirected = env
+            .resolve_plugin_vfs_path(stripped)
+            .or_else(|| env.resolve_plugin_vfs_path(&raw))?;
+        let nt_str = format!(r"\??\{}", redirected.to_string_lossy().replace('/', "\\"));
+        let wide: Vec<u16> = nt_str.encode_utf16().collect();
+        let byte_len = u16::try_from(wide.len().saturating_mul(2)).ok()?;
+        let new_ustr = Win64UnicodeString {
+            length: byte_len,
+            maximum_length: byte_len,
+            buffer: ptr::null_mut(),
+        };
+        let mut new_oa = orig;
+        new_oa.root_directory = ptr::null_mut();
+        Some((wide, new_ustr, new_oa))
+    }
+
+    unsafe extern "win64" fn hle_vfs_nt_create_file(
+        file_handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *mut Win64ObjectAttributes,
+        io_status_block: *mut c_void,
+        allocation_size: *mut i64,
+        file_attributes: u32,
+        share_access: u32,
+        create_disposition: u32,
+        create_options: u32,
+        ea_buffer: *mut c_void,
+        ea_length: u32,
+    ) -> i32 {
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return -1073741823i32; // STATUS_UNSUCCESSFUL
+        };
+        let Some(f) = env.kernel_procs.nt_create_file else {
+            return -1073741823i32;
+        };
+        if let Some((mut wide, mut new_ustr, mut new_oa)) =
+            redirect_nt_object_attributes(&env, object_attributes)
+        {
+            new_ustr.buffer = wide.as_mut_ptr();
+            new_oa.object_name = &mut new_ustr;
+            return f(
+                file_handle,
+                desired_access,
+                &mut new_oa,
+                io_status_block,
+                allocation_size,
+                file_attributes,
+                share_access,
+                create_disposition,
+                create_options,
+                ea_buffer,
+                ea_length,
+            );
+        }
+        f(
+            file_handle,
+            desired_access,
+            object_attributes,
+            io_status_block,
+            allocation_size,
+            file_attributes,
+            share_access,
+            create_disposition,
+            create_options,
+            ea_buffer,
+            ea_length,
+        )
+    }
+
+    unsafe extern "win64" fn hle_vfs_nt_open_file(
+        file_handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *mut Win64ObjectAttributes,
+        io_status_block: *mut c_void,
+        share_access: u32,
+        open_options: u32,
+    ) -> i32 {
+        let Some(env) = ExternalExecEnv::get_env() else {
+            return -1073741823i32;
+        };
+        let Some(f) = env.kernel_procs.nt_open_file else {
+            return -1073741823i32;
+        };
+        if let Some((mut wide, mut new_ustr, mut new_oa)) =
+            redirect_nt_object_attributes(&env, object_attributes)
+        {
+            new_ustr.buffer = wide.as_mut_ptr();
+            new_oa.object_name = &mut new_ustr;
+            return f(
+                file_handle,
+                desired_access,
+                &mut new_oa,
+                io_status_block,
+                share_access,
+                open_options,
+            );
+        }
+        f(
+            file_handle,
+            desired_access,
+            object_attributes,
+            io_status_block,
+            share_access,
+            open_options,
+        )
+    }
+
+    fn hle_vfs_overlay_target_addr_for(canonical_dll: &str, sym: &str) -> Option<u64> {
+        let ptr_usize: usize = match (canonical_dll, sym) {
+            ("kernel32.dll" | "kernelbase.dll", "CreateFileW") => {
+                hle_vfs_create_file_w as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "CreateFileA") => {
+                hle_vfs_create_file_a as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "GetFileAttributesW") => {
+                hle_vfs_get_file_attributes_w as *const () as usize
+            }
+            ("kernel32.dll" | "kernelbase.dll", "FindFirstFileW") => {
+                hle_vfs_find_first_file_w as *const () as usize
+            }
+            ("ntdll.dll", "NtCreateFile") => hle_vfs_nt_create_file as *const () as usize,
+            ("ntdll.dll", "NtOpenFile") => hle_vfs_nt_open_file as *const () as usize,
+            _ => return None,
+        };
+        Some(ptr_usize as u64)
     }
 
     unsafe extern "win64" fn hle_create_file_mapping2(
@@ -5978,6 +6399,9 @@ mod win64_exec {
                 let _ = vfs.mount_root("T:\\", exe_dir);
             }
         }
+        if let Some(overlay) = plugins.as_ref().and_then(|reg| reg.vfs_overlay_resolver()) {
+            vfs.set_overlay_resolver(Some(overlay));
+        }
         let cache_dir = resolve_cache_root().join("alsc");
         let shader_cache = Arc::new(LocalShaderCache::new(&cache_dir)?);
         let d3d12_com = D3D12ComBridge::new(
@@ -6337,6 +6761,34 @@ mod win64_exec {
                         )
                     })?;
 
+                    let (plugin_sym, plugin_ord) = match sym {
+                        ImportSymbol::ByName { name, .. } => (Some(name.as_str()), 0u16),
+                        ImportSymbol::ByOrdinal(ord) => (None, *ord),
+                    };
+                    if let Some(plugin_addr) = env.resolve_plugin_import_override(
+                        &desc.dll_name,
+                        &canonical,
+                        plugin_sym,
+                        plugin_ord,
+                    ) {
+                        let ctr = env.alloc_counter(
+                            &desc.dll_name,
+                            &sym_name,
+                            ExternalSymbolBindingKind::PluginProvided,
+                        );
+                        let addr = emit_counter_tail_jump(&mut thunk_arena, ctr, plugin_addr)?;
+                        env.ensure_plugin_hmod(&canonical);
+                        if let Some(dll_audit) = inspection.per_dll.get_mut(desc_idx) {
+                            if let Some(sb) = dll_audit.symbols.get_mut(sym_idx) {
+                                sb.kind = ExternalSymbolBindingKind::PluginProvided;
+                            }
+                        }
+                        slot_dst.copy_from_slice(&addr.to_le_bytes());
+                        resolved_total += 1;
+                        plugin_provided_imports += 1;
+                        continue;
+                    }
+
                     if let Some(hle_addr) = env.hle_thunk_for(&canonical, &sym_name) {
                         slot_dst.copy_from_slice(&hle_addr.to_le_bytes());
                         resolved_total += 1;
@@ -6344,6 +6796,11 @@ mod win64_exec {
                     }
                     if let Some(target) =
                         hle_target_addr_for(&canonical, &sym_name, config.host_dx_passthrough)
+                            .or_else(|| {
+                                env.has_vfs_overlays()
+                                    .then(|| hle_vfs_overlay_target_addr_for(&canonical, &sym_name))
+                                    .flatten()
+                            })
                     {
                         let ctr = env.alloc_counter(
                             &desc.dll_name,

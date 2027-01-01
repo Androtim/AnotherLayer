@@ -35,7 +35,7 @@ use al_rhi::{
     SwapchainDemoConfig, VulkanDevice,
 };
 use al_runtime::plugin_loader::{
-    discover_manifests, PluginLoadReport, PluginRegistry, DEFAULT_PLUGINS_DIR,
+    discover_manifests, PluginLoadConfig, PluginLoadReport, PluginRegistry, DEFAULT_PLUGINS_DIR,
 };
 use al_runtime::{
     bind_and_prepare_pe64, execute_external_pe64_file_with_plugins, inspect_external_pe64_file,
@@ -91,6 +91,7 @@ Optional Host Modifiers (standalone or combined with --exec / --self-test* / --d
   --enable-plugins                             Enable opt-in plugin discovery and loading (default dir: ./plugins; disabled by default)
   --plugins-dir <dir>                          Override plugin scan directory (requires --enable-plugins)
   --plugins-strict                             Fail fast if any enabled plugin fails validation, SHA-256 check, or init (requires --enable-plugins)
+  --plugins-allow-override                     Allow ABI v2 IMPORT_OVERRIDE plugins to override built-in HLE exports (default: off; requires --enable-plugins)
   --prewarm-manifest <path.alpw>               Load and validate an ALPW pipeline warm-up manifest at startup";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +176,7 @@ struct ParsedCli {
     command: CliCommand,
     host_options: RuntimeHostOptions,
     plugins_strict: bool,
+    plugins_allow_override: bool,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -197,6 +199,7 @@ where
             command: CliCommand::Help,
             host_options: RuntimeHostOptions::default(),
             plugins_strict: false,
+            plugins_allow_override: false,
         });
     }
 
@@ -220,6 +223,7 @@ where
     let mut max_frames: Option<u64> = None;
     let mut enable_plugins = false;
     let mut plugins_strict = false;
+    let mut plugins_allow_override = false;
     let mut plugins_dir: Option<PathBuf> = None;
     let mut prewarm_manifest: Option<PathBuf> = None;
 
@@ -230,6 +234,7 @@ where
                     command: CliCommand::Help,
                     host_options: RuntimeHostOptions::default(),
                     plugins_strict: false,
+                    plugins_allow_override: false,
                 });
             }
             "--doctor" => {
@@ -506,6 +511,10 @@ where
                 plugins_strict = true;
                 i += 1;
             }
+            "--plugins-allow-override" => {
+                plugins_allow_override = true;
+                i += 1;
+            }
             "--list-plugins" => {
                 if cmd.is_some() {
                     return Err("specify only one command mode".to_owned());
@@ -562,6 +571,12 @@ where
     if !enable_plugins && plugins_strict {
         return Err(
             "--plugins-strict requires --enable-plugins (plugins are disabled by default)"
+                .to_owned(),
+        );
+    }
+    if !enable_plugins && plugins_allow_override {
+        return Err(
+            "--plugins-allow-override requires --enable-plugins (plugins are disabled by default)"
                 .to_owned(),
         );
     }
@@ -825,6 +840,7 @@ where
         command: resolved_cmd,
         host_options,
         plugins_strict,
+        plugins_allow_override,
     })
 }
 
@@ -3490,6 +3506,7 @@ struct LivePluginSession {
 fn start_live_plugins(
     options: &RuntimeHostOptions,
     strict: bool,
+    allow_override: bool,
     json_stdout: bool,
 ) -> Result<Option<LivePluginSession>, String> {
     if !options.enable_plugins {
@@ -3506,10 +3523,12 @@ fn start_live_plugins(
         plugin_host_log_stdout
     };
     let host_services = AlHostServices::new(HOST_VERSION_CSTR, Some(log_fn));
-    let policy = PluginPolicy::opt_in_default().with_require_sha256(strict);
+    let load_config = PluginLoadConfig::opt_in_default()
+        .with_require_sha256(strict)
+        .with_allow_import_override(allow_override);
 
     let (mut registry, report) =
-        match PluginRegistry::discover_and_load(dir, &policy, host_services) {
+        match PluginRegistry::discover_and_load_with_config(dir, &load_config, host_services) {
             Ok(pair) => pair,
             Err(err) => {
                 if strict {
@@ -3630,15 +3649,19 @@ fn main() -> ExitCode {
         }
     }
 
-    let mut live_plugins =
-        match start_live_plugins(&parsed.host_options, parsed.plugins_strict, json_stdout) {
-            Ok(session) => session,
-            Err(err) => {
-                eprintln!("al-run {err}");
-                let _ = host_session.finish();
-                return ExitCode::FAILURE;
-            }
-        };
+    let mut live_plugins = match start_live_plugins(
+        &parsed.host_options,
+        parsed.plugins_strict,
+        parsed.plugins_allow_override,
+        json_stdout,
+    ) {
+        Ok(session) => session,
+        Err(err) => {
+            eprintln!("al-run {err}");
+            let _ = host_session.finish();
+            return ExitCode::FAILURE;
+        }
+    };
     let plugins_ref = live_plugins
         .as_ref()
         .map(|session| session.registry.as_ref());
@@ -4145,12 +4168,12 @@ mod tests {
             prewarm_save_on_shutdown: false,
         };
         assert!(
-            start_live_plugins(&traversal_opts, false, false)
+            start_live_plugins(&traversal_opts, false, false, false)
                 .expect("disabled mode skips FS validation")
                 .is_none(),
             "disabled plugins must never touch filesystem or load registry"
         );
-        assert!(start_live_plugins(&traversal_opts, true, false)
+        assert!(start_live_plugins(&traversal_opts, true, false, false)
             .expect("disabled mode ignores strict flag when plugins disabled")
             .is_none());
         dispatch_completed_frames(None, 300, 16_667);
@@ -4321,7 +4344,7 @@ pub unsafe extern "C" fn al_plugin_describe_v1(
         assert!(format_plugin_info_output(&opts, "03-badsha").is_err());
 
         // Non-strict mode skips badsha cleanly, dispatches frame_end, and shuts down in reverse order.
-        let mut session = start_live_plugins(&opts, false, false)
+        let mut session = start_live_plugins(&opts, false, false, false)
             .expect("non-strict startup succeeds despite rejected plugin")
             .expect("live plugin session active");
         assert_eq!(session.registry.len(), 2);
@@ -4350,7 +4373,7 @@ pub unsafe extern "C" fn al_plugin_describe_v1(
 
         // Strict mode fails fast AND cleanly shuts down already-initialized plugins in reverse order.
         let _ = fs::remove_file(&marker_log);
-        let strict_err = match start_live_plugins(&opts, true, false) {
+        let strict_err = match start_live_plugins(&opts, true, false, false) {
             Ok(_) => panic!("strict mode must reject failed plugins"),
             Err(err) => err,
         };

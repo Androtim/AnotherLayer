@@ -23,6 +23,69 @@ use std::path::{Component, Path, PathBuf};
 /// Default directory inspected when `--enable-plugins` is passed without `--plugins-dir`.
 pub const DEFAULT_PLUGINS_DIR: &str = "./plugins";
 
+/// Maximum UTF-8 byte length accepted from a `VFS_OVERLAY` plugin redirect callback.
+const MAX_VFS_OVERLAY_PATH_BYTES: usize = 32_768;
+
+/// Configuration governing opt-in dynamic plugin discovery and loading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginLoadConfig {
+    /// Policy governing opt-in activation, SHA-256 verification, size caps, and capabilities.
+    pub policy: PluginPolicy,
+    /// When `true`, ABI v2 plugins declaring both `IMPORT_PROVIDER` and `IMPORT_OVERRIDE`
+    /// are queried BEFORE built-in HLE / host exports during PE64 static IAT patching and
+    /// dynamic `GetProcAddress` forwarding. Strictly `false` by default for safety.
+    pub allow_import_override: bool,
+}
+
+impl PluginLoadConfig {
+    /// Default restrictive configuration with plugin loading and import overrides disabled.
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            policy: PluginPolicy::disabled(),
+            allow_import_override: false,
+        }
+    }
+
+    /// Explicit opt-in configuration with import overrides still disabled by default.
+    #[must_use]
+    pub const fn opt_in_default() -> Self {
+        Self {
+            policy: PluginPolicy::opt_in_default(),
+            allow_import_override: false,
+        }
+    }
+
+    /// Wraps an existing [`PluginPolicy`] with `allow_import_override` set to `false`.
+    #[must_use]
+    pub const fn from_policy(policy: PluginPolicy) -> Self {
+        Self {
+            policy,
+            allow_import_override: false,
+        }
+    }
+
+    /// Enables or disables strict SHA-256 manifest enforcement.
+    #[must_use]
+    pub const fn with_require_sha256(mut self, require_sha256: bool) -> Self {
+        self.policy = self.policy.with_require_sha256(require_sha256);
+        self
+    }
+
+    /// Enables or disables opt-in `IMPORT_OVERRIDE` priority ahead of built-in HLE exports.
+    #[must_use]
+    pub const fn with_allow_import_override(mut self, allow_import_override: bool) -> Self {
+        self.allow_import_override = allow_import_override;
+        self
+    }
+}
+
+impl Default for PluginLoadConfig {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
 /// Validated `plugins/<plugin-id>/plugin.json` manifest and resolved library candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredPlugin {
@@ -182,14 +245,26 @@ impl PluginLoadReport {
         let dir_note = if self.dir_exists { "" } else { ", missing" };
         let mut out = String::new();
         let ip_count = registry.import_provider_count();
-        let ip_note = if ip_count > 0 {
-            format!(", {ip_count} import_provider")
-        } else {
-            String::new()
-        };
+        let vfs_count = registry.vfs_overlay_count();
+        let ov_count = registry.import_override_count();
+        let mut extra_notes = String::new();
+        if ip_count > 0 {
+            let _ = write!(extra_notes, ", {ip_count} import_provider");
+        }
+        if vfs_count > 0 {
+            let _ = write!(extra_notes, ", {vfs_count} vfs_overlay");
+        }
+        if ov_count > 0 {
+            let mode = if registry.allow_import_override() {
+                "on"
+            } else {
+                "off"
+            };
+            let _ = write!(extra_notes, ", {ov_count} import_override({mode})");
+        }
         let _ = writeln!(
             out,
-            "Plugins: enabled (dir={}{dir_note}; {} active, {} disabled-in-manifest, {} rejected{ip_note})",
+            "Plugins: enabled (dir={}{dir_note}; {} active, {} disabled-in-manifest, {} rejected{extra_notes})",
             self.plugins_dir.display(),
             registry.len(),
             self.skipped_disabled.len(),
@@ -554,6 +629,7 @@ fn inspect_plugin_subdir(
 /// Registry owning active dynamic plugins, shutting them down in reverse load order on `Drop`.
 pub struct PluginRegistry {
     host_services: AlHostServices,
+    allow_import_override: bool,
     plugins: Vec<LoadedPlugin>,
 }
 
@@ -569,6 +645,8 @@ impl fmt::Debug for PluginRegistry {
         f.debug_struct("PluginRegistry")
             .field("active_count", &self.plugins.len())
             .field("import_providers", &self.import_provider_count())
+            .field("vfs_overlays", &self.vfs_overlay_count())
+            .field("allow_import_override", &self.allow_import_override)
             .field("ids", &ids)
             .finish()
     }
@@ -580,6 +658,7 @@ impl PluginRegistry {
     pub fn empty() -> Self {
         Self {
             host_services: AlHostServices::default(),
+            allow_import_override: false,
             plugins: Vec::new(),
         }
     }
@@ -589,8 +668,27 @@ impl PluginRegistry {
     pub const fn with_host_services(host_services: AlHostServices) -> Self {
         Self {
             host_services,
+            allow_import_override: false,
             plugins: Vec::new(),
         }
+    }
+
+    /// Returns whether opt-in `IMPORT_OVERRIDE` priority ahead of built-in HLE exports is enabled.
+    #[must_use]
+    pub const fn allow_import_override(&self) -> bool {
+        self.allow_import_override
+    }
+
+    /// Enables or disables opt-in `IMPORT_OVERRIDE` priority ahead of built-in HLE exports.
+    pub fn set_allow_import_override(&mut self, allow: bool) {
+        self.allow_import_override = allow;
+    }
+
+    /// Builder-style setter for `allow_import_override`.
+    #[must_use]
+    pub const fn with_allow_import_override(mut self, allow: bool) -> Self {
+        self.allow_import_override = allow;
+        self
     }
 
     /// Discovers manifests under `plugins_dir` and loads all valid plugins when `policy.enabled`
@@ -603,9 +701,23 @@ impl PluginRegistry {
         policy: &PluginPolicy,
         host_services: AlHostServices,
     ) -> Result<(Self, PluginLoadReport), AlError> {
+        let config = PluginLoadConfig::from_policy(policy.clone());
+        Self::discover_and_load_with_config(plugins_dir, &config, host_services)
+    }
+
+    /// Discovers manifests under `plugins_dir` and loads all valid plugins using `config`.
+    ///
+    /// Applies `config.allow_import_override` to the resulting [`PluginRegistry`].
+    pub fn discover_and_load_with_config(
+        plugins_dir: &Path,
+        config: &PluginLoadConfig,
+        host_services: AlHostServices,
+    ) -> Result<(Self, PluginLoadReport), AlError> {
+        let policy = &config.policy;
         if !policy.enabled {
             return Ok((
-                Self::with_host_services(host_services),
+                Self::with_host_services(host_services)
+                    .with_allow_import_override(config.allow_import_override),
                 PluginLoadReport {
                     enabled: false,
                     plugins_dir: plugins_dir.to_path_buf(),
@@ -617,7 +729,8 @@ impl PluginRegistry {
         }
 
         let discovery = discover_manifests(plugins_dir, policy)?;
-        let mut registry = Self::with_host_services(host_services);
+        let mut registry = Self::with_host_services(host_services)
+            .with_allow_import_override(config.allow_import_override);
         let mut rejected = discovery.rejected;
 
         for item in &discovery.discovered {
@@ -814,6 +927,9 @@ impl PluginRegistry {
                         .map_err(|err| {
                             ManifestRejectionReason::AbiValidationFailed(err.message().to_owned())
                         })?;
+                if (raw_vtable_v2.struct_size as usize) < std::mem::size_of::<AlPluginVtableV2>() {
+                    raw_vtable_v2.resolve_vfs_path = None;
+                }
                 (abi_info, raw_vtable_v2)
             }
             other => {
@@ -984,6 +1100,185 @@ impl PluginRegistry {
         self.import_provider_count() > 0
     }
 
+    /// Returns the number of loaded plugins that declare both `IMPORT_PROVIDER` and
+    /// `IMPORT_OVERRIDE` with a non-null `resolve_import` callback.
+    #[must_use]
+    pub fn import_override_count(&self) -> usize {
+        self.plugins
+            .iter()
+            .filter(|p| {
+                let caps = p.info.effective_capabilities();
+                caps.contains(AlPluginCapabilities::IMPORT_PROVIDER)
+                    && caps.contains(AlPluginCapabilities::IMPORT_OVERRIDE)
+                    && p.vtable.resolve_import.is_some()
+            })
+            .count()
+    }
+
+    /// Returns `true` when `allow_import_override` is enabled and at least one active plugin
+    /// provides an `IMPORT_OVERRIDE` hook.
+    #[must_use]
+    pub fn has_import_overrides(&self) -> bool {
+        self.allow_import_override && self.import_override_count() > 0
+    }
+
+    /// Returns the number of loaded plugins that provide a live `VFS_OVERLAY` callback.
+    #[must_use]
+    pub fn vfs_overlay_count(&self) -> usize {
+        self.plugins
+            .iter()
+            .filter(|p| {
+                p.info
+                    .effective_capabilities()
+                    .contains(AlPluginCapabilities::VFS_OVERLAY)
+                    && p.vtable.resolve_vfs_path.is_some()
+            })
+            .count()
+    }
+
+    /// Returns `true` when at least one active plugin exports a live `VFS_OVERLAY` callback.
+    #[must_use]
+    pub fn has_vfs_overlays(&self) -> bool {
+        self.vfs_overlay_count() > 0
+    }
+
+    /// Queries enabled `VFS_OVERLAY` plugins in load order to redirect a guest path to an
+    /// alternate host file path.
+    ///
+    /// Returns `Some((redirected_host_path, plugin_id))` from the first plugin that returns a
+    /// valid non-empty UTF-8 redirect path without `..` parent traversal or NUL bytes.
+    #[must_use]
+    pub fn resolve_vfs_path(&self, guest_path: &str) -> Option<(PathBuf, &str)> {
+        if guest_path.is_empty() || guest_path.contains('\0') {
+            return None;
+        }
+        let guest_bytes = guest_path.as_bytes();
+        let mut buf = Vec::new();
+        for plugin in &self.plugins {
+            if !plugin
+                .info
+                .effective_capabilities()
+                .contains(AlPluginCapabilities::VFS_OVERLAY)
+            {
+                continue;
+            }
+            let Some(resolve_fn) = plugin.vtable.resolve_vfs_path else {
+                continue;
+            };
+            if buf.len() < 1024 {
+                buf.resize(1024, 0u8);
+            }
+            // SAFETY: `plugin.library` stays mapped while `&self` is borrowed; `guest_bytes`
+            // and `buf` remain valid for the duration of the synchronous FFI call.
+            let mut written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                resolve_fn(
+                    guest_bytes.as_ptr(),
+                    guest_bytes.len(),
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                )
+            }))
+            .unwrap_or(0);
+            if written == 0 {
+                continue;
+            }
+            if written > buf.len() {
+                if written > MAX_VFS_OVERLAY_PATH_BYTES {
+                    continue;
+                }
+                buf.resize(written, 0u8);
+                written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                    resolve_fn(
+                        guest_bytes.as_ptr(),
+                        guest_bytes.len(),
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                    )
+                }))
+                .unwrap_or(0);
+                if written == 0 || written > buf.len() {
+                    continue;
+                }
+            }
+            let Ok(raw_str) = std::str::from_utf8(&buf[..written]) else {
+                continue;
+            };
+            let cleaned = raw_str.trim_end_matches('\0');
+            if cleaned.trim().is_empty() || cleaned.contains('\0') {
+                continue;
+            }
+            let candidate = PathBuf::from(cleaned);
+            if has_parent_dir_traversal(&candidate) {
+                continue;
+            }
+            return Some((candidate, plugin.info.id.as_str()));
+        }
+        None
+    }
+
+    /// Builds an `al_hle::VfsOverlayResolver` backed by this registry when at least one
+    /// `VFS_OVERLAY` plugin is active, or returns `None` (zero overhead) otherwise.
+    #[must_use]
+    pub fn vfs_overlay_resolver(self: &std::sync::Arc<Self>) -> Option<al_hle::VfsOverlayResolver> {
+        if !self.has_vfs_overlays() {
+            return None;
+        }
+        let reg = std::sync::Arc::clone(self);
+        Some(std::sync::Arc::new(move |guest_path: &str| {
+            reg.resolve_vfs_path(guest_path)
+                .map(|(host_path, _)| host_path)
+        }))
+    }
+
+    /// Queries opt-in `IMPORT_OVERRIDE` plugins in load order for a Win64-ABI function pointer
+    /// matching `(dll_name, sym_name, ordinal)` BEFORE built-in HLE exports.
+    ///
+    /// Strictly returns `None` when `self.allow_import_override` is `false`.
+    #[must_use]
+    pub fn resolve_import_override(
+        &self,
+        dll_name: &str,
+        sym_name: Option<&str>,
+        ordinal: u16,
+    ) -> Option<(*const std::ffi::c_void, &str)> {
+        if !self.allow_import_override {
+            return None;
+        }
+        let dll_bytes = dll_name.as_bytes();
+        let (sym_ptr, sym_len) = match sym_name {
+            Some(s) if !s.is_empty() => (s.as_bytes().as_ptr(), s.len()),
+            _ => (std::ptr::null(), 0usize),
+        };
+        for plugin in &self.plugins {
+            let caps = plugin.info.effective_capabilities();
+            if !caps.contains(AlPluginCapabilities::IMPORT_PROVIDER)
+                || !caps.contains(AlPluginCapabilities::IMPORT_OVERRIDE)
+            {
+                continue;
+            }
+            let Some(resolve_fn) = plugin.vtable.resolve_import else {
+                continue;
+            };
+            // SAFETY: `plugin.library` stays mapped while `&self` is borrowed; `dll_bytes` and
+            // `sym_ptr` remain valid for the duration of the synchronous FFI call.
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                resolve_fn(
+                    dll_bytes.as_ptr(),
+                    dll_bytes.len(),
+                    sym_ptr,
+                    sym_len,
+                    ordinal,
+                )
+            }));
+            if let Ok(ptr) = res {
+                if !ptr.is_null() {
+                    return Some((ptr, plugin.info.id.as_str()));
+                }
+            }
+        }
+        None
+    }
+
     /// Queries enabled `IMPORT_PROVIDER` plugins in load order for a Win64-ABI function pointer
     /// matching `(dll_name, sym_name, ordinal)`.
     ///
@@ -1038,8 +1333,10 @@ impl PluginRegistry {
     /// C-ABI descriptor receive `on_guest_start`.
     #[must_use]
     pub fn dispatch_guest_start(&self, image_base: u64, image_size: u64) -> Vec<(&str, i32)> {
-        const GUEST_LIFECYCLE_CAPS: AlPluginCapabilities =
-            AlPluginCapabilities::IMPORT_PROVIDER.union(AlPluginCapabilities::RUNTIME_EXT);
+        const GUEST_LIFECYCLE_CAPS: AlPluginCapabilities = AlPluginCapabilities::IMPORT_PROVIDER
+            .union(AlPluginCapabilities::RUNTIME_EXT)
+            .union(AlPluginCapabilities::VFS_OVERLAY)
+            .union(AlPluginCapabilities::IMPORT_OVERRIDE);
         let mut results = Vec::new();
         for plugin in &self.plugins {
             if !plugin
@@ -1065,8 +1362,10 @@ impl PluginRegistry {
     /// Invokes optional ABI v2 `on_guest_exit` hooks in reverse load order when guest execution
     /// finishes.
     pub fn dispatch_guest_exit(&self, exit_code: i32) {
-        const GUEST_LIFECYCLE_CAPS: AlPluginCapabilities =
-            AlPluginCapabilities::IMPORT_PROVIDER.union(AlPluginCapabilities::RUNTIME_EXT);
+        const GUEST_LIFECYCLE_CAPS: AlPluginCapabilities = AlPluginCapabilities::IMPORT_PROVIDER
+            .union(AlPluginCapabilities::RUNTIME_EXT)
+            .union(AlPluginCapabilities::VFS_OVERLAY)
+            .union(AlPluginCapabilities::IMPORT_OVERRIDE);
         for plugin in self.plugins.iter().rev() {
             if !plugin
                 .info

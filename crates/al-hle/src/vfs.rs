@@ -171,14 +171,30 @@ struct FindEnumeratorState {
     cursor: usize,
 }
 
+/// Optional host-side VFS path overlay callback (e.g. wired from ABI v2 `VFS_OVERLAY` plugins).
+///
+/// Receives a guest path string and returns `Some(host_path)` to transparently redirect reads
+/// and opens to an alternate host file, or `None` to fall through to normal mounted VFS roots.
+pub type VfsOverlayResolver = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
+
 /// Thread-safe sandboxed Virtual Filesystem router and open file handle table.
-#[derive(Debug)]
 pub struct VfsRouter {
     mounts: RwLock<Vec<VfsMount>>,
     handles: Mutex<BTreeMap<u64, Arc<Mutex<VfsOpenFile>>>>,
     find_handles: Mutex<BTreeMap<u64, FindEnumeratorState>>,
     guest_cwd: RwLock<Option<String>>,
+    overlay_resolver: RwLock<Option<VfsOverlayResolver>>,
     next_handle: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for VfsRouter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VfsRouter")
+            .field("mount_count", &self.mount_count())
+            .field("open_handle_count", &self.open_handle_count())
+            .field("has_overlay_resolver", &self.has_overlay_resolver())
+            .finish()
+    }
 }
 
 impl Default for VfsRouter {
@@ -196,8 +212,50 @@ impl VfsRouter {
             handles: Mutex::new(BTreeMap::new()),
             find_handles: Mutex::new(BTreeMap::new()),
             guest_cwd: RwLock::new(None),
+            overlay_resolver: RwLock::new(None),
             next_handle,
         }
+    }
+
+    /// Attaches or clears an optional VFS overlay path resolver (for `VFS_OVERLAY` plugins).
+    pub fn set_overlay_resolver(&self, resolver: Option<VfsOverlayResolver>) {
+        let mut slot = self
+            .overlay_resolver
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = resolver;
+    }
+
+    /// Returns `true` when a VFS overlay path resolver is currently attached.
+    #[must_use]
+    pub fn has_overlay_resolver(&self) -> bool {
+        self.overlay_resolver
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Queries the attached VFS overlay resolver (if any), rejecting empty, NUL-containing,
+    /// or `..`-traversing redirected paths.
+    #[must_use]
+    pub fn resolve_overlay_path(&self, guest_path: &str) -> Option<PathBuf> {
+        let resolver = self
+            .overlay_resolver
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        let redirected = resolver(guest_path)?;
+        let raw = redirected.to_string_lossy();
+        if raw.trim().is_empty()
+            || raw.len() > MAX_VFS_PATH_LEN
+            || raw.contains('\0')
+            || redirected
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return None;
+        }
+        Some(redirected)
     }
 
     /// Records the guest's current working directory so relative guest paths can resolve
@@ -395,6 +453,37 @@ impl VfsRouter {
                 }
             }
         }
+        // Reject guest traversal segments before consulting any VFS overlay plugin.
+        for seg in normalized.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg.trim_matches(['.', ' ']).is_empty() || seg.trim_matches(' ') == ".." {
+                return Err(AlError::new(
+                    ErrorKind::PolicyViolation,
+                    "hle::vfs",
+                    format!("path traversal segment rejected in `{guest_path}`"),
+                ));
+            }
+        }
+
+        if let Some(override_host) = self.resolve_overlay_path(guest_path).or_else(|| {
+            (normalized != guest_path)
+                .then(|| self.resolve_overlay_path(&normalized))
+                .flatten()
+        }) {
+            let resolved_target = if override_host.exists() {
+                fs::canonicalize(&override_host).unwrap_or(override_host)
+            } else {
+                override_host
+            };
+            let root = resolved_target
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| resolved_target.clone());
+            return Ok((root, resolved_target));
+        }
+
         let mounts = self
             .mounts
             .read()
@@ -806,6 +895,46 @@ impl VfsRouter {
             "FindFirstFileA"
         };
         let (dir_guest, file_pattern) = split_guest_dir_and_pattern(guest_pattern)?;
+        if !file_pattern.contains('*') && !file_pattern.contains('?') {
+            if let Some(override_host) = self.resolve_overlay_path(guest_pattern) {
+                if let Ok(meta) = fs::metadata(&override_host) {
+                    let attr = metadata_to_attr_data(&meta);
+                    let first = VfsFindData {
+                        file_name: file_pattern,
+                        file_size: attr.file_size,
+                        file_attributes: attr.file_attributes,
+                        creation_time_100ns: attr.creation_time_100ns,
+                        last_write_time_100ns: attr.last_write_time_100ns,
+                    };
+                    recorder.record_hle_call("KERNEL32.dll", sym, HleCallDisposition::Handled);
+                    let handle_id = {
+                        let mut find_handles = self
+                            .find_handles
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if find_handles.len() >= MAX_VFS_FIND_HANDLES {
+                            return Err(AlError::new(
+                                ErrorKind::PolicyViolation,
+                                "hle::vfs",
+                                format!(
+                                    "open VFS find handle cap ({MAX_VFS_FIND_HANDLES}) reached"
+                                ),
+                            ));
+                        }
+                        let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
+                        find_handles.insert(
+                            id,
+                            FindEnumeratorState {
+                                entries: vec![first.clone()],
+                                cursor: 1,
+                            },
+                        );
+                        id
+                    };
+                    return Ok(Some((VfsFindHandle(handle_id), first)));
+                }
+            }
+        }
         let (host_root, host_dir) = self.resolve_guest_path(&dir_guest)?;
 
         if !host_dir.is_dir() {
