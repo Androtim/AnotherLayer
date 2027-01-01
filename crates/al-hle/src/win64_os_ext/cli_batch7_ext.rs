@@ -3346,8 +3346,11 @@ fn nt_timeout_to_ms(timeout: *const i64) -> Option<u32> {
     }
     // SAFETY: Validated readable `timeout`.
     let val = unsafe { ptr::read_unaligned(timeout) };
-    if val <= 0 {
-        let ms = ((-val) / 10_000).clamp(0, i64::from(u32::MAX - 1)) as u32;
+    if val == i64::MIN {
+        // Windows NT treats `LARGE_INTEGER::QuadPart == i64::MIN` as an infinite relative wait.
+        None
+    } else if val <= 0 {
+        let ms = (val.unsigned_abs() / 10_000).min(u64::from(u32::MAX - 1)) as u32;
         Some(ms)
     } else {
         Some(0)
@@ -5979,5 +5982,18 @@ mod tests {
         os_ext.uv_ext.reset();
         os_ext.cli_batch7_ext.reset();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nt_timeout_to_ms_handles_i64_min_without_overflow() {
+        let inf = i64::MIN;
+        assert_eq!(nt_timeout_to_ms(&inf), None);
+        let rel_50ms = -500_000i64;
+        assert_eq!(nt_timeout_to_ms(&rel_50ms), Some(50));
+        let zero = 0i64;
+        assert_eq!(nt_timeout_to_ms(&zero), Some(0));
+        let abs = 123_456i64;
+        assert_eq!(nt_timeout_to_ms(&abs), Some(0));
+        assert_eq!(nt_timeout_to_ms(ptr::null()), None);
     }
 }
