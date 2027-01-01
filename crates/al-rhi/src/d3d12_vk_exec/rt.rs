@@ -1891,18 +1891,10 @@ impl D3d12VkExecutor {
             } => {
                 let n = (*instance_count).max(1);
                 let byte_len = (n as usize) * 64;
-                let (inst_mem, inst_mem_off, inst_host, inst_buf, inst_buf_size) = self
+                let (inst_host, inst_buf, inst_buf_size) = self
                     .buffers
                     .get(instance_buf_id)
-                    .map(|b| {
-                        (
-                            b.memory,
-                            b.memory_offset,
-                            b.host_visible,
-                            b.buffer,
-                            b.size_bytes,
-                        )
-                    })
+                    .map(|b| (b.host_visible, b.buffer, b.size_bytes))
                     .ok_or_else(|| {
                         AlError::invalid_input(
                             "rhi::d3d12_vk_exec",
@@ -1911,32 +1903,22 @@ impl D3d12VkExecutor {
                     })?;
 
                 let inst_bda = if inst_host && !instance_blas_targets.is_empty() {
-                    let dfns = self.vk_dev.device_fns();
-                    let dev = self.vk_dev.vk_device();
                     let mut raw_bytes = vec![0u8; byte_len];
                     let avail = inst_buf_size.saturating_sub(*instance_buf_offset) as usize;
                     let copy_len = avail.min(byte_len);
-                    let mut mapped: *mut c_void = ptr::null_mut();
-                    if copy_len > 0
-                        && unsafe {
-                            (dfns.map_memory)(
-                                dev,
-                                inst_mem,
-                                inst_mem_off + *instance_buf_offset,
-                                copy_len as u64,
-                                0,
-                                &mut mapped,
-                            )
-                        } == VK_SUCCESS
-                    {
-                        unsafe {
-                            ptr::copy_nonoverlapping(
-                                mapped.cast::<u8>(),
-                                raw_bytes.as_mut_ptr(),
-                                copy_len,
-                            );
-                            (dfns.unmap_memory)(dev, inst_mem);
-                        }
+                    if copy_len > 0 {
+                        // Read through `readback_buffer_slice_nowait` so persistently mapped
+                        // slab/heap/committed buffers use `mapped_addr` directly instead of
+                        // calling `vkMapMemory`/`vkUnmapMemory` on shared slab memory (which
+                        // unmaps sibling buffers in the same slab on AMD RADV and triggers
+                        // SIGSEGV on subsequent `mapped_addr` reads).
+                        let src_bytes = self.readback_buffer_slice_nowait(
+                            *instance_buf_id,
+                            *instance_buf_offset,
+                            copy_len,
+                        )?;
+                        let n_copy = src_bytes.len().min(copy_len);
+                        raw_bytes[..n_copy].copy_from_slice(&src_bytes[..n_copy]);
                     }
                     for (idx, &(blas_res_id, blas_off)) in
                         instance_blas_targets.iter().take(n as usize).enumerate()
@@ -2514,7 +2496,8 @@ impl D3d12VkExecutor {
             }
         }
         // Make RT shader writes to storage images and output buffers visible to downstream
-        // transfers, compute shaders, graphics stages, and subsequent TraceRays calls.
+        // transfers, compute shaders, graphics stages, subsequent TraceRays calls, and
+        // direct CPU host readback on discrete GPUs (e.g. AMD RADV / NVIDIA).
         let post_mb = VkMemoryBarrier {
             s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             p_next: ptr::null(),
@@ -2525,13 +2508,14 @@ impl D3d12VkExecutor {
                 | VK_ACCESS_SHADER_WRITE_BIT
                 | VK_ACCESS_UNIFORM_READ_BIT
                 | crate::vulkan::VK_ACCESS_TRANSFER_READ_BIT
-                | crate::vulkan::VK_ACCESS_TRANSFER_WRITE_BIT,
+                | crate::vulkan::VK_ACCESS_TRANSFER_WRITE_BIT
+                | crate::vulkan::VK_ACCESS_HOST_READ_BIT,
         };
         unsafe {
             (self.vk_dev.device_fns().cmd_pipeline_barrier)(
                 vk_cmd,
                 VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
-                follow_stage,
+                follow_stage | crate::vulkan::VK_PIPELINE_STAGE_HOST_BIT,
                 0,
                 1,
                 (&raw const post_mb).cast(),

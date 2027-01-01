@@ -390,6 +390,7 @@ const BUILTIN_BARY_COORD_KHR: u32 = 5286;
 const SCOPE_DEVICE: u32 = 1;
 const SCOPE_WORKGROUP: u32 = 2;
 const SCOPE_SUBGROUP: u32 = 3;
+const SCOPE_INVOCATION: u32 = 4;
 const GROUP_OP_REDUCE: u32 = 0;
 const GROUP_OP_EXCLUSIVE_SCAN: u32 = 2;
 const SEMANTICS_RELAXED: u32 = 0;
@@ -7687,10 +7688,14 @@ impl<'a> LowerCtx<'a> {
         }
 
         // 2. Patch-constant fork/join phases guarded by control barrier + `gl_InvocationID == 0`.
+        // Vulkan SPIR-V (VUID-StandaloneSpirv-OpControlBarrier-04650) forbids WorkgroupMemory in
+        // TessellationControl, and OutputMemoryKHR requires VulkanMemoryModelKHR; under GLSL450
+        // use Execution=Workgroup, Memory=Invocation, Semantics=None (matching dxil.rs).
         if !patch_phases.is_empty() {
             let scope_wg = self.const_u32(SCOPE_WORKGROUP);
-            let sem = self.const_u32(SEMANTICS_ACQUIRE_RELEASE_WORKGROUP);
-            self.emit_void(OP_CONTROL_BARRIER, &[scope_wg, scope_wg, sem]);
+            let scope_inv = self.const_u32(SCOPE_INVOCATION);
+            let sem_none = self.const_u32(0);
+            self.emit_void(OP_CONTROL_BARRIER, &[scope_wg, scope_inv, sem_none]);
             let v_inv = self.in_invocation_id.expect("HS invocation id");
             let inv = self.load(self.t_u32, v_inv);
             let c0 = self.const_u32(0);

@@ -1083,19 +1083,19 @@ fn build_sm5_hs_tri_level2() -> Vec<u8> {
         0x0400_0067,
         0x0010_2012,
         0,
-        13, // dcl_output_siv o0.x, finalTriEdgeTessFactor
+        17, // dcl_output_siv o0.x, finalTriUeq0EdgeTessFactor
         0x0400_0067,
         0x0010_2012,
         1,
-        13, // dcl_output_siv o1.x, finalTriEdgeTessFactor
+        18, // dcl_output_siv o1.x, finalTriVeq0EdgeTessFactor
         0x0400_0067,
         0x0010_2012,
         2,
-        13, // dcl_output_siv o2.x, finalTriEdgeTessFactor
+        19, // dcl_output_siv o2.x, finalTriWeq0EdgeTessFactor
         0x0400_0067,
         0x0010_2012,
         3,
-        14, // dcl_output_siv o3.x, finalTriInsideTessFactor
+        20, // dcl_output_siv o3.x, finalTriInsideTessFactor
         0x0500_0036,
         0x0010_2012,
         0,
