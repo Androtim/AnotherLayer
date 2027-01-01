@@ -7,6 +7,26 @@
 //! Written strictly from public Microsoft Direct3D 12 & DXGI COM specifications.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_4/
+//!
+//! ## Generic `"ALR2"` (AnotherLayer RDNA2) Shader Bytecode Container v1
+//!
+//! In addition to DXBC, DXIL, and raw SPIR-V (`0x0723_0203`), `D3D12_SHADER_BYTECODE` accepts
+//! the generic `"ALR2"` container wrapping AMD RDNA2 (GFX10.3) ISA DWORDs for lowering through
+//! `al_shader::compile_rdna2_to_spirv` (all integers little-endian, 36-byte fixed header):
+//!
+//! ```text
+//! Offset  Size  Field           Description
+//! 0       4     magic           ASCII b"ALR2" (0x3252_4C41 LE)
+//! 4       4     version         u32 = 1
+//! 8       4     stage           u32: 0=VS, 1=PS, 2=CS, 3=GS, 4=HS, 5=DS, 6=MS, 7=AS
+//! 12      4     wave_mode       u32: 0=auto (host wave target), 32=Wave32, 64=Wave64
+//! 16      4     wg_x            u32: workgroup size X (0 treated as 1; used for CS/MS/AS)
+//! 20      4     wg_y            u32: workgroup size Y (0 treated as 1; used for CS/MS/AS)
+//! 24      4     wg_z            u32: workgroup size Z (0 treated as 1; used for CS/MS/AS)
+//! 28      4     flags           u32: reserved, must be 0 in v1
+//! 32      4     rdna2_byte_len  u32: payload byte length (> 0, multiple of 4, 36 + len <= total <= 16 MiB)
+//! 36      N     rdna2_words     raw little-endian AMD RDNA2 (GFX10.3) ISA DWORDs
+//! ```
 
 use crate::pso_library::{
     compute_pso_desc_hash, decode_pipeline_blob, decode_pipeline_library, encode_pipeline_blob,
@@ -44,14 +64,15 @@ use al_rhi::{
     SwapchainPresentOutcome, SwapchainSurfaceTarget, Vertex3d, VulkanDevice,
 };
 use al_shader::{
-    compile_dxil_library_entry_to_spirv, detect_dxbc_dual_source_outputs,
+    compile_dxil_library_entry_to_spirv, compile_rdna2_to_spirv, detect_dxbc_dual_source_outputs,
     inspect_dxil_library_entries, lower_dxil_container_to_spirv_with_options,
     lower_sm5_dxbc_to_spirv_with_options, parse_dxbc_container, parse_dxil_rdat_subobjects,
     spirv_binding_for_cbv, spirv_binding_for_sampler, spirv_binding_for_srv, spirv_binding_for_uav,
-    wrap_bitcode_as_dxil_chunk, DxbcBindingKind, DxbcProgramStage, DxbcSpirvBinding,
-    DxilLowerOptions, DxilRdatSubobjectKind, LocalShaderCache, ShaderStage, Sm5LowerOptions,
-    WaveTarget, SPIRV_BINDING_BINDLESS_BUF_ARRAY, SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY,
-    SPIRV_BINDING_BINDLESS_TEX_ARRAY,
+    wrap_bitcode_as_dxil_chunk, BindingDesc, BindingKind, DxbcBindingKind, DxbcProgramStage,
+    DxbcSpirvBinding, DxilLowerOptions, DxilRdatSubobjectKind, LocalShaderCache, MemOp,
+    Rdna2Decoder, Rdna2InsnKind, ShaderCacheKeyInput, ShaderStage, Sm5LowerOptions, WaveTarget,
+    DEFAULT_COMPILER_VERSION, SPIRV_BINDING_BINDLESS_BUF_ARRAY,
+    SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY, SPIRV_BINDING_BINDLESS_TEX_ARRAY,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
@@ -894,6 +915,9 @@ pub struct D3D12ComStats {
     pub dxbc_shaders_lowered: u64,
     pub dxbc_cache_hits: u64,
     pub dxbc_cache_misses: u64,
+    pub alr2_shaders_lowered: u64,
+    pub alr2_cache_hits: u64,
+    pub alr2_cache_misses: u64,
 }
 
 struct BridgeState {
@@ -949,6 +973,10 @@ struct BridgeState {
     dxbc_shaders_lowered: u64,
     dxbc_cache_hits: u64,
     dxbc_cache_misses: u64,
+    alr2_shaders_lowered: u64,
+    alr2_cache_hits: u64,
+    alr2_cache_misses: u64,
+    alr2_mem_cache: BTreeMap<[u8; 32], DecodedShaderInfo>,
 }
 
 impl BridgeState {
@@ -1572,6 +1600,10 @@ impl D3D12ComBridge {
                 dxbc_shaders_lowered: 0,
                 dxbc_cache_hits: 0,
                 dxbc_cache_misses: 0,
+                alr2_shaders_lowered: 0,
+                alr2_cache_hits: 0,
+                alr2_cache_misses: 0,
+                alr2_mem_cache: BTreeMap::new(),
             }),
         });
         if has_vk {
@@ -1888,6 +1920,9 @@ impl D3D12ComBridge {
             dxbc_shaders_lowered: st.dxbc_shaders_lowered,
             dxbc_cache_hits: st.dxbc_cache_hits,
             dxbc_cache_misses: st.dxbc_cache_misses,
+            alr2_shaders_lowered: st.alr2_shaders_lowered,
+            alr2_cache_hits: st.alr2_cache_hits,
+            alr2_cache_misses: st.alr2_cache_misses,
         }
     }
 
@@ -7692,16 +7727,650 @@ fn decode_guest_indices(bytes: &[u8], format: u32) -> Vec<u16> {
     }
 }
 
+/// Generic `"ALR2"` (AnotherLayer RDNA2) shader bytecode container magic.
+pub const ALR2_MAGIC: [u8; 4] = *b"ALR2";
+/// Supported `"ALR2"` container format version.
+pub const ALR2_VERSION: u32 = 1;
+/// Fixed `"ALR2"` header size in bytes (8 header u32 fields + 1 `rdna2_byte_len` u32).
+pub const ALR2_HEADER_BYTES: usize = 36;
+/// Maximum accepted `"ALR2"` container size in bytes (16 MiB).
+pub const MAX_ALR2_BYTECODE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum in-memory cached `"ALR2"` compiled shader entries per bridge.
+const MAX_ALR2_MEM_CACHE_ENTRIES: usize = 512;
+/// Safety cap on bindings derived from a single root signature for RDNA2 lowering.
+const MAX_ALR2_ROOT_BINDINGS: usize = 64;
+/// Safety cap per unbounded descriptor range when synthesizing RDNA2 binding metadata.
+const MAX_ALR2_RANGE_DESCRIPTORS: u32 = 16;
+
+/// `"ALR2"` stage codes (`0=VS, 1=PS, 2=CS, 3=GS, 4=HS, 5=DS, 6=MS, 7=AS`).
+pub const ALR2_STAGE_VS: u32 = 0;
+pub const ALR2_STAGE_PS: u32 = 1;
+pub const ALR2_STAGE_CS: u32 = 2;
+pub const ALR2_STAGE_GS: u32 = 3;
+pub const ALR2_STAGE_HS: u32 = 4;
+pub const ALR2_STAGE_DS: u32 = 5;
+pub const ALR2_STAGE_MS: u32 = 6;
+pub const ALR2_STAGE_AS: u32 = 7;
+
+/// `"ALR2"` wave mode codes (`0=auto`, `32=Wave32`, `64=Wave64`).
+pub const ALR2_WAVE_AUTO: u32 = 0;
+pub const ALR2_WAVE_32: u32 = 32;
+pub const ALR2_WAVE_64: u32 = 64;
+
+#[derive(Debug, Clone)]
+struct ParsedAlr2Container {
+    stage: ShaderStage,
+    wave_mode: Option<WaveTarget>,
+    workgroup_size: [u32; 3],
+    rdna2_words: Vec<u32>,
+}
+
+fn trim_rdna2_trailing_padding(words: &mut Vec<u32>) {
+    // Trim trailing hardware alignment padding (`0x0000_0000`, `s_nop 0` = `0xBF80_0000`,
+    // `s_code_end` = `0xBF9F_0000`) that appears strictly after the last `s_endpgm`
+    // (`0xBF81_0000`), preserving multi-exit shaders with earlier `s_endpgm` blocks.
+    let Some(last_endpgm) = words
+        .iter()
+        .rposition(|&w| (w & 0xFFFF_0000) == 0xBF81_0000)
+    else {
+        return;
+    };
+    if words[last_endpgm + 1..]
+        .iter()
+        .all(|&w| w == 0 || w == 0xBF80_0000 || w == 0xBF9F_0000)
+    {
+        words.truncate(last_endpgm + 1);
+    }
+}
+
+fn parse_alr2_container(raw: &[u8]) -> Result<ParsedAlr2Container, AlError> {
+    if raw.len() > MAX_ALR2_BYTECODE_BYTES {
+        return Err(AlError::invalid_input(
+            "hle::alr2",
+            format!(
+                "ALR2 container exceeds maximum size ({} > {MAX_ALR2_BYTECODE_BYTES})",
+                raw.len()
+            ),
+        ));
+    }
+    if raw.len() < ALR2_HEADER_BYTES {
+        return Err(AlError::invalid_input(
+            "hle::alr2",
+            format!(
+                "ALR2 container too short ({} < {ALR2_HEADER_BYTES})",
+                raw.len()
+            ),
+        ));
+    }
+    if raw[0..4] != ALR2_MAGIC {
+        return Err(AlError::invalid_input(
+            "hle::alr2",
+            "ALR2 container magic mismatch",
+        ));
+    }
+    let read_u32 = |off: usize| -> u32 {
+        u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
+    };
+    let version = read_u32(4);
+    if version != ALR2_VERSION {
+        return Err(AlError::invalid_input(
+            "hle::alr2",
+            format!("unsupported ALR2 version {version} (expected {ALR2_VERSION})"),
+        ));
+    }
+    let stage = match read_u32(8) {
+        ALR2_STAGE_VS => ShaderStage::Vertex,
+        ALR2_STAGE_PS => ShaderStage::Fragment,
+        ALR2_STAGE_CS => ShaderStage::Compute,
+        ALR2_STAGE_GS => ShaderStage::Geometry,
+        ALR2_STAGE_HS => ShaderStage::Hull,
+        ALR2_STAGE_DS => ShaderStage::Domain,
+        ALR2_STAGE_MS => ShaderStage::Mesh,
+        ALR2_STAGE_AS => ShaderStage::Amplification,
+        other => {
+            return Err(AlError::invalid_input(
+                "hle::alr2",
+                format!("invalid ALR2 stage {other} (expected 0..=7)"),
+            ));
+        }
+    };
+    let wave_mode = match read_u32(12) {
+        ALR2_WAVE_AUTO => None,
+        ALR2_WAVE_32 => Some(WaveTarget::Wave32),
+        ALR2_WAVE_64 => Some(WaveTarget::Wave64),
+        other => {
+            return Err(AlError::invalid_input(
+                "hle::alr2",
+                format!("invalid ALR2 wave_mode {other} (expected 0, 32, or 64)"),
+            ));
+        }
+    };
+    let wg_x = read_u32(16).max(1);
+    let wg_y = read_u32(20).max(1);
+    let wg_z = read_u32(24).max(1);
+    let flags = read_u32(28);
+    if flags != 0 {
+        return Err(AlError::invalid_input(
+            "hle::alr2",
+            format!("unsupported non-zero ALR2 flags 0x{flags:08X}"),
+        ));
+    }
+    let rdna2_byte_len = read_u32(32) as usize;
+    if rdna2_byte_len == 0 || (rdna2_byte_len % 4) != 0 {
+        return Err(AlError::invalid_input(
+            "hle::alr2",
+            format!(
+                "invalid ALR2 rdna2_byte_len {rdna2_byte_len} (must be non-zero multiple of 4)"
+            ),
+        ));
+    }
+    let payload_end = ALR2_HEADER_BYTES
+        .checked_add(rdna2_byte_len)
+        .ok_or_else(|| AlError::invalid_input("hle::alr2", "ALR2 payload length overflow"))?;
+    if payload_end > raw.len() {
+        return Err(AlError::invalid_input(
+            "hle::alr2",
+            format!(
+                "ALR2 payload truncated (header+payload={payload_end} > total={})",
+                raw.len()
+            ),
+        ));
+    }
+    let payload = &raw[ALR2_HEADER_BYTES..payload_end];
+    let mut rdna2_words = Vec::with_capacity(rdna2_byte_len / 4);
+    for chunk in payload.chunks_exact(4) {
+        rdna2_words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    trim_rdna2_trailing_padding(&mut rdna2_words);
+    if rdna2_words.is_empty() {
+        return Err(AlError::invalid_input(
+            "hle::alr2",
+            "ALR2 RDNA2 word stream is empty",
+        ));
+    }
+    let workgroup_size = match stage {
+        ShaderStage::Compute | ShaderStage::Mesh | ShaderStage::Amplification => [wg_x, wg_y, wg_z],
+        _ => [1, 1, 1],
+    };
+    Ok(ParsedAlr2Container {
+        stage,
+        wave_mode,
+        workgroup_size,
+        rdna2_words,
+    })
+}
+
+fn root_visibility_matches_stage(visibility: u32, stage: ShaderStage) -> bool {
+    if visibility == 0 || matches!(stage, ShaderStage::Compute) {
+        return true;
+    }
+    match stage {
+        ShaderStage::Vertex => visibility == 1,
+        ShaderStage::Hull => visibility == 2,
+        ShaderStage::Domain => visibility == 3,
+        ShaderStage::Geometry => visibility == 4,
+        ShaderStage::Fragment => visibility == 5,
+        ShaderStage::Amplification => visibility == 6,
+        ShaderStage::Mesh => visibility == 7,
+        _ => true,
+    }
+}
+
+fn derive_rdna2_bindings_from_root_sig(
+    parsed_rs: &ParsedRootSignature,
+    stage: ShaderStage,
+) -> (Vec<BindingDesc>, Vec<DxbcSpirvBinding>) {
+    let mut rdna2_bindings = Vec::new();
+    let mut dxbc_bindings = Vec::new();
+    let mut push_binding =
+        |kind: BindingKind, dxbc_kind: DxbcBindingKind, reg: u32, space: u32, spv_b: u32| {
+            if rdna2_bindings.len() >= MAX_ALR2_ROOT_BINDINGS {
+                return;
+            }
+            if rdna2_bindings
+                .iter()
+                .any(|b: &BindingDesc| b.binding == spv_b)
+            {
+                return;
+            }
+            rdna2_bindings.push(BindingDesc {
+                set: 0,
+                binding: spv_b,
+                kind,
+                name: format!("alr2_s{space}_r{reg}_b{spv_b}"),
+            });
+            dxbc_bindings.push(DxbcSpirvBinding {
+                kind: dxbc_kind,
+                register: reg,
+                space,
+                spirv_binding: spv_b,
+                vec4_count_or_stride: match kind {
+                    BindingKind::UniformBuffer { vec4_count } => vec4_count,
+                    _ => 4,
+                },
+            });
+        };
+
+    for param in &parsed_rs.params {
+        match param {
+            ParsedRootParam::Constants {
+                shader_reg,
+                reg_space,
+                num_32bit_values,
+                visibility,
+            } => {
+                if !root_visibility_matches_stage(*visibility, stage) {
+                    continue;
+                }
+                let vec4_count = num_32bit_values.div_ceil(4).max(1);
+                push_binding(
+                    BindingKind::UniformBuffer { vec4_count },
+                    DxbcBindingKind::ConstantBuffer,
+                    *shader_reg,
+                    *reg_space,
+                    spirv_binding_for_cbv(*shader_reg),
+                );
+            }
+            ParsedRootParam::Descriptor {
+                kind,
+                shader_reg,
+                reg_space,
+                visibility,
+            } => {
+                if !root_visibility_matches_stage(*visibility, stage) {
+                    continue;
+                }
+                match *kind {
+                    2 => push_binding(
+                        BindingKind::UniformBuffer { vec4_count: 16 },
+                        DxbcBindingKind::ConstantBuffer,
+                        *shader_reg,
+                        *reg_space,
+                        spirv_binding_for_cbv(*shader_reg),
+                    ),
+                    3 => push_binding(
+                        BindingKind::StorageBufferU32 { readonly: true },
+                        DxbcBindingKind::StructuredSrv,
+                        *shader_reg,
+                        *reg_space,
+                        spirv_binding_for_srv(*shader_reg),
+                    ),
+                    4 => push_binding(
+                        BindingKind::StorageBufferU32 { readonly: false },
+                        DxbcBindingKind::StructuredUav,
+                        *shader_reg,
+                        *reg_space,
+                        spirv_binding_for_uav(*shader_reg),
+                    ),
+                    _ => {}
+                }
+            }
+            ParsedRootParam::DescriptorTable { ranges, visibility } => {
+                if !root_visibility_matches_stage(*visibility, stage) {
+                    continue;
+                }
+                for range in ranges {
+                    let count = range.num_descriptors.clamp(1, MAX_ALR2_RANGE_DESCRIPTORS);
+                    for i in 0..count {
+                        let reg = range.base_shader_reg.saturating_add(i);
+                        match range.range_type {
+                            0 => push_binding(
+                                BindingKind::StorageBufferU32 { readonly: true },
+                                DxbcBindingKind::StructuredSrv,
+                                reg,
+                                range.reg_space,
+                                spirv_binding_for_srv(reg),
+                            ),
+                            1 => push_binding(
+                                BindingKind::StorageBufferU32 { readonly: false },
+                                DxbcBindingKind::StructuredUav,
+                                reg,
+                                range.reg_space,
+                                spirv_binding_for_uav(reg),
+                            ),
+                            2 => push_binding(
+                                BindingKind::UniformBuffer { vec4_count: 16 },
+                                DxbcBindingKind::ConstantBuffer,
+                                reg,
+                                range.reg_space,
+                                spirv_binding_for_cbv(reg),
+                            ),
+                            3 => push_binding(
+                                BindingKind::Sampler,
+                                DxbcBindingKind::Sampler,
+                                reg,
+                                range.reg_space,
+                                spirv_binding_for_sampler(reg),
+                            ),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for samp in &parsed_rs.static_samplers {
+        push_binding(
+            BindingKind::Sampler,
+            DxbcBindingKind::Sampler,
+            samp.shader_reg,
+            samp.reg_space,
+            spirv_binding_for_sampler(samp.shader_reg),
+        );
+    }
+
+    (rdna2_bindings, dxbc_bindings)
+}
+
+fn bridge_shader_device_ids(bridge: &D3D12ComBridge) -> (u32, u32, u32) {
+    let vk_ids = bridge.vk_exec.lock().ok().and_then(|g| {
+        g.as_ref().map(|e| {
+            let info = e.0.vulkan_device().adapter_info();
+            (info.vendor_id, info.device_id, info.driver_version)
+        })
+    });
+    vk_ids.unwrap_or_else(|| {
+        let luid = bridge.caps.adapter_luid;
+        let v = u32::from_le_bytes([luid[0], luid[1], luid[2], luid[3]]);
+        let d = u32::from_le_bytes([luid[4], luid[5], luid[6], luid[7]]);
+        let dv = bridge.caps.vulkan.as_ref().map_or(1, |vk| {
+            (u32::from(vk.api_version_major) << 16) | u32::from(vk.api_version_minor)
+        });
+        (v, d, dv)
+    })
+}
+
+fn infer_missing_rdna2_bindings(
+    rdna2_words: &[u32],
+    rdna2_bindings: &mut Vec<BindingDesc>,
+) -> Result<(), AlError> {
+    let insns = Rdna2Decoder::decode(rdna2_words)?;
+    let mut inferred: BTreeMap<usize, BindingKind> = BTreeMap::new();
+    for insn in &insns {
+        match &insn.kind {
+            Rdna2InsnKind::Memory {
+                op,
+                sbase_or_srsrc,
+                is_scalar,
+                ..
+            } => {
+                let slot = usize::from(*sbase_or_srsrc / 4);
+                let kind = if *is_scalar {
+                    BindingKind::UniformBuffer { vec4_count: 16 }
+                } else if matches!(
+                    op,
+                    MemOp::BufferStoreDword
+                        | MemOp::BufferStoreDwordx4
+                        | MemOp::BufferAtomicAdd
+                        | MemOp::GlobalStoreDword
+                        | MemOp::GlobalStoreDwordx4
+                ) {
+                    BindingKind::StorageBufferF32 { readonly: false }
+                } else {
+                    BindingKind::StorageBufferF32 { readonly: true }
+                };
+                inferred
+                    .entry(slot)
+                    .and_modify(|existing| {
+                        if matches!(kind, BindingKind::StorageBufferF32 { readonly: false })
+                            && matches!(existing, BindingKind::StorageBufferF32 { readonly: true })
+                        {
+                            *existing = kind;
+                        }
+                    })
+                    .or_insert(kind);
+            }
+            Rdna2InsnKind::ImageSample(desc) => {
+                let img_slot = usize::from(desc.srsrc_sgpr / 4);
+                let samp_slot = usize::from(desc.ssamp_sgpr / 4);
+                inferred.insert(img_slot, BindingKind::SampledImage2d);
+                inferred.insert(samp_slot, BindingKind::Sampler);
+            }
+            Rdna2InsnKind::Bvh64IntersectRay(desc) => {
+                let slot = usize::from(desc.srsrc_sgpr / 4);
+                inferred.insert(slot, BindingKind::AccelerationStructure);
+            }
+            _ => {}
+        }
+    }
+    let Some(&max_slot) = inferred.keys().next_back() else {
+        return Ok(());
+    };
+    let target_len = (max_slot + 1).min(MAX_ALR2_ROOT_BINDINGS);
+    for slot in 0..target_len {
+        let inferred_kind = inferred.get(&slot).copied();
+        if slot < rdna2_bindings.len() {
+            // If an explicit root-sig slot is a placeholder buffer but the ISA samples an image
+            // or sampler in this SGPR quad, refine the BindingKind to match the ISA.
+            if let Some(
+                k @ (BindingKind::SampledImage2d
+                | BindingKind::Sampler
+                | BindingKind::AccelerationStructure),
+            ) = inferred_kind
+            {
+                rdna2_bindings[slot].kind = k;
+            }
+        } else {
+            let mut next_binding = slot as u32;
+            while rdna2_bindings.iter().any(|b| b.binding == next_binding) {
+                next_binding = next_binding.saturating_add(1);
+            }
+            rdna2_bindings.push(BindingDesc {
+                set: 0,
+                binding: next_binding,
+                kind: inferred_kind.unwrap_or(BindingKind::StorageBufferF32 { readonly: false }),
+                name: format!("alr2_auto_b{next_binding}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn decode_alr2_shader_bytecode(
+    bridge: &D3D12ComBridge,
+    stage_label: &str,
+    root_sig_id: u64,
+    raw: &[u8],
+) -> Result<DecodedShaderInfo, i32> {
+    let parsed = match parse_alr2_container(raw) {
+        Ok(p) => p,
+        Err(err) => {
+            bridge.recorder.emit_event(
+                SubsystemDomain::Rhi,
+                "hle.d3d12_pso_shader_error",
+                None,
+                format!("{stage_label}: malformed ALR2 container: {err}"),
+                BTreeMap::new(),
+            );
+            return Err(E_INVALIDARG);
+        }
+    };
+
+    let (mut rdna2_bindings, dxbc_bindings) = if root_sig_id != 0 {
+        let st = bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.parsed_root_sigs
+            .get(&root_sig_id)
+            .map(|rs| derive_rdna2_bindings_from_root_sig(rs, parsed.stage))
+            .unwrap_or_default()
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    if let Err(err) = infer_missing_rdna2_bindings(&parsed.rdna2_words, &mut rdna2_bindings) {
+        bridge.recorder.emit_event(
+            SubsystemDomain::Rhi,
+            "hle.d3d12_pso_shader_error",
+            None,
+            format!("{stage_label}: invalid ALR2 RDNA2 ISA: {err}"),
+            BTreeMap::new(),
+        );
+        return Err(E_INVALIDARG);
+    }
+
+    let wave_target = parsed.wave_mode.unwrap_or_else(|| bridge.wave_target());
+    let (vendor, dev_id, drv) = bridge_shader_device_ids(bridge);
+    let key_input = ShaderCacheKeyInput {
+        rdna2_words: &parsed.rdna2_words,
+        stage: parsed.stage,
+        wave_target,
+        workgroup_size: parsed.workgroup_size,
+        bindings: &rdna2_bindings,
+        stage_inputs: &[],
+        compiler_version: DEFAULT_COMPILER_VERSION,
+        device_vendor_id: vendor,
+        device_id: dev_id,
+        driver_version: drv,
+    };
+    let (key_digest, _key_hex) = LocalShaderCache::compute_key(&key_input);
+
+    // Fast path: in-memory SHA-256 cache hit.
+    {
+        let mut st = bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = st.alr2_mem_cache.get(&key_digest).cloned() {
+            st.alr2_shaders_lowered += 1;
+            st.alr2_cache_hits += 1;
+            drop(st);
+            bridge.recorder.emit_event(
+                SubsystemDomain::Rhi,
+                "hle.d3d12_pso_alr2_shader_lowered",
+                None,
+                format!(
+                    "{stage_label}: ALR2 mem-cache hit -> {} SPIR-V words ({} bindings)",
+                    cached.words.len(),
+                    cached.bindings.len()
+                ),
+                BTreeMap::new(),
+            );
+            return Ok(cached);
+        }
+    }
+
+    let cache = bridge
+        .shader_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+
+    let (words, disk_cache_hit) = if let Some(cache_ref) = cache.as_deref() {
+        match cache_ref.load_or_compile(stage_label, &key_input, Some(&bridge.recorder)) {
+            Ok(art) => (art.spirv_words, art.cache_hit),
+            Err(err) => {
+                bridge.recorder.emit_event(
+                    SubsystemDomain::Rhi,
+                    "hle.d3d12_pso_shader_error",
+                    None,
+                    format!("{stage_label}: ALR2 compile/cache error: {err}"),
+                    BTreeMap::new(),
+                );
+                return Err(E_INVALIDARG);
+            }
+        }
+    } else {
+        match compile_rdna2_to_spirv(
+            stage_label,
+            parsed.stage,
+            parsed.workgroup_size,
+            rdna2_bindings,
+            &parsed.rdna2_words,
+            wave_target,
+            Some(&bridge.recorder),
+        ) {
+            Ok(compiled) => (compiled.spirv.words, false),
+            Err(err) => {
+                bridge.recorder.emit_event(
+                    SubsystemDomain::Rhi,
+                    "hle.d3d12_pso_shader_error",
+                    None,
+                    format!("{stage_label}: ALR2 compile error: {err}"),
+                    BTreeMap::new(),
+                );
+                return Err(E_INVALIDARG);
+            }
+        }
+    };
+
+    let info = DecodedShaderInfo {
+        words,
+        bindings: dxbc_bindings,
+        inputs: Vec::new(),
+    };
+    {
+        let mut st = bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.alr2_shaders_lowered += 1;
+        if disk_cache_hit {
+            st.alr2_cache_hits += 1;
+        } else {
+            st.alr2_cache_misses += 1;
+        }
+        if st.alr2_mem_cache.len() >= MAX_ALR2_MEM_CACHE_ENTRIES {
+            st.alr2_mem_cache.clear();
+        }
+        st.alr2_mem_cache.insert(key_digest, info.clone());
+    }
+    bridge.recorder.emit_event(
+        SubsystemDomain::Rhi,
+        "hle.d3d12_pso_alr2_shader_lowered",
+        None,
+        format!(
+            "{stage_label}: lowered ALR2 ({:?}, {:?}, wg={:?}, disk_hit={disk_cache_hit}) -> {} SPIR-V words ({} bindings)",
+            parsed.stage,
+            wave_target,
+            parsed.workgroup_size,
+            info.words.len(),
+            info.bindings.len()
+        ),
+        BTreeMap::new(),
+    );
+    Ok(info)
+}
+
 fn decode_shader_bytecode_or_dxbc(
     bridge: &D3D12ComBridge,
     stage_label: &str,
+    root_sig_id: u64,
     ptr_addr: u64,
     byte_len: u64,
-) -> Option<DecodedShaderInfo> {
+) -> Result<Option<DecodedShaderInfo>, i32> {
+    if byte_len == 0 || ptr_addr == 0 {
+        return Ok(None);
+    }
+    // Detect `"ALR2"` up front (supporting up to `MAX_ALR2_BYTECODE_BYTES` = 16 MiB and
+    // returning clean `E_INVALIDARG` on any oversized or malformed `"ALR2"` container).
+    if byte_len >= 4 && is_valid_slice_range(ptr_addr as usize as *const u8, 4) {
+        let magic = unsafe { std::slice::from_raw_parts(ptr_addr as usize as *const u8, 4) };
+        if magic == ALR2_MAGIC {
+            if byte_len > MAX_ALR2_BYTECODE_BYTES as u64
+                || !is_valid_slice_range(ptr_addr as usize as *const u8, byte_len as usize)
+            {
+                bridge.recorder.emit_event(
+                    SubsystemDomain::Rhi,
+                    "hle.d3d12_pso_shader_error",
+                    None,
+                    format!("{stage_label}: ALR2 container exceeds size cap or invalid pointer range (len={byte_len})"),
+                    BTreeMap::new(),
+                );
+                return Err(E_INVALIDARG);
+            }
+            let raw = unsafe {
+                std::slice::from_raw_parts(ptr_addr as usize as *const u8, byte_len as usize)
+            };
+            return decode_alr2_shader_bytecode(bridge, stage_label, root_sig_id, raw).map(Some);
+        }
+    }
+
     if !(4..=4 * 1024 * 1024).contains(&byte_len)
         || !is_valid_slice_range(ptr_addr as usize as *const u8, byte_len as usize)
     {
-        return None;
+        return Ok(None);
     }
     let raw =
         unsafe { std::slice::from_raw_parts(ptr_addr as usize as *const u8, byte_len as usize) };
@@ -7713,21 +8382,7 @@ fn decode_shader_bytecode_or_dxbc(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let vk_ids = bridge.vk_exec.lock().ok().and_then(|g| {
-            g.as_ref().map(|e| {
-                let info = e.0.vulkan_device().adapter_info();
-                (info.vendor_id, info.device_id, info.driver_version)
-            })
-        });
-        let (vendor, dev_id, drv) = vk_ids.unwrap_or_else(|| {
-            let luid = bridge.caps.adapter_luid;
-            let v = u32::from_le_bytes([luid[0], luid[1], luid[2], luid[3]]);
-            let d = u32::from_le_bytes([luid[4], luid[5], luid[6], luid[7]]);
-            let dv = bridge.caps.vulkan.as_ref().map_or(1, |vk| {
-                (u32::from(vk.api_version_major) << 16) | u32::from(vk.api_version_minor)
-            });
-            (v, d, dv)
-        });
+        let (vendor, dev_id, drv) = bridge_shader_device_ids(bridge);
         let wave_target = bridge.wave_target();
         let compiled_res = if cache.is_some() {
             compile_shader_container_to_spirv(
@@ -7792,11 +8447,11 @@ fn decode_shader_bytecode_or_dxbc(
                     .into_iter()
                     .map(|e| (e.semantic_name, e.semantic_index, e.register))
                     .collect();
-                Some(DecodedShaderInfo {
+                Ok(Some(DecodedShaderInfo {
                     words: compiled.spirv.words,
                     bindings: compiled.bindings,
                     inputs,
-                })
+                }))
             }
             Err(err) => {
                 bridge.recorder.emit_event(
@@ -7806,29 +8461,29 @@ fn decode_shader_bytecode_or_dxbc(
                     format!("{stage_label}: shader lower error: {err}"),
                     BTreeMap::new(),
                 );
-                None
+                Ok(None)
             }
         };
     }
 
     if byte_len < 20 || (byte_len % 4) != 0 {
-        return None;
+        return Ok(None);
     }
     let word_count = (byte_len / 4) as usize;
     let p = ptr_addr as usize as *const u32;
     let first = unsafe { ptr::read_unaligned(p) };
     if first != 0x0723_0203 {
-        return None;
+        return Ok(None);
     }
     let mut words = Vec::with_capacity(word_count);
     for i in 0..word_count {
         words.push(unsafe { ptr::read_unaligned(p.add(i)) });
     }
-    Some(DecodedShaderInfo {
+    Ok(Some(DecodedShaderInfo {
         words,
         bindings: Vec::new(),
         inputs: Vec::new(),
-    })
+    }))
 }
 
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
@@ -9236,30 +9891,46 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
         Err(hr) => return hr,
         Ok(Some(cached)) => payload_to_pso_entry(rs_id, cached),
         Ok(None) => {
-            let vs_info = decode_shader_bytecode_or_dxbc(
+            let vs_info = match decode_shader_bytecode_or_dxbc(
                 &obj.bridge,
                 "d3d12_com_vs_dxbc",
+                rs_id,
                 desc.vs.p_shader_bytecode,
                 desc.vs.bytecode_length,
-            );
-            let hs_info = decode_shader_bytecode_or_dxbc(
+            ) {
+                Ok(v) => v,
+                Err(hr) => return hr,
+            };
+            let hs_info = match decode_shader_bytecode_or_dxbc(
                 &obj.bridge,
                 "d3d12_com_hs_dxbc",
+                rs_id,
                 desc.hs.p_shader_bytecode,
                 desc.hs.bytecode_length,
-            );
-            let ds_info = decode_shader_bytecode_or_dxbc(
+            ) {
+                Ok(v) => v,
+                Err(hr) => return hr,
+            };
+            let ds_info = match decode_shader_bytecode_or_dxbc(
                 &obj.bridge,
                 "d3d12_com_ds_dxbc",
+                rs_id,
                 desc.ds.p_shader_bytecode,
                 desc.ds.bytecode_length,
-            );
-            let gs_info = decode_shader_bytecode_or_dxbc(
+            ) {
+                Ok(v) => v,
+                Err(hr) => return hr,
+            };
+            let gs_info = match decode_shader_bytecode_or_dxbc(
                 &obj.bridge,
                 "d3d12_com_gs_dxbc",
+                rs_id,
                 desc.gs.p_shader_bytecode,
                 desc.gs.bytecode_length,
-            );
+            ) {
+                Ok(v) => v,
+                Err(hr) => return hr,
+            };
             let parsed_blend = parse_d3d12_blend_desc_bytes(&desc.blend_state_bytes);
             let ps_dual_src = blend_uses_dual_src(
                 &parsed_blend.blend_enable,
@@ -9269,18 +9940,23 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
                 &parsed_blend.dst_blend_alpha,
                 desc.num_render_targets,
             );
+            let ps_decoded = match decode_shader_bytecode_or_dxbc(
+                &obj.bridge,
+                "d3d12_com_ps_dxbc",
+                rs_id,
+                desc.ps.p_shader_bytecode,
+                desc.ps.bytecode_length,
+            ) {
+                Ok(v) => v,
+                Err(hr) => return hr,
+            };
             let ps_info = maybe_override_ps_dual_source(
                 &obj.bridge,
                 "d3d12_com_ps_dualsrc",
                 desc.ps.p_shader_bytecode,
                 desc.ps.bytecode_length,
                 ps_dual_src,
-                decode_shader_bytecode_or_dxbc(
-                    &obj.bridge,
-                    "d3d12_com_ps_dxbc",
-                    desc.ps.p_shader_bytecode,
-                    desc.ps.bytecode_length,
-                ),
+                ps_decoded,
             );
 
             let vs_bindings = vs_info.as_ref().map_or(&[][..], |v| v.bindings.as_slice());
@@ -9451,7 +10127,16 @@ unsafe fn d3d12_dev_create_compute_pso_impl(
         Ok(Some(cached)) => payload_to_pso_entry(rs_id, cached),
         Ok(None) => {
             let cs_info = if cs_len > 0 {
-                decode_shader_bytecode_or_dxbc(&obj.bridge, "d3d12_com_cs_dxbc", cs_ptr, cs_len)
+                match decode_shader_bytecode_or_dxbc(
+                    &obj.bridge,
+                    "d3d12_com_cs_dxbc",
+                    rs_id,
+                    cs_ptr,
+                    cs_len,
+                ) {
+                    Ok(v) => v,
+                    Err(hr) => return hr,
+                }
             } else {
                 None
             };
@@ -9841,12 +10526,16 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
         Ok(None) => {
             let (vs_spirv, gs_spirv, as_spirv, ms_spirv, ps_spirv, cs_spirv, bindings, vs_inputs) =
                 if is_compute {
-                    let cs_info = decode_shader_bytecode_or_dxbc(
+                    let cs_info = match decode_shader_bytecode_or_dxbc(
                         &obj.bridge,
                         "d3d12_stream_cs",
+                        rs_id,
                         cs_bc.p_shader_bytecode,
                         cs_bc.bytecode_length,
-                    );
+                    ) {
+                        Ok(v) => v,
+                        Err(hr) => return hr,
+                    };
                     let bindings = {
                         let cs_b = cs_info.as_ref().map_or(&[][..], |c| c.bindings.as_slice());
                         collect_dedup_exec_bindings([cs_b, &[], &[]])
@@ -9862,18 +10551,26 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
                         Vec::new(),
                     )
                 } else if is_mesh {
-                    let as_info = decode_shader_bytecode_or_dxbc(
+                    let as_info = match decode_shader_bytecode_or_dxbc(
                         &obj.bridge,
                         "d3d12_stream_as",
+                        rs_id,
                         as_bc.p_shader_bytecode,
                         as_bc.bytecode_length,
-                    );
-                    let ms_info = decode_shader_bytecode_or_dxbc(
+                    ) {
+                        Ok(v) => v,
+                        Err(hr) => return hr,
+                    };
+                    let ms_info = match decode_shader_bytecode_or_dxbc(
                         &obj.bridge,
                         "d3d12_stream_ms",
+                        rs_id,
                         ms_bc.p_shader_bytecode,
                         ms_bc.bytecode_length,
-                    );
+                    ) {
+                        Ok(v) => v,
+                        Err(hr) => return hr,
+                    };
                     let ps_dual_src = blend_uses_dual_src(
                         &blend_enable,
                         &src_blend,
@@ -9882,18 +10579,23 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
                         &dst_blend_alpha,
                         num_rts,
                     );
+                    let ps_decoded = match decode_shader_bytecode_or_dxbc(
+                        &obj.bridge,
+                        "d3d12_stream_ps",
+                        rs_id,
+                        ps_bc.p_shader_bytecode,
+                        ps_bc.bytecode_length,
+                    ) {
+                        Ok(v) => v,
+                        Err(hr) => return hr,
+                    };
                     let ps_info = maybe_override_ps_dual_source(
                         &obj.bridge,
                         "d3d12_stream_ps_dualsrc",
                         ps_bc.p_shader_bytecode,
                         ps_bc.bytecode_length,
                         ps_dual_src,
-                        decode_shader_bytecode_or_dxbc(
-                            &obj.bridge,
-                            "d3d12_stream_ps",
-                            ps_bc.p_shader_bytecode,
-                            ps_bc.bytecode_length,
-                        ),
+                        ps_decoded,
                     );
                     let bindings = {
                         let ms_b = ms_info.as_ref().map_or(&[][..], |m| m.bindings.as_slice());
@@ -9916,18 +10618,26 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
                         Vec::new(),
                     )
                 } else {
-                    let vs_info = decode_shader_bytecode_or_dxbc(
+                    let vs_info = match decode_shader_bytecode_or_dxbc(
                         &obj.bridge,
                         "d3d12_stream_vs",
+                        rs_id,
                         vs_bc.p_shader_bytecode,
                         vs_bc.bytecode_length,
-                    );
-                    let gs_info = decode_shader_bytecode_or_dxbc(
+                    ) {
+                        Ok(v) => v,
+                        Err(hr) => return hr,
+                    };
+                    let gs_info = match decode_shader_bytecode_or_dxbc(
                         &obj.bridge,
                         "d3d12_stream_gs",
+                        rs_id,
                         gs_bc.p_shader_bytecode,
                         gs_bc.bytecode_length,
-                    );
+                    ) {
+                        Ok(v) => v,
+                        Err(hr) => return hr,
+                    };
                     let ps_dual_src = blend_uses_dual_src(
                         &blend_enable,
                         &src_blend,
@@ -9936,18 +10646,23 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
                         &dst_blend_alpha,
                         num_rts,
                     );
+                    let ps_decoded = match decode_shader_bytecode_or_dxbc(
+                        &obj.bridge,
+                        "d3d12_stream_ps",
+                        rs_id,
+                        ps_bc.p_shader_bytecode,
+                        ps_bc.bytecode_length,
+                    ) {
+                        Ok(v) => v,
+                        Err(hr) => return hr,
+                    };
                     let ps_info = maybe_override_ps_dual_source(
                         &obj.bridge,
                         "d3d12_stream_ps_dualsrc",
                         ps_bc.p_shader_bytecode,
                         ps_bc.bytecode_length,
                         ps_dual_src,
-                        decode_shader_bytecode_or_dxbc(
-                            &obj.bridge,
-                            "d3d12_stream_ps",
-                            ps_bc.p_shader_bytecode,
-                            ps_bc.bytecode_length,
-                        ),
+                        ps_decoded,
                     );
                     let (bindings, vs_in) = {
                         let vs_b = vs_info.as_ref().map_or(&[][..], |v| v.bindings.as_slice());
@@ -18344,3 +19059,7 @@ mod tests;
 #[cfg(test)]
 #[path = "d3d12_com_extra_tests.rs"]
 mod extra_tests;
+
+#[cfg(test)]
+#[path = "d3d12_com_alr2_tests.rs"]
+mod alr2_tests;

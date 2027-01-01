@@ -1,0 +1,539 @@
+//! Unit tests for Entry #967 generic `"ALR2"` (AnotherLayer RDNA2) shader bytecode support
+//! across `decode_shader_bytecode_or_dxbc`, `CreateComputePipelineState`,
+//! `CreateGraphicsPipelineState`, and `ID3D12Device2::CreatePipelineState`.
+
+use super::*;
+use al_shader::{
+    build_rdna2_3d_fragment_program, build_rdna2_3d_vertex_program,
+    build_rdna2_compute_alu_program, validate_spirv, Rdna2Encoder, EXEC_MODEL_FRAGMENT,
+    EXEC_MODEL_GL_COMPUTE, EXEC_MODEL_VERTEX, SPIRV_MAGIC, SPIRV_VERSION_1_5,
+};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn make_alr2_test_bridge() -> Arc<D3D12ComBridge> {
+    let sim =
+        crate::SimulatedRhiDevice::vulkan_baseline("AnotherLayer Sim", 4 * 1024 * 1024 * 1024);
+    let caps = sim.capabilities().clone();
+    let budget = sim.query_memory_budget().expect("budget");
+    let rec = FlightRecorder::new(al_core::ProvenanceMetadata::new(
+        "entry967-alr2-test",
+        "AnotherLayer",
+        "0.1.0",
+        al_core::HostCpuFeatures::default(),
+        false,
+        al_core::RunKind::SyntheticUnitHarness,
+    ));
+    D3D12ComBridge::new(caps, budget, None, None, rec).expect("synthetic D3D12ComBridge")
+}
+
+fn encode_alr2_blob(
+    version: u32,
+    stage: u32,
+    wave_mode: u32,
+    wg: [u32; 3],
+    flags: u32,
+    rdna2_words: &[u32],
+) -> Vec<u8> {
+    let payload_len = (rdna2_words.len() * 4) as u32;
+    let mut out = Vec::with_capacity(ALR2_HEADER_BYTES + rdna2_words.len() * 4);
+    out.extend_from_slice(&ALR2_MAGIC);
+    out.extend_from_slice(&version.to_le_bytes());
+    out.extend_from_slice(&stage.to_le_bytes());
+    out.extend_from_slice(&wave_mode.to_le_bytes());
+    out.extend_from_slice(&wg[0].to_le_bytes());
+    out.extend_from_slice(&wg[1].to_le_bytes());
+    out.extend_from_slice(&wg[2].to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&payload_len.to_le_bytes());
+    for &w in rdna2_words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+fn unique_temp_cache_dir(tag: &str) -> PathBuf {
+    let seq = TEMP_DIR_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("al_entry967_{tag}_{pid}_{seq}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp cache dir");
+    dir
+}
+
+#[test]
+fn alr2_rejects_malformed_headers_and_payloads_with_e_invalidarg() {
+    let bridge = make_alr2_test_bridge();
+    let tiny_cs = build_rdna2_compute_alu_program();
+
+    // 1. Truncated header (< 36 bytes)
+    let short_hdr = b"ALR2\x01\x00\x00\x00".to_vec();
+    let res = decode_shader_bytecode_or_dxbc(
+        &bridge,
+        "alr2_short",
+        0,
+        short_hdr.as_ptr() as usize as u64,
+        short_hdr.len() as u64,
+    );
+    assert_eq!(res.unwrap_err(), E_INVALIDARG);
+
+    // 2. Unsupported version
+    let bad_ver = encode_alr2_blob(2, ALR2_STAGE_CS, ALR2_WAVE_AUTO, [64, 1, 1], 0, &tiny_cs);
+    assert_eq!(
+        decode_shader_bytecode_or_dxbc(
+            &bridge,
+            "alr2_bad_ver",
+            0,
+            bad_ver.as_ptr() as usize as u64,
+            bad_ver.len() as u64,
+        )
+        .unwrap_err(),
+        E_INVALIDARG
+    );
+
+    // 3. Invalid stage (> 7)
+    let bad_stage = encode_alr2_blob(ALR2_VERSION, 8, ALR2_WAVE_AUTO, [64, 1, 1], 0, &tiny_cs);
+    assert_eq!(
+        decode_shader_bytecode_or_dxbc(
+            &bridge,
+            "alr2_bad_stage",
+            0,
+            bad_stage.as_ptr() as usize as u64,
+            bad_stage.len() as u64,
+        )
+        .unwrap_err(),
+        E_INVALIDARG
+    );
+
+    // 4. Invalid wave_mode (not 0, 32, or 64)
+    let bad_wave = encode_alr2_blob(ALR2_VERSION, ALR2_STAGE_CS, 16, [64, 1, 1], 0, &tiny_cs);
+    assert_eq!(
+        decode_shader_bytecode_or_dxbc(
+            &bridge,
+            "alr2_bad_wave",
+            0,
+            bad_wave.as_ptr() as usize as u64,
+            bad_wave.len() as u64,
+        )
+        .unwrap_err(),
+        E_INVALIDARG
+    );
+
+    // 5. Non-zero reserved flags
+    let bad_flags = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_CS,
+        ALR2_WAVE_32,
+        [64, 1, 1],
+        1,
+        &tiny_cs,
+    );
+    assert_eq!(
+        decode_shader_bytecode_or_dxbc(
+            &bridge,
+            "alr2_bad_flags",
+            0,
+            bad_flags.as_ptr() as usize as u64,
+            bad_flags.len() as u64,
+        )
+        .unwrap_err(),
+        E_INVALIDARG
+    );
+
+    // 6. Zero payload length
+    let zero_payload = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_CS,
+        ALR2_WAVE_32,
+        [64, 1, 1],
+        0,
+        &[],
+    );
+    assert_eq!(
+        decode_shader_bytecode_or_dxbc(
+            &bridge,
+            "alr2_zero_payload",
+            0,
+            zero_payload.as_ptr() as usize as u64,
+            zero_payload.len() as u64,
+        )
+        .unwrap_err(),
+        E_INVALIDARG
+    );
+
+    // 7. Unaligned rdna2_byte_len (not multiple of 4)
+    let mut unaligned = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_CS,
+        ALR2_WAVE_32,
+        [64, 1, 1],
+        0,
+        &tiny_cs,
+    );
+    unaligned[32..36].copy_from_slice(&6u32.to_le_bytes());
+    assert_eq!(
+        decode_shader_bytecode_or_dxbc(
+            &bridge,
+            "alr2_unaligned",
+            0,
+            unaligned.as_ptr() as usize as u64,
+            unaligned.len() as u64,
+        )
+        .unwrap_err(),
+        E_INVALIDARG
+    );
+
+    // 8. Truncated payload (declared rdna2_byte_len > remaining bytes)
+    let mut truncated = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_CS,
+        ALR2_WAVE_32,
+        [64, 1, 1],
+        0,
+        &tiny_cs,
+    );
+    truncated.truncate(truncated.len() - 4);
+    assert_eq!(
+        decode_shader_bytecode_or_dxbc(
+            &bridge,
+            "alr2_truncated",
+            0,
+            truncated.as_ptr() as usize as u64,
+            truncated.len() as u64,
+        )
+        .unwrap_err(),
+        E_INVALIDARG
+    );
+
+    // 9. Oversized (> 16 MiB)
+    let valid_hdr = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_CS,
+        ALR2_WAVE_32,
+        [64, 1, 1],
+        0,
+        &tiny_cs,
+    );
+    assert_eq!(
+        decode_shader_bytecode_or_dxbc(
+            &bridge,
+            "alr2_oversized",
+            0,
+            valid_hdr.as_ptr() as usize as u64,
+            (MAX_ALR2_BYTECODE_BYTES as u64) + 4,
+        )
+        .unwrap_err(),
+        E_INVALIDARG
+    );
+
+    // 10. Truncated 64-bit RDNA2 instruction (VOP3 missing second word)
+    let corrupt_isa = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_CS,
+        ALR2_WAVE_32,
+        [64, 1, 1],
+        0,
+        &[0b110101 << 26],
+    );
+    assert_eq!(
+        decode_shader_bytecode_or_dxbc(
+            &bridge,
+            "alr2_corrupt_isa",
+            0,
+            corrupt_isa.as_ptr() as usize as u64,
+            corrupt_isa.len() as u64,
+        )
+        .unwrap_err(),
+        E_INVALIDARG
+    );
+}
+
+#[test]
+fn alr2_compute_vs_ps_roundtrip_and_cache_hits_in_memory_and_alsc_disk() {
+    let cache_dir = unique_temp_cache_dir("roundtrip");
+    let disk_cache = Arc::new(LocalShaderCache::new(&cache_dir).expect("LocalShaderCache"));
+
+    let bridge1 = make_alr2_test_bridge();
+    bridge1.attach_shader_cache(Arc::clone(&disk_cache));
+
+    // Real RDNA2 compute shader with trailing 0x0000_0000 and s_code_end padding after s_endpgm.
+    let mut cs_words = build_rdna2_compute_alu_program();
+    cs_words.push(0xBF9F_0000); // s_code_end
+    cs_words.push(0x0000_0000); // zero padding
+    let cs_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_CS,
+        ALR2_WAVE_32,
+        [64, 1, 1],
+        0,
+        &cs_words,
+    );
+
+    // First decode: miss -> compile -> stored in mem + ALSC v2 disk cache.
+    let cs_info_1 = decode_shader_bytecode_or_dxbc(
+        &bridge1,
+        "alr2_cs_test",
+        0,
+        cs_blob.as_ptr() as usize as u64,
+        cs_blob.len() as u64,
+    )
+    .expect("valid ALR2 CS")
+    .expect("decoded CS SPIR-V");
+    assert_eq!(cs_info_1.words[0], SPIRV_MAGIC);
+    let cs_val = validate_spirv(&cs_info_1.words).expect("valid SPIR-V 1.5 CS");
+    assert_eq!(cs_val.version, SPIRV_VERSION_1_5);
+    assert_eq!(cs_val.execution_model, EXEC_MODEL_GL_COMPUTE);
+    assert_eq!(bridge1.stats().alr2_shaders_lowered, 1);
+    assert_eq!(bridge1.stats().alr2_cache_misses, 1);
+    assert_eq!(bridge1.stats().alr2_cache_hits, 0);
+
+    // Second decode on same bridge: instantaneous in-memory cache hit.
+    let cs_info_2 = decode_shader_bytecode_or_dxbc(
+        &bridge1,
+        "alr2_cs_test",
+        0,
+        cs_blob.as_ptr() as usize as u64,
+        cs_blob.len() as u64,
+    )
+    .expect("cached ALR2 CS")
+    .expect("decoded CS SPIR-V");
+    assert_eq!(cs_info_1.words, cs_info_2.words);
+    assert_eq!(bridge1.stats().alr2_shaders_lowered, 2);
+    assert_eq!(bridge1.stats().alr2_cache_hits, 1);
+    assert_eq!(bridge1.stats().alr2_cache_misses, 1);
+
+    // Fresh bridge sharing the same ALSC v2 disk cache: disk cache hit!
+    let bridge2 = make_alr2_test_bridge();
+    bridge2.attach_shader_cache(Arc::clone(&disk_cache));
+    let cs_info_3 = decode_shader_bytecode_or_dxbc(
+        &bridge2,
+        "alr2_cs_test",
+        0,
+        cs_blob.as_ptr() as usize as u64,
+        cs_blob.len() as u64,
+    )
+    .expect("disk-cached ALR2 CS")
+    .expect("decoded CS SPIR-V");
+    assert_eq!(cs_info_1.words, cs_info_3.words);
+    assert_eq!(bridge2.stats().alr2_shaders_lowered, 1);
+    assert_eq!(bridge2.stats().alr2_cache_hits, 1);
+    assert_eq!(bridge2.stats().alr2_cache_misses, 0);
+
+    // Real RDNA2 VS + PS round-trip (Wave64 mode).
+    let vs_words = build_rdna2_3d_vertex_program();
+    let vs_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_VS,
+        ALR2_WAVE_64,
+        [1, 1, 1],
+        0,
+        &vs_words,
+    );
+    let vs_info = decode_shader_bytecode_or_dxbc(
+        &bridge1,
+        "alr2_vs_test",
+        0,
+        vs_blob.as_ptr() as usize as u64,
+        vs_blob.len() as u64,
+    )
+    .expect("valid ALR2 VS")
+    .expect("decoded VS SPIR-V");
+    assert_eq!(vs_info.words[0], SPIRV_MAGIC);
+    let vs_val = validate_spirv(&vs_info.words).expect("valid VS SPIR-V");
+    assert_eq!(vs_val.version, SPIRV_VERSION_1_5);
+    assert_eq!(vs_val.execution_model, EXEC_MODEL_VERTEX);
+
+    let ps_words = build_rdna2_3d_fragment_program();
+    let ps_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_PS,
+        ALR2_WAVE_AUTO,
+        [1, 1, 1],
+        0,
+        &ps_words,
+    );
+    let ps_info = decode_shader_bytecode_or_dxbc(
+        &bridge1,
+        "alr2_ps_test",
+        0,
+        ps_blob.as_ptr() as usize as u64,
+        ps_blob.len() as u64,
+    )
+    .expect("valid ALR2 PS")
+    .expect("decoded PS SPIR-V");
+    assert_eq!(ps_info.words[0], SPIRV_MAGIC);
+    let ps_val = validate_spirv(&ps_info.words).expect("valid PS SPIR-V");
+    assert_eq!(ps_val.version, SPIRV_VERSION_1_5);
+    assert_eq!(ps_val.execution_model, EXEC_MODEL_FRAGMENT);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn alr2_pso_creation_paths_compute_graphics_and_stream_with_root_sig() {
+    let bridge = make_alr2_test_bridge();
+    let dev = bridge.alloc_com(ComObjectKind::D3d12Device, 1);
+
+    // Register a parsed root signature with 1 SRV (t0) and 1 UAV (u0) to verify binding wiring.
+    let rs_id = {
+        let mut st = bridge.state.lock().unwrap();
+        let id = st.next_id;
+        st.next_id += 1;
+        st.parsed_root_sigs.insert(
+            id,
+            ParsedRootSignature {
+                params: vec![
+                    ParsedRootParam::Descriptor {
+                        kind: 3, // SRV
+                        shader_reg: 0,
+                        reg_space: 0,
+                        visibility: 0,
+                    },
+                    ParsedRootParam::Descriptor {
+                        kind: 4, // UAV
+                        shader_reg: 0,
+                        reg_space: 0,
+                        visibility: 0,
+                    },
+                ],
+                static_samplers: Vec::new(),
+            },
+        );
+        id
+    };
+    let rs_com = bridge.alloc_com(ComObjectKind::D3d12RootSignature, rs_id);
+
+    // 1. CreateComputePipelineState with valid ALR2 CS + root signature.
+    let mut enc = Rdna2Encoder::new();
+    enc.s_endpgm();
+    let minimal_cs = enc.finish();
+    let cs_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_CS,
+        ALR2_WAVE_32,
+        [8, 8, 1],
+        0,
+        &minimal_cs,
+    );
+
+    let mut cmp_desc = [0u8; 56];
+    cmp_desc[0..8].copy_from_slice(&(rs_com as usize as u64).to_le_bytes());
+    cmp_desc[8..16].copy_from_slice(&(cs_blob.as_ptr() as usize as u64).to_le_bytes());
+    cmp_desc[16..24].copy_from_slice(&(cs_blob.len() as u64).to_le_bytes());
+
+    let mut pso_cs: *mut GuestComObject = ptr::null_mut();
+    let hr = unsafe {
+        d3d12_dev_create_compute_pso_impl(
+            dev,
+            cmp_desc.as_ptr().cast::<c_void>(),
+            ptr::null(),
+            &mut pso_cs,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert!(!pso_cs.is_null());
+    {
+        let pso_id = unsafe { (*pso_cs).id };
+        let st = bridge.state.lock().unwrap();
+        let entry = st.psos.get(&pso_id).expect("compute PSO entry");
+        assert!(entry.is_compute);
+        assert!(entry.cs_spirv.as_ref().is_some_and(|w| w[0] == SPIRV_MAGIC));
+        assert_eq!(entry.bindings.len(), 2);
+    }
+
+    // 2. CreateComputePipelineState rejects malformed ALR2 with E_INVALIDARG.
+    let bad_alr2 = b"ALR2\x99\x00\x00\x00".to_vec();
+    cmp_desc[8..16].copy_from_slice(&(bad_alr2.as_ptr() as usize as u64).to_le_bytes());
+    cmp_desc[16..24].copy_from_slice(&(bad_alr2.len() as u64).to_le_bytes());
+    let mut pso_bad: *mut GuestComObject = ptr::null_mut();
+    let hr_bad = unsafe {
+        d3d12_dev_create_compute_pso_impl(
+            dev,
+            cmp_desc.as_ptr().cast::<c_void>(),
+            ptr::null(),
+            &mut pso_bad,
+        )
+    };
+    assert_eq!(hr_bad, E_INVALIDARG);
+    assert!(pso_bad.is_null());
+
+    // 3. CreateGraphicsPipelineState with valid ALR2 VS + PS.
+    let vs_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_VS,
+        ALR2_WAVE_32,
+        [1, 1, 1],
+        0,
+        &build_rdna2_3d_vertex_program(),
+    );
+    let ps_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_PS,
+        ALR2_WAVE_32,
+        [1, 1, 1],
+        0,
+        &build_rdna2_3d_fragment_program(),
+    );
+    let mut gfx_desc: D3d12GraphicsPipelineStateDesc = unsafe { std::mem::zeroed() };
+    gfx_desc.p_root_signature = rs_com;
+    gfx_desc.vs = D3d12ShaderBytecode {
+        p_shader_bytecode: vs_blob.as_ptr() as usize as u64,
+        bytecode_length: vs_blob.len() as u64,
+    };
+    gfx_desc.ps = D3d12ShaderBytecode {
+        p_shader_bytecode: ps_blob.as_ptr() as usize as u64,
+        bytecode_length: ps_blob.len() as u64,
+    };
+    gfx_desc.num_render_targets = 1;
+    gfx_desc.rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    gfx_desc.sample_desc.count = 1;
+
+    let mut pso_gfx: *mut GuestComObject = ptr::null_mut();
+    let hr_gfx =
+        unsafe { d3d12_dev_create_graphics_pso_impl(dev, &gfx_desc, ptr::null(), &mut pso_gfx) };
+    assert_eq!(hr_gfx, S_OK);
+    assert!(!pso_gfx.is_null());
+    {
+        let pso_id = unsafe { (*pso_gfx).id };
+        let st = bridge.state.lock().unwrap();
+        let entry = st.psos.get(&pso_id).expect("graphics PSO entry");
+        assert!(!entry.is_compute);
+        assert!(entry.vs_spirv.as_ref().is_some_and(|w| w[0] == SPIRV_MAGIC));
+        assert!(entry.ps_spirv.as_ref().is_some_and(|w| w[0] == SPIRV_MAGIC));
+    }
+
+    // 4. ID3D12Device2::CreatePipelineState stream with valid ALR2 CS.
+    // D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS = 6 (aligned to 8 bytes -> 8-byte type + 16-byte bytecode).
+    let mut stream_buf = Vec::<u8>::new();
+    stream_buf.extend_from_slice(&6u64.to_le_bytes());
+    stream_buf.extend_from_slice(&(cs_blob.as_ptr() as usize as u64).to_le_bytes());
+    stream_buf.extend_from_slice(&(cs_blob.len() as u64).to_le_bytes());
+    let stream_desc = D3d12PipelineStateStreamDesc {
+        size_in_bytes: stream_buf.len(),
+        p_pipeline_state_subobject_stream: stream_buf.as_ptr() as usize as u64,
+    };
+    let mut pso_stream: *mut GuestComObject = ptr::null_mut();
+    let hr_stream = unsafe {
+        d3d12_dev2_create_pipeline_state_impl(dev, &stream_desc, ptr::null(), &mut pso_stream)
+    };
+    assert_eq!(hr_stream, S_OK);
+    assert!(!pso_stream.is_null());
+    {
+        let pso_id = unsafe { (*pso_stream).id };
+        let st = bridge.state.lock().unwrap();
+        let entry = st.psos.get(&pso_id).expect("stream PSO entry");
+        assert!(entry.is_compute);
+        assert!(entry.cs_spirv.as_ref().is_some_and(|w| w[0] == SPIRV_MAGIC));
+    }
+
+    // Release COM objects cleanly (0 leaks).
+    unsafe {
+        raw_iunknown_release(pso_stream as usize);
+        raw_iunknown_release(pso_gfx as usize);
+        raw_iunknown_release(pso_cs as usize);
+        raw_iunknown_release(rs_com as usize);
+        raw_iunknown_release(dev as usize);
+    }
+    assert_eq!(bridge.leaked_com_object_count(), 0);
+}
