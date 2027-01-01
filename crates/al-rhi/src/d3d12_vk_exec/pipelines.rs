@@ -2620,6 +2620,8 @@ mod instance_id_patch_tests {
 
     #[test]
     fn patches_vertex_instance_id_to_subtract_base_instance_and_is_idempotent() {
+        // 1. Fresh SM5->SPIR-V output already subtracts BaseInstance natively (Entry #873),
+        //    so the post-hoc patcher must leave it untouched (no double subtraction).
         let vs_hlsl = r#"
             float4 main(uint iid : SV_InstanceID) : SV_Position {
                 return float4(float(iid), 0.0, 0.5, 1.0);
@@ -2637,11 +2639,38 @@ mod instance_id_patch_tests {
         )
         .expect("compile vs_5_0");
         validate_spirv(&compiled.spirv.words).expect("pre-patch valid");
+        let already_clean = patch_spirv_vertex_instance_id_base_subtract(&compiled.spirv.words);
+        assert!(
+            matches!(already_clean, Cow::Borrowed(_)),
+            "expected native SM5 VS with BaseInstance subtraction to be left untouched"
+        );
 
-        let patched = patch_spirv_vertex_instance_id_base_subtract(&compiled.spirv.words);
+        // 2. Minimal legacy/external SPIR-V vertex shader using InstanceIndex without
+        //    BaseInstance must be patched once and remain idempotent on a second pass.
+        #[rustfmt::skip]
+        let unpatched_spv: Vec<u32> = vec![
+            0x0723_0203, 0x0001_0300, 0, 12, 0, // Header (SPIR-V 1.3, bound=12)
+            (2 << 16) | 17, 1,                  // OpCapability Shader
+            (3 << 16) | 14, 0, 1,               // OpMemoryModel Logical GLSL450
+            (6 << 16) | 15, 0, 4, 0x6E69_616D, 0, 7, // OpEntryPoint Vertex %4 "main" %7
+            (4 << 16) | 71, 7, 11, 43,          // OpDecorate %7 BuiltIn InstanceIndex
+            (2 << 16) | 19, 1,                  // OpTypeVoid %1
+            (3 << 16) | 33, 2, 1,               // OpTypeFunction %2 %1
+            (4 << 16) | 21, 5, 32, 0,           // OpTypeInt %5 32 0 (u32)
+            (4 << 16) | 32, 6, 1, 5,            // OpTypePointer %6 Input %5
+            (4 << 16) | 59, 6, 7, 1,            // OpVariable %6 %7 Input
+            (5 << 16) | 54, 1, 4, 0, 2,         // OpFunction %1 %4 None %2
+            (2 << 16) | 248, 8,                 // OpLabel %8
+            (4 << 16) | 61, 5, 9, 7,            // OpLoad %5 %9 %7
+            (1 << 16) | 253,                    // OpReturn
+            (1 << 16) | 56,                     // OpFunctionEnd
+        ];
+        validate_spirv(&unpatched_spv).expect("synthetic unpatched valid");
+
+        let patched = patch_spirv_vertex_instance_id_base_subtract(&unpatched_spv);
         assert!(
             matches!(patched, Cow::Owned(_)),
-            "expected VS with SV_InstanceID to be patched"
+            "expected unpatched VS with InstanceIndex to be patched"
         );
         validate_spirv(&patched).expect("post-patch valid");
 
