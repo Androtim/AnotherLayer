@@ -1143,11 +1143,33 @@ impl D3d12VkExecutor {
             return;
         };
         let dst_is_write = dst_access.has_write();
-        let src_stage_bits = if dst_is_write {
-            buf.pending_write_stage2 | buf.pending_read_stage2
-        } else {
-            buf.pending_write_stage2
-        };
+        if !dst_is_write {
+            if buf.pending_write_stage2 == 0 {
+                return;
+            }
+            let uncovered_stage = dst_stage.0 & !buf.visible_read_stage2;
+            let uncovered_access = dst_access.0 & !buf.visible_read_access2;
+            if uncovered_stage == 0 && uncovered_access == 0 {
+                return;
+            }
+            batch.buffer_barriers.push(VkBufferMemoryBarrier2 {
+                s_type: crate::enhanced_barriers::VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+                p_next: ptr::null(),
+                src_stage_mask: VkPipelineStageFlags2(buf.pending_write_stage2),
+                src_access_mask: VkAccessFlags2(buf.pending_write_access2),
+                dst_stage_mask: dst_stage,
+                dst_access_mask: dst_access,
+                src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                buffer: buf.buffer,
+                offset: 0,
+                size: crate::enhanced_barriers::VK_WHOLE_SIZE,
+            });
+            buf.visible_read_stage2 |= dst_stage.0;
+            buf.visible_read_access2 |= dst_access.0;
+            return;
+        }
+        let src_stage_bits = buf.pending_write_stage2 | buf.pending_read_stage2;
         if src_stage_bits == 0 {
             return;
         }
@@ -1166,9 +1188,9 @@ impl D3d12VkExecutor {
         });
         buf.pending_write_stage2 = 0;
         buf.pending_write_access2 = 0;
-        if dst_is_write {
-            buf.pending_read_stage2 = 0;
-        }
+        buf.pending_read_stage2 = 0;
+        buf.visible_read_stage2 = 0;
+        buf.visible_read_access2 = 0;
     }
 
     pub(super) fn queue_legacy_barrier_into_batch(
@@ -1334,12 +1356,21 @@ impl D3d12VkExecutor {
             let is_uav = (before & 0x0000_0008) != 0 && (after & 0x0000_0008) != 0;
             let after_has_write = d3d12_legacy_state_has_write(after);
             let war_pending = after_has_write && buf.pending_read_stage2 != 0;
-            if before == after && !is_uav && buf.pending_write_stage2 == 0 && !war_pending {
+            let (dst_stage, dst_access) =
+                d3d12_legacy_state_stage_access2(after, queue_kind, true, false, caps);
+            let read_visibility_needed = !after_has_write
+                && buf.pending_write_stage2 != 0
+                && ((dst_stage.0 & !buf.visible_read_stage2) != 0
+                    || (dst_access.0 & !buf.visible_read_access2) != 0);
+            if before == after
+                && !is_uav
+                && !read_visibility_needed
+                && !war_pending
+                && (!after_has_write || buf.pending_write_stage2 == 0)
+            {
                 return;
             }
-            if !d3d12_legacy_state_has_write(before)
-                && !after_has_write
-                && buf.pending_write_stage2 == 0
+            if !d3d12_legacy_state_has_write(before) && !after_has_write && !read_visibility_needed
             {
                 return;
             }
@@ -1355,8 +1386,6 @@ impl D3d12VkExecutor {
             if is_uav {
                 src_access |= VkAccessFlags2::SHADER_WRITE_BIT;
             }
-            let (dst_stage, dst_access) =
-                d3d12_legacy_state_stage_access2(after, queue_kind, true, false, caps);
             batch.buffer_barriers.push(VkBufferMemoryBarrier2 {
                 s_type: crate::enhanced_barriers::VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
                 p_next: ptr::null(),
@@ -1370,10 +1399,15 @@ impl D3d12VkExecutor {
                 offset: 0,
                 size: crate::enhanced_barriers::VK_WHOLE_SIZE,
             });
-            buf.pending_write_stage2 = 0;
-            buf.pending_write_access2 = 0;
             if after_has_write {
+                buf.pending_write_stage2 = 0;
+                buf.pending_write_access2 = 0;
                 buf.pending_read_stage2 = 0;
+                buf.visible_read_stage2 = 0;
+                buf.visible_read_access2 = 0;
+            } else {
+                buf.visible_read_stage2 |= dst_stage.0;
+                buf.visible_read_access2 |= dst_access.0;
             }
         }
     }
@@ -1455,6 +1489,8 @@ impl D3d12VkExecutor {
                     buf.pending_write_stage2 = 0;
                     buf.pending_write_access2 = 0;
                     buf.pending_read_stage2 = 0;
+                    buf.visible_read_stage2 = 0;
+                    buf.visible_read_access2 = 0;
                     descs.push(EnhancedBarrierDesc::Buffer {
                         sync_before: D3d12BarrierSync(bb.sync_before),
                         sync_after: D3d12BarrierSync(bb.sync_after),

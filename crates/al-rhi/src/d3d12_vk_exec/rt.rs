@@ -1664,6 +1664,8 @@ impl D3d12VkExecutor {
             pending_write_stage2: 0,
             pending_write_access2: 0,
             pending_read_stage2: 0,
+            visible_read_stage2: 0,
+            visible_read_access2: 0,
         });
         Ok(buf)
     }
@@ -1813,6 +1815,8 @@ impl D3d12VkExecutor {
                     b.pending_write_stage2 = 0;
                     b.pending_write_access2 = 0;
                     b.pending_read_stage2 = 0;
+                    b.visible_read_stage2 = 0;
+                    b.visible_read_access2 = 0;
                 }
             }
             *vk_barriers += 1;

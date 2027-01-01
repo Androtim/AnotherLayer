@@ -74,6 +74,8 @@ pub(super) struct GpuBufferRes {
     pub pending_write_stage2: u64,
     pub pending_write_access2: u64,
     pub pending_read_stage2: u64,
+    pub visible_read_stage2: u64,
+    pub visible_read_access2: u64,
 }
 
 pub(super) struct InlineUboChunk {
@@ -2602,6 +2604,8 @@ impl D3d12VkExecutor {
                 pending_write_stage2: 0,
                 pending_write_access2: 0,
                 pending_read_stage2: 0,
+                visible_read_stage2: 0,
+                visible_read_access2: 0,
             },
         );
         Ok(tiling)
@@ -3754,6 +3758,8 @@ impl D3d12VkExecutor {
                                     pending_write_stage2: 0,
                                     pending_write_access2: 0,
                                     pending_read_stage2: 0,
+                                    visible_read_stage2: 0,
+                                    visible_read_access2: 0,
                                 },
                             );
                             return Ok(());
@@ -3870,6 +3876,8 @@ impl D3d12VkExecutor {
                         pending_write_stage2: 0,
                         pending_write_access2: 0,
                         pending_read_stage2: 0,
+                        visible_read_stage2: 0,
+                        visible_read_access2: 0,
                     },
                 );
             }
@@ -4491,6 +4499,8 @@ impl D3d12VkExecutor {
             pending_write_stage2: 0,
             pending_write_access2: 0,
             pending_read_stage2: 0,
+            visible_read_stage2: 0,
+            visible_read_access2: 0,
         });
         Ok(buf)
     }
@@ -4521,6 +4531,8 @@ impl D3d12VkExecutor {
             pending_write_stage2: 0,
             pending_write_access2: 0,
             pending_read_stage2: 0,
+            visible_read_stage2: 0,
+            visible_read_access2: 0,
         });
         Ok(buf)
     }
@@ -4629,6 +4641,8 @@ impl D3d12VkExecutor {
             pending_write_stage2: 0,
             pending_write_access2: 0,
             pending_read_stage2: 0,
+            visible_read_stage2: 0,
+            visible_read_access2: 0,
         });
         Ok((buf, alloc_bytes))
     }
@@ -4658,6 +4672,8 @@ impl D3d12VkExecutor {
             pending_write_stage2: 0,
             pending_write_access2: 0,
             pending_read_stage2: 0,
+            visible_read_stage2: 0,
+            visible_read_access2: 0,
         });
         Ok((buf, alloc_bytes))
     }

@@ -2876,6 +2876,8 @@ impl D3d12VkExecutor {
                                 after_buf.pending_write_stage2 = 0;
                                 after_buf.pending_write_access2 = 0;
                                 after_buf.pending_read_stage2 = 0;
+                                after_buf.visible_read_stage2 = 0;
+                                after_buf.visible_read_access2 = 0;
                             }
                         }
                         last_gfx_dset_key = None;
@@ -3759,6 +3761,8 @@ impl D3d12VkExecutor {
                                             d.pending_write_access2 =
                                                 VkAccessFlags2::SHADER_WRITE_BIT.0;
                                             d.pending_read_stage2 = 0;
+                                            d.visible_read_stage2 = 0;
+                                            d.visible_read_access2 = 0;
                                         }
                                         if *src_id != *dst_id {
                                             self.mark_buffer_read_stage2(
@@ -3787,6 +3791,8 @@ impl D3d12VkExecutor {
                                             d.pending_write_access2 =
                                                 VkAccessFlags2::TRANSFER_WRITE_BIT.0;
                                             d.pending_read_stage2 = 0;
+                                            d.visible_read_stage2 = 0;
+                                            d.visible_read_access2 = 0;
                                         }
                                         if *src_id != *dst_id {
                                             self.mark_buffer_read_stage2(
@@ -3839,6 +3845,8 @@ impl D3d12VkExecutor {
                                             d.pending_write_access2 =
                                                 VkAccessFlags2::SHADER_WRITE_BIT.0;
                                             d.pending_read_stage2 = 0;
+                                            d.visible_read_stage2 = 0;
+                                            d.visible_read_access2 = 0;
                                         }
                                         if let Some((pred_id, _, _)) = cur_predication {
                                             if pred_id != *dst_id {
@@ -3865,6 +3873,8 @@ impl D3d12VkExecutor {
                                             d.pending_write_access2 =
                                                 VkAccessFlags2::TRANSFER_WRITE_BIT.0;
                                             d.pending_read_stage2 = 0;
+                                            d.visible_read_stage2 = 0;
+                                            d.visible_read_access2 = 0;
                                         }
                                     }
                                     wrote_gpu_work = true;
@@ -4275,6 +4285,8 @@ impl D3d12VkExecutor {
                                     d.pending_write_stage2 = VkPipelineStageFlags2::TRANSFER_BIT.0;
                                     d.pending_write_access2 = VkAccessFlags2::TRANSFER_WRITE_BIT.0;
                                     d.pending_read_stage2 = 0;
+                                    d.visible_read_stage2 = 0;
+                                    d.visible_read_access2 = 0;
                                 }
                                 wrote_gpu_work = true;
                             }
@@ -8679,6 +8691,8 @@ impl D3d12VkExecutor {
                     buf.pending_write_stage2 |= bundle_write_stage;
                     buf.pending_write_access2 |= VkAccessFlags2::SHADER_WRITE_BIT.0;
                     buf.pending_read_stage2 = 0;
+                    buf.visible_read_stage2 = 0;
+                    buf.visible_read_access2 = 0;
                 } else {
                     buf.pending_read_stage2 |= bundle_read_stage;
                 }
@@ -8919,6 +8933,8 @@ impl D3d12VkExecutor {
                     buf.pending_write_stage2 |= stage_mask;
                     buf.pending_write_access2 |= VkAccessFlags2::SHADER_WRITE_BIT.0;
                     buf.pending_read_stage2 = 0;
+                    buf.visible_read_stage2 = 0;
+                    buf.visible_read_access2 = 0;
                 } else {
                     buf.pending_read_stage2 |= stage_mask;
                 }
@@ -9150,6 +9166,8 @@ impl D3d12VkExecutor {
                     b.pending_write_stage2 |= VkPipelineStageFlags2::TRANSFER_BIT.0;
                     b.pending_write_access2 |= VkAccessFlags2::TRANSFER_WRITE_BIT.0;
                     b.pending_read_stage2 = 0;
+                    b.visible_read_stage2 = 0;
+                    b.visible_read_access2 = 0;
                 }
                 *wrote_gpu_work = true;
                 return Ok(());
@@ -9164,6 +9182,8 @@ impl D3d12VkExecutor {
             b.pending_write_stage2 |= VkPipelineStageFlags2::TRANSFER_BIT.0;
             b.pending_write_access2 |= VkAccessFlags2::TRANSFER_WRITE_BIT.0;
             b.pending_read_stage2 = 0;
+            b.visible_read_stage2 = 0;
+            b.visible_read_access2 = 0;
         }
         *wrote_gpu_work = true;
         Ok(())
