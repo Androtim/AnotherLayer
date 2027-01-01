@@ -593,7 +593,7 @@ impl UvExtState {
             .contains_key(&h)
     }
 
-    fn resolve_sandbox_path(&self, raw: &str) -> Result<PathBuf, u32> {
+    pub(super) fn resolve_sandbox_path(&self, raw: &str) -> Result<PathBuf, u32> {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.contains('\0') {
             return Err(ERROR_INVALID_PARAMETER);

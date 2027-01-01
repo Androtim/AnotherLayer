@@ -435,7 +435,7 @@ impl GodotBatch4State {
         }
     }
 
-    fn set_errno(&self, code: i32) {
+    pub(super) fn set_errno(&self, code: i32) {
         self.last_errno.store(code, Ordering::Relaxed);
         if let Some(hooks) = active_hooks() {
             (hooks.set_errno)(code);
