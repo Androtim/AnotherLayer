@@ -187,6 +187,7 @@ pub fn resolve_ordinal_symbol(dll_name: &str, ordinal: u16) -> Option<&'static s
         ("comctl32", 413) => Some("DefSubclassProc"),
         ("shell32", 42) => Some("IsLFNDriveW"),
         ("shell32", 66) => Some("IsNetDrive"),
+        ("shell32", 152) => Some("ILGetSize"),
         ("shell32", 155) => Some("ILFree"),
         ("shell32", 180) => Some("SHGetNewLinkInfoW"),
         ("shell32", 190) => Some("ILCreateFromPathW"),
