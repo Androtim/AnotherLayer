@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 1024 * 1024;
 const READ_CANCEL_INTERVAL: Duration = Duration::from_millis(50);
 const WEBSOCKET_TLS_CLOSE_GRACE: Duration = Duration::from_millis(100);
 const MAX_PENDING_CONTROL_WRITES: usize = 16;
@@ -920,11 +921,17 @@ fn parse_http11_response<R: BufRead>(
     response.body = if chunked {
         read_chunked_body(reader, remaining)?
     } else if let Some(len) = length {
-        if remaining.is_some_and(|budget| len as u64 > budget) {
+        if len > MAX_BODY_BYTES || remaining.is_some_and(|budget| len as u64 > budget) {
             return Err(response_limit_error());
         }
-        let mut buf = vec![0; len.min(MAX_BODY_BYTES)];
-        reader.read_exact(&mut buf)?;
+        let mut buf = Vec::with_capacity(len.min(64 * 1024));
+        reader.by_ref().take(len as u64).read_to_end(&mut buf)?;
+        if buf.len() != len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated HTTP response body",
+            ));
+        }
         buf
     } else {
         let mut buf = Vec::new();
@@ -1274,6 +1281,9 @@ fn read_chunk_line<R: BufRead>(
         }
         let count = data.len();
         len = len.saturating_add(count);
+        if len > MAX_CHUNK_LINE_BYTES {
+            return Err(response_limit_error());
+        }
         blank &= data.iter().all(|byte| matches!(byte, b'\r' | b'\n'));
         reader.consume(count);
         if newline.is_some() {
@@ -1322,8 +1332,16 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, budget: Option<u64>) -> io::Res
             return Err(response_limit_error());
         }
         let start = out.len();
-        out.resize(start + chunk_size, 0);
-        reader.read_exact(&mut out[start..])?;
+        reader
+            .by_ref()
+            .take(chunk_size as u64)
+            .read_to_end(&mut out)?;
+        if out.len().saturating_sub(start) != chunk_size {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated HTTP chunked body",
+            ));
+        }
         let crlf = read_chunk_line(&mut reader, None)?;
         if budget.is_some() && !(crlf.len == 2 && crlf.ends_with_crlf) {
             return Err(incomplete_chunked_response(reader.limit()));
@@ -1586,6 +1604,15 @@ pub(super) fn exchange(
         upgrade,
         upgrade_rejection,
     })
+}
+
+pub(super) fn parse_http11_response_bytes(
+    bytes: &[u8],
+    head_request: bool,
+) -> io::Result<(u32, usize, usize)> {
+    let mut cursor = Cursor::new(bytes);
+    let resp = parse_http11_response(&mut cursor, Some(MAX_BODY_BYTES as u64), head_request)?;
+    Ok((resp.status_code, resp.headers.len(), resp.body.len()))
 }
 
 #[cfg(test)]

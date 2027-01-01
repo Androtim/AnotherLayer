@@ -2044,7 +2044,8 @@ fn parse_san_extension(
         match tag {
             // [2] dNSName (IA5String)
             0x82 => {
-                if val.is_empty() || !val.is_ascii() {
+                if val.is_empty() || !val.is_ascii() || val.iter().any(|&b| b <= 0x20 || b == 0x7F)
+                {
                     return Err(Tls13Error::InvalidCertificate("invalid SAN dNSName"));
                 }
                 let dns = std::str::from_utf8(val)
@@ -2283,7 +2284,15 @@ pub fn parse_x509_certificate(cert_der: &[u8]) -> Result<ParsedX509Certificate, 
 pub fn match_dns_name_rfc6125(pattern: &str, host: &str) -> bool {
     let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if p.is_empty() || h.is_empty() || !p.is_ascii() || !h.is_ascii() {
+    if p.is_empty()
+        || h.is_empty()
+        || !p.is_ascii()
+        || !h.is_ascii()
+        || p.bytes().any(|b| b <= 0x20 || b == 0x7F)
+        || h.bytes().any(|b| b <= 0x20 || b == 0x7F)
+        || p.split('.').any(str::is_empty)
+        || h.split('.').any(str::is_empty)
+    {
         return false;
     }
     if !p.contains('*') {

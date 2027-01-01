@@ -2184,7 +2184,12 @@ fn base64_val(b: u8) -> Option<u8> {
     }
 }
 
+const MAX_CRYPT_STRING_INPUT_BYTES: usize = 16 * 1024 * 1024;
+
 pub fn decode_base64_str(input: &str) -> Result<Vec<u8>, u32> {
+    if input.len() > MAX_CRYPT_STRING_INPUT_BYTES {
+        return Err(ERROR_INVALID_DATA);
+    }
     let filtered: Vec<u8> = input
         .bytes()
         .filter(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
@@ -2395,6 +2400,9 @@ pub fn decode_hex_addr_str(input: &str, with_ascii: bool) -> Result<Vec<u8>, u32
 }
 
 pub fn decode_crypt_string(input: &str, dw_flags: u32) -> Result<DecodedCryptString, u32> {
+    if input.len() > MAX_CRYPT_STRING_INPUT_BYTES {
+        return Err(ERROR_INVALID_DATA);
+    }
     let mode = dw_flags & 0x0FFF_FFFF;
     match mode {
         CRYPT_STRING_BASE64HEADER

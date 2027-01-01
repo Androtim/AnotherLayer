@@ -1027,10 +1027,16 @@ fn decode_fixed_utf8(bytes: &[u8], field: &'static str) -> Result<String, AlErro
 }
 
 fn has_parent_dir_traversal(path: &Path) -> bool {
-    path.components().any(|component| {
+    if path.components().any(|component| {
         matches!(component, Component::ParentDir)
             || matches!(component, Component::Normal(seg) if seg == "..")
-    })
+    }) {
+        return true;
+    }
+    // Also split on both `/` and `\` so Windows-style `..\` traversal is rejected on Unix hosts.
+    path.to_string_lossy()
+        .split(['/', '\\'])
+        .any(|seg| seg == "..")
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {

@@ -2882,17 +2882,25 @@ pub fn is_valid_host_units(units: &[u16]) -> bool {
         return false;
     }
     for &u in units {
-        if u <= 0x20 {
+        if u <= 0x20 || u == 0x7F {
             return false;
         }
         if matches!(
             u,
-            0x2F /* '/' */ | 0x3F /* '?' */ | 0x23 /* '#' */ | 0x40 /* '@' */
+            0x2F /* '/' */ | 0x3F /* '?' */ | 0x23 /* '#' */ | 0x40 /* '@' */ | 0x5C /* '\\' */
         ) {
             return false;
         }
     }
     true
+}
+
+/// Offline HTTP/1.1 response parser entry point returning `(status_code, header_count, body_len)`.
+pub fn parse_http11_response_bytes(
+    bytes: &[u8],
+    head_request: bool,
+) -> std::io::Result<(u32, usize, usize)> {
+    transport::parse_http11_response_bytes(bytes, head_request)
 }
 
 pub fn parse_utf16_url(units: &[u16], dw_flags: u32) -> Result<ParsedUrlRanges, u32> {

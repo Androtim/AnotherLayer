@@ -61,6 +61,10 @@ const DPAPI_KDF_LABEL: &[u8] = b"AL-DPAPI-AES256GCM-v1";
 pub const MAX_DPAPI_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of subidentifier arcs accepted in a single DER OID.
 const MAX_DER_OID_ARCS: usize = 128;
+/// Maximum DER-encoded X.509 certificate size accepted by [`ParsedX509Cert::parse`].
+const MAX_X509_CERT_BYTES: usize = 65_536;
+/// Maximum number of RDN attribute-value pairs extracted from a single Subject or Issuer name.
+const MAX_X509_RDN_ATTRS: usize = 128;
 
 // ---- Win64 CryptoAPI ABI Structs ----
 
@@ -790,20 +794,30 @@ pub fn decode_der_oid(bytes: &[u8]) -> Option<String> {
     Some(out)
 }
 
+fn parse_oid_arc(seg: &str) -> Option<u64> {
+    if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    seg.parse().ok()
+}
+
 /// Encodes a dotted-decimal OID string (e.g. `"1.2.840.113549.1.1.1"`) as a DER OID TLV.
 #[must_use]
 pub fn encode_der_oid(oid: &str) -> Option<Vec<u8>> {
     let mut parts = oid.split('.');
-    let first: u64 = parts.next()?.parse().ok()?;
-    let second: u64 = parts.next()?.parse().ok()?;
+    let first = parse_oid_arc(parts.next()?)?;
+    let second = parse_oid_arc(parts.next()?)?;
     if first > 2 || (first < 2 && second >= 40) {
         return None;
     }
     let mut content = Vec::new();
     let head = first.checked_mul(40)?.checked_add(second)?;
     push_base128(head, &mut content);
-    for seg in parts {
-        let arc: u64 = seg.parse().ok()?;
+    for (arcs, seg) in (2usize..).zip(parts) {
+        if arcs >= MAX_DER_OID_ARCS {
+            return None;
+        }
+        let arc = parse_oid_arc(seg)?;
         push_base128(arc, &mut content);
     }
     Some(encode_der_tlv(0x06, &content))
@@ -928,6 +942,9 @@ fn parse_name_rdns(name_seq_value: &[u8]) -> Vec<(String, String)> {
                 continue;
             };
             if let Some(oid) = decode_der_oid(oid_tlv.value) {
+                if rdns.len() >= MAX_X509_RDN_ATTRS {
+                    return rdns;
+                }
                 let value = decode_asn1_string(val_tlv.tag, val_tlv.value);
                 rdns.push((oid, value));
             }
@@ -1044,6 +1061,9 @@ impl ParsedX509Cert {
     /// Attempts to parse a DER-encoded RFC 5280 X.509 `Certificate`.
     #[must_use]
     pub fn parse(der: &[u8]) -> Option<Self> {
+        if der.len() > MAX_X509_CERT_BYTES {
+            return None;
+        }
         let cert_seq = parse_der_tlv(der)?;
         if cert_seq.tag != 0x30 || !cert_seq.rest.is_empty() {
             return None;
@@ -1101,6 +1121,9 @@ impl ParsedX509Cert {
         }
         let not_before_filetime = parse_asn1_time_to_filetime(nb_tlv.tag, nb_tlv.value)?;
         let not_after_filetime = parse_asn1_time_to_filetime(na_tlv.tag, na_tlv.value)?;
+        if not_before_filetime > not_after_filetime {
+            return None;
+        }
         cur = validity_seq.rest;
 
         let subject_seq = parse_der_tlv(cur)?;

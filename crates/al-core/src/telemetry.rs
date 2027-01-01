@@ -1968,12 +1968,18 @@ fn contains_host_path_marker(s: &str) -> bool {
         return true;
     }
     let lower = s.to_ascii_lowercase();
-    lower.contains("file://")
+    if lower.contains("file://")
         || lower.contains("/users/")
         || lower.contains("\\users\\")
         || lower.contains("/home/")
         || lower.contains("\\home\\")
         || lower.contains("appdata")
+        || s.starts_with("~/")
+        || s.starts_with("~\\")
+    {
+        return true;
+    }
+    (s.starts_with('/') && s[1..].contains('/')) || (s.starts_with('\\') && s[1..].contains('\\'))
 }
 
 fn sanitize_identifier_cow(input: &str) -> Cow<'_, str> {
@@ -1992,13 +1998,18 @@ fn sanitize_identifier(input: &str) -> String {
 }
 
 fn sanitize_message(input: &str) -> String {
-    // Redact Windows drive/UNC/NT paths or POSIX home prefixes if accidentally passed in messages.
-    if contains_host_path_marker(input) {
+    // Redact Windows drive/UNC/NT paths, home-relative paths, or multi-segment POSIX paths
+    // if accidentally passed in messages.
+    if input.split_whitespace().any(|tok| {
+        let trimmed = tok.trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')' | ',' | ';'));
+        contains_host_path_marker(trimmed)
+    }) {
         return input
             .split_whitespace()
             .map(|tok| {
-                if contains_host_path_marker(tok) {
-                    sanitize_label(tok)
+                let trimmed = tok.trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')' | ',' | ';'));
+                if contains_host_path_marker(trimmed) {
+                    sanitize_label(trimmed)
                 } else {
                     tok.to_owned()
                 }
@@ -2018,6 +2029,9 @@ fn escape_json(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\u{007f}' => out.push_str("\\u007f"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
             c if (c as u32) < 0x20 => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }

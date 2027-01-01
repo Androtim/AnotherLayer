@@ -752,13 +752,24 @@ impl ExtImage {
                         }
                     }
                 };
+            let src_pixels = &self.pixels[..expected_src];
             if (dw as u64) * (sh as u64) <= (sw as u64) * (dh as u64) {
-                let mut mid = vec![0u8; dw * sh * bpp];
-                pass_h(&self.pixels, sw, sh, dw, &mut mid);
+                let mid_bytes = dw
+                    .checked_mul(sh)
+                    .and_then(|px| px.checked_mul(bpp))
+                    .filter(|&b| b <= WIC_MAX_DECODED_BYTES)
+                    .ok_or(E_OUTOFMEMORY)?;
+                let mut mid = vec![0u8; mid_bytes];
+                pass_h(src_pixels, sw, sh, dw, &mut mid);
                 pass_v(&mid, dw, sh, dh, &mut out);
             } else {
-                let mut mid = vec![0u8; sw * dh * bpp];
-                pass_v(&self.pixels, sw, sh, dh, &mut mid);
+                let mid_bytes = sw
+                    .checked_mul(dh)
+                    .and_then(|px| px.checked_mul(bpp))
+                    .filter(|&b| b <= WIC_MAX_DECODED_BYTES)
+                    .ok_or(E_OUTOFMEMORY)?;
+                let mut mid = vec![0u8; mid_bytes];
+                pass_v(src_pixels, sw, sh, dh, &mut mid);
                 pass_h(&mid, sw, dh, dw, &mut out);
             }
         } else {
@@ -1545,13 +1556,24 @@ impl DecodedImage {
                         }
                     }
                 };
+            let src_pixels = &self.pixels[..expected_src];
             if (dw as u64) * (sh as u64) <= (sw as u64) * (dh as u64) {
-                let mut mid = vec![0u8; dw * sh * bpp];
-                pass_h(&self.pixels, sw, sh, dw, &mut mid);
+                let mid_bytes = dw
+                    .checked_mul(sh)
+                    .and_then(|px| px.checked_mul(bpp))
+                    .filter(|&b| b <= WIC_MAX_DECODED_BYTES)
+                    .ok_or(E_OUTOFMEMORY)?;
+                let mut mid = vec![0u8; mid_bytes];
+                pass_h(src_pixels, sw, sh, dw, &mut mid);
                 pass_v(&mid, dw, sh, dh, &mut out);
             } else {
-                let mut mid = vec![0u8; sw * dh * bpp];
-                pass_v(&self.pixels, sw, sh, dh, &mut mid);
+                let mid_bytes = sw
+                    .checked_mul(dh)
+                    .and_then(|px| px.checked_mul(bpp))
+                    .filter(|&b| b <= WIC_MAX_DECODED_BYTES)
+                    .ok_or(E_OUTOFMEMORY)?;
+                let mut mid = vec![0u8; mid_bytes];
+                pass_v(src_pixels, sw, sh, dh, &mut mid);
                 pass_h(&mid, sw, dh, dw, &mut out);
             }
         } else {

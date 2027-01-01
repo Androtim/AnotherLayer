@@ -605,6 +605,13 @@ pub struct PluginManifest {
 impl PluginManifest {
     /// Parses and strictly validates a `plugin.json` string.
     pub fn parse_str(input: &str) -> Result<Self, AlError> {
+        if (input.len() as u64) > MAX_PLUGIN_MANIFEST_BYTES {
+            return Err(AlError::new(
+                ErrorKind::PolicyViolation,
+                "core::plugin_abi",
+                format!("plugin.json exceeds {MAX_PLUGIN_MANIFEST_BYTES} byte limit"),
+            ));
+        }
         let root = parse_json(input).map_err(|err| AlError::parse("core::plugin_abi", err))?;
         let obj = root.as_obj().ok_or_else(|| {
             AlError::parse("core::plugin_abi", "plugin.json root must be a JSON object")
@@ -739,7 +746,50 @@ pub fn verify_bytes_sha256(bytes: &[u8], expected_hex: &str) -> Result<String, A
 
 /// Reads `path` and verifies its SHA-256 digest matches `expected_hex`.
 pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<String, AlError> {
-    let bytes = fs::read(path)?;
+    use std::io::Read as _;
+
+    let meta = fs::symlink_metadata(path)?;
+    if is_manifest_symlink_or_reparse(&meta) {
+        return Err(AlError::new(
+            ErrorKind::PolicyViolation,
+            "core::plugin_abi",
+            format!("plugin file '{}' must not be a symlink", path.display()),
+        ));
+    }
+    if !meta.is_file() {
+        return Err(AlError::invalid_input(
+            "core::plugin_abi",
+            format!("plugin file '{}' is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > DEFAULT_MAX_PLUGIN_FILE_BYTES {
+        return Err(AlError::new(
+            ErrorKind::PolicyViolation,
+            "core::plugin_abi",
+            format!(
+                "plugin file '{}' exceeds {} byte limit",
+                path.display(),
+                DEFAULT_MAX_PLUGIN_FILE_BYTES
+            ),
+        ));
+    }
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(meta.len().min(DEFAULT_MAX_PLUGIN_FILE_BYTES)).unwrap_or(0),
+    );
+    file.take(DEFAULT_MAX_PLUGIN_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if (bytes.len() as u64) > DEFAULT_MAX_PLUGIN_FILE_BYTES {
+        return Err(AlError::new(
+            ErrorKind::PolicyViolation,
+            "core::plugin_abi",
+            format!(
+                "plugin file '{}' exceeds {} byte limit",
+                path.display(),
+                DEFAULT_MAX_PLUGIN_FILE_BYTES
+            ),
+        ));
+    }
     verify_bytes_sha256(&bytes, expected_hex)
 }
 
@@ -748,6 +798,12 @@ fn validate_nonempty_clean_text<'a>(value: &'a str, field: &str) -> Result<&'a s
         return Err(AlError::invalid_input(
             "core::plugin_abi",
             format!("plugin field `{field}` must not be empty"),
+        ));
+    }
+    if value.len() > MAX_PLUGIN_INFO_STRING_BYTES {
+        return Err(AlError::invalid_input(
+            "core::plugin_abi",
+            format!("plugin field `{field}` exceeds {MAX_PLUGIN_INFO_STRING_BYTES} bytes"),
         ));
     }
     if value.chars().any(|ch| ch.is_control()) {

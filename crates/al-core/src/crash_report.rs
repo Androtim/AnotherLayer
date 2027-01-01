@@ -777,7 +777,7 @@ fn looks_like_host_path(s: &str) -> bool {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/');
-    if has_windows_drive || s.starts_with("\\\\") {
+    if has_windows_drive || s.starts_with("\\\\") || s.starts_with("~/") || s.starts_with("~\\") {
         return true;
     }
     let lower = s.to_ascii_lowercase();

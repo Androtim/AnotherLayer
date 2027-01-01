@@ -2890,14 +2890,16 @@ fn is_valid_host_units<T: CharUnit>(units: &[T]) -> bool {
         return false;
     }
     let slash = T::from_ascii(b'/');
+    let backslash = T::from_ascii(b'\\');
+    let del = T::from_ascii(0x7F);
     let question = T::from_ascii(b'?');
     let hash = T::from_ascii(b'#');
     let at = T::from_ascii(b'@');
     for &u in units {
-        if u.is_ctrl_or_space() {
+        if u.is_ctrl_or_space() || u == del {
             return false;
         }
-        if u == slash || u == question || u == hash || u == at {
+        if u == slash || u == backslash || u == question || u == hash || u == at {
             return false;
         }
     }
@@ -3270,12 +3272,33 @@ fn format_http11_request(
     wire
 }
 
+const MAX_WININET_HEADER_BYTES: usize = 64 * 1024;
+const MAX_WININET_HEADERS: usize = 512;
+const MAX_WININET_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_WININET_CHUNK_LINE_BYTES: usize = 64 * 1024;
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<String> {
+    let mut buf = Vec::new();
+    let n = reader
+        .by_ref()
+        .take((max_bytes as u64).saturating_add(1))
+        .read_until(b'\n', &mut buf)?;
+    if n > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "HTTP line exceeded size cap",
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid UTF-8 in HTTP"))
+}
+
 fn read_chunked_body<R: BufRead>(reader: &mut R) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
+    let mut trailer_count = 0usize;
     loop {
-        let mut size_line = String::new();
-        let n = reader.read_line(&mut size_line)?;
-        if n == 0 {
+        let size_line = read_bounded_line(reader, MAX_WININET_CHUNK_LINE_BYTES)?;
+        if size_line.is_empty() {
             break;
         }
         let hex = size_line
@@ -3288,34 +3311,45 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> std::io::Result<Vec<u8>> {
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad chunk size"))?;
         if chunk_size == 0 {
             loop {
-                let mut trailer = String::new();
-                if reader.read_line(&mut trailer)? == 0 {
+                let trailer = read_bounded_line(reader, MAX_WININET_CHUNK_LINE_BYTES)?;
+                if trailer.is_empty() || trailer.trim_end_matches(['\r', '\n']).is_empty() {
                     break;
                 }
-                if trailer.trim_end_matches(['\r', '\n']).is_empty() {
-                    break;
+                trailer_count += 1;
+                if trailer_count > MAX_WININET_HEADERS {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "too many HTTP trailers",
+                    ));
                 }
             }
             break;
         }
-        if out.len().saturating_add(chunk_size) > 64 * 1024 * 1024 {
+        if out.len().saturating_add(chunk_size) > MAX_WININET_BODY_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "chunked body too large",
             ));
         }
         let start = out.len();
-        out.resize(start + chunk_size, 0);
-        reader.read_exact(&mut out[start..])?;
-        let mut crlf = String::new();
-        let _ = reader.read_line(&mut crlf)?;
+        reader
+            .by_ref()
+            .take(chunk_size as u64)
+            .read_to_end(&mut out)?;
+        if out.len().saturating_sub(start) != chunk_size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated HTTP chunked body",
+            ));
+        }
+        let _ = read_bounded_line(reader, MAX_WININET_CHUNK_LINE_BYTES)?;
     }
     Ok(out)
 }
 
 fn parse_http11_response<R: BufRead>(reader: &mut R) -> std::io::Result<HttpResponseData> {
-    let mut status_line = String::new();
-    reader.read_line(&mut status_line)?;
+    let status_line = read_bounded_line(reader, MAX_WININET_HEADER_BYTES)?;
+    let mut header_bytes_used = status_line.len();
     let trimmed_status = status_line.trim_end_matches(['\r', '\n']);
     let mut parts = trimmed_status.splitn(3, ' ');
     let version = parts.next().unwrap_or("HTTP/1.1").to_owned();
@@ -3329,20 +3363,53 @@ fn parse_http11_response<R: BufRead>(reader: &mut R) -> std::io::Result<HttpResp
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
+        let rem_budget = MAX_WININET_HEADER_BYTES.saturating_sub(header_bytes_used);
+        if rem_budget == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP response head too large",
+            ));
+        }
+        let line = read_bounded_line(reader, rem_budget)?;
+        if line.is_empty() {
             break;
         }
+        header_bytes_used = header_bytes_used.saturating_add(line.len());
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
+        }
+        if headers.len() >= MAX_WININET_HEADERS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "too many HTTP response headers",
+            ));
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             let key = k.trim().to_owned();
             let val = v.trim().to_owned();
             if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse::<usize>().ok();
+                if !val.bytes().all(|b| b.is_ascii_digit()) || val.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid content-length header",
+                    ));
+                }
+                let parsed = val.parse::<usize>().map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid content-length header",
+                    )
+                })?;
+                if content_length
+                    .replace(parsed)
+                    .is_some_and(|prev| prev != parsed)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "conflicting content-length headers",
+                    ));
+                }
             } else if key.eq_ignore_ascii_case("transfer-encoding")
                 && val.to_ascii_lowercase().contains("chunked")
             {
@@ -3352,18 +3419,36 @@ fn parse_http11_response<R: BufRead>(reader: &mut R) -> std::io::Result<HttpResp
         }
     }
 
+    if is_chunked && content_length.is_some() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "response combines transfer encoding and content length",
+        ));
+    }
+
     let resp_body = if is_chunked {
         read_chunked_body(reader)?
     } else if let Some(len) = content_length {
-        let capped = len.min(64 * 1024 * 1024);
-        let mut buf = vec![0u8; capped];
-        reader.read_exact(&mut buf)?;
+        if len > MAX_WININET_BODY_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "response body too large",
+            ));
+        }
+        let mut buf = Vec::with_capacity(len.min(64 * 1024));
+        reader.by_ref().take(len as u64).read_to_end(&mut buf)?;
+        if buf.len() != len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated HTTP response body",
+            ));
+        }
         buf
     } else {
         let mut buf = Vec::new();
         reader
             .by_ref()
-            .take(64 * 1024 * 1024)
+            .take(MAX_WININET_BODY_BYTES as u64)
             .read_to_end(&mut buf)?;
         buf
     };
@@ -3376,6 +3461,13 @@ fn parse_http11_response<R: BufRead>(reader: &mut R) -> std::io::Result<HttpResp
         body: resp_body,
         read_pos: 0,
     })
+}
+
+/// Offline WinINet HTTP/1.1 response parser entry point returning `(status_code, header_count, body_len)`.
+pub fn parse_http11_response_bytes(bytes: &[u8]) -> std::io::Result<(u32, usize, usize)> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    let resp = parse_http11_response(&mut cursor)?;
+    Ok((resp.status_code, resp.headers.len(), resp.body.len()))
 }
 
 #[allow(clippy::too_many_arguments)]
