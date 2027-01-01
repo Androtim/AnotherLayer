@@ -231,6 +231,27 @@ impl GodotBatch2State {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
+    pub(super) fn find_sym_module(
+        &self,
+        h_process: usize,
+        qw_addr: u64,
+    ) -> Result<(u64, u32, String, String), u32> {
+        let procs = self
+            .sym_processes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(mods) = procs.get(&h_process) else {
+            return Err(ERROR_INVALID_HANDLE);
+        };
+        let Some(m) = mods
+            .iter()
+            .find(|m| qw_addr >= m.base && qw_addr < m.base.saturating_add(u64::from(m.size)))
+        else {
+            return Err(ERROR_MOD_NOT_FOUND);
+        };
+        Ok((m.base, m.size, m.module_name.clone(), m.image_name.clone()))
+    }
+
     pub(super) fn set_last_error(&self, code: u32) {
         self.last_error_fallback.store(code, Ordering::Release);
         THREAD_LAST_ERROR.with(|c| c.set(code));
