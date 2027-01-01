@@ -6996,7 +6996,12 @@ impl D3d12VkExecutor {
                                 // prior dynamic depth bounds state per Vulkan spec.
                                 last_depth_bounds = None;
                             }
-                            if !matches!(command, D3d12ExecCommand::ExecuteIndirect { .. }) {
+                            if !matches!(
+                                command,
+                                D3d12ExecCommand::ExecuteIndirect { args, .. }
+                                    if args.as_slice()
+                                        != [D3d12ExecIndirectArg::DrawIndexedInstanced]
+                            ) {
                                 let t_desc0 = if prof_on {
                                     Some(std::time::Instant::now())
                                 } else {
@@ -7203,41 +7208,60 @@ impl D3d12VkExecutor {
                                 max_count,
                                 stride,
                             } => {
-                                last_gfx_dset_key = None;
-                                let (ei_storage_kinds, ei_binding_counts) = match self
-                                    .gfx_pso_data
-                                    .get(pso_id)
-                                {
-                                    Some(d) => (
-                                        Some(std::sync::Arc::clone(&d.layout.storage_image_kinds)),
-                                        Some(std::sync::Arc::clone(&d.layout.binding_counts)),
-                                    ),
-                                    None => (None, None),
-                                };
-                                let emitted = self.record_execute_indirect_multi_arg(
-                                    vk_cmd,
-                                    batch_pool,
-                                    pipe_layout,
-                                    set_layout,
-                                    &binding_defs,
-                                    ei_storage_kinds.as_deref(),
-                                    ei_binding_counts.as_deref(),
-                                    uses_push_descriptor,
-                                    bindings,
-                                    args,
-                                    cur_ib,
-                                    &mut last_bound_ib,
-                                    *arg_buf_id,
-                                    *arg_offset,
-                                    *count_buf_id,
-                                    *count_offset,
-                                    *max_count,
-                                    *stride,
-                                    &mut desc_scratch,
-                                    &mut dset_cache,
-                                    &mut last_gfx_dset,
-                                )?;
-                                draw_calls += emitted.saturating_sub(1);
+                                // Route pure `[DrawIndexedInstanced]` signatures directly to GPU
+                                // vkCmdDrawIndexedIndirect(Count) so device-local GPU-written
+                                // indirect argument buffers work without CPU map/readback.
+                                if args.as_slice() == [D3d12ExecIndirectArg::DrawIndexedInstanced] {
+                                    self.record_draw_indexed_indirect(
+                                        vk_cmd,
+                                        cur_ib,
+                                        &mut last_bound_ib,
+                                        *arg_buf_id,
+                                        *arg_offset,
+                                        *count_buf_id,
+                                        *count_offset,
+                                        *max_count,
+                                        *stride,
+                                    );
+                                } else {
+                                    last_gfx_dset_key = None;
+                                    let (ei_storage_kinds, ei_binding_counts) = match self
+                                        .gfx_pso_data
+                                        .get(pso_id)
+                                    {
+                                        Some(d) => (
+                                            Some(std::sync::Arc::clone(
+                                                &d.layout.storage_image_kinds,
+                                            )),
+                                            Some(std::sync::Arc::clone(&d.layout.binding_counts)),
+                                        ),
+                                        None => (None, None),
+                                    };
+                                    let emitted = self.record_execute_indirect_multi_arg(
+                                        vk_cmd,
+                                        batch_pool,
+                                        pipe_layout,
+                                        set_layout,
+                                        &binding_defs,
+                                        ei_storage_kinds.as_deref(),
+                                        ei_binding_counts.as_deref(),
+                                        uses_push_descriptor,
+                                        bindings,
+                                        args,
+                                        cur_ib,
+                                        &mut last_bound_ib,
+                                        *arg_buf_id,
+                                        *arg_offset,
+                                        *count_buf_id,
+                                        *count_offset,
+                                        *max_count,
+                                        *stride,
+                                        &mut desc_scratch,
+                                        &mut dset_cache,
+                                        &mut last_gfx_dset,
+                                    )?;
+                                    draw_calls += emitted.saturating_sub(1);
+                                }
                             }
                             D3d12ExecCommand::DispatchMesh { x, y, z, .. } => {
                                 super::mesh::record_draw_mesh_tasks(self, vk_cmd, *x, *y, *z)?;
@@ -8345,7 +8369,12 @@ impl D3d12VkExecutor {
                             } else {
                                 sec_last_depth_bounds = None;
                             }
-                            if !matches!(b_cmd, D3d12ExecCommand::ExecuteIndirect { .. }) {
+                            if !matches!(
+                                b_cmd,
+                                D3d12ExecCommand::ExecuteIndirect { args, .. }
+                                    if args.as_slice()
+                                        != [D3d12ExecIndirectArg::DrawIndexedInstanced]
+                            ) {
                                 self.bind_or_push_descriptors(
                                     sec_cmd,
                                     VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -8527,40 +8556,56 @@ impl D3d12VkExecutor {
                                 max_count,
                                 stride,
                             } => {
-                                sec_last_dset_key = None;
-                                let (ei_storage_kinds, ei_binding_counts) = match self
-                                    .gfx_pso_data
-                                    .get(pso_id)
-                                {
-                                    Some(d) => (
-                                        Some(std::sync::Arc::clone(&d.layout.storage_image_kinds)),
-                                        Some(std::sync::Arc::clone(&d.layout.binding_counts)),
-                                    ),
-                                    None => (None, None),
-                                };
-                                let _ = self.record_execute_indirect_multi_arg(
-                                    sec_cmd,
-                                    batch_pool,
-                                    pipe_layout,
-                                    set_layout,
-                                    &binding_defs,
-                                    ei_storage_kinds.as_deref(),
-                                    ei_binding_counts.as_deref(),
-                                    uses_push_descriptor,
-                                    bindings,
-                                    args,
-                                    *cur_ib,
-                                    &mut sec_last_ib,
-                                    *arg_buf_id,
-                                    *arg_offset,
-                                    *count_buf_id,
-                                    *count_offset,
-                                    *max_count,
-                                    *stride,
-                                    desc_scratch,
-                                    dset_cache,
-                                    &mut sec_last_dset,
-                                )?;
+                                if args.as_slice() == [D3d12ExecIndirectArg::DrawIndexedInstanced] {
+                                    self.record_draw_indexed_indirect(
+                                        sec_cmd,
+                                        *cur_ib,
+                                        &mut sec_last_ib,
+                                        *arg_buf_id,
+                                        *arg_offset,
+                                        *count_buf_id,
+                                        *count_offset,
+                                        *max_count,
+                                        *stride,
+                                    );
+                                } else {
+                                    sec_last_dset_key = None;
+                                    let (ei_storage_kinds, ei_binding_counts) = match self
+                                        .gfx_pso_data
+                                        .get(pso_id)
+                                    {
+                                        Some(d) => (
+                                            Some(std::sync::Arc::clone(
+                                                &d.layout.storage_image_kinds,
+                                            )),
+                                            Some(std::sync::Arc::clone(&d.layout.binding_counts)),
+                                        ),
+                                        None => (None, None),
+                                    };
+                                    let _ = self.record_execute_indirect_multi_arg(
+                                        sec_cmd,
+                                        batch_pool,
+                                        pipe_layout,
+                                        set_layout,
+                                        &binding_defs,
+                                        ei_storage_kinds.as_deref(),
+                                        ei_binding_counts.as_deref(),
+                                        uses_push_descriptor,
+                                        bindings,
+                                        args,
+                                        *cur_ib,
+                                        &mut sec_last_ib,
+                                        *arg_buf_id,
+                                        *arg_offset,
+                                        *count_buf_id,
+                                        *count_offset,
+                                        *max_count,
+                                        *stride,
+                                        desc_scratch,
+                                        dset_cache,
+                                        &mut sec_last_dset,
+                                    )?;
+                                }
                             }
                             D3d12ExecCommand::DispatchMesh { x, y, z, .. } => {
                                 super::mesh::record_draw_mesh_tasks(self, sec_cmd, *x, *y, *z)?;
