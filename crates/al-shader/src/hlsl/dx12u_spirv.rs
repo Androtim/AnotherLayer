@@ -5665,12 +5665,12 @@ impl<'a> Compiler<'a> {
         if self.terminated {
             return Ok(());
         }
-        if self.eval_depth >= 24 {
+        if self.eval_depth >= 32 {
             return Err(err(
                 self.source_name,
                 Span::new(1, 1),
                 "X3000",
-                "HLSL SPIR-V lowering nesting depth exceeds maximum limit (24)",
+                "HLSL SPIR-V lowering nesting depth exceeds maximum limit (32)",
             ));
         }
         self.eval_depth += 1;
@@ -8154,12 +8154,12 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit_expr(&mut self, e: &Expr) -> Result<Val, HlslCompileError> {
-        if self.eval_depth >= 24 {
+        if self.eval_depth >= 32 {
             return Err(err(
                 self.source_name,
                 e.span,
                 "X3000",
-                "HLSL SPIR-V lowering nesting depth exceeds maximum limit (24)",
+                "HLSL SPIR-V lowering nesting depth exceeds maximum limit (32)",
             ));
         }
         self.eval_depth += 1;
