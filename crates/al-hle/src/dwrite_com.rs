@@ -4610,6 +4610,15 @@ fn live_dwrite_objects() -> &'static Mutex<std::collections::HashSet<usize>> {
     LIVE.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
 }
 
+/// Returns the number of currently live `DWriteComObject` instances.
+#[must_use]
+pub fn live_dwrite_com_object_count() -> usize {
+    live_dwrite_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len()
+}
+
 fn alloc_dwrite_com_untracked(payload: DWritePayload) -> *mut DWriteComObject {
     let vtbl = vtable_for(&payload);
     let tracker = Arc::clone(global_tracker());
@@ -4795,37 +4804,44 @@ unsafe fn dw_add_ref_impl(this: *mut c_void) -> u32 {
 }
 
 unsafe fn dw_release_impl(this: *mut c_void) -> u32 {
-    let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
-        return 0;
-    };
-    let mut cur = obj.ref_count.load(Ordering::Acquire);
-    loop {
-        if cur == 0 {
+    let (next, tracker_opt) = {
+        let Some(obj) = (unsafe { valid_dwrite_obj(this) }) else {
             return 0;
-        }
-        let next = cur - 1;
-        match obj
-            .ref_count
-            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => {
-                if next == 0 {
-                    let ptr = this.cast::<DWriteComObject>();
-                    let tracker = Arc::clone(&obj.tracker);
-                    live_dwrite_objects()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&(ptr as usize));
-                    tracker.unregister(ptr);
-                    let mut boxed = unsafe { Box::from_raw(ptr) };
-                    boxed.magic = 0;
-                    drop(boxed);
-                }
-                return next;
+        };
+        let mut cur = obj.ref_count.load(Ordering::Acquire);
+        loop {
+            if cur == 0 {
+                return 0;
             }
-            Err(observed) => cur = observed,
+            let next = cur - 1;
+            match obj.ref_count.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    let tracker_opt = (next == 0).then(|| Arc::clone(&obj.tracker));
+                    break (next, tracker_opt);
+                }
+                Err(observed) => cur = observed,
+            }
+        }
+    };
+    if let Some(tracker) = tracker_opt {
+        let ptr = this.cast::<DWriteComObject>();
+        let removed = live_dwrite_objects()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(ptr as usize));
+        if removed {
+            tracker.unregister(ptr);
+            let mut boxed = unsafe { Box::from_raw(ptr) };
+            boxed.magic = 0;
+            drop(boxed);
         }
     }
+    next
 }
 
 unsafe fn dw_not_impl_impl(this: *mut c_void) -> i32 {

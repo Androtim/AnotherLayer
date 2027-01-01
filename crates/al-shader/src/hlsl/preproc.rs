@@ -155,6 +155,15 @@ fn is_ident_cont(b: u8) -> bool {
 const MAX_MACRO_EXPANSION_DEPTH: usize = 32;
 const MAX_MACRO_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PP_EXPR_DEPTH: usize = 64;
+const MAX_PP_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PP_COND_DEPTH: usize = 128;
+const MAX_PP_MACROS: usize = 4_096;
+
+#[inline]
+fn advance_escaped_char(text: &str, i: usize) -> usize {
+    let next_len = text[i + 1..].chars().next().map_or(0, char::len_utf8);
+    i + 1 + next_len
+}
 
 fn expand_macros(
     text: &str,
@@ -199,14 +208,14 @@ fn expand_macros_inner(
             i += 1;
             while i < bytes.len() {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
+                    i = advance_escaped_char(text, i);
                     continue;
                 }
                 if bytes[i] == b'"' {
                     i += 1;
                     break;
                 }
-                i += 1;
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
             }
             push_str_checked(&mut out, &text[start..i], budget)?;
             continue;
@@ -347,14 +356,14 @@ fn parse_macro_call_args(text: &str, start: usize) -> Option<(Vec<String>, usize
                 i += 1;
                 while i < bytes.len() {
                     if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        i += 2;
+                        i = advance_escaped_char(text, i);
                         continue;
                     }
                     if bytes[i] == b'"' {
                         i += 1;
                         break;
                     }
-                    i += 1;
+                    i += text[i..].chars().next().map_or(1, char::len_utf8);
                 }
                 continue;
             }
@@ -432,14 +441,14 @@ fn substitute_fn_macro(
             i += 1;
             while i < bytes.len() {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
+                    i = advance_escaped_char(body, i);
                     continue;
                 }
                 if bytes[i] == b'"' {
                     i += 1;
                     break;
                 }
-                i += 1;
+                i += body[i..].chars().next().map_or(1, char::len_utf8);
             }
             segs.push(Seg {
                 text: body[start..i].to_owned(),
@@ -1025,14 +1034,14 @@ fn has_unclosed_fn_macro_call(text: &str, macros: &BTreeMap<String, MacroDef>) -
             i += 1;
             while i < bytes.len() {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
+                    i = advance_escaped_char(text, i);
                     continue;
                 }
                 if bytes[i] == b'"' {
                     i += 1;
                     break;
                 }
-                i += 1;
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
             }
             continue;
         }
@@ -1067,6 +1076,15 @@ pub(crate) fn preprocess(
     source_name: &str,
     defines: &[HlslDefine],
 ) -> Result<String, HlslCompileError> {
+    if source.len() > MAX_PP_SOURCE_BYTES {
+        return Err(HlslCompileError::new(
+            source_name,
+            1,
+            1,
+            "X3000",
+            format!("HLSL source exceeds maximum size ({MAX_PP_SOURCE_BYTES} bytes)"),
+        ));
+    }
     let stripped = strip_comments_preserve_lines(source, source_name)?;
     let lines = splice_lines(&stripped);
 
@@ -1110,6 +1128,15 @@ pub(crate) fn preprocess(
                             "#ifdef missing identifier",
                         ));
                     }
+                    if cond_stack.len() >= MAX_PP_COND_DEPTH {
+                        return Err(HlslCompileError::new(
+                            &diag_file,
+                            line_no,
+                            1,
+                            "X3000",
+                            format!("preprocessor #if nesting exceeds maximum depth ({MAX_PP_COND_DEPTH})"),
+                        ));
+                    }
                     let cond = parent_active && macros.contains_key(sym);
                     cond_stack.push(CondFrame {
                         parent_active,
@@ -1129,6 +1156,15 @@ pub(crate) fn preprocess(
                             "#ifndef missing identifier",
                         ));
                     }
+                    if cond_stack.len() >= MAX_PP_COND_DEPTH {
+                        return Err(HlslCompileError::new(
+                            &diag_file,
+                            line_no,
+                            1,
+                            "X3000",
+                            format!("preprocessor #if nesting exceeds maximum depth ({MAX_PP_COND_DEPTH})"),
+                        ));
+                    }
                     let cond = parent_active && !macros.contains_key(sym);
                     cond_stack.push(CondFrame {
                         parent_active,
@@ -1138,6 +1174,15 @@ pub(crate) fn preprocess(
                     });
                 }
                 "if" => {
+                    if cond_stack.len() >= MAX_PP_COND_DEPTH {
+                        return Err(HlslCompileError::new(
+                            &diag_file,
+                            line_no,
+                            1,
+                            "X3000",
+                            format!("preprocessor #if nesting exceeds maximum depth ({MAX_PP_COND_DEPTH})"),
+                        ));
+                    }
                     let cond = if parent_active {
                         eval_pp_if_expr(rest, &macros).map_err(|msg| {
                             HlslCompileError::new(&diag_file, line_no, 1, "X3000", msg)
@@ -1225,6 +1270,17 @@ pub(crate) fn preprocess(
                             "invalid #define syntax",
                         )
                     })?;
+                    if macros.len() >= MAX_PP_MACROS && !macros.contains_key(&name) {
+                        return Err(HlslCompileError::new(
+                            &diag_file,
+                            line_no,
+                            1,
+                            "X3000",
+                            format!(
+                                "preprocessor macro count exceeds maximum limit ({MAX_PP_MACROS})"
+                            ),
+                        ));
+                    }
                     macros.insert(name, def);
                 }
                 "undef" if parent_active => {

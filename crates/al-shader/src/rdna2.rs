@@ -399,6 +399,9 @@ pub enum Rdna2InsnKind {
     },
 }
 
+/// Maximum number of 32-bit RDNA2 instruction words accepted in a single decode pass.
+pub const MAX_RDNA2_WORDS: usize = 262_144;
+
 /// Decodes AMD RDNA2 / GFX10.3 `u32` machine-code words into structured instructions.
 // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
 pub struct Rdna2Decoder;
@@ -410,6 +413,15 @@ impl Rdna2Decoder {
             return Err(AlError::invalid_input(
                 "shader::rdna2",
                 "RDNA2 bytecode word stream must not be empty",
+            ));
+        }
+        if words.len() > MAX_RDNA2_WORDS {
+            return Err(AlError::invalid_input(
+                "shader::rdna2",
+                format!(
+                    "RDNA2 bytecode word stream exceeds safety cap ({} > {MAX_RDNA2_WORDS})",
+                    words.len()
+                ),
             ));
         }
 

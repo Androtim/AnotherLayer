@@ -16,12 +16,32 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
+#[cfg(target_arch = "x86_64")]
+const MAX_VALID_GUEST_PTR: usize = 0x0000_7FFF_FFFF_FFFF;
+#[cfg(not(target_arch = "x86_64"))]
+const MAX_VALID_GUEST_PTR: usize = usize::MAX;
 const MAX_FB_DIM: u32 = 4096;
 const MAX_CAPTURE_DIM: u32 = 8192;
 const MAX_DIB_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CAPTURE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_BITMAP_HEADER_SIZE: u32 = 4096;
 const DEFAULT_MAX_AUTO_CAPTURES: u64 = 16;
+
+#[inline]
+fn is_valid_guest_byte_range(ptr: *const u8, len: usize) -> bool {
+    let addr = ptr as usize;
+    if !(MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr) {
+        return false;
+    }
+    if len == 0 {
+        return true;
+    }
+    if len > isize::MAX as usize {
+        return false;
+    }
+    addr.checked_add(len - 1)
+        .is_some_and(|last| last <= MAX_VALID_GUEST_PTR)
+}
 
 fn checked_capture_pixel_count(width: u32, height: u32) -> Option<usize> {
     if width == 0 || height == 0 || width > MAX_CAPTURE_DIM || height > MAX_CAPTURE_DIM {
@@ -970,16 +990,22 @@ pub struct ParsedDibInfo {
 /// # Safety
 /// `pbmi` must point to readable guest memory containing a valid `BITMAPINFO`.
 pub unsafe fn parse_dib_info(pbmi: *const u8, color_use: u32) -> Option<ParsedDibInfo> {
-    if pbmi.is_null() || (pbmi as usize) < MIN_VALID_GUEST_PTR {
+    if !is_valid_guest_byte_range(pbmi, 4) {
         return None;
     }
     let bi_size = unsafe { ptr::read_unaligned(pbmi.cast::<u32>()) };
     let (w, h, bpp, compression, clr_used) = if bi_size == 12 {
+        if !is_valid_guest_byte_range(pbmi, 12) {
+            return None;
+        }
         let w = i32::from(unsafe { ptr::read_unaligned(pbmi.add(4).cast::<u16>()) });
         let h = i32::from(unsafe { ptr::read_unaligned(pbmi.add(6).cast::<u16>()) });
         let bpp = unsafe { ptr::read_unaligned(pbmi.add(10).cast::<u16>()) };
         (w, h, bpp, 0u32, 0u32)
     } else if (40..=MAX_BITMAP_HEADER_SIZE).contains(&bi_size) {
+        if !is_valid_guest_byte_range(pbmi, bi_size as usize) {
+            return None;
+        }
         let w = unsafe { ptr::read_unaligned(pbmi.add(4).cast::<i32>()) };
         let h = unsafe { ptr::read_unaligned(pbmi.add(8).cast::<i32>()) };
         let bpp = unsafe { ptr::read_unaligned(pbmi.add(14).cast::<u16>()) };
@@ -1006,6 +1032,9 @@ pub unsafe fn parse_dib_info(pbmi: *const u8, color_use: u32) -> Option<ParsedDi
         return None;
     }
     let bit_masks = if compression == 3 && bi_size >= 40 && (eff_bpp == 16 || eff_bpp == 32) {
+        if !is_valid_guest_byte_range(pbmi, 52) {
+            return None;
+        }
         // BI_BITFIELDS: three DWORD masks immediately follow BITMAPINFOHEADER.
         let r_mask = unsafe { ptr::read_unaligned(pbmi.add(40).cast::<u32>()) };
         let g_mask = unsafe { ptr::read_unaligned(pbmi.add(44).cast::<u32>()) };
@@ -1024,6 +1053,12 @@ pub unsafe fn parse_dib_info(pbmi: *const u8, color_use: u32) -> Option<ParsedDi
         } else {
             max_entries
         };
+        let entry_bytes = if bi_size == 12 { 3usize } else { 4usize };
+        let pal_bytes = count.checked_mul(entry_bytes)?;
+        let total_hdr = (bi_size as usize).checked_add(pal_bytes)?;
+        if !is_valid_guest_byte_range(pbmi, total_hdr) {
+            return None;
+        }
         let pal_ptr = unsafe { pbmi.add(bi_size as usize) };
         palette.reserve(count);
         if bi_size == 12 {

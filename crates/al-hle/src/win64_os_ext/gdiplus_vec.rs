@@ -591,12 +591,36 @@ fn registry() -> &'static Mutex<GdiplusRegistry> {
     REG.get_or_init(|| Mutex::new(GdiplusRegistry::default()))
 }
 
+const MIN_VALID_GUEST_PTR: usize = 0x10000;
+#[cfg(target_arch = "x86_64")]
+const MAX_VALID_GUEST_PTR: usize = 0x0000_7FFF_FFFF_FFFF;
+#[cfg(not(target_arch = "x86_64"))]
+const MAX_VALID_GUEST_PTR: usize = usize::MAX;
+
+fn is_valid_slice_ptr<T>(p: *const T, count: usize) -> bool {
+    let addr = p as usize;
+    if !(MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr) {
+        return false;
+    }
+    if count == 0 {
+        return true;
+    }
+    let Some(bytes) = count.checked_mul(std::mem::size_of::<T>()) else {
+        return false;
+    };
+    if bytes > isize::MAX as usize {
+        return false;
+    }
+    addr.checked_add(bytes.saturating_sub(1))
+        .is_some_and(|last| last <= MAX_VALID_GUEST_PTR)
+}
+
 fn is_valid_ptr<T>(p: *const T) -> bool {
-    !p.is_null() && (p as usize) >= 0x1000
+    is_valid_slice_ptr(p, 1)
 }
 
 fn is_valid_mut_ptr<T>(p: *mut T) -> bool {
-    !p.is_null() && (p as usize) >= 0x1000
+    is_valid_slice_ptr(p.cast_const(), 1)
 }
 
 unsafe fn read_utf16_str(p: *const u16, len: i32) -> String {
@@ -604,23 +628,20 @@ unsafe fn read_utf16_str(p: *const u16, len: i32) -> String {
         return String::new();
     }
     let mut units = Vec::new();
-    if len >= 0 {
-        let cap = (len as usize).min(16_384);
-        for i in 0..cap {
-            let u = ptr::read_unaligned(p.add(i));
-            if u == 0 {
-                break;
-            }
-            units.push(u);
-        }
+    let cap = if len >= 0 {
+        (len as usize).min(16_384)
     } else {
-        for i in 0..16_384usize {
-            let u = ptr::read_unaligned(p.add(i));
-            if u == 0 {
-                break;
-            }
-            units.push(u);
+        16_384usize
+    };
+    for i in 0..cap {
+        if !is_valid_slice_ptr(p, i + 1) {
+            break;
         }
+        let u = ptr::read_unaligned(p.add(i));
+        if u == 0 {
+            break;
+        }
+        units.push(u);
     }
     String::from_utf16_lossy(&units)
 }
@@ -1700,6 +1721,9 @@ gpv_abi_fn!(pub hle_gdip_restore_graphics(graphics: *mut c_void, state: u32) -> 
 });
 
 gpv_abi_fn!(pub hle_gdip_set_clip_rect(graphics: *mut c_void, x: f32, y: f32, w: f32, h: f32, mode: i32) -> i32 {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+        return GP_INVALID_PARAMETER;
+    }
     let rect = [
         x.floor() as i32,
         y.floor() as i32,
@@ -1743,12 +1767,15 @@ gpv_abi_fn!(pub hle_gdip_reset_world_transform(graphics: *mut c_void) -> i32 {
     if with_gfx_mut(graphics, |g| g.transform = Matrix2D::identity()).is_some() { GP_OK } else { GP_INVALID_PARAMETER }
 });
 gpv_abi_fn!(pub hle_gdip_translate_world_transform(graphics: *mut c_void, dx: f32, dy: f32, order: i32) -> i32 {
+    if !dx.is_finite() || !dy.is_finite() { return GP_INVALID_PARAMETER; }
     if with_gfx_mut(graphics, |g| g.transform = g.transform.apply_order(Matrix2D::translate(dx, dy), order)).is_some() { GP_OK } else { GP_INVALID_PARAMETER }
 });
 gpv_abi_fn!(pub hle_gdip_rotate_world_transform(graphics: *mut c_void, angle: f32, order: i32) -> i32 {
+    if !angle.is_finite() { return GP_INVALID_PARAMETER; }
     if with_gfx_mut(graphics, |g| g.transform = g.transform.apply_order(Matrix2D::rotate_deg(angle), order)).is_some() { GP_OK } else { GP_INVALID_PARAMETER }
 });
 gpv_abi_fn!(pub hle_gdip_scale_world_transform(graphics: *mut c_void, sx: f32, sy: f32, order: i32) -> i32 {
+    if !sx.is_finite() || !sy.is_finite() { return GP_INVALID_PARAMETER; }
     if with_gfx_mut(graphics, |g| g.transform = g.transform.apply_order(Matrix2D::scale(sx, sy), order)).is_some() { GP_OK } else { GP_INVALID_PARAMETER }
 });
 gpv_abi_fn!(pub hle_gdip_set_world_transform(graphics: *mut c_void, matrix: *mut c_void) -> i32 {
@@ -1820,7 +1847,7 @@ gpv_abi_fn!(pub hle_gdip_set_matrix_elements(matrix: *mut c_void, m11: f32, m12:
     match reg.matrices.get_mut(&(matrix as usize)) { Some(m) => { *m = Matrix2D { m11, m12, m21, m22, dx, dy }; GP_OK } None => GP_INVALID_PARAMETER }
 });
 gpv_abi_fn!(pub hle_gdip_get_matrix_elements(matrix: *mut c_void, out: *mut f32) -> i32 {
-    if !is_valid_mut_ptr(out) { return GP_INVALID_PARAMETER; }
+    if !is_valid_slice_ptr(out.cast_const(), 6) { return GP_INVALID_PARAMETER; }
     let Some(m) = get_matrix(matrix) else { return GP_INVALID_PARAMETER; };
     let vals = [m.m11, m.m12, m.m21, m.m22, m.dx, m.dy];
     for (i, &v) in vals.iter().enumerate() {
@@ -1910,8 +1937,9 @@ gpv_abi_fn!(pub hle_gdip_create_line_brush_from_rect_with_angle(rect: *const GpR
     GP_OK
 });
 gpv_abi_fn!(pub hle_gdip_set_line_preset_blend(brush: *mut c_void, colors: *const u32, positions: *const f32, count: i32) -> i32 {
-    if !is_valid_ptr(colors) || !is_valid_ptr(positions) || count < 2 { return GP_INVALID_PARAMETER; }
+    if count < 2 { return GP_INVALID_PARAMETER; }
     let n = (count as usize).min(64);
+    if !is_valid_slice_ptr(colors, n) || !is_valid_slice_ptr(positions, n) { return GP_INVALID_PARAMETER; }
     let mut stops = Vec::with_capacity(n);
     for i in 0..n {
         stops.push((ptr::read_unaligned(positions.add(i)).clamp(0.0, 1.0), ptr::read_unaligned(colors.add(i))));
@@ -2041,13 +2069,15 @@ gpv_abi_fn!(pub hle_gdip_add_path_line_i(path: *mut c_void, x1: i32, y1: i32, x2
     hle_gdip_add_path_line(path, x1 as f32, y1 as f32, x2 as f32, y2 as f32)
 });
 gpv_abi_fn!(pub hle_gdip_add_path_line2(path: *mut c_void, pts: *const GpPointF, count: i32) -> i32 {
-    if !is_valid_ptr(pts) || count < 2 { return GP_INVALID_PARAMETER; }
+    if count < 2 { return GP_INVALID_PARAMETER; }
     let n = (count as usize).min(4096);
+    if !is_valid_slice_ptr(pts, n) { return GP_INVALID_PARAMETER; }
     if with_path_mut(path, |p| { for i in 0..n { let pt = ptr::read_unaligned(pts.add(i)); p.append_point(pt.x, pt.y); } }).is_some() { GP_OK } else { GP_INVALID_PARAMETER }
 });
 gpv_abi_fn!(pub hle_gdip_add_path_polygon(path: *mut c_void, pts: *const GpPointF, count: i32) -> i32 {
-    if !is_valid_ptr(pts) || count < 3 { return GP_INVALID_PARAMETER; }
+    if count < 3 { return GP_INVALID_PARAMETER; }
     let n = (count as usize).min(4096);
+    if !is_valid_slice_ptr(pts, n) { return GP_INVALID_PARAMETER; }
     if with_path_mut(path, |p| { p.start_figure(); for i in 0..n { let pt = ptr::read_unaligned(pts.add(i)); p.append_point(pt.x, pt.y); } p.close_figure(); }).is_some() { GP_OK } else { GP_INVALID_PARAMETER }
 });
 gpv_abi_fn!(pub hle_gdip_add_path_rectangle(path: *mut c_void, x: f32, y: f32, w: f32, h: f32) -> i32 {
@@ -2075,7 +2105,7 @@ gpv_abi_fn!(pub hle_gdip_add_path_bezier(path: *mut c_void, x1: f32, y1: f32, x2
     if with_path_mut(path, |p| p.add_cubic(x1, y1, x2, y2, x3, y3, x4, y4)).is_some() { GP_OK } else { GP_INVALID_PARAMETER }
 });
 gpv_abi_fn!(pub hle_gdip_add_path_beziers(path: *mut c_void, pts: *const GpPointF, count: i32) -> i32 {
-    if !is_valid_ptr(pts) || count < 4 || (count - 1) % 3 != 0 || (count as usize) > MAX_GDIPLUS_PATH_POINTS { return GP_INVALID_PARAMETER; }
+    if count < 4 || (count - 1) % 3 != 0 || (count as usize) > MAX_GDIPLUS_PATH_POINTS || !is_valid_slice_ptr(pts, count as usize) { return GP_INVALID_PARAMETER; }
     let segs = ((count - 1) / 3) as usize;
     if with_path_mut(path, |p| {
         for s in 0..segs {

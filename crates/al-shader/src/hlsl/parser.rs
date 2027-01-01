@@ -66,14 +66,25 @@ struct Token {
     span: Span,
 }
 
+const MAX_HLSL_TOKENS: usize = 262_144;
+
 fn tokenize(src: &str, source_name: &str) -> Result<Vec<Token>, HlslCompileError> {
     let b = src.as_bytes();
-    let mut toks = Vec::with_capacity(src.len() / 4);
+    let mut toks = Vec::with_capacity((src.len() / 4).min(MAX_HLSL_TOKENS));
     let mut i = 0usize;
     let mut line = 1usize;
     let mut line_start = 0usize;
 
     while i < b.len() {
+        if toks.len() >= MAX_HLSL_TOKENS {
+            return Err(HlslCompileError::new(
+                source_name,
+                line,
+                1,
+                "X3000",
+                format!("HLSL token count exceeds maximum limit ({MAX_HLSL_TOKENS})"),
+            ));
+        }
         let ch = b[i];
         if ch == b'\n' {
             line += 1;

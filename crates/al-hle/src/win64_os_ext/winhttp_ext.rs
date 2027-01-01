@@ -45,11 +45,18 @@ use websocket::{WebSocket, WINHTTP_OPTION_WEB_SOCKET_CLOSE_TIMEOUT};
 
 const WINHTTP_DLL: &str = "winhttp.dll";
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
+#[cfg(target_arch = "x86_64")]
+const MAX_VALID_GUEST_PTR: usize = 0x0000_7FFF_FFFF_FFFF;
+#[cfg(not(target_arch = "x86_64"))]
+const MAX_VALID_GUEST_PTR: usize = usize::MAX;
 const HINTERNET_HANDLE_BASE: usize = 0x5748_0001;
 const MAX_WSTRING_UNITS: usize = 16 * 1024;
 const MAX_URL_UNITS: usize = 64 * 1024;
 const MAX_ACCEPT_TYPES: usize = 64;
 const MAX_OPTION_BYTES: u32 = 1024 * 1024;
+const MAX_WINHTTP_HANDLES: usize = 4_096;
+const MAX_REQUEST_HEADER_BLOCKS: usize = 512;
+const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 // Spec: https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags
 // Microsoft names the option without its numeric value. 114 is an ABI assumption.
@@ -514,6 +521,9 @@ impl Default for HandleTable {
 
 impl HandleTable {
     fn allocate(&mut self, entry: HandleEntry) -> Option<usize> {
+        if self.entries.len() >= MAX_WINHTTP_HANDLES {
+            return None;
+        }
         let handle = self.reserve_handle()?;
         self.entries.insert(handle, entry);
         Some(handle)
@@ -1461,6 +1471,15 @@ impl WinHttpState {
                         0,
                     );
                 }
+                if req.metadata.headers.len() >= MAX_REQUEST_HEADER_BLOCKS {
+                    drop(table);
+                    return self.fail_with(
+                        "WinHttpAddRequestHeaders",
+                        ERROR_INVALID_PARAMETER,
+                        format!("WinHttpAddRequestHeaders(0x{h_request:x}) header cap exceeded"),
+                        0,
+                    );
+                }
                 req.metadata.headers.push((dw_modifiers, header_str));
             }
             Some(_) => {
@@ -1520,6 +1539,15 @@ impl WinHttpState {
                 "WinHttpSendRequest",
                 ERROR_INVALID_PARAMETER,
                 "WinHttpSendRequest invalid headers pointer -> ERROR_INVALID_PARAMETER".to_owned(),
+                0,
+            );
+        }
+        if (dw_optional_length as usize) > MAX_REQUEST_BODY_BYTES {
+            return self.fail_with(
+                "WinHttpSendRequest",
+                ERROR_INVALID_PARAMETER,
+                "WinHttpSendRequest optional body exceeds safety cap -> ERROR_INVALID_PARAMETER"
+                    .to_owned(),
                 0,
             );
         }
@@ -1753,6 +1781,14 @@ impl WinHttpState {
                 0,
             );
         }
+        if (dw_number_of_bytes_to_write as usize) > MAX_REQUEST_BODY_BYTES {
+            return self.fail_with(
+                "WinHttpWriteData",
+                ERROR_INVALID_PARAMETER,
+                "WinHttpWriteData chunk exceeds safety cap".to_owned(),
+                0,
+            );
+        }
         if dw_number_of_bytes_to_write > 0 && !is_valid_guest_ptr(lp_buffer) {
             return self.fail_with(
                 "WinHttpWriteData",
@@ -1803,6 +1839,19 @@ impl WinHttpState {
                 0,
             );
         };
+        if body
+            .len()
+            .checked_add(chunk.len())
+            .map_or(true, |total| total > MAX_REQUEST_BODY_BYTES)
+        {
+            drop(table);
+            return self.fail_with(
+                "WinHttpWriteData",
+                ERROR_INVALID_PARAMETER,
+                "WinHttpWriteData cumulative body exceeds safety cap".to_owned(),
+                0,
+            );
+        }
         body.extend_from_slice(&chunk);
         drop(table);
 
@@ -2422,6 +2471,14 @@ impl WinHttpState {
 
         let wide: Vec<u16> = url.encode_utf16().collect();
         let cap = unsafe { ptr::read_unaligned(pdw_url_length) } as usize;
+        if !pwsz_url.is_null() && !is_valid_guest_ptr(pwsz_url) {
+            return self.fail_with(
+                "WinHttpCreateUrl",
+                ERROR_INVALID_PARAMETER,
+                "WinHttpCreateUrl invalid output buffer pointer".to_owned(),
+                0,
+            );
+        }
         if pwsz_url.is_null() || cap < wide.len() + 1 {
             unsafe { ptr::write_unaligned(pdw_url_length, (wide.len() + 1) as u32) };
             return self.fail_with(
@@ -2722,7 +2779,16 @@ pub struct ParsedUrlRanges {
 }
 
 fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
-    !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
+    let addr = ptr as usize;
+    if !(MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr) {
+        return false;
+    }
+    let sz = size_of::<T>();
+    if sz == 0 {
+        return true;
+    }
+    addr.checked_add(sz - 1)
+        .is_some_and(|last| last <= MAX_VALID_GUEST_PTR)
 }
 
 unsafe fn read_optional_wstr(
