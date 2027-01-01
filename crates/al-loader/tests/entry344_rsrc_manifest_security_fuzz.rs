@@ -544,8 +544,8 @@ fn entry344_core_crash_sanitization_and_plugin_json_limits() {
     assert!(!json.contains("bob"));
     assert!(!json.contains("secret"));
 
-    // Unknown capability bits must be rejected.
-    for bit in 4u32..32 {
+    // Unknown capability bits must be rejected (bits 0..=7 are defined in ABI v1/v2).
+    for bit in 8u32..32 {
         assert!(AlPluginCapabilities::from_bits(1u32 << bit).is_none());
     }
 
