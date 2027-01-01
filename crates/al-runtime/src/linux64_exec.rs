@@ -938,6 +938,11 @@ thread_local! {
     static DLL_TLS_BLOCKS: RefCell<Vec<DllTlsBlock>> = const { RefCell::new(Vec::new()) };
 }
 
+unsafe fn dll_tls_slot_is_installed(tls_index: u32, tls_array_ptr: *const u64) -> bool {
+    let idx = tls_index as usize;
+    idx < 64 && !tls_array_ptr.is_null() && unsafe { *tls_array_ptr.add(idx) != 0 }
+}
+
 unsafe fn install_dll_tls_slot_for_current_thread(tmpl: &GuestStaticTlsTemplate) {
     let idx = tmpl.tls_index as usize;
     if idx >= 64 {
@@ -1233,17 +1238,26 @@ impl LinuxExecEnv {
     }
 
     fn run_all_tls_thread_detach(&self) {
-        let dll_tls: Vec<(Vec<u64>, u64)> = self
+        let dll_tls: Vec<(u32, Vec<u64>, u64)> = self
             .dll_tls_templates
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .rev()
-            .map(|(_, cbs, base)| (cbs.clone(), *base))
+            .map(|(tmpl, cbs, base)| (tmpl.tls_index, cbs.clone(), *base))
             .collect();
         // SAFETY: Live loaded DLLs and the primary EXE remain mapped during thread detach.
         unsafe {
-            for (cbs, dll_base) in &dll_tls {
+            let tls_array_ptr = active_guest_teb_words()
+                .map(|teb| *teb.add(0x58 / 8) as usize as *const u64)
+                .unwrap_or(ptr::null());
+            for (tls_index, cbs, dll_base) in &dll_tls {
+                // A DLL loaded after this worker thread started never installed a static TLS slot
+                // (or ran DLL_THREAD_ATTACH) on this thread; calling its DLL_THREAD_DETACH callback
+                // would dereference a NULL slot via `gs:[0x58][tls_index]`.
+                if !dll_tls_slot_is_installed(*tls_index, tls_array_ptr) {
+                    continue;
+                }
                 run_tls_callbacks(cbs, *dll_base, 3);
             }
             run_tls_callbacks(&self.tls_callback_vas, self.guest_base, 3);

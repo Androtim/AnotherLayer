@@ -14536,3 +14536,17 @@ fn entry894_comctl32_statusbar_listview_hardening_and_1mib_fuzz() {
 
     let _ = fs::remove_dir_all(&vfs_dir);
 }
+
+#[test]
+fn dll_tls_thread_detach_skips_uninstalled_slots() {
+    let mut slots = [0u64; 64];
+    slots[0] = 0x1234_5000;
+    slots[7] = 0x5678_9000;
+    unsafe {
+        assert!(dll_tls_slot_is_installed(0, slots.as_ptr()));
+        assert!(!dll_tls_slot_is_installed(1, slots.as_ptr()));
+        assert!(dll_tls_slot_is_installed(7, slots.as_ptr()));
+        assert!(!dll_tls_slot_is_installed(64, slots.as_ptr()));
+        assert!(!dll_tls_slot_is_installed(0, ptr::null()));
+    }
+}

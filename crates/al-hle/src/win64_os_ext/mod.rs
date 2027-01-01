@@ -147,6 +147,7 @@ pub mod human_cpp_batch59;
 pub mod human_cpp_batch6;
 pub mod human_cpp_batch60;
 pub mod human_cpp_batch61;
+pub mod human_cpp_batch62;
 pub mod human_cpp_batch7;
 pub mod human_cpp_batch8;
 pub mod human_cpp_batch9;
@@ -1836,6 +1837,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             .or_else(|| human_cpp_batch59::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch60::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch61::classify_export(&canonical, name))
+            .or_else(|| human_cpp_batch62::classify_export(&canonical, name))
             .or_else(|| gdiplus_vec::classify_export(&canonical, name))
             .or_else(|| wezterm_ext::classify_export(&canonical, name))
             .or_else(|| uv_ext::classify_export(&canonical, name)),
@@ -2510,7 +2512,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| human_cpp_batch24::lookup_export(&canonical, sym_name))
             .or_else(|| human_cpp_batch34::lookup_export(&canonical, sym_name))
             .or_else(|| human_cpp_batch52::lookup_export(&canonical, sym_name))
-            .or_else(|| human_cpp_batch56::lookup_export(&canonical, sym_name)),
+            .or_else(|| human_cpp_batch56::lookup_export(&canonical, sym_name))
+            .or_else(|| human_cpp_batch62::lookup_export(&canonical, sym_name)),
         "directml.dll" => human_cpp_batch34::lookup_export(&canonical, sym_name),
         "concrt140.dll" | "d3d12.dll" => human_cpp_batch12::lookup_export(&canonical, sym_name),
         "aclui.dll" => human_cpp_batch46::lookup_export(&canonical, sym_name),
