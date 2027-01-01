@@ -430,6 +430,17 @@ fn regression_d3d12_com_hardening_live_registry_unaligned_and_caps() {
 fn regression_d3d11_com_hardening_unaligned_slices_and_lifecycle() {
     unsafe {
         // 1. Unaligned feature level array to hle_d3d11_create_device must not trigger alignment UB/panic.
+        // Pass a CPU-bridge IDXGIAdapter1 with D3D_DRIVER_TYPE_UNKNOWN (0) so headless CI runners
+        // without a Vulkan ICD exercise the exact feature-level negotiation and COM lifecycle path.
+        let bridge = new_cpu_bridge("entry845_reg_d3d11");
+        let factory = bridge.create_dxgi_factory4();
+        type FnEnumAdapters1 = unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+        let enum_adapters1: FnEnumAdapters1 = vslot(factory, 12);
+        let rel_dxgi: FnRelease = vslot(factory, 2);
+        let mut adapter_raw: *mut c_void = ptr::null_mut();
+        assert_eq!(enum_adapters1(factory.cast(), 0, &mut adapter_raw), S_OK);
+        assert!(!adapter_raw.is_null());
+
         let mut fl_bytes = [0u8; 16];
         let fl_val: u32 = 0xB000; // D3D_FEATURE_LEVEL_11_0
         fl_bytes[1..5].copy_from_slice(&fl_val.to_le_bytes());
@@ -438,8 +449,8 @@ fn regression_d3d11_com_hardening_unaligned_slices_and_lifecycle() {
         let mut fl_out: u32 = 0;
         let mut ctx_out: *mut c_void = ptr::null_mut();
         let hr = hle_d3d11_create_device(
-            ptr::null_mut(),
-            1,
+            adapter_raw,
+            0, // D3D_DRIVER_TYPE_UNKNOWN when explicit adapter is provided
             ptr::null_mut(),
             0,
             unaligned_fl,
@@ -458,9 +469,10 @@ fn regression_d3d11_com_hardening_unaligned_slices_and_lifecycle() {
         // Double-Release must safely return 0.
         assert_eq!(rel_d(dev_out), 0);
         assert_eq!(rel_c(ctx_out), 0);
+        let _ = rel_dxgi(adapter_raw);
+        let _ = rel_dxgi(factory.cast());
 
         // 2. Unaligned pointer arrays to OMSetRenderTargets / IASetVertexBuffers / VSSetConstantBuffers.
-        let bridge = new_cpu_bridge("entry845_reg_d3d11");
         let (dev_raw, ctx_raw) = create_d3d11_device_with_bridge(&bridge, 0, 0xb000, 0, 1);
         let qi: FnQi = vslot(dev_raw, 0);
         let release: FnRelease = vslot(dev_raw, 2);
