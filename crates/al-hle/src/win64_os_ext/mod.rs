@@ -145,6 +145,7 @@ pub mod human_cpp_batch57;
 pub mod human_cpp_batch58;
 pub mod human_cpp_batch59;
 pub mod human_cpp_batch6;
+pub mod human_cpp_batch60;
 pub mod human_cpp_batch7;
 pub mod human_cpp_batch8;
 pub mod human_cpp_batch9;
@@ -1832,6 +1833,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             .or_else(|| human_cpp_batch57::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch58::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch59::classify_export(&canonical, name))
+            .or_else(|| human_cpp_batch60::classify_export(&canonical, name))
             .or_else(|| gdiplus_vec::classify_export(&canonical, name))
             .or_else(|| wezterm_ext::classify_export(&canonical, name))
             .or_else(|| uv_ext::classify_export(&canonical, name)),
@@ -1919,6 +1921,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| human_cpp_batch43::lookup_export(&canonical, sym_name))
             .or_else(|| human_cpp_batch47::lookup_export(&canonical, sym_name))
             .or_else(|| human_cpp_batch59::lookup_export(&canonical, sym_name))
+            .or_else(|| human_cpp_batch60::lookup_export(&canonical, sym_name))
             .or_else(|| wezterm_ext::lookup_export(&canonical, sym_name)),
         "shell32.dll" | "shlwapi.dll" => shell32::lookup_export(&canonical, sym_name)
             .or_else(|| shlwapi_ext::lookup_export(&canonical, sym_name))
@@ -2257,6 +2260,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| human_cpp_batch34::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch39::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch59::lookup_export(&canonical, sym_name))
+                .or_else(|| human_cpp_batch60::lookup_export(&canonical, sym_name))
         }
         "rstrtmgr.dll" => cli_batch_ext::lookup_export(&canonical, sym_name)
             .or_else(|| human_cpp_batch50::lookup_export(&canonical, sym_name)),
@@ -2302,7 +2306,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| human_cpp_batch40::lookup_export(&canonical, sym_name))
             .or_else(|| human_cpp_batch41::lookup_export(&canonical, sym_name))
             .or_else(|| human_cpp_batch53::lookup_export(&canonical, sym_name))
-            .or_else(|| human_cpp_batch58::lookup_export(&canonical, sym_name)),
+            .or_else(|| human_cpp_batch58::lookup_export(&canonical, sym_name))
+            .or_else(|| human_cpp_batch60::lookup_export(&canonical, sym_name)),
         "crypt32.dll" => crypt32_ext::lookup_export(sym_name)
             .or_else(|| godot_batch2::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch5_ext::lookup_export(&canonical, sym_name))
