@@ -2093,6 +2093,13 @@ impl D3d12VkExecutor {
         let dfns = self.vk_dev.device_fns();
         let dev = self.vk_dev.vk_device();
         unsafe {
+            // Destroy acceleration structures before their backing VkBuffer and VkDeviceMemory
+            // so strict Vulkan drivers (e.g. AMD Adrenalin) never dereference freed buffer state.
+            if let Some(destroy_as) = self.rt_fns.destroy_as {
+                for handle in entry.accel_structs {
+                    destroy_as(dev, handle, ptr::null());
+                }
+            }
             for bv in entry.buffer_views {
                 (self.fns.destroy_buffer_view)(dev, bv, ptr::null());
             }
@@ -2113,11 +2120,6 @@ impl D3d12VkExecutor {
             }
             if let Some(mem) = entry.image_dedicated_mem {
                 (dfns.free_memory)(dev, mem, ptr::null());
-            }
-            if let Some(destroy_as) = self.rt_fns.destroy_as {
-                for handle in entry.accel_structs {
-                    destroy_as(dev, handle, ptr::null());
-                }
             }
         }
     }

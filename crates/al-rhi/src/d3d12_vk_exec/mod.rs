@@ -2022,15 +2022,17 @@ impl Drop for D3d12VkExecutor {
                     (dfns.free_memory)(dev, img.memory, ptr::null());
                 }
             }
+            // Destroy all pending deferred resources (including placed VkBuffer/VkImage handles
+            // bound to self.heaps or self.slab_pool) BEFORE freeing heap and slab VkDeviceMemory.
+            let pending_res = std::mem::take(&mut self.pending_res_destroys);
+            for entry in pending_res {
+                self.destroy_pending_resource_entry(entry);
+            }
             for h in self.heaps.values() {
                 if h.mapped_addr != 0 {
                     (dfns.unmap_memory)(dev, h.memory);
                 }
                 (dfns.free_memory)(dev, h.memory, ptr::null());
-            }
-            let pending_res = std::mem::take(&mut self.pending_res_destroys);
-            for entry in pending_res {
-                self.destroy_pending_resource_entry(entry);
             }
             let slab_backings = self.slab_pool.drain_all_backings();
             for backing in slab_backings {
