@@ -1736,7 +1736,9 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("msvcrt.dll" | "ucrtbase.dll", "malloc" | "_malloc_base") => {
             hle_crt_malloc as *const () as usize
         }
-        ("msvcrt.dll" | "ucrtbase.dll", "calloc") => hle_crt_calloc as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "calloc" | "_calloc_base") => {
+            hle_crt_calloc as *const () as usize
+        }
         ("msvcrt.dll" | "ucrtbase.dll", "realloc") => hle_crt_realloc as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "free" | "_aligned_free" | "_free_base") => {
             hle_crt_free as *const () as usize
@@ -2112,7 +2114,16 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
             hle_free_library_when_callback_returns as *const () as usize
         }
         ("msvcrt.dll" | "ucrtbase.dll", "_msize") => hle_crt_msize as *const () as usize,
-        _ => return al_hle::win64_os_ext::lookup_win64_os_export(canonical_dll, sym_name),
+        _ => {
+            if matches!(canonical_dll, "ucrtbase.dll" | "msvcrt.dll") {
+                if let Some(base) = sym_name.strip_prefix("_o_") {
+                    if !base.is_empty() && !base.starts_with("_o_") {
+                        return hle_target_addr_for_symbol(canonical_dll, base);
+                    }
+                }
+            }
+            return al_hle::win64_os_ext::lookup_win64_os_export(canonical_dll, sym_name);
+        }
     };
     Some(addr as u64)
 }

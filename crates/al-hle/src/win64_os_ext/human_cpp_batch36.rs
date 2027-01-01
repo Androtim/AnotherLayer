@@ -42,6 +42,11 @@ static DSTBIAS: AtomicI32 = AtomicI32::new(-3600);
 // Process-wide C++ `std::new_handler` pointer installed by `std::set_new_handler`.
 static NEW_HANDLER: AtomicUsize = AtomicUsize::new(0);
 
+#[inline]
+pub(crate) fn current_new_handler() -> usize {
+    NEW_HANDLER.load(Ordering::SeqCst)
+}
+
 #[cfg(target_arch = "x86_64")]
 macro_rules! hcb36_abi_fn {
     (pub $name:ident ( $($arg:ident : $ty:ty),* $(,)? ) -> $ret:ty $body:block) => {

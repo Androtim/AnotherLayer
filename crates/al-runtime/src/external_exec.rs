@@ -1084,6 +1084,13 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
     {
         return true;
     }
+    if matches!(canonical_dll, "ucrtbase.dll" | "msvcrt.dll") {
+        if let Some(base) = sym_name.strip_prefix("_o_") {
+            if !base.is_empty() && !base.starts_with("_o_") {
+                return is_linux_hle_supported_symbol(canonical_dll, base);
+            }
+        }
+    }
     match canonical_dll {
         "kernel32.dll" | "kernelbase.dll" => matches!(
             sym_name,
@@ -1567,6 +1574,9 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "atan2f"
                 | "atexit"
                 | "calloc"
+                | "_calloc_base"
+                | "_free_base"
+                | "_malloc_base"
                 | "cbrt"
                 | "cbrtf"
                 | "ceil"
