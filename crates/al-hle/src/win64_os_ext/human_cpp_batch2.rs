@@ -105,7 +105,7 @@ const fn build_ascii_ctype_table() -> [i16; 256] {
     t
 }
 
-static ASCII_CTYPE_TABLE: [i16; 256] = build_ascii_ctype_table();
+pub(super) static ASCII_CTYPE_TABLE: [i16; 256] = build_ascii_ctype_table();
 
 // MSVC `locale` / `facet` / `ctype` / `basic_streambuf` / `basic_ostream` static singletons.
 // Using aligned `[AtomicUsize; N]` keeps Rust `Sync` satisfied with zero UB.
@@ -540,7 +540,7 @@ unsafe fn set_stream_state_bits(stream: *mut c_void, bits: i32) {
 }
 
 #[inline]
-unsafe fn read_indirect_char_ptr(this: *const c_void, slot_offset: usize) -> *mut u8 {
+pub(super) unsafe fn read_indirect_char_ptr(this: *const c_void, slot_offset: usize) -> *mut u8 {
     if !is_valid_ptr(this) {
         return ptr::null_mut();
     }
@@ -554,7 +554,7 @@ unsafe fn read_indirect_char_ptr(this: *const c_void, slot_offset: usize) -> *mu
 }
 
 #[inline]
-unsafe fn read_indirect_end_ptr(
+pub(super) unsafe fn read_indirect_end_ptr(
     this: *const c_void,
     ptr_slot_offset: usize,
     count_slot_offset: usize,

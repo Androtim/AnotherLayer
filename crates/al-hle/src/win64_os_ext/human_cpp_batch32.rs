@@ -612,7 +612,7 @@ hcb32_abi_fn!(pub hle_exception_ptr_compare(lhs: *const usize, rhs: *const usize
 });
 
 // Pure-Rust Lanczos approximation for `lgamma(x)` (IEEE 754 `f64`).
-fn lgamma_f64(x: f64) -> f64 {
+pub(super) fn lgamma_f64(x: f64) -> f64 {
     if x.is_nan() {
         return f64::NAN;
     }
