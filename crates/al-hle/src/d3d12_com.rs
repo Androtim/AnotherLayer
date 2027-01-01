@@ -7927,6 +7927,28 @@ unsafe fn valid_obj<'a>(this: *mut GuestComObject) -> Option<&'a GuestComObject>
     Some(&*this)
 }
 
+/// Normalizes `(RCX, RDX)` for Win64 COM methods that return a struct by value
+/// via a hidden `sret` pointer.
+///
+/// MSVC C++ member-function ABI passes `(RCX = this, RDX = sret out)`, while
+/// C-interface COM (`CINTERFACE` `lpVtbl`), MinGW/GCC, and Clang Win64 pass
+/// `(RCX = sret out, RDX = this)`. Both ABIs return `out` in `RAX` and keep
+/// all subsequent parameters (`R8`, `R9`, stack) in identical slots.
+///
+/// Uses `valid_obj` (live registry membership check) so arbitrary pointers are
+/// never dereferenced.
+#[inline]
+unsafe fn normalize_com_sret_args<T>(
+    arg0: *mut GuestComObject,
+    arg1: *mut T,
+) -> (*mut GuestComObject, *mut T) {
+    if valid_obj(arg0).is_none() && valid_obj(arg1.cast::<GuestComObject>()).is_some() {
+        (arg1.cast::<GuestComObject>(), arg0.cast::<T>())
+    } else {
+        (arg0, arg1)
+    }
+}
+
 unsafe fn valid_child_of<'a>(
     owner: &GuestComObject,
     ptr: *mut GuestComObject,
@@ -11929,7 +11951,8 @@ unsafe fn d3d12_dev_get_adapter_luid_impl(
     this: *mut GuestComObject,
     out_luid: *mut DxgiLuid,
 ) -> *mut DxgiLuid {
-    if !out_luid.is_null() {
+    let (this, out_luid) = normalize_com_sret_args(this, out_luid);
+    if is_valid_mut_ptr(out_luid) {
         let luid_bytes = valid_obj(this).map_or([0u8; 8], |o| o.bridge.caps.adapter_luid);
         ptr::write_unaligned(
             out_luid,
@@ -12561,6 +12584,7 @@ unsafe fn d3d12_dev_get_resource_allocation_info_impl(
     num_resource_descs: u32,
     p_resource_descs: *const D3d12ResourceDesc,
 ) -> *mut D3d12ResourceAllocationInfo {
+    let (this, out_info) = normalize_com_sret_args(this, out_info);
     let obj_opt = valid_obj(this);
     let mut info = D3d12ResourceAllocationInfo {
         size_in_bytes: 65536,
@@ -12634,11 +12658,12 @@ unsafe fn d3d12_dev_get_resource_allocation_info_impl(
 
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-getcustomheapproperties
 unsafe fn d3d12_dev_get_custom_heap_properties_impl(
-    _this: *mut GuestComObject,
+    this: *mut GuestComObject,
     out_props: *mut D3d12HeapProperties,
     node_mask: u32,
     heap_type: u32,
 ) -> *mut D3d12HeapProperties {
+    let (_this, out_props) = normalize_com_sret_args(this, out_props);
     if is_valid_mut_ptr(out_props) {
         let mask = node_mask.max(1);
         let (cpu_page_property, memory_pool_preference) = match heap_type {
@@ -12670,6 +12695,7 @@ unsafe fn d3d12_dev_get_resource_allocation_info1_impl(
     p_resource_descs: *const D3d12ResourceDesc,
     p_resource_allocation_info1: *mut D3d12ResourceAllocationInfo1,
 ) -> *mut D3d12ResourceAllocationInfo {
+    let (this, out_info) = normalize_com_sret_args(this, out_info);
     let mut total_size = 0u64;
     let mut max_align = 65536u64;
     if !p_resource_descs.is_null() && num_resource_descs > 0 {
@@ -12705,7 +12731,7 @@ unsafe fn d3d12_dev_get_resource_allocation_info1_impl(
     } else {
         total_size = 65536;
     }
-    if !out_info.is_null() {
+    if is_valid_mut_ptr(out_info) {
         ptr::write_unaligned(
             out_info,
             D3d12ResourceAllocationInfo {
@@ -12722,7 +12748,8 @@ unsafe fn d3d12_heap_obj_get_desc_impl(
     this: *mut GuestComObject,
     out_desc: *mut D3d12HeapDesc,
 ) -> *mut D3d12HeapDesc {
-    if !out_desc.is_null() {
+    let (this, out_desc) = normalize_com_sret_args(this, out_desc);
+    if is_valid_mut_ptr(out_desc) {
         let desc = valid_obj(this)
             .and_then(|o| {
                 o.bridge
@@ -12747,6 +12774,7 @@ unsafe fn d3d12_dev8_get_resource_alloc_info2_impl(
     p_descs1: *const D3d12ResourceDesc1,
     p_info1: *mut D3d12ResourceAllocationInfo1,
 ) -> *mut D3d12ResourceAllocationInfo {
+    let (this, out_info) = normalize_com_sret_args(this, out_info);
     let capped = (num_resource_descs as usize).min(4096);
     let mut descs0 = Vec::with_capacity(capped);
     if !p_descs1.is_null() {
@@ -15268,7 +15296,8 @@ unsafe fn d3d12_queue_get_desc_impl(
     this: *mut GuestComObject,
     out_desc: *mut D3d12CommandQueueDesc,
 ) -> *mut D3d12CommandQueueDesc {
-    if !out_desc.is_null() {
+    let (this, out_desc) = normalize_com_sret_args(this, out_desc);
+    if is_valid_mut_ptr(out_desc) {
         let desc = valid_obj(this)
             .and_then(|o| {
                 o.bridge
@@ -17348,7 +17377,8 @@ unsafe fn d3d12_heap_get_desc_impl(
     this: *mut GuestComObject,
     out_desc: *mut D3d12DescriptorHeapDesc,
 ) -> *mut D3d12DescriptorHeapDesc {
-    if !out_desc.is_null() {
+    let (this, out_desc) = normalize_com_sret_args(this, out_desc);
+    if is_valid_mut_ptr(out_desc) {
         let desc = valid_obj(this)
             .and_then(|o| {
                 o.bridge
@@ -17374,6 +17404,7 @@ unsafe fn d3d12_heap_get_cpu_start_impl(
     this: *mut GuestComObject,
     out: *mut D3d12CpuDescriptorHandle,
 ) -> *mut D3d12CpuDescriptorHandle {
+    let (this, out) = normalize_com_sret_args(this, out);
     if is_valid_mut_ptr(out) {
         let p = valid_obj(this)
             .and_then(|o| {
@@ -17395,6 +17426,7 @@ unsafe fn d3d12_heap_get_gpu_start_impl(
     this: *mut GuestComObject,
     out: *mut D3d12GpuDescriptorHandle,
 ) -> *mut D3d12GpuDescriptorHandle {
+    let (this, out) = normalize_com_sret_args(this, out);
     if is_valid_mut_ptr(out) {
         let p = valid_obj(this)
             .and_then(|o| {
@@ -17547,6 +17579,7 @@ unsafe fn d3d12_res_get_desc_impl(
     this: *mut GuestComObject,
     out_desc: *mut D3d12ResourceDesc,
 ) -> *mut D3d12ResourceDesc {
+    let (this, out_desc) = normalize_com_sret_args(this, out_desc);
     if is_valid_mut_ptr(out_desc) {
         let desc = valid_obj(this)
             .and_then(|o| {

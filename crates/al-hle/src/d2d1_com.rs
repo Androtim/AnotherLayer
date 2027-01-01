@@ -3149,6 +3149,20 @@ unsafe fn valid_d2d1_obj<'a>(ptr: *mut c_void) -> Option<&'a D2d1ComObject> {
     (obj.magic == D2D1_COM_MAGIC).then_some(obj)
 }
 
+/// Normalizes `(RCX, RDX)` for Win64 COM struct-returning (`sret`) methods so
+/// both MSVC C++ `(this, out)` and C-interface / Clang / MinGW `(out, this)`
+/// callers work without corrupting the COM object's `lp_vtbl`.
+#[inline]
+unsafe fn normalize_d2d1_sret_args<T>(arg0: *mut c_void, arg1: *mut T) -> (*mut c_void, *mut T) {
+    if unsafe { valid_d2d1_obj(arg0) }.is_none()
+        && unsafe { valid_d2d1_obj(arg1.cast::<c_void>()) }.is_some()
+    {
+        (arg1.cast::<c_void>(), arg0.cast::<T>())
+    } else {
+        (arg0, arg1)
+    }
+}
+
 fn supports_iid(payload: &D2d1Payload, iid: &Guid) -> bool {
     if *iid == IID_IUNKNOWN {
         return true;
@@ -3527,6 +3541,7 @@ unsafe fn solid_brush_set_color_impl(this: *mut c_void, color: *const D2d1ColorF
 }
 
 unsafe fn solid_brush_get_color_impl(this: *mut c_void, out: *mut D2d1ColorF) -> *mut D2d1ColorF {
+    let (this, out) = unsafe { normalize_d2d1_sret_args(this, out) };
     let c = match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
         Some(D2d1Payload::SolidColorBrush { state, .. }) => {
             state
@@ -3600,6 +3615,7 @@ unsafe fn lgb_set_end_impl(this: *mut c_void, pt: D2d1Point2F) {
 }
 
 unsafe fn lgb_get_start_impl(this: *mut c_void, out: *mut D2d1Point2F) -> *mut D2d1Point2F {
+    let (this, out) = unsafe { normalize_d2d1_sret_args(this, out) };
     let p = match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
         Some(D2d1Payload::LinearGradientBrush { state, .. }) => {
             state
@@ -3616,6 +3632,7 @@ unsafe fn lgb_get_start_impl(this: *mut c_void, out: *mut D2d1Point2F) -> *mut D
 }
 
 unsafe fn lgb_get_end_impl(this: *mut c_void, out: *mut D2d1Point2F) -> *mut D2d1Point2F {
+    let (this, out) = unsafe { normalize_d2d1_sret_args(this, out) };
     let p = match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
         Some(D2d1Payload::LinearGradientBrush { state, .. }) => {
             state
@@ -3712,6 +3729,7 @@ unsafe fn rgb_set_radius_y_impl(this: *mut c_void, ry: f32) {
 }
 
 unsafe fn rgb_get_center_impl(this: *mut c_void, out: *mut D2d1Point2F) -> *mut D2d1Point2F {
+    let (this, out) = unsafe { normalize_d2d1_sret_args(this, out) };
     let p = match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
         Some(D2d1Payload::RadialGradientBrush { state, .. }) => {
             state
@@ -3728,6 +3746,7 @@ unsafe fn rgb_get_center_impl(this: *mut c_void, out: *mut D2d1Point2F) -> *mut 
 }
 
 unsafe fn rgb_get_origin_offset_impl(this: *mut c_void, out: *mut D2d1Point2F) -> *mut D2d1Point2F {
+    let (this, out) = unsafe { normalize_d2d1_sret_args(this, out) };
     let p = match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
         Some(D2d1Payload::RadialGradientBrush { state, .. }) => {
             state
@@ -4061,6 +4080,7 @@ d2d1_com_fn!(dsb_get_trp(this: *mut c_void, out: *mut *mut c_void) => dsb_get_tr
 // ---- ID2D1Layer ----
 
 unsafe fn layer_get_size_impl(this: *mut c_void, out: *mut D2d1SizeF) -> *mut D2d1SizeF {
+    let (this, out) = unsafe { normalize_d2d1_sret_args(this, out) };
     let sz = match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
         Some(D2d1Payload::Layer { state, .. }) => {
             state
@@ -4081,6 +4101,7 @@ d2d1_com_fn!(layer_get_size(this: *mut c_void, out: *mut D2d1SizeF) -> *mut D2d1
 // ---- ID2D1Bitmap ----
 
 unsafe fn bmp_get_size_impl(this: *mut c_void, out: *mut D2d1SizeF) -> *mut D2d1SizeF {
+    let (this, out) = unsafe { normalize_d2d1_sret_args(this, out) };
     let sz = match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
         Some(D2d1Payload::Bitmap { surface, .. }) => {
             let s = surface
@@ -4100,6 +4121,7 @@ unsafe fn bmp_get_size_impl(this: *mut c_void, out: *mut D2d1SizeF) -> *mut D2d1
 }
 
 unsafe fn bmp_get_pixel_size_impl(this: *mut c_void, out: *mut D2d1SizeU) -> *mut D2d1SizeU {
+    let (this, out) = unsafe { normalize_d2d1_sret_args(this, out) };
     let sz = match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
         Some(D2d1Payload::Bitmap { surface, .. }) => {
             let s = surface
@@ -4122,6 +4144,7 @@ unsafe fn bmp_get_pixel_format_impl(
     this: *mut c_void,
     out: *mut D2d1PixelFormat,
 ) -> *mut D2d1PixelFormat {
+    let (this, out) = unsafe { normalize_d2d1_sret_args(this, out) };
     let pf = match (unsafe { valid_d2d1_obj(this) }).map(|o| &o.payload) {
         Some(D2d1Payload::Bitmap { surface, .. }) => {
             surface
@@ -7744,6 +7767,7 @@ unsafe fn rt_get_pixel_format_impl(
     this: *mut c_void,
     out: *mut D2d1PixelFormat,
 ) -> *mut D2d1PixelFormat {
+    let (this, out) = unsafe { normalize_d2d1_sret_args(this, out) };
     let pf = match rt_parts(this) {
         Some((_, state)) => {
             state
@@ -7800,6 +7824,7 @@ unsafe fn rt_get_dpi_impl(this: *mut c_void, dpi_x: *mut f32, dpi_y: *mut f32) {
 }
 
 unsafe fn rt_get_size_impl(this: *mut c_void, out: *mut D2d1SizeF) -> *mut D2d1SizeF {
+    let (this, out) = unsafe { normalize_d2d1_sret_args(this, out) };
     let sz = match rt_parts(this) {
         Some((_, state)) => {
             let g = state
@@ -7823,6 +7848,7 @@ unsafe fn rt_get_size_impl(this: *mut c_void, out: *mut D2d1SizeF) -> *mut D2d1S
 }
 
 unsafe fn rt_get_pixel_size_impl(this: *mut c_void, out: *mut D2d1SizeU) -> *mut D2d1SizeU {
+    let (this, out) = unsafe { normalize_d2d1_sret_args(this, out) };
     let sz = match rt_parts(this) {
         Some((_, state)) => {
             let g = state
@@ -13687,6 +13713,87 @@ mod tests {
             release(white_br);
             release(rt);
             release(fac);
+        }
+    }
+
+    #[test]
+    fn d2d1_sret_methods_support_both_msvc_and_cinterface_abis() {
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { d2d1_create_factory_core(0, &IID_ID2D1_FACTORY, ptr::null(), &mut fac) },
+            S_OK
+        );
+        let props = D2d1RenderTargetProperties::default();
+        let hwnd_props = D2d1HwndRenderTargetProperties {
+            hwnd: ptr::null_mut(),
+            pixel_size: D2d1SizeU {
+                width: 320,
+                height: 240,
+            },
+            present_options: 0,
+        };
+        let mut rt: *mut c_void = ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                fac_create_hwnd_rt_impl(fac, &props, &hwnd_props, &mut rt),
+                S_OK
+            );
+        }
+
+        let want = D2d1ColorF {
+            r: 0.25,
+            g: 0.5,
+            b: 0.75,
+            a: 1.0,
+        };
+        let mut brush: *mut c_void = ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                rt_create_solid_brush_impl(rt, &want, ptr::null(), &mut brush),
+                S_OK
+            );
+            let brush_vtbl = (*brush.cast::<D2d1ComObject>()).lp_vtbl;
+            let rt_vtbl = (*rt.cast::<D2d1ComObject>()).lp_vtbl;
+
+            let mut c_msvc = D2d1ColorF::default();
+            let mut c_swap = D2d1ColorF::default();
+            assert_eq!(
+                solid_brush_get_color_impl(brush, &mut c_msvc),
+                &mut c_msvc as *mut _
+            );
+            assert_eq!(
+                solid_brush_get_color_impl(
+                    (&mut c_swap as *mut D2d1ColorF).cast(),
+                    brush.cast::<D2d1ColorF>()
+                ),
+                &mut c_swap as *mut _
+            );
+            assert_eq!((*brush.cast::<D2d1ComObject>()).lp_vtbl, brush_vtbl);
+            assert_eq!(c_msvc, want);
+            assert_eq!(c_swap, want);
+
+            let mut sz_msvc = D2d1SizeU::default();
+            let mut sz_swap = D2d1SizeU::default();
+            assert_eq!(
+                rt_get_pixel_size_impl(rt, &mut sz_msvc),
+                &mut sz_msvc as *mut _
+            );
+            assert_eq!(
+                rt_get_pixel_size_impl(
+                    (&mut sz_swap as *mut D2d1SizeU).cast(),
+                    rt.cast::<D2d1SizeU>()
+                ),
+                &mut sz_swap as *mut _
+            );
+            assert_eq!((*rt.cast::<D2d1ComObject>()).lp_vtbl, rt_vtbl);
+            assert_eq!(sz_msvc.width, 320);
+            assert_eq!(sz_msvc.height, 240);
+            assert_eq!(sz_swap.width, 320);
+            assert_eq!(sz_swap.height, 240);
+
+            unk_release_impl(brush);
+            unk_release_impl(rt);
+            unk_release_impl(fac);
         }
     }
 }

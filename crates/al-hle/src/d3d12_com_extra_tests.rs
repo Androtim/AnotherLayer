@@ -2214,3 +2214,463 @@ mod entry719_d3d12_dxgi_hardening_fuzz_tests {
         assert_eq!(bridge.leaked_com_object_count(), 0);
     }
 }
+
+#[cfg(test)]
+mod entry965_com_sret_abi_tests {
+    use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    macro_rules! sret_fn {
+        (fn($($arg:ty),* $(,)?) -> $ret:ty) => {
+            unsafe extern "win64" fn($($arg),*) -> $ret
+        };
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    macro_rules! sret_fn {
+        (fn($($arg:ty),* $(,)?) -> $ret:ty) => {
+            unsafe extern "system" fn($($arg),*) -> $ret
+        };
+    }
+
+    fn make_bridge() -> Arc<D3D12ComBridge> {
+        let sim =
+            crate::SimulatedRhiDevice::vulkan_baseline("AnotherLayer Sim", 4 * 1024 * 1024 * 1024);
+        let mut caps = sim.capabilities().clone();
+        caps.adapter_luid = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x01];
+        let budget = sim.query_memory_budget().expect("budget");
+        let rec = FlightRecorder::new(al_core::ProvenanceMetadata::new(
+            "entry965-com-sret-abi-test",
+            "AnotherLayer",
+            "0.1.0",
+            al_core::HostCpuFeatures::default(),
+            false,
+            al_core::RunKind::SyntheticUnitHarness,
+        ));
+        D3D12ComBridge::new(caps, budget, None, None, rec).expect("synthetic D3D12ComBridge")
+    }
+
+    unsafe fn vtbl_slot(obj: *mut GuestComObject, slot: usize) -> *const c_void {
+        *(*obj).lp_vtbl.add(slot)
+    }
+
+    unsafe fn struct_bytes<T>(val: &T) -> &[u8] {
+        std::slice::from_raw_parts((val as *const T).cast::<u8>(), std::mem::size_of::<T>())
+    }
+
+    #[test]
+    fn d3d12_sret_methods_support_both_msvc_and_cinterface_abis() {
+        let bridge = make_bridge();
+        let dev = bridge.alloc_com(ComObjectKind::D3d12Device, 1);
+        let dev_vtbl = unsafe { (*dev).lp_vtbl };
+
+        // 1. ID3D12Device::GetCustomHeapProperties (slot 26)
+        // Exercise consecutive calls in BOTH (this, out) and (out, this) orders
+        // across DEFAULT (1), UPLOAD (2), and READBACK (3).
+        unsafe {
+            let slot26 = vtbl_slot(dev, 26);
+            let f_msvc: sret_fn!(
+                fn(
+                    *mut GuestComObject,
+                    *mut D3d12HeapProperties,
+                    u32,
+                    u32,
+                ) -> *mut D3d12HeapProperties
+            ) = std::mem::transmute(slot26);
+            let f_swapped: sret_fn!(
+                fn(
+                    *mut D3d12HeapProperties,
+                    *mut GuestComObject,
+                    u32,
+                    u32,
+                ) -> *mut D3d12HeapProperties
+            ) = std::mem::transmute(slot26);
+
+            let expected = [
+                (1u32, 1u32, 2u32), // DEFAULT -> NOT_AVAILABLE (1), L1 (2)
+                (2u32, 2u32, 1u32), // UPLOAD -> WRITE_COMBINE (2), L0 (1)
+                (3u32, 3u32, 1u32), // READBACK -> WRITE_BACK (3), L0 (1)
+            ];
+
+            for (heap_type, exp_cpu, exp_pool) in expected {
+                let mut out_a = D3d12HeapProperties::default();
+                let ret_a = f_msvc(dev, &mut out_a, 1, heap_type);
+                assert_eq!(ret_a, &mut out_a as *mut _);
+                assert_eq!((*dev).lp_vtbl, dev_vtbl, "vtable must stay intact (MSVC)");
+                assert_eq!(out_a.kind, 4);
+                assert_eq!(out_a.cpu_page_property, exp_cpu);
+                assert_eq!(out_a.memory_pool_preference, exp_pool);
+                assert_eq!(out_a.creation_node_mask, 1);
+                assert_eq!(out_a.visible_node_mask, 1);
+
+                let mut out_b = D3d12HeapProperties::default();
+                let ret_b = f_swapped(&mut out_b, dev, 1, heap_type);
+                assert_eq!(ret_b, &mut out_b as *mut _);
+                assert_eq!(
+                    (*dev).lp_vtbl,
+                    dev_vtbl,
+                    "vtable must stay intact (swapped)"
+                );
+                assert_eq!(out_b, out_a);
+            }
+        }
+
+        // 2. ID3D12Device::GetAdapterLuid (slot 43)
+        unsafe {
+            let slot43 = vtbl_slot(dev, 43);
+            let f_msvc: sret_fn!(fn(*mut GuestComObject, *mut DxgiLuid) -> *mut DxgiLuid) =
+                std::mem::transmute(slot43);
+            let f_swapped: sret_fn!(fn(*mut DxgiLuid, *mut GuestComObject) -> *mut DxgiLuid) =
+                std::mem::transmute(slot43);
+
+            let mut luid_a = DxgiLuid::default();
+            let mut luid_b = DxgiLuid::default();
+            assert_eq!(f_msvc(dev, &mut luid_a), &mut luid_a as *mut _);
+            assert_eq!(f_swapped(&mut luid_b, dev), &mut luid_b as *mut _);
+            assert_eq!((*dev).lp_vtbl, dev_vtbl);
+            assert_eq!(luid_a.low_part, 0x4433_2211);
+            assert_eq!(luid_a.high_part, 0x0177_6655);
+            assert_eq!(luid_b.low_part, luid_a.low_part);
+            assert_eq!(luid_b.high_part, luid_a.high_part);
+        }
+
+        // 3. ID3D12Device::GetResourceAllocationInfo (slot 25), Info1 (slot 56), Info2 (slot 68)
+        let buf_desc = D3d12ResourceDesc {
+            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            alignment: 0,
+            width: 131_072,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_desc: DxgiSampleDesc {
+                count: 1,
+                quality: 0,
+            },
+            layout: 1,
+            flags: 0,
+        };
+        unsafe {
+            let slot25 = vtbl_slot(dev, 25);
+            let f_msvc: sret_fn!(
+                fn(
+                    *mut GuestComObject,
+                    *mut D3d12ResourceAllocationInfo,
+                    u32,
+                    u32,
+                    *const D3d12ResourceDesc,
+                ) -> *mut D3d12ResourceAllocationInfo
+            ) = std::mem::transmute(slot25);
+            let f_swapped: sret_fn!(
+                fn(
+                    *mut D3d12ResourceAllocationInfo,
+                    *mut GuestComObject,
+                    u32,
+                    u32,
+                    *const D3d12ResourceDesc,
+                ) -> *mut D3d12ResourceAllocationInfo
+            ) = std::mem::transmute(slot25);
+
+            let mut info_a = D3d12ResourceAllocationInfo::default();
+            let mut info_b = D3d12ResourceAllocationInfo::default();
+            assert_eq!(
+                f_msvc(dev, &mut info_a, 0, 1, &buf_desc),
+                &mut info_a as *mut _
+            );
+            assert_eq!(
+                f_swapped(&mut info_b, dev, 0, 1, &buf_desc),
+                &mut info_b as *mut _
+            );
+            assert_eq!((*dev).lp_vtbl, dev_vtbl);
+            assert_eq!(info_a.size_in_bytes, 131_072);
+            assert_eq!(info_a.alignment, 65_536);
+            assert_eq!(struct_bytes(&info_b), struct_bytes(&info_a));
+
+            let slot56 = vtbl_slot(dev, 56);
+            let f1_msvc: sret_fn!(
+                fn(
+                    *mut GuestComObject,
+                    *mut D3d12ResourceAllocationInfo,
+                    u32,
+                    u32,
+                    *const D3d12ResourceDesc,
+                    *mut D3d12ResourceAllocationInfo1,
+                ) -> *mut D3d12ResourceAllocationInfo
+            ) = std::mem::transmute(slot56);
+            let f1_swapped: sret_fn!(
+                fn(
+                    *mut D3d12ResourceAllocationInfo,
+                    *mut GuestComObject,
+                    u32,
+                    u32,
+                    *const D3d12ResourceDesc,
+                    *mut D3d12ResourceAllocationInfo1,
+                ) -> *mut D3d12ResourceAllocationInfo
+            ) = std::mem::transmute(slot56);
+
+            let mut a1_out = D3d12ResourceAllocationInfo::default();
+            let mut a1_extra = D3d12ResourceAllocationInfo1::default();
+            let mut b1_out = D3d12ResourceAllocationInfo::default();
+            let mut b1_extra = D3d12ResourceAllocationInfo1::default();
+            assert_eq!(
+                f1_msvc(dev, &mut a1_out, 0, 1, &buf_desc, &mut a1_extra),
+                &mut a1_out as *mut _
+            );
+            assert_eq!(
+                f1_swapped(&mut b1_out, dev, 0, 1, &buf_desc, &mut b1_extra),
+                &mut b1_out as *mut _
+            );
+            assert_eq!((*dev).lp_vtbl, dev_vtbl);
+            assert_eq!(struct_bytes(&b1_out), struct_bytes(&a1_out));
+            assert_eq!(b1_extra.size_in_bytes, 131_072);
+            assert_eq!(b1_extra.alignment, 65_536);
+
+            let desc1 = D3d12ResourceDesc1 {
+                dimension: buf_desc.dimension,
+                alignment: buf_desc.alignment,
+                width: buf_desc.width,
+                height: buf_desc.height,
+                depth_or_array_size: buf_desc.depth_or_array_size,
+                mip_levels: buf_desc.mip_levels,
+                format: buf_desc.format,
+                sample_desc: buf_desc.sample_desc,
+                layout: buf_desc.layout,
+                flags: buf_desc.flags,
+                sampler_feedback_mip_region: D3d12MipRegion::default(),
+            };
+            let slot68 = vtbl_slot(dev, 68);
+            let f2_msvc: sret_fn!(
+                fn(
+                    *mut GuestComObject,
+                    *mut D3d12ResourceAllocationInfo,
+                    u32,
+                    u32,
+                    *const D3d12ResourceDesc1,
+                    *mut D3d12ResourceAllocationInfo1,
+                ) -> *mut D3d12ResourceAllocationInfo
+            ) = std::mem::transmute(slot68);
+            let f2_swapped: sret_fn!(
+                fn(
+                    *mut D3d12ResourceAllocationInfo,
+                    *mut GuestComObject,
+                    u32,
+                    u32,
+                    *const D3d12ResourceDesc1,
+                    *mut D3d12ResourceAllocationInfo1,
+                ) -> *mut D3d12ResourceAllocationInfo
+            ) = std::mem::transmute(slot68);
+
+            let mut a2_out = D3d12ResourceAllocationInfo::default();
+            let mut b2_out = D3d12ResourceAllocationInfo::default();
+            let mut a2_extra = D3d12ResourceAllocationInfo1::default();
+            let mut b2_extra = D3d12ResourceAllocationInfo1::default();
+            assert_eq!(
+                f2_msvc(dev, &mut a2_out, 0, 1, &desc1, &mut a2_extra),
+                &mut a2_out as *mut _
+            );
+            assert_eq!(
+                f2_swapped(&mut b2_out, dev, 0, 1, &desc1, &mut b2_extra),
+                &mut b2_out as *mut _
+            );
+            assert_eq!((*dev).lp_vtbl, dev_vtbl);
+            assert_eq!(struct_bytes(&b2_out), struct_bytes(&a2_out));
+            assert_eq!(b2_extra.size_in_bytes, 131_072);
+        }
+
+        // 4. ID3D12CommandQueue::GetDesc (slot 18)
+        let mut queue: *mut GuestComObject = ptr::null_mut();
+        let qdesc = D3d12CommandQueueDesc {
+            kind: 2, // COMPUTE
+            priority: 100,
+            flags: 1,
+            node_mask: 1,
+        };
+        unsafe {
+            assert_eq!(
+                d3d12_dev_create_command_queue_impl(
+                    dev,
+                    &qdesc,
+                    &IID_ID3D12_COMMAND_QUEUE,
+                    &mut queue
+                ),
+                S_OK
+            );
+            let q_vtbl = (*queue).lp_vtbl;
+            let slot18 = vtbl_slot(queue, 18);
+            let f_msvc: sret_fn!(
+                fn(*mut GuestComObject, *mut D3d12CommandQueueDesc) -> *mut D3d12CommandQueueDesc
+            ) = std::mem::transmute(slot18);
+            let f_swapped: sret_fn!(
+                fn(*mut D3d12CommandQueueDesc, *mut GuestComObject) -> *mut D3d12CommandQueueDesc
+            ) = std::mem::transmute(slot18);
+
+            let mut qa = D3d12CommandQueueDesc::default();
+            let mut qb = D3d12CommandQueueDesc::default();
+            assert_eq!(f_msvc(queue, &mut qa), &mut qa as *mut _);
+            assert_eq!(f_swapped(&mut qb, queue), &mut qb as *mut _);
+            assert_eq!((*queue).lp_vtbl, q_vtbl);
+            assert_eq!(qa.kind, 2);
+            assert_eq!(qb, qa);
+        }
+
+        // 5. ID3D12DescriptorHeap::GetDesc (8), GetCPUStart (9), GetGPUStart (10)
+        let mut dheap: *mut GuestComObject = ptr::null_mut();
+        let dh_desc = D3d12DescriptorHeapDesc {
+            kind: 0, // CBV_SRV_UAV
+            num_descriptors: 256,
+            flags: 1, // SHADER_VISIBLE
+            node_mask: 0,
+        };
+        unsafe {
+            assert_eq!(
+                d3d12_dev_create_descriptor_heap_impl(
+                    dev,
+                    &dh_desc,
+                    &IID_ID3D12_DESCRIPTOR_HEAP,
+                    &mut dheap
+                ),
+                S_OK
+            );
+            let dh_vtbl = (*dheap).lp_vtbl;
+
+            let f_desc_m: sret_fn!(
+                fn(
+                    *mut GuestComObject,
+                    *mut D3d12DescriptorHeapDesc,
+                ) -> *mut D3d12DescriptorHeapDesc
+            ) = std::mem::transmute(vtbl_slot(dheap, 8));
+            let f_desc_s: sret_fn!(
+                fn(
+                    *mut D3d12DescriptorHeapDesc,
+                    *mut GuestComObject,
+                ) -> *mut D3d12DescriptorHeapDesc
+            ) = std::mem::transmute(vtbl_slot(dheap, 8));
+            let mut da = D3d12DescriptorHeapDesc::default();
+            let mut db = D3d12DescriptorHeapDesc::default();
+            assert_eq!(f_desc_m(dheap, &mut da), &mut da as *mut _);
+            assert_eq!(f_desc_s(&mut db, dheap), &mut db as *mut _);
+            assert_eq!((*dheap).lp_vtbl, dh_vtbl);
+            assert_eq!(da.num_descriptors, 256);
+            assert_eq!(db, da);
+
+            let f_cpu_m: sret_fn!(
+                fn(
+                    *mut GuestComObject,
+                    *mut D3d12CpuDescriptorHandle,
+                ) -> *mut D3d12CpuDescriptorHandle
+            ) = std::mem::transmute(vtbl_slot(dheap, 9));
+            let f_cpu_s: sret_fn!(
+                fn(
+                    *mut D3d12CpuDescriptorHandle,
+                    *mut GuestComObject,
+                ) -> *mut D3d12CpuDescriptorHandle
+            ) = std::mem::transmute(vtbl_slot(dheap, 9));
+            let mut ca = D3d12CpuDescriptorHandle::default();
+            let mut cb = D3d12CpuDescriptorHandle::default();
+            assert_eq!(f_cpu_m(dheap, &mut ca), &mut ca as *mut _);
+            assert_eq!(f_cpu_s(&mut cb, dheap), &mut cb as *mut _);
+            assert_eq!((*dheap).lp_vtbl, dh_vtbl);
+            assert_ne!(ca.ptr, 0);
+            assert_eq!(cb.ptr, ca.ptr);
+
+            let f_gpu_m: sret_fn!(
+                fn(
+                    *mut GuestComObject,
+                    *mut D3d12GpuDescriptorHandle,
+                ) -> *mut D3d12GpuDescriptorHandle
+            ) = std::mem::transmute(vtbl_slot(dheap, 10));
+            let f_gpu_s: sret_fn!(
+                fn(
+                    *mut D3d12GpuDescriptorHandle,
+                    *mut GuestComObject,
+                ) -> *mut D3d12GpuDescriptorHandle
+            ) = std::mem::transmute(vtbl_slot(dheap, 10));
+            let mut ga = D3d12GpuDescriptorHandle::default();
+            let mut gb = D3d12GpuDescriptorHandle::default();
+            assert_eq!(f_gpu_m(dheap, &mut ga), &mut ga as *mut _);
+            assert_eq!(f_gpu_s(&mut gb, dheap), &mut gb as *mut _);
+            assert_eq!((*dheap).lp_vtbl, dh_vtbl);
+            assert_ne!(ga.ptr, 0);
+            assert_eq!(gb.ptr, ga.ptr);
+        }
+
+        // 6. ID3D12Heap::GetDesc (slot 8)
+        let mut heap: *mut GuestComObject = ptr::null_mut();
+        let h_desc = D3d12HeapDesc {
+            size_in_bytes: 262_144,
+            properties: D3d12HeapProperties {
+                kind: 1,
+                cpu_page_property: 0,
+                memory_pool_preference: 0,
+                creation_node_mask: 1,
+                visible_node_mask: 1,
+            },
+            alignment: 65_536,
+            flags: 0,
+        };
+        unsafe {
+            assert_eq!(
+                d3d12_dev_create_heap_impl(dev, &h_desc, &IID_ID3D12_HEAP, &mut heap),
+                S_OK
+            );
+            let h_vtbl = (*heap).lp_vtbl;
+            let f_m: sret_fn!(fn(*mut GuestComObject, *mut D3d12HeapDesc) -> *mut D3d12HeapDesc) =
+                std::mem::transmute(vtbl_slot(heap, 8));
+            let f_s: sret_fn!(fn(*mut D3d12HeapDesc, *mut GuestComObject) -> *mut D3d12HeapDesc) =
+                std::mem::transmute(vtbl_slot(heap, 8));
+            let mut ha = D3d12HeapDesc::default();
+            let mut hb = D3d12HeapDesc::default();
+            assert_eq!(f_m(heap, &mut ha), &mut ha as *mut _);
+            assert_eq!(f_s(&mut hb, heap), &mut hb as *mut _);
+            assert_eq!((*heap).lp_vtbl, h_vtbl);
+            assert_eq!(ha.size_in_bytes, 262_144);
+            assert_eq!(struct_bytes(&hb), struct_bytes(&ha));
+        }
+
+        // 7. ID3D12Resource::GetDesc (slot 10)
+        let mut res: *mut GuestComObject = ptr::null_mut();
+        let heap_props = D3d12HeapProperties {
+            kind: 2, // UPLOAD
+            cpu_page_property: 0,
+            memory_pool_preference: 0,
+            creation_node_mask: 1,
+            visible_node_mask: 1,
+        };
+        unsafe {
+            assert_eq!(
+                d3d12_dev_create_committed_resource_impl(
+                    dev,
+                    &heap_props,
+                    0,
+                    &buf_desc,
+                    0,
+                    ptr::null(),
+                    &IID_ID3D12_RESOURCE,
+                    &mut res
+                ),
+                S_OK
+            );
+            let r_vtbl = (*res).lp_vtbl;
+            let f_m: sret_fn!(
+                fn(*mut GuestComObject, *mut D3d12ResourceDesc) -> *mut D3d12ResourceDesc
+            ) = std::mem::transmute(vtbl_slot(res, 10));
+            let f_s: sret_fn!(
+                fn(*mut D3d12ResourceDesc, *mut GuestComObject) -> *mut D3d12ResourceDesc
+            ) = std::mem::transmute(vtbl_slot(res, 10));
+            let mut ra = D3d12ResourceDesc::default();
+            let mut rb = D3d12ResourceDesc::default();
+            assert_eq!(f_m(res, &mut ra), &mut ra as *mut _);
+            assert_eq!(f_s(&mut rb, res), &mut rb as *mut _);
+            assert_eq!((*res).lp_vtbl, r_vtbl);
+            assert_eq!(ra.width, 131_072);
+            assert_eq!(struct_bytes(&rb), struct_bytes(&ra));
+
+            assert_eq!(iunknown_release_impl(res), 0);
+            assert_eq!(iunknown_release_impl(heap), 0);
+            assert_eq!(iunknown_release_impl(dheap), 0);
+            assert_eq!(iunknown_release_impl(queue), 0);
+            assert_eq!(iunknown_release_impl(dev), 0);
+        }
+        assert_eq!(bridge.leaked_com_object_count(), 0);
+    }
+}
