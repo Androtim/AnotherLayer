@@ -1070,8 +1070,8 @@ pub(super) fn extract_dxil_metadata(
                                     }
                                     _ => None,
                                 })
-                                .unwrap_or(64.0)
-                                .clamp(1.0, 64.0);
+                                .map(|v| if v.is_nan() { 1.0 } else { v.clamp(1.0, 64.0) })
+                                .unwrap_or(64.0);
                             hs_state = Some(DxilHsState {
                                 patch_const_fn_val_id,
                                 input_cp_count,
@@ -1368,7 +1368,7 @@ pub(super) fn typed_buffer_stride_bytes(types: &[LlvmType], mut ty_id: usize) ->
         }
     };
     match types.get(inner)? {
-        LlvmType::Vector { len, elem } => Some((*len * scalar_bytes(*elem)).max(4)),
+        LlvmType::Vector { len, elem } => Some(len.saturating_mul(scalar_bytes(*elem)).max(4)),
         LlvmType::Half | LlvmType::Float | LlvmType::Double | LlvmType::Integer(_) => {
             Some(scalar_bytes(inner).max(4))
         }
@@ -1766,6 +1766,12 @@ pub(super) fn parse_function_block(
         _ => Vec::new(),
     };
     for (idx, &pty) in param_tys.iter().enumerate() {
+        if values.len() >= MAX_VALUES {
+            return Err(AlError::parse(
+                "shader::dxil",
+                "DXIL function parameter list exceeds value safety limit",
+            ));
+        }
         values.push(LlvmValue {
             ty: pty,
             name: None,
@@ -2087,6 +2093,12 @@ pub(super) fn parse_function_block(
                                 }) {
                                     idx
                                 } else {
+                                    if types.len() >= MAX_TYPES {
+                                        return Err(AlError::parse(
+                                            "shader::dxil",
+                                            "DXIL type table exceeds safety limit",
+                                        ));
+                                    }
                                     let idx = types.len();
                                     types.push(LlvmType::Vector {
                                         len: mask_len,

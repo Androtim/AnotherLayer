@@ -1812,7 +1812,7 @@ impl D3D12ComBridge {
         self: &Arc<Self>,
         p_desc: *const c_void,
     ) -> *mut GuestComObject {
-        let (version, parsed) = if !p_desc.is_null() {
+        let (version, parsed) = if is_valid_slice_range(p_desc.cast::<u8>(), 40) {
             let ver = unsafe { ptr::read_unaligned(p_desc.cast::<u32>()) };
             let inner = unsafe { p_desc.cast::<u8>().add(8).cast::<c_void>() };
             (ver.max(1), unsafe {
@@ -7217,11 +7217,17 @@ fn validate_d3d12_resource_desc(desc: &D3d12ResourceDesc) -> Result<(), i32> {
     if desc.dimension == 0 || desc.dimension > 4 || desc.width == 0 {
         return Err(E_INVALIDARG);
     }
+    if desc.alignment != 0 && !desc.alignment.is_power_of_two() {
+        return Err(E_INVALIDARG);
+    }
     if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         if desc.width > MAX_BUFFER_RESOURCE_BYTES {
             return Err(E_OUTOFMEMORY);
         }
         return Ok(());
+    }
+    if desc.dimension >= D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.height == 0 {
+        return Err(E_INVALIDARG);
     }
     if desc.dimension >= 2
         && (desc.width > MAX_D3D12_TEXTURE_DIM
@@ -7857,7 +7863,7 @@ fn is_valid_ptr<T>(ptr: *const T) -> bool {
 
 #[inline]
 fn is_valid_mut_ptr<T>(ptr: *mut T) -> bool {
-    is_valid_guest_addr(ptr as usize)
+    is_valid_ptr(ptr.cast_const())
 }
 
 const MAX_PRIVATE_DATA_BYTES: u32 = 16 * 1024 * 1024;
@@ -8657,11 +8663,17 @@ unsafe fn parse_d3d12_input_elements(
     num_elements: u32,
 ) -> Vec<D3d12ExecInputElement> {
     let mut input_elements = Vec::new();
-    if !is_valid_guest_addr_u64(base_ptr) || num_elements == 0 {
+    if num_elements == 0 {
         return input_elements;
     }
     let cnt = (num_elements as usize).min(32);
-    let base = base_ptr as usize as *const u8;
+    let Ok(base_usize) = usize::try_from(base_ptr) else {
+        return input_elements;
+    };
+    let base = base_usize as *const u8;
+    if !is_valid_slice_range(base, cnt * 32) {
+        return input_elements;
+    }
     let mut slot_offsets = [0u32; 16];
     for i in 0..cnt {
         let ep = base.add(i * 32);
@@ -8678,9 +8690,8 @@ unsafe fn parse_d3d12_input_elements(
             raw_off
         };
         let elem_bytes = dxgi_format_element_bytes(fmt);
-        slot_offsets[slot as usize] = aligned_byte_offset
-            .saturating_add(elem_bytes)
-            .next_multiple_of(4);
+        slot_offsets[slot as usize] =
+            align_up_u32_saturating(aligned_byte_offset.saturating_add(elem_bytes), 4);
         input_elements.push(D3d12ExecInputElement {
             semantic_name: read_cstring_guest(sem_ptr),
             semantic_index: sem_idx,
@@ -9332,7 +9343,7 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
                 dst_blend_alpha: parsed_blend.dst_blend_alpha,
                 blend_op_alpha: parsed_blend.blend_op_alpha,
                 write_mask: parsed_blend.write_mask,
-                num_rts: desc.num_render_targets,
+                num_rts: desc.num_render_targets.min(8),
                 rtv_formats: desc.rtv_formats,
                 dsv_format: desc.dsv_format,
             }
@@ -11015,7 +11026,7 @@ unsafe fn d3d12_dev_create_uav_impl(
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if is_valid_ptr(p_desc) {
+    if is_valid_slice_range(p_desc.cast::<u8>(), 24) {
         let base = p_desc.cast::<u8>();
         let view_dim = ptr::read_unaligned(base.add(4).cast::<u32>());
         if view_dim == 11 {
@@ -11034,7 +11045,7 @@ unsafe fn d3d12_dev_create_uav_impl(
             return;
         }
     }
-    let Some(res) = valid_obj(p_resource) else {
+    let Some(res) = valid_child_of(obj, p_resource, ComObjectKind::D3d12Resource) else {
         st.descriptors.insert(dest.ptr, D3d12DescriptorEntry::Empty);
         return;
     };
@@ -11052,7 +11063,7 @@ unsafe fn d3d12_dev_create_uav_impl(
             _ => (if depth_or_arr > 1 { 5 } else { 4 }, 0, depth_or_arr),
         }
     };
-    let entry = if p_desc.is_null() {
+    let entry = if !is_valid_slice_range(p_desc.cast::<u8>(), 40) {
         let (dim, first_slice, array_sz) = default_uav_dim();
         D3d12DescriptorEntry::Uav {
             resource_id: res.id,
@@ -11678,10 +11689,15 @@ unsafe fn d3d12_dev8_create_committed_resource2_impl(
     riid: *const Guid,
     pp_resource: *mut *mut GuestComObject,
 ) -> i32 {
-    if p_desc1.is_null() {
-        if !pp_resource.is_null() {
-            *pp_resource = ptr::null_mut();
-        }
+    if !is_valid_mut_ptr(pp_resource) {
+        return if pp_resource.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
+    }
+    if !is_valid_ptr(p_desc1) {
+        *pp_resource = ptr::null_mut();
         return E_INVALIDARG;
     }
     let d0: D3d12ResourceDesc = ptr::read_unaligned(p_desc1).into();
@@ -11732,10 +11748,15 @@ unsafe fn d3d12_dev10_create_committed_resource3_impl(
     riid: *const Guid,
     pp_resource: *mut *mut GuestComObject,
 ) -> i32 {
-    if p_desc1.is_null() {
-        if !pp_resource.is_null() {
-            *pp_resource = ptr::null_mut();
-        }
+    if !is_valid_mut_ptr(pp_resource) {
+        return if pp_resource.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
+    }
+    if !is_valid_ptr(p_desc1) {
+        *pp_resource = ptr::null_mut();
         return E_INVALIDARG;
     }
     let d0: D3d12ResourceDesc = ptr::read_unaligned(p_desc1).into();
@@ -11760,8 +11781,12 @@ unsafe fn d3d12_dev4_create_command_list1_impl(
     riid: *const Guid,
     pp_list: *mut *mut GuestComObject,
 ) -> i32 {
-    if pp_list.is_null() {
-        return E_POINTER;
+    if !is_valid_mut_ptr(pp_list) {
+        return if pp_list.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
     }
     *pp_list = ptr::null_mut();
     let Some(obj) = valid_obj(this) else {
@@ -12771,6 +12796,15 @@ unsafe fn d3d12_dev_create_heap_impl(
         }
     }
     let desc = ptr::read_unaligned(p_desc);
+    if desc.size_in_bytes == 0 {
+        return E_INVALIDARG;
+    }
+    if desc.size_in_bytes > MAX_BUFFER_RESOURCE_BYTES {
+        return E_OUTOFMEMORY;
+    }
+    if desc.alignment != 0 && !desc.alignment.is_power_of_two() {
+        return E_INVALIDARG;
+    }
     let eff_heap_kind = effective_heap_kind(&desc.properties);
     let host_upload_capable = heap_props_host_upload_capable(&desc.properties, eff_heap_kind);
     let len = (desc.size_in_bytes as usize).clamp(4096, 128 * 1024 * 1024);
@@ -12865,6 +12899,19 @@ unsafe fn d3d12_dev_create_placed_resource_impl(
         }
     }
     let desc = ptr::read_unaligned(p_desc);
+    if let Err(hr) = validate_d3d12_resource_desc(&desc) {
+        return hr;
+    }
+    let req_align = if desc.alignment != 0 {
+        desc.alignment
+    } else if desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        256
+    } else {
+        4096
+    };
+    if (heap_offset & (req_align - 1)) != 0 {
+        return E_INVALIDARG;
+    }
     let needed = resource_backing_len(&desc);
     let Ok(heap_offset_usize) = usize::try_from(heap_offset) else {
         return E_INVALIDARG;
@@ -12947,6 +12994,9 @@ unsafe fn d3d12_dev_create_reserved_resource_core(
         if !supports_iid(ComObjectKind::D3d12Resource, &iid) {
             return E_NOINTERFACE;
         }
+    }
+    if let Err(hr) = validate_d3d12_resource_desc(&desc) {
+        return hr;
     }
     let is_buf = desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
     let exec_kind = if is_buf {
@@ -13063,10 +13113,15 @@ unsafe fn d3d12_dev_create_reserved_resource_impl(
     riid: *const Guid,
     pp_resource: *mut *mut GuestComObject,
 ) -> i32 {
-    if p_desc.is_null() {
-        if !pp_resource.is_null() {
-            *pp_resource = ptr::null_mut();
-        }
+    if !is_valid_mut_ptr(pp_resource) {
+        return if pp_resource.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
+    }
+    if !is_valid_ptr(p_desc) {
+        *pp_resource = ptr::null_mut();
         return E_INVALIDARG;
     }
     let desc = ptr::read_unaligned(p_desc);
@@ -13091,10 +13146,15 @@ unsafe fn d3d12_dev4_create_reserved_resource1_impl(
     riid: *const Guid,
     pp_resource: *mut *mut GuestComObject,
 ) -> i32 {
-    if p_desc.is_null() {
-        if !pp_resource.is_null() {
-            *pp_resource = ptr::null_mut();
-        }
+    if !is_valid_mut_ptr(pp_resource) {
+        return if pp_resource.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
+    }
+    if !is_valid_ptr(p_desc) {
+        *pp_resource = ptr::null_mut();
         return E_INVALIDARG;
     }
     let desc = ptr::read_unaligned(p_desc);
@@ -13121,10 +13181,15 @@ unsafe fn d3d12_dev10_create_reserved_resource2_impl(
     riid: *const Guid,
     pp_resource: *mut *mut GuestComObject,
 ) -> i32 {
-    if p_desc1.is_null() {
-        if !pp_resource.is_null() {
-            *pp_resource = ptr::null_mut();
-        }
+    if !is_valid_mut_ptr(pp_resource) {
+        return if pp_resource.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
+    }
+    if !is_valid_ptr(p_desc1) {
+        *pp_resource = ptr::null_mut();
         return E_INVALIDARG;
     }
     let d0: D3d12ResourceDesc = ptr::read_unaligned(p_desc1).into();
@@ -13519,10 +13584,15 @@ unsafe fn d3d12_dev8_create_placed_resource1_impl(
     riid: *const Guid,
     pp_resource: *mut *mut GuestComObject,
 ) -> i32 {
-    if p_desc1.is_null() {
-        if !pp_resource.is_null() {
-            *pp_resource = ptr::null_mut();
-        }
+    if !is_valid_mut_ptr(pp_resource) {
+        return if pp_resource.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
+    }
+    if !is_valid_ptr(p_desc1) {
+        *pp_resource = ptr::null_mut();
         return E_INVALIDARG;
     }
     let d0: D3d12ResourceDesc = ptr::read_unaligned(p_desc1).into();
@@ -13551,10 +13621,15 @@ unsafe fn d3d12_dev10_create_placed_resource2_impl(
     riid: *const Guid,
     pp_resource: *mut *mut GuestComObject,
 ) -> i32 {
-    if p_desc1.is_null() {
-        if !pp_resource.is_null() {
-            *pp_resource = ptr::null_mut();
-        }
+    if !is_valid_mut_ptr(pp_resource) {
+        return if pp_resource.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
+    }
+    if !is_valid_ptr(p_desc1) {
+        *pp_resource = ptr::null_mut();
         return E_INVALIDARG;
     }
     let d0: D3d12ResourceDesc = ptr::read_unaligned(p_desc1).into();
@@ -13904,13 +13979,15 @@ unsafe fn d3d12_dev5_get_rt_prebuild_info_impl(
     let Some(obj) = valid_obj(this) else {
         return;
     };
-    if p_info.is_null() {
+    if !is_valid_mut_ptr(p_info) {
         return;
     }
     let inputs = if p_desc.is_null() {
         D3d12BuildRaytracingAsInputs::default()
-    } else {
+    } else if is_valid_ptr(p_desc) {
         ptr::read_unaligned(p_desc)
+    } else {
+        return;
     };
     let is_tlas = inputs.kind == 0;
     let raw_geoms = if is_tlas {
@@ -16437,7 +16514,7 @@ unsafe fn d3d12_cl4_build_raytracing_as_impl(
     _num_postbuild: u32,
     _p_postbuild: *const c_void,
 ) {
-    if p_desc.is_null() {
+    if !is_valid_ptr(p_desc) {
         return;
     }
     let desc = ptr::read_unaligned(p_desc);
@@ -16490,7 +16567,7 @@ unsafe fn d3d12_cl4_dispatch_rays_impl(
     this: *mut GuestComObject,
     p_desc: *const D3d12DispatchRaysDesc,
 ) {
-    if p_desc.is_null() {
+    if !is_valid_ptr(p_desc) {
         return;
     }
     let d = ptr::read_unaligned(p_desc);

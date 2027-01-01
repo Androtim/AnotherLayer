@@ -29,6 +29,8 @@ pub const MAX_CONTROL_POINT_COUNT: u32 = 32;
 pub const MIN_TESS_FACTOR: f32 = 1.0;
 /// Maximum hardware tessellation factor in SM5 / Vulkan (`64.0`).
 pub const MAX_TESS_FACTOR: f32 = 64.0;
+/// Maximum pass-through vertex attribute locations supported in generated HS/DS SPIR-V.
+pub const MAX_PASSTHROUGH_VERTEX_ATTR_LOCATIONS: u32 = 32;
 
 // SM5 bytecode opcode numbers (`d3d11TokenizedProgramFormat.hpp`).
 const SM5_RAW_HS_DECLS: u16 = 0x71;
@@ -604,6 +606,15 @@ impl TessellationPassthroughConfig {
                 format!(
                     "clamped max_tessfactor {} out of [{MIN_TESS_FACTOR}, {MAX_TESS_FACTOR}]",
                     self.max_tessfactor
+                ),
+            ));
+        }
+        if self.passthrough_vertex_attr_locations > MAX_PASSTHROUGH_VERTEX_ATTR_LOCATIONS {
+            return Err(AlError::invalid_input(
+                "shader::tessellation",
+                format!(
+                    "passthrough_vertex_attr_locations {} exceeds limit {MAX_PASSTHROUGH_VERTEX_ATTR_LOCATIONS}",
+                    self.passthrough_vertex_attr_locations
                 ),
             ));
         }
