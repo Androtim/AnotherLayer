@@ -28,6 +28,9 @@ const IMM32_DLL: &str = "imm32.dll";
 const USER32_DLL: &str = "user32.dll";
 
 const MIN_GUEST_PTR: usize = 0x10000;
+const MAX_SUBCLASSES_PER_HWND: usize = 64;
+const MAX_SUBCLASSED_HWNDS: usize = 4_096;
+const MAX_SUBCLASS_DISPATCH_DEPTH: usize = 64;
 
 // ---- comctl32.dll constants ----
 
@@ -559,13 +562,20 @@ impl ComctlComdlgImmState {
             .subclasses
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let stack = map.entry(hwnd as usize).or_default();
+        let hwnd_key = hwnd as usize;
+        if !map.contains_key(&hwnd_key) && map.len() >= MAX_SUBCLASSED_HWNDS {
+            return 0;
+        }
+        let stack = map.entry(hwnd_key).or_default();
         if let Some(existing) = stack
             .iter_mut()
             .find(|e| e.pfn_subclass == pfn_subclass && e.u_id_subclass == u_id_subclass)
         {
             existing.dw_ref_data = dw_ref_data;
         } else {
+            if stack.len() >= MAX_SUBCLASSES_PER_HWND {
+                return 0;
+            }
             stack.push(SubclassEntry {
                 pfn_subclass,
                 u_id_subclass,
@@ -647,6 +657,21 @@ impl ComctlComdlgImmState {
         if stack.is_empty() {
             map.remove(&key);
         }
+        drop(map);
+        // Adjust active dispatch frames on this thread so removing an earlier
+        // subclass during `DefSubclassProc` never re-invokes an already-running
+        // subclass in an infinite loop.
+        SUBCLASS_STACK_FRAMES.with(|frames| {
+            for frame in frames.borrow_mut().iter_mut() {
+                if frame.hwnd == key && frame.next_index != usize::MAX && pos <= frame.next_index {
+                    frame.next_index = if frame.next_index == 0 {
+                        usize::MAX
+                    } else {
+                        frame.next_index - 1
+                    };
+                }
+            }
+        });
         1
     }
 
@@ -682,6 +707,11 @@ impl ComctlComdlgImmState {
     ) -> isize {
         self.record_call(COMCTL32_DLL, "DefSubclassProc", HleCallDisposition::Handled);
         if hwnd.is_null() {
+            return 0;
+        }
+        let depth_exceeded = SUBCLASS_STACK_FRAMES
+            .with(|frames| frames.borrow().len() >= MAX_SUBCLASS_DISPATCH_DEPTH);
+        if depth_exceeded {
             return 0;
         }
         let hwnd_key = hwnd as usize;
@@ -1712,12 +1742,12 @@ impl ComctlComdlgImmState {
 
 #[inline]
 fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
-    !ptr.is_null() && (ptr as usize) >= MIN_GUEST_PTR
+    !ptr.is_null() && super::is_canonical_user_ptr(ptr as usize) && (ptr as usize) >= MIN_GUEST_PTR
 }
 
 #[inline]
 fn is_valid_guest_mut_ptr<T>(ptr: *mut T) -> bool {
-    !ptr.is_null() && (ptr as usize) >= MIN_GUEST_PTR
+    !ptr.is_null() && super::is_canonical_user_ptr(ptr as usize) && (ptr as usize) >= MIN_GUEST_PTR
 }
 
 fn default_common_button_id(dw_common_buttons: u32) -> i32 {

@@ -244,13 +244,23 @@ impl HostCheckedMemory {
                 continue;
             };
             let pbytes = perms.as_bytes();
-            let readable = pbytes.first() == Some(&b'r');
-            if !readable {
+            if pbytes.len() != 4
+                || !matches!(pbytes[0], b'r' | b'-')
+                || !matches!(pbytes[1], b'w' | b'-')
+                || !matches!(pbytes[2], b'x' | b'-')
+                || !matches!(pbytes[3], b'p' | b's')
+            {
                 continue;
             }
-            let writable = pbytes.get(1) == Some(&b'w');
-            // Skip special kernel-shared pages (for example `[vvar]`).
-            if parts.clone().last() == Some("[vvar]") {
+            if pbytes[0] != b'r' {
+                continue;
+            }
+            let writable = pbytes[1] == b'w';
+            // Skip special kernel-shared pages (for example `[vvar]`, `[vvar_vclock]`, `[vsyscall]`).
+            if matches!(
+                parts.clone().last(),
+                Some("[vvar]" | "[vvar_vclock]" | "[vsyscall]")
+            ) {
                 continue;
             }
             let Some((low_s, high_s)) = range.split_once('-') else {
@@ -663,7 +673,10 @@ impl SehDispatcher {
         }
         const CHUNK_ENTRIES: usize = 256;
         let mut chunk_buf = [0u8; CHUNK_ENTRIES * RUNTIME_FUNCTION_SIZE];
-        let mut funcs = Vec::with_capacity(entry_count as usize);
+        let mut funcs = Vec::new();
+        if funcs.try_reserve_exact(entry_count as usize).is_err() {
+            return false;
+        }
         let mut remaining = entry_count as usize;
         let mut cur_addr = function_table_addr;
         while remaining > 0 {

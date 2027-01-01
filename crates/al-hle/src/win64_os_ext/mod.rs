@@ -2372,8 +2372,17 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
     }
 }
 
+#[inline]
+pub(crate) fn is_canonical_user_ptr(addr: usize) -> bool {
+    #[cfg(target_pointer_width = "64")]
+    const MAX_USER_PTR: usize = 0x0000_8000_0000_0000;
+    #[cfg(not(target_pointer_width = "64"))]
+    const MAX_USER_PTR: usize = usize::MAX;
+    (0x10000..MAX_USER_PTR).contains(&addr)
+}
+
 pub(crate) unsafe fn read_cstr_bounded(ptr: *const u8, max_bytes: usize) -> Option<String> {
-    if ptr.is_null() || (ptr as usize) < 0x10000 {
+    if ptr.is_null() || !is_canonical_user_ptr(ptr as usize) {
         return None;
     }
     let mut bytes = Vec::new();
@@ -2389,7 +2398,7 @@ pub(crate) unsafe fn read_cstr_bounded(ptr: *const u8, max_bytes: usize) -> Opti
 }
 
 pub(crate) unsafe fn read_wstr_bounded(ptr: *const u16, max_units: usize) -> Option<String> {
-    if ptr.is_null() || (ptr as usize) < 0x10000 {
+    if ptr.is_null() || !is_canonical_user_ptr(ptr as usize) {
         return None;
     }
     let mut units = Vec::new();

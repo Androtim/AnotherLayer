@@ -1260,14 +1260,27 @@ impl CScopeTable {
             ));
         }
 
-        let mut buf = vec![0u8; byte_len];
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(byte_len).is_err() {
+            return Err(AlError::parse(
+                "runtime::seh_unwind_ex",
+                format!("failed to reserve {byte_len} bytes for SCOPE_TABLE"),
+            ));
+        }
+        buf.resize(byte_len, 0);
         if !mem.read_bytes(entries_addr, &mut buf) {
             return Err(AlError::parse(
                 "runtime::seh_unwind_ex",
                 format!("truncated SCOPE_TABLE entries ({count} entries) at 0x{entries_addr:016x}"),
             ));
         }
-        let mut entries = Vec::with_capacity(count as usize);
+        let mut entries = Vec::new();
+        if entries.try_reserve_exact(count as usize).is_err() {
+            return Err(AlError::parse(
+                "runtime::seh_unwind_ex",
+                format!("failed to reserve {count} SCOPE_TABLE entries"),
+            ));
+        }
         for chunk in buf.chunks_exact(SCOPE_ENTRY_SIZE) {
             entries.push(CScopeEntry {
                 begin_address: read_u32_le(chunk, 0),

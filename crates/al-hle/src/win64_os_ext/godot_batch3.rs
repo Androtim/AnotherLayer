@@ -263,9 +263,12 @@ pub(super) fn sync_pointer_lock() {
     }
 }
 
+const MAX_CLIPBOARD_FORMATS: usize = 256;
+const MAX_CLIPBOARD_LISTENERS: usize = 1_024;
+
 #[inline]
 fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
-    !ptr.is_null() && (ptr as usize) >= 0x10000
+    !ptr.is_null() && super::is_canonical_user_ptr(ptr as usize)
 }
 
 #[derive(Debug)]
@@ -1532,6 +1535,10 @@ impl GodotBatch3State {
                 self.set_last_error(ERROR_CLIPBOARD_NOT_OPEN);
                 return std::ptr::null_mut();
             }
+            if !cb.formats.contains_key(&u_format) && cb.formats.len() >= MAX_CLIPBOARD_FORMATS {
+                self.set_last_error(ERROR_INVALID_PARAMETER);
+                return std::ptr::null_mut();
+            }
             cb.formats.insert(u_format, None);
             cb.synthesized.clear();
             cb.sequence_number = cb.sequence_number.wrapping_add(1);
@@ -1567,6 +1574,10 @@ impl GodotBatch3State {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !cb.is_open {
             self.set_last_error(ERROR_CLIPBOARD_NOT_OPEN);
+            return std::ptr::null_mut();
+        }
+        if !cb.formats.contains_key(&u_format) && cb.formats.len() >= MAX_CLIPBOARD_FORMATS {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
             return std::ptr::null_mut();
         }
         let pinned = Pin::new(bytes.into_boxed_slice());
@@ -1637,7 +1648,7 @@ impl GodotBatch3State {
             .clipboard
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !cb.listeners.insert(hwnd as usize) {
+        if cb.listeners.len() >= MAX_CLIPBOARD_LISTENERS || !cb.listeners.insert(hwnd as usize) {
             self.set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         }

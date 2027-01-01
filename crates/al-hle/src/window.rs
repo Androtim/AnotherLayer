@@ -54,6 +54,7 @@ pub const WM_KILLFOCUS: u32 = 0x0008;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_QUIT: u32 = 0x0012;
 pub const WM_SHOWWINDOW: u32 = 0x0018;
+pub const WM_COPYDATA: u32 = 0x004A;
 pub const WM_NCCREATE: u32 = 0x0081;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
@@ -101,10 +102,19 @@ pub fn wndproc_dispatch_depth() -> u32 {
     WNDPROC_DISPATCH_DEPTH.with(std::cell::Cell::get)
 }
 
+/// Maximum nested synchronous `WndProc` dispatch depth before re-entrancy guards trip.
+pub const MAX_WNDPROC_DISPATCH_DEPTH: u32 = 64;
+
 /// Returns `true` when the current thread is already inside a synchronous `WndProc` call.
 #[must_use]
 pub fn is_in_wndproc_dispatch() -> bool {
     wndproc_dispatch_depth() > 0
+}
+
+/// Returns `true` when the current thread has reached [`MAX_WNDPROC_DISPATCH_DEPTH`].
+#[must_use]
+pub fn is_wndproc_depth_exceeded() -> bool {
+    wndproc_dispatch_depth() >= MAX_WNDPROC_DISPATCH_DEPTH
 }
 
 /// Returns `true` for pointer-free Win32 lifecycle messages that can safely be deferred
@@ -1017,6 +1027,11 @@ impl WindowRuntime {
 
     /// Enqueues an arbitrary Win32 message into `hwnd`'s message queue.
     pub fn post_message(&self, hwnd: u64, message: u32, wparam: u64, lparam: u64) -> bool {
+        // Spec: `WM_COPYDATA` carries a caller-stack `COPYDATASTRUCT` pointer and
+        // may only be sent synchronously (`SendMessage`), never queued via `PostMessage`.
+        if message == WM_COPYDATA {
+            return false;
+        }
         // Only the packet store can post a message in its handle namespace.
         if system_input(message, lparam) {
             return false;

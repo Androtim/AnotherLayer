@@ -6,9 +6,9 @@
 
 use super::bcrypt::fill_os_csprng;
 use super::{
-    default_os_ext, read_cstr_bounded, read_wstr_bounded, ERROR_ACCESS_DENIED,
-    ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA,
-    ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, ERROR_UNSUPPORTED_TYPE,
+    default_os_ext, is_canonical_user_ptr, read_cstr_bounded, read_wstr_bounded,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
+    ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, ERROR_UNSUPPORTED_TYPE,
 };
 use crate::d3d12_com::Guid;
 use al_core::{FlightRecorder, HleCallDisposition};
@@ -21,10 +21,22 @@ const ADVAPI32_DLL: &str = "advapi32.dll";
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const MAX_REG_OPEN_HANDLES: usize = 4_096;
 const MAX_REG_KEY_DEPTH: usize = 64;
+const MAX_REG_KEY_NAME_LEN: usize = 255;
+const MAX_REG_VALUE_NAME_LEN: usize = 16_383;
 const MAX_REG_SUBKEYS_PER_NODE: usize = 4_096;
 const MAX_REG_VALUES_PER_NODE: usize = 4_096;
 const MAX_REG_VALUE_BYTES: usize = 1024 * 1024;
 const MAX_CRYPT_PROVIDERS: usize = 4_096;
+
+#[inline]
+fn is_valid_reg_ptr<T>(ptr: *const T) -> bool {
+    !ptr.is_null() && is_canonical_user_ptr(ptr as usize)
+}
+
+#[inline]
+fn is_valid_reg_mut_ptr<T>(ptr: *mut T) -> bool {
+    !ptr.is_null() && is_canonical_user_ptr(ptr as usize)
+}
 
 /// Predefined Win64 `HKEY` root constants (sign-extended `(ULONG_PTR)(LONG)0x8000_000x`).
 pub const HKEY_CLASSES_ROOT: usize = 0xFFFF_FFFF_8000_0000usize;
@@ -546,6 +558,9 @@ impl Advapi32State {
             return Err(ERROR_NOT_ENOUGH_MEMORY);
         }
         let extra = split_subkey_path(Some(subkey));
+        if extra.iter().any(|seg| seg.len() > MAX_REG_KEY_NAME_LEN) {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
         let mut full_path = base_path.clone();
         full_path.extend(extra.iter().cloned());
         if full_path.len() > MAX_REG_KEY_DEPTH {
@@ -658,6 +673,9 @@ impl Advapi32State {
             return ERROR_INVALID_PARAMETER;
         }
         let name = value_name.unwrap_or("");
+        if name.len() > MAX_REG_VALUE_NAME_LEN {
+            return ERROR_INVALID_PARAMETER;
+        }
         let lower_name = name.to_ascii_lowercase();
         if node.values.len() >= MAX_REG_VALUES_PER_NODE && !node.values.contains_key(&lower_name) {
             return ERROR_NOT_ENOUGH_MEMORY;
@@ -809,6 +827,9 @@ impl Advapi32State {
             return ERROR_INVALID_HANDLE;
         };
         path.extend(split_subkey_path(Some(sub)));
+        if path.len() > MAX_REG_KEY_DEPTH {
+            return ERROR_INVALID_PARAMETER;
+        }
         let Some((leaf, parent_path)) = path.split_last() else {
             return ERROR_INVALID_PARAMETER;
         };
@@ -855,6 +876,9 @@ impl Advapi32State {
             node.values.clear();
         } else {
             path.extend(extra);
+            if path.len() > MAX_REG_KEY_DEPTH {
+                return ERROR_INVALID_PARAMETER;
+            }
             let Some((leaf, parent_path)) = path.split_last() else {
                 return ERROR_INVALID_HANDLE;
             };
@@ -906,6 +930,9 @@ impl Advapi32State {
             return Err(ERROR_INVALID_HANDLE);
         };
         path.extend(split_subkey_path(subkey));
+        if path.len() > MAX_REG_KEY_DEPTH {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
         let node = guard.get_node(hive, &path).ok_or(ERROR_FILE_NOT_FOUND)?;
         let key = value_name.unwrap_or("").to_ascii_lowercase();
         let val = node.values.get(&key).ok_or(ERROR_FILE_NOT_FOUND)?;
@@ -1068,39 +1095,26 @@ unsafe fn write_query_result(
     bytes: &[u8],
     zero_on_failure: bool,
 ) -> i32 {
+    if !lp_type.is_null() && !is_valid_reg_mut_ptr(lp_type) {
+        return ERROR_INVALID_PARAMETER as i32;
+    }
+    if !lpcb_data.is_null() && !is_valid_reg_mut_ptr(lpcb_data) {
+        return ERROR_INVALID_PARAMETER as i32;
+    }
+    if !lp_data.is_null() && (!is_valid_reg_mut_ptr(lp_data) || lpcb_data.is_null()) {
+        return ERROR_INVALID_PARAMETER as i32;
+    }
     if !lp_type.is_null() {
-        if (lp_type as usize) < 0x10000 {
-            return ERROR_INVALID_PARAMETER as i32;
-        }
         unsafe { *lp_type = reg_type };
     }
-    if !lp_data.is_null()
-        && ((lp_data as usize) < 0x10000 || lpcb_data.is_null() || (lpcb_data as usize) < 0x10000)
-    {
-        return ERROR_INVALID_PARAMETER as i32;
-    }
-    if !lpcb_data.is_null() && (lpcb_data as usize) < 0x10000 {
-        return ERROR_INVALID_PARAMETER as i32;
-    }
-    if !lp_type.is_null() && (lp_type as usize) < 0x10000 {
-        return ERROR_INVALID_PARAMETER as i32;
-    }
-    let Some(cb_ptr) =
-        (!lpcb_data.is_null() && (lpcb_data as usize) >= 0x10000).then_some(lpcb_data)
-    else {
-        if !lpcb_data.is_null() {
-            return ERROR_INVALID_PARAMETER as i32;
-        }
+    if lpcb_data.is_null() {
         return ERROR_SUCCESS as i32;
-    };
+    }
     let needed = bytes.len() as u32;
-    let capacity = unsafe { *cb_ptr };
-    unsafe { *cb_ptr = needed };
+    let capacity = unsafe { *lpcb_data };
+    unsafe { *lpcb_data = needed };
     if lp_data.is_null() {
         return ERROR_SUCCESS as i32;
-    }
-    if (lp_data as usize) < 0x10000 {
-        return ERROR_INVALID_PARAMETER as i32;
     }
     if capacity < needed {
         if zero_on_failure && capacity > 0 {
@@ -1123,7 +1137,7 @@ win64_abi_fn!(hle_reg_open_key_ex_w(
     _sam_desired: u32,
     phk_result: *mut usize,
 ) -> i32 {
-    if phk_result.is_null() || (phk_result as usize) < 0x10000 {
+    if !is_valid_reg_mut_ptr(phk_result) {
         return ERROR_INVALID_PARAMETER as i32;
     }
     unsafe { *phk_result = 0 };
@@ -1148,7 +1162,7 @@ win64_abi_fn!(hle_reg_open_key_ex_a(
     _sam_desired: u32,
     phk_result: *mut usize,
 ) -> i32 {
-    if phk_result.is_null() || (phk_result as usize) < 0x10000 {
+    if !is_valid_reg_mut_ptr(phk_result) {
         return ERROR_INVALID_PARAMETER as i32;
     }
     unsafe { *phk_result = 0 };
@@ -1177,7 +1191,7 @@ win64_abi_fn!(hle_reg_create_key_ex_w(
     phk_result: *mut usize,
     lpdw_disposition: *mut u32,
 ) -> i32 {
-    if phk_result.is_null() || (phk_result as usize) < 0x10000 {
+    if !is_valid_reg_mut_ptr(phk_result) {
         return ERROR_INVALID_PARAMETER as i32;
     }
     unsafe { *phk_result = 0 };
@@ -1191,7 +1205,7 @@ win64_abi_fn!(hle_reg_create_key_ex_w(
     {
         Ok((h, disp)) => {
             unsafe { *phk_result = h };
-            if !lpdw_disposition.is_null() && (lpdw_disposition as usize) >= 0x10000 {
+            if is_valid_reg_mut_ptr(lpdw_disposition) {
                 unsafe { *lpdw_disposition = disp };
             }
             ERROR_SUCCESS as i32
@@ -1211,7 +1225,7 @@ win64_abi_fn!(hle_reg_create_key_ex_a(
     phk_result: *mut usize,
     lpdw_disposition: *mut u32,
 ) -> i32 {
-    if phk_result.is_null() || (phk_result as usize) < 0x10000 {
+    if !is_valid_reg_mut_ptr(phk_result) {
         return ERROR_INVALID_PARAMETER as i32;
     }
     unsafe { *phk_result = 0 };
@@ -1225,7 +1239,7 @@ win64_abi_fn!(hle_reg_create_key_ex_a(
     {
         Ok((h, disp)) => {
             unsafe { *phk_result = h };
-            if !lpdw_disposition.is_null() && (lpdw_disposition as usize) >= 0x10000 {
+            if is_valid_reg_mut_ptr(lpdw_disposition) {
                 unsafe { *lpdw_disposition = disp };
             }
             ERROR_SUCCESS as i32
@@ -1285,7 +1299,7 @@ win64_abi_fn!(hle_reg_set_value_ex_w(
     cb_data: u32,
 ) -> i32 {
     if (cb_data as usize) > MAX_REG_VALUE_BYTES
-        || (cb_data > 0 && (lp_data.is_null() || (lp_data as usize) < 0x10000))
+        || (cb_data > 0 && !is_valid_reg_ptr(lp_data))
     {
         return ERROR_INVALID_PARAMETER as i32;
     }
@@ -1309,7 +1323,7 @@ win64_abi_fn!(hle_reg_set_value_ex_a(
     cb_data: u32,
 ) -> i32 {
     if (cb_data as usize) > MAX_REG_VALUE_BYTES
-        || (cb_data > 0 && (lp_data.is_null() || (lp_data as usize) < 0x10000))
+        || (cb_data > 0 && !is_valid_reg_ptr(lp_data))
     {
         return ERROR_INVALID_PARAMETER as i32;
     }
