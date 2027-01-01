@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, RwLock};
 const SHELL32_DLL: &str = "shell32.dll";
 const SHLWAPI_DLL: &str = "shlwapi.dll";
 const MAX_PATH_UNITS: usize = 260;
+const MAX_ARGV_ALLOCS: usize = 4_096;
 
 // ---- Standard Windows Known Folder GUIDs (KnownFolders.h) ----
 
@@ -495,9 +496,31 @@ impl ShellSandboxState {
                 .collect()
         };
         let count = wide_args.len();
-        let ptr_table_bytes = (count + 1) * std::mem::size_of::<*mut u16>();
-        let str_units: usize = wide_args.iter().map(Vec::len).sum();
-        let total_bytes = ptr_table_bytes + str_units * 2;
+        let Some(ptr_table_bytes) = count
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<*mut u16>()))
+        else {
+            return (std::ptr::null_mut(), 0);
+        };
+        let Some(str_bytes) = wide_args
+            .iter()
+            .try_fold(0usize, |acc, v| acc.checked_add(v.len()))
+            .and_then(|u| u.checked_mul(2))
+        else {
+            return (std::ptr::null_mut(), 0);
+        };
+        let Some(total_bytes) = ptr_table_bytes.checked_add(str_bytes) else {
+            return (std::ptr::null_mut(), 0);
+        };
+        {
+            let allocs = self
+                .argv_allocs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if allocs.len() >= MAX_ARGV_ALLOCS {
+                return (std::ptr::null_mut(), 0);
+            }
+        }
         let Ok(layout) = Layout::from_size_align(total_bytes.max(16), 16) else {
             return (std::ptr::null_mut(), 0);
         };
@@ -795,7 +818,7 @@ win64_abi_fn!(hle_path_remove_file_spec_w(psz_path: *mut u16) -> i32 {
     }
     let mut units = Vec::new();
     for i in 0..4096 {
-        let ch = unsafe { *psz_path.add(i) };
+        let ch = unsafe { std::ptr::read_unaligned(psz_path.add(i)) };
         if ch == 0 {
             break;
         }
@@ -807,7 +830,7 @@ win64_abi_fn!(hle_path_remove_file_spec_w(psz_path: *mut u16) -> i32 {
             if !units.is_empty() {
                 std::ptr::copy_nonoverlapping(units.as_ptr(), psz_path, units.len());
             }
-            *psz_path.add(units.len()) = 0;
+            std::ptr::write_unaligned(psz_path.add(units.len()), 0);
         }
     }
     i32::from(changed)
@@ -827,7 +850,7 @@ win64_abi_fn!(hle_path_find_extension_w(psz_path: *const u16) -> *const u16 {
     }
     let mut units = Vec::new();
     for i in 0..4096 {
-        let ch = unsafe { *psz_path.add(i) };
+        let ch = unsafe { std::ptr::read_unaligned(psz_path.add(i)) };
         if ch == 0 {
             break;
         }

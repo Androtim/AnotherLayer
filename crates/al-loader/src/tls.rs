@@ -74,14 +74,32 @@ impl StaticTlsPlan {
             .saturating_add(self.zero_fill_bytes as usize)
     }
 
+    /// Fallibly materializes a fresh per-thread TLS block initialized with `template_data`
+    /// followed by `zero_fill_bytes` zeroes, enforcing the 64 MiB slot safety cap.
+    pub fn try_materialize_thread_slot(&self) -> Result<Vec<u8>, AlError> {
+        let total = self
+            .template_data
+            .len()
+            .checked_add(self.zero_fill_bytes as usize)
+            .ok_or_else(|| AlError::parse("pe64::tls", "TLS total slot size overflow"))?;
+        if total > MAX_TLS_TOTAL_SLOT_BYTES {
+            return Err(AlError::parse(
+                "pe64::tls",
+                format!(
+                    "TLS total slot size {total} exceeds {MAX_TLS_TOTAL_SLOT_BYTES}-byte safety cap"
+                ),
+            ));
+        }
+        let mut slot = crate::try_alloc_zeroed(total, "pe64::tls", "TLS thread slot")?;
+        slot[..self.template_data.len()].copy_from_slice(&self.template_data);
+        Ok(slot)
+    }
+
     /// Materializes a fresh per-thread TLS block initialized with `template_data`
     /// followed by `zero_fill_bytes` zeroes.
     #[must_use]
     pub fn materialize_thread_slot(&self) -> Vec<u8> {
-        let mut slot = Vec::with_capacity(self.total_slot_bytes());
-        slot.extend_from_slice(&self.template_data);
-        slot.resize(self.total_slot_bytes(), 0);
-        slot
+        self.try_materialize_thread_slot().unwrap_or_default()
     }
 }
 

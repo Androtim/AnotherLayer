@@ -267,8 +267,11 @@ pub fn draw_hline(
     y: i32,
     colorref: u32,
 ) {
+    let Some(y1) = y.checked_add(1) else {
+        return;
+    };
     let (start, end) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
-    store.fill_rect(hdc, start, y, end, y + 1, colorref);
+    store.fill_rect(hdc, start, y, end, y1, colorref);
 }
 
 /// Draws a 1px vertical line `[x, y0..y1]` in `colorref`.
@@ -280,8 +283,11 @@ pub fn draw_vline(
     y1: i32,
     colorref: u32,
 ) {
+    let Some(x1) = x.checked_add(1) else {
+        return;
+    };
     let (start, end) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
-    store.fill_rect(hdc, x, start, x + 1, end, colorref);
+    store.fill_rect(hdc, x, start, x1, end, colorref);
 }
 
 /// Draws a 1px rectangular outline.
@@ -297,42 +303,48 @@ pub fn draw_rect_outline(
     if right <= left || bottom <= top {
         return;
     }
-    store.fill_rect(hdc, left, top, right, top + 1, colorref);
-    store.fill_rect(hdc, left, bottom - 1, right, bottom, colorref);
-    store.fill_rect(hdc, left, top, left + 1, bottom, colorref);
-    store.fill_rect(hdc, right - 1, top, right, bottom, colorref);
+    store.fill_rect(hdc, left, top, right, top.saturating_add(1), colorref);
+    store.fill_rect(hdc, left, bottom.saturating_sub(1), right, bottom, colorref);
+    store.fill_rect(hdc, left, top, left.saturating_add(1), bottom, colorref);
+    store.fill_rect(hdc, right.saturating_sub(1), top, right, bottom, colorref);
 }
 
 /// Bresenham integer line rasterizer.
 pub fn draw_line(
     store: &GdiFramebufferStore,
     hdc: usize,
-    mut x0: i32,
-    mut y0: i32,
+    x0: i32,
+    y0: i32,
     x1: i32,
     y1: i32,
     colorref: u32,
 ) {
-    let dx = (x1 - x0).abs();
-    let sx = if x0 < x1 { 1 } else { -1 };
-    let dy = -(y1 - y0).abs();
-    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut cx = i64::from(x0);
+    let mut cy = i64::from(y0);
+    let tx = i64::from(x1);
+    let ty = i64::from(y1);
+    let dx = (tx - cx).abs();
+    let sx = if cx < tx { 1i64 } else { -1i64 };
+    let dy = -(ty - cy).abs();
+    let sy = if cy < ty { 1i64 } else { -1i64 };
     let mut err = dx + dy;
     let mut steps = 0usize;
     let max_steps = 8192usize;
     loop {
-        store.set_pixel_colorref(hdc, x0, y0, colorref);
-        if (x0 == x1 && y0 == y1) || steps >= max_steps {
+        if let (Ok(px), Ok(py)) = (i32::try_from(cx), i32::try_from(cy)) {
+            store.set_pixel_colorref(hdc, px, py, colorref);
+        }
+        if (cx == tx && cy == ty) || steps >= max_steps {
             break;
         }
-        let e2 = err * 2;
+        let e2 = err.saturating_mul(2);
         if e2 >= dy {
-            err += dy;
-            x0 += sx;
+            err = err.saturating_add(dy);
+            cx = cx.saturating_add(sx);
         }
         if e2 <= dx {
-            err += dx;
-            y0 += sy;
+            err = err.saturating_add(dx);
+            cy = cy.saturating_add(sy);
         }
         steps += 1;
     }
@@ -350,19 +362,26 @@ pub fn draw_focus_rect(
     if right <= left || bottom <= top {
         return;
     }
-    let mut x = left;
-    while x < right {
-        if ((x - left) & 1) == 0 {
+    const MAX_RASTER_DIM: i32 = 4096;
+    let x_start = left.max(0);
+    let x_end = right.min(MAX_RASTER_DIM);
+    let y_start = top.max(0);
+    let y_end = bottom.min(MAX_RASTER_DIM);
+    let bottom_m1 = bottom.saturating_sub(1);
+    let right_m1 = right.saturating_sub(1);
+    let mut x = x_start;
+    while x < x_end {
+        if ((i64::from(x) - i64::from(left)) & 1) == 0 {
             store.set_pixel_colorref(hdc, x, top, CLR_3DDKSHADOW);
-            store.set_pixel_colorref(hdc, x, bottom - 1, CLR_3DDKSHADOW);
+            store.set_pixel_colorref(hdc, x, bottom_m1, CLR_3DDKSHADOW);
         }
         x += 1;
     }
-    let mut y = top;
-    while y < bottom {
-        if ((y - top) & 1) == 0 {
+    let mut y = y_start;
+    while y < y_end {
+        if ((i64::from(y) - i64::from(top)) & 1) == 0 {
             store.set_pixel_colorref(hdc, left, y, CLR_3DDKSHADOW);
-            store.set_pixel_colorref(hdc, right - 1, y, CLR_3DDKSHADOW);
+            store.set_pixel_colorref(hdc, right_m1, y, CLR_3DDKSHADOW);
         }
         y += 1;
     }
@@ -380,7 +399,9 @@ pub fn draw_edge(
     edge: u32,
     flags: u32,
 ) {
-    if right - left < 2 || bottom - top < 2 {
+    let width = i64::from(right) - i64::from(left);
+    let height = i64::from(bottom) - i64::from(top);
+    if width < 2 || height < 2 {
         return;
     }
     if (flags & BF_MIDDLE) != 0 {
@@ -418,11 +439,11 @@ pub fn draw_edge(
             draw_vline(store, hdc, right - 1, top, bottom, outer_br);
         }
     }
-    if draw_inner && right - left >= 4 && bottom - top >= 4 {
-        let il = left + i32::from(draw_outer);
-        let it = top + i32::from(draw_outer);
-        let ir = right - i32::from(draw_outer);
-        let ib = bottom - i32::from(draw_outer);
+    if draw_inner && width >= 4 && height >= 4 {
+        let il = left.saturating_add(i32::from(draw_outer));
+        let it = top.saturating_add(i32::from(draw_outer));
+        let ir = right.saturating_sub(i32::from(draw_outer));
+        let ib = bottom.saturating_sub(i32::from(draw_outer));
         if (flags & BF_TOP) != 0 {
             draw_hline(store, hdc, il, ir, it, inner_tl);
         }
@@ -430,10 +451,10 @@ pub fn draw_edge(
             draw_vline(store, hdc, il, it, ib, inner_tl);
         }
         if (flags & BF_BOTTOM) != 0 {
-            draw_hline(store, hdc, il, ir, ib - 1, inner_br);
+            draw_hline(store, hdc, il, ir, ib.saturating_sub(1), inner_br);
         }
         if (flags & BF_RIGHT) != 0 {
-            draw_vline(store, hdc, ir - 1, it, ib, inner_br);
+            draw_vline(store, hdc, ir.saturating_sub(1), it, ib, inner_br);
         }
     }
 }
@@ -458,8 +479,10 @@ pub fn draw_frame_control(
     let inactive = (u_state & DFCS_INACTIVE) != 0;
     let fg = if inactive { CLR_GRAYTEXT } else { CLR_BLACK };
     let base_state = u_state & 0x00FF;
-    let cx = left + (right - left) / 2;
-    let cy = top + (bottom - top) / 2;
+    let width = i64::from(right) - i64::from(left);
+    let height = i64::from(bottom) - i64::from(top);
+    let cx = (i64::from(left) + width / 2) as i32;
+    let cy = (i64::from(top) + height / 2) as i32;
 
     match u_type {
         DFC_BUTTON => match base_state {
@@ -484,7 +507,7 @@ pub fn draw_frame_control(
                 }
             }
             DFCS_BUTTONRADIO => {
-                let d = (right - left).min(bottom - top);
+                let d = width.min(height).min(i64::from(i32::MAX)) as i32;
                 let r = (d / 2).clamp(4, 6);
                 let r_outer_min = (r - 1) * (r - 1) + (r / 2);
                 let r_outer_max = r * r + r;
@@ -664,15 +687,19 @@ pub fn draw_text_at(
         if opaque {
             let bx0 = clip.map_or(pen_x, |c| pen_x.max(c[0]));
             let by0 = clip.map_or(y, |c| y.max(c[1]));
-            let bx1 = clip.map_or(pen_x + FONT_CELL_W, |c| (pen_x + FONT_CELL_W).min(c[2]));
-            let by1 = clip.map_or(y + FONT_CELL_H, |c| (y + FONT_CELL_H).min(c[3]));
+            let bx1 = clip.map_or(pen_x.saturating_add(FONT_CELL_W), |c| {
+                pen_x.saturating_add(FONT_CELL_W).min(c[2])
+            });
+            let by1 = clip.map_or(y.saturating_add(FONT_CELL_H), |c| {
+                y.saturating_add(FONT_CELL_H).min(c[3])
+            });
             store.fill_rect(hdc, bx0, by0, bx1, by1, bg_colorref);
         }
         for (row, &bits) in glyph.iter().enumerate() {
-            let py = y + 1 + row as i32;
+            let py = y.saturating_add(1 + row as i32);
             for col in 0..5i32 {
                 if ((bits >> (4 - col)) & 1) != 0 {
-                    let px = pen_x + col;
+                    let px = pen_x.saturating_add(col);
                     if clip_ok(px, py) {
                         store.set_pixel_colorref(hdc, px, py, fg_colorref);
                     }
@@ -682,9 +709,9 @@ pub fn draw_text_at(
         if underline_idx == Some(idx) {
             // Draw underline neatly below the shared baseline, skipping descender pixels.
             let has_descender = (glyph[7] | glyph[8]) != 0;
-            let uy = if has_descender { y + 10 } else { y + 9 };
+            let uy = y.saturating_add(if has_descender { 10 } else { 9 });
             for col in 0..5i32 {
-                let px = pen_x + col;
+                let px = pen_x.saturating_add(col);
                 if clip_ok(px, uy) {
                     store.set_pixel_colorref(hdc, px, uy, fg_colorref);
                 }
@@ -716,14 +743,14 @@ pub fn draw_text_in_rect(
     } else {
         text.split('\n').map(|s| s.trim_end_matches('\r')).collect()
     };
-    let total_h = (lines.len() as i32).saturating_mul(FONT_CELL_H);
-    let rect_h = (bottom - top).max(0);
-    let rect_w = (right - left).max(0);
+    let total_h = (lines.len().min(i32::MAX as usize) as i32).saturating_mul(FONT_CELL_H);
+    let rect_h = (i64::from(bottom) - i64::from(top)).max(0);
+    let rect_w = (i64::from(right) - i64::from(left)).max(0);
 
-    let mut cur_y = if (format & DT_VCENTER) != 0 && rect_h > total_h {
-        top + (rect_h - total_h) / 2
-    } else if (format & DT_BOTTOM) != 0 && rect_h > total_h {
-        bottom - total_h
+    let mut cur_y = if (format & DT_VCENTER) != 0 && rect_h > i64::from(total_h) {
+        (i64::from(top) + (rect_h - i64::from(total_h)) / 2) as i32
+    } else if (format & DT_BOTTOM) != 0 && rect_h > i64::from(total_h) {
+        (i64::from(bottom) - i64::from(total_h)) as i32
     } else {
         top
     };
@@ -736,11 +763,11 @@ pub fn draw_text_in_rect(
 
     for line in &lines {
         let (clean, ul) = strip_mnemonic_prefix(line, noprefix);
-        let line_w = (clean.chars().count() as i32).saturating_mul(FONT_CELL_W);
+        let line_w = (clean.chars().count().min(i32::MAX as usize) as i64) * i64::from(FONT_CELL_W);
         let cur_x = if (format & DT_CENTER) != 0 && rect_w > line_w {
-            left + (rect_w - line_w) / 2
+            (i64::from(left) + (rect_w - line_w) / 2) as i32
         } else if (format & DT_RIGHT) != 0 && rect_w > line_w {
-            right - line_w
+            (i64::from(right) - line_w) as i32
         } else {
             left
         };

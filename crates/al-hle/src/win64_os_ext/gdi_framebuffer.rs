@@ -581,24 +581,24 @@ impl GdiFramebufferStore {
         let Some(surf) = guard.get_mut(&hdc) else {
             return;
         };
-        let fw = surf.width as i32;
-        let fh = surf.height as i32;
-        let w = width.min(max_w) as i32;
-        let h = height.min(max_h) as i32;
+        let fw = i64::from(surf.width);
+        let fh = i64::from(surf.height);
+        let w = u64::from(width.min(max_w));
+        let h = u64::from(height.min(max_h));
+        let x_dest_64 = i64::from(x_dest);
+        let y_dest_64 = i64::from(y_dest);
+        let row_start = (0i64 - y_dest_64).max(0).min(h as i64) as usize;
+        let row_end = (fh - y_dest_64).max(0).min(h as i64) as usize;
+        let col_start = (0i64 - x_dest_64).max(0).min(w as i64) as usize;
+        let col_end = (fw - x_dest_64).max(0).min(w as i64) as usize;
         let mut touched = false;
-        for row in 0..h {
-            let dy = y_dest + row;
-            if dy < 0 || dy >= fh {
-                continue;
-            }
-            let d_off = (dy as usize) * (surf.width as usize);
-            let s_off = (row as usize) * (width as usize);
-            for col in 0..w {
-                let dx = x_dest + col;
-                if dx < 0 || dx >= fw {
-                    continue;
-                }
-                surf.pixels[d_off + (dx as usize)] = xrgb[s_off + (col as usize)] & 0x00FF_FFFF;
+        for row in row_start..row_end {
+            let dy = (y_dest_64 + row as i64) as usize;
+            let d_off = dy * (surf.width as usize);
+            let s_off = row * (width as usize);
+            for col in col_start..col_end {
+                let dx = (x_dest_64 + col as i64) as usize;
+                surf.pixels[d_off + dx] = xrgb[s_off + col] & 0x00FF_FFFF;
                 touched = true;
             }
         }
@@ -717,24 +717,30 @@ impl GdiFramebufferStore {
             .entry(dst_hdc)
             .or_insert_with(|| GdiSurface::new(target_w, target_h));
         dst.ensure_size(target_w, target_h);
-        let dw = dst.width as i32;
-        let dh = dst.height as i32;
+        let dw = i64::from(dst.width);
+        let dh = i64::from(dst.height);
+        let sw_64 = i64::from(sw);
+        let sh_64 = i64::from(sh);
+        let cx_64 = i64::from(cx);
+        let cy_64 = i64::from(cy);
+        let sx_64 = i64::from(src_x);
+        let sy_64 = i64::from(src_y);
+        let dx_64 = i64::from(dst_x);
+        let dy_64 = i64::from(dst_y);
+        let row_start = (0i64 - sy_64).max(0i64 - dy_64).max(0).min(cy_64);
+        let row_end = (sh_64 - sy_64).min(dh - dy_64).max(0).min(cy_64);
+        let col_start = (0i64 - sx_64).max(0i64 - dx_64).max(0).min(cx_64);
+        let col_end = (sw_64 - sx_64).min(dw - dx_64).max(0).min(cx_64);
         let mut wrote = false;
-        for row in 0..cy {
-            let sy = src_y + row;
-            let dy = dst_y + row;
-            if sy < 0 || sy >= sh as i32 || dy < 0 || dy >= dh {
-                continue;
-            }
-            for col in 0..cx {
-                let sx = src_x + col;
-                let dx = dst_x + col;
-                if sx < 0 || sx >= sw as i32 || dx < 0 || dx >= dw {
-                    continue;
-                }
-                let s_idx = (sy as usize) * (sw as usize) + (sx as usize);
-                let d_idx = (dy as usize) * (dst.width as usize) + (dx as usize);
-                dst.pixels[d_idx] = src_pixels[s_idx];
+        for row in row_start..row_end {
+            let sy = (sy_64 + row) as usize;
+            let dy = (dy_64 + row) as usize;
+            let s_row = sy * (sw as usize);
+            let d_row = dy * (dst.width as usize);
+            for col in col_start..col_end {
+                let sx = (sx_64 + col) as usize;
+                let dx = (dx_64 + col) as usize;
+                dst.pixels[d_row + dx] = src_pixels[s_row + sx];
                 wrote = true;
             }
         }
@@ -796,11 +802,19 @@ impl GdiFramebufferStore {
             .entry(dst_hdc)
             .or_insert_with(|| GdiSurface::new(target_w, target_h));
         dst.ensure_size(target_w, target_h);
-        let fb_w = dst.width as i32;
-        let fb_h = dst.height as i32;
+        let fb_w = i64::from(dst.width);
+        let fb_h = i64::from(dst.height);
+        let dx_64 = i64::from(dst_x);
+        let dy_64 = i64::from(dst_y);
+        let sx_64 = i64::from(src_x);
+        let sy_64 = i64::from(src_y);
+        let row_start = (0i64 - dy_64).max(0).min(i64::from(dh_abs)) as u32;
+        let row_end = (fb_h - dy_64).max(0).min(i64::from(dh_abs)) as u32;
+        let col_start = (0i64 - dx_64).max(0).min(i64::from(dw_abs)) as u32;
+        let col_end = (fb_w - dx_64).max(0).min(i64::from(dw_abs)) as u32;
         let mut wrote = false;
-        for row in 0..dh_abs {
-            let dy = dst_y + row as i32;
+        for row in row_start..row_end {
+            let dy = dy_64 + i64::from(row);
             if dy < 0 || dy >= fb_h {
                 continue;
             }
@@ -809,14 +823,14 @@ impl GdiFramebufferStore {
             } else {
                 (u64::from(row) * u64::from(sh_abs)) / u64::from(dh_abs)
             };
-            let sy = src_y + sy_rel as i32;
-            if sy < 0 || sy >= sh as i32 {
+            let sy = sy_64 + sy_rel as i64;
+            if sy < 0 || sy >= i64::from(sh) {
                 continue;
             }
             let s_row = (sy as usize) * (sw as usize);
             let d_row = (dy as usize) * (dst.width as usize);
-            for col in 0..dw_abs {
-                let dx = dst_x + col as i32;
+            for col in col_start..col_end {
+                let dx = dx_64 + i64::from(col);
                 if dx < 0 || dx >= fb_w {
                     continue;
                 }
@@ -825,8 +839,8 @@ impl GdiFramebufferStore {
                 } else {
                     (u64::from(col) * u64::from(sw_abs)) / u64::from(dw_abs)
                 };
-                let sx = src_x + sx_rel as i32;
-                if sx < 0 || sx >= sw as i32 {
+                let sx = sx_64 + sx_rel as i64;
+                if sx < 0 || sx >= i64::from(sw) {
                     continue;
                 }
                 dst.pixels[d_row + dx as usize] = src_pixels[s_row + sx as usize];
@@ -868,22 +882,22 @@ impl GdiFramebufferStore {
         let Some(dst) = guard.get_mut(&hdc) else {
             return false;
         };
-        let fb_w = dst.width as i32;
-        let fb_h = dst.height as i32;
+        let fb_w = i64::from(dst.width);
+        let fb_h = i64::from(dst.height);
+        let dx_64 = i64::from(dst_x);
+        let dy_64 = i64::from(dst_y);
+        let row_start = (0i64 - dy_64).max(0).min(i64::from(src_h)) as usize;
+        let row_end = (fb_h - dy_64).max(0).min(i64::from(src_h)) as usize;
+        let col_start = (0i64 - dx_64).max(0).min(i64::from(src_w)) as usize;
+        let col_end = (fb_w - dx_64).max(0).min(i64::from(src_w)) as usize;
         let mut wrote = false;
-        for row in 0..src_h as i32 {
-            let dy = dst_y + row;
-            if dy < 0 || dy >= fb_h {
-                continue;
-            }
-            let s_off = (row as usize) * (src_w as usize) * 4;
-            let d_off = (dy as usize) * (dst.width as usize);
-            for col in 0..src_w as i32 {
-                let dx = dst_x + col;
-                if dx < 0 || dx >= fb_w {
-                    continue;
-                }
-                let p = s_off + (col as usize) * 4;
+        for row in row_start..row_end {
+            let dy = (dy_64 + row as i64) as usize;
+            let s_off = row * (src_w as usize) * 4;
+            let d_off = dy * (dst.width as usize);
+            for col in col_start..col_end {
+                let dx = (dx_64 + col as i64) as usize;
+                let p = s_off + col * 4;
                 let (r, g, b, a) = if is_bgra {
                     (src[p + 2], src[p + 1], src[p], src[p + 3])
                 } else {
@@ -895,7 +909,7 @@ impl GdiFramebufferStore {
                 let out_px = if a == 255 {
                     (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
                 } else {
-                    let existing = dst.pixels[d_off + dx as usize];
+                    let existing = dst.pixels[d_off + dx];
                     let er = (existing >> 16) & 0xFF;
                     let eg = (existing >> 8) & 0xFF;
                     let eb = existing & 0xFF;
@@ -905,7 +919,7 @@ impl GdiFramebufferStore {
                     let nb = (u32::from(b) + (eb * inv + 127) / 255).min(255);
                     (nr << 16) | (ng << 8) | nb
                 };
-                dst.pixels[d_off + dx as usize] = out_px;
+                dst.pixels[d_off + dx] = out_px;
                 wrote = true;
             }
         }

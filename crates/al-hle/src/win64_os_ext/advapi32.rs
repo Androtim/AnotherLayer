@@ -18,6 +18,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 const ADVAPI32_DLL: &str = "advapi32.dll";
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+const MAX_REG_OPEN_HANDLES: usize = 4_096;
+const MAX_REG_KEY_DEPTH: usize = 64;
+const MAX_REG_SUBKEYS_PER_NODE: usize = 4_096;
+const MAX_REG_VALUES_PER_NODE: usize = 4_096;
+const MAX_REG_VALUE_BYTES: usize = 1024 * 1024;
+const MAX_CRYPT_PROVIDERS: usize = 4_096;
 
 /// Predefined Win64 `HKEY` root constants (sign-extended `(ULONG_PTR)(LONG)0x8000_000x`).
 pub const HKEY_CLASSES_ROOT: usize = 0xFFFF_FFFF_8000_0000usize;
@@ -494,7 +501,13 @@ impl Advapi32State {
         let Some((hive, mut path)) = guard.resolve_handle(hkey) else {
             return Err(ERROR_INVALID_HANDLE);
         };
+        if guard.open_handles.len() >= MAX_REG_OPEN_HANDLES {
+            return Err(ERROR_NOT_ENOUGH_MEMORY);
+        }
         path.extend(split_subkey_path(subkey));
+        if path.len() > MAX_REG_KEY_DEPTH {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
         if guard.get_node(hive, &path).is_none() {
             return Err(ERROR_FILE_NOT_FOUND);
         }
@@ -529,9 +542,15 @@ impl Advapi32State {
         let Some((hive, base_path)) = guard.resolve_handle(hkey) else {
             return Err(ERROR_INVALID_HANDLE);
         };
+        if guard.open_handles.len() >= MAX_REG_OPEN_HANDLES {
+            return Err(ERROR_NOT_ENOUGH_MEMORY);
+        }
         let extra = split_subkey_path(Some(subkey));
         let mut full_path = base_path.clone();
         full_path.extend(extra.iter().cloned());
+        if full_path.len() > MAX_REG_KEY_DEPTH {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
 
         let existed = guard.get_node(hive, &full_path).is_some();
         if !existed {
@@ -547,6 +566,9 @@ impl Advapi32State {
                 if !cur.subkeys.contains_key(&lower) {
                     if cur.read_only {
                         return Err(ERROR_ACCESS_DENIED);
+                    }
+                    if cur.subkeys.len() >= MAX_REG_SUBKEYS_PER_NODE {
+                        return Err(ERROR_NOT_ENOUGH_MEMORY);
                     }
                     cur.subkeys
                         .insert(lower.clone(), RegistryNode::new(seg, false));
@@ -632,10 +654,17 @@ impl Advapi32State {
         if node.read_only {
             return ERROR_ACCESS_DENIED;
         }
+        if data.len() > MAX_REG_VALUE_BYTES {
+            return ERROR_INVALID_PARAMETER;
+        }
         let name = value_name.unwrap_or("");
+        let lower_name = name.to_ascii_lowercase();
+        if node.values.len() >= MAX_REG_VALUES_PER_NODE && !node.values.contains_key(&lower_name) {
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
         let canonical_data = encode_wide_bytes(data, wide, reg_type);
         node.values.insert(
-            name.to_ascii_lowercase(),
+            lower_name,
             RegistryValue {
                 name: name.to_owned(),
                 reg_type,
@@ -946,11 +975,16 @@ impl Advapi32State {
 
     /// `CryptAcquireContextW` opening a tracked CryptoAPI provider handle.
     pub fn crypt_acquire_context(&self, recorder: Option<&FlightRecorder>) -> usize {
-        let h = self.next_crypt_handle.fetch_add(1, Ordering::Relaxed);
-        self.crypt_providers
+        let mut providers = self
+            .crypt_providers
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(h);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if providers.len() >= MAX_CRYPT_PROVIDERS {
+            return 0;
+        }
+        let h = self.next_crypt_handle.fetch_add(1, Ordering::Relaxed);
+        providers.insert(h);
+        drop(providers);
         if let Some(rec) = recorder {
             rec.record_hle_call(
                 ADVAPI32_DLL,
@@ -1040,7 +1074,15 @@ unsafe fn write_query_result(
         }
         unsafe { *lp_type = reg_type };
     }
-    if !lp_data.is_null() && lpcb_data.is_null() {
+    if !lp_data.is_null()
+        && ((lp_data as usize) < 0x10000 || lpcb_data.is_null() || (lpcb_data as usize) < 0x10000)
+    {
+        return ERROR_INVALID_PARAMETER as i32;
+    }
+    if !lpcb_data.is_null() && (lpcb_data as usize) < 0x10000 {
+        return ERROR_INVALID_PARAMETER as i32;
+    }
+    if !lp_type.is_null() && (lp_type as usize) < 0x10000 {
         return ERROR_INVALID_PARAMETER as i32;
     }
     let Some(cb_ptr) =
@@ -1242,7 +1284,9 @@ win64_abi_fn!(hle_reg_set_value_ex_w(
     lp_data: *const u8,
     cb_data: u32,
 ) -> i32 {
-    if cb_data > 0 && (lp_data.is_null() || (lp_data as usize) < 0x10000) {
+    if (cb_data as usize) > MAX_REG_VALUE_BYTES
+        || (cb_data > 0 && (lp_data.is_null() || (lp_data as usize) < 0x10000))
+    {
         return ERROR_INVALID_PARAMETER as i32;
     }
     let name = unsafe { read_wstr_bounded(lp_value_name, 4096) };
@@ -1264,7 +1308,9 @@ win64_abi_fn!(hle_reg_set_value_ex_a(
     lp_data: *const u8,
     cb_data: u32,
 ) -> i32 {
-    if cb_data > 0 && (lp_data.is_null() || (lp_data as usize) < 0x10000) {
+    if (cb_data as usize) > MAX_REG_VALUE_BYTES
+        || (cb_data > 0 && (lp_data.is_null() || (lp_data as usize) < 0x10000))
+    {
         return ERROR_INVALID_PARAMETER as i32;
     }
     let name = unsafe { read_cstr_bounded(lp_value_name, 4096) };
@@ -1315,12 +1361,17 @@ win64_abi_fn!(hle_reg_enum_key_ex_w(
         *lp_name.add(units.len()) = 0;
         *lpcch_name = units.len() as u32;
     }
+    if (!lp_class.is_null() && (lp_class as usize) < 0x10000)
+        || (!lpcch_class.is_null() && (lpcch_class as usize) < 0x10000)
+    {
+        return ERROR_INVALID_PARAMETER as i32;
+    }
     if !lp_class.is_null() && !lpcch_class.is_null() {
-        let class_cap = unsafe { *lpcch_class };
+        let class_cap = unsafe { std::ptr::read_unaligned(lpcch_class) };
         if class_cap > 0 {
             unsafe {
-                *lp_class = 0;
-                *lpcch_class = 0;
+                std::ptr::write_unaligned(lp_class, 0);
+                std::ptr::write_unaligned(lpcch_class, 0);
             }
         }
     }
@@ -1347,7 +1398,15 @@ win64_abi_fn!(hle_reg_enum_value_w(
     {
         return ERROR_INVALID_PARAMETER as i32;
     }
-    if !lp_data.is_null() && lpcb_data.is_null() {
+    if !lp_data.is_null()
+        && ((lp_data as usize) < 0x10000 || lpcb_data.is_null() || (lpcb_data as usize) < 0x10000)
+    {
+        return ERROR_INVALID_PARAMETER as i32;
+    }
+    if !lpcb_data.is_null() && (lpcb_data as usize) < 0x10000 {
+        return ERROR_INVALID_PARAMETER as i32;
+    }
+    if !lp_type.is_null() && (lp_type as usize) < 0x10000 {
         return ERROR_INVALID_PARAMETER as i32;
     }
     let ctx = default_os_ext();
@@ -1424,9 +1483,15 @@ unsafe fn reg_get_value_common(
             )
         },
         Err(e) => {
-            if zero_on_fail && !pv_data.is_null() && !pcb_data.is_null() {
-                let cap = unsafe { *pcb_data } as usize;
-                if (pv_data as usize) >= 0x10000 && cap > 0 {
+            if zero_on_fail
+                && !pv_data.is_null()
+                && (pv_data as usize) >= 0x10000
+                && !pcb_data.is_null()
+                && (pcb_data as usize) >= 0x10000
+            {
+                let cap = (unsafe { std::ptr::read_unaligned(pcb_data) } as usize)
+                    .min(MAX_REG_VALUE_BYTES);
+                if cap > 0 {
                     unsafe { std::ptr::write_bytes(pv_data.cast::<u8>(), 0, cap) };
                 }
             }

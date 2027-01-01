@@ -166,7 +166,7 @@ pub(super) unsafe fn create_swapchain_common(
             E_INVALIDARG
         };
     }
-    *pp_swapchain = ptr::null_mut();
+    ptr::write_unaligned(pp_swapchain, ptr::null_mut());
     let DxgiSwapChainCreateSpec {
         hwnd,
         width,
@@ -177,7 +177,11 @@ pub(super) unsafe fn create_swapchain_common(
         flags,
         d3d11_device,
     } = spec;
-    if width > MAX_SWAPCHAIN_DIM || height > MAX_SWAPCHAIN_DIM || format > MAX_DXGI_FORMAT {
+    if width > MAX_SWAPCHAIN_DIM
+        || height > MAX_SWAPCHAIN_DIM
+        || format > MAX_DXGI_FORMAT
+        || buffer_count > DXGI_MAX_SWAP_CHAIN_BUFFERS
+    {
         return E_INVALIDARG;
     }
     let w = width.max(64);
@@ -358,9 +362,12 @@ pub(super) unsafe fn create_swapchain_common(
         "IDXGIFactory4::CreateSwapChain",
         HleCallDisposition::Handled,
     );
-    *pp_swapchain = factory
-        .bridge
-        .alloc_com(ComObjectKind::DxgiSwapChain3, sc_id);
+    ptr::write_unaligned(
+        pp_swapchain,
+        factory
+            .bridge
+            .alloc_com(ComObjectKind::DxgiSwapChain3, sc_id),
+    );
     S_OK
 }
 
@@ -1692,7 +1699,7 @@ pub(super) unsafe fn dxgi_swapchain_get_buffer_impl(
             E_INVALIDARG
         };
     }
-    *pp_surface = ptr::null_mut();
+    ptr::write_unaligned(pp_surface, ptr::null_mut());
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
@@ -1735,9 +1742,12 @@ pub(super) unsafe fn dxgi_swapchain_get_buffer_impl(
             || wants_d3d11_or_surface
             || iid == crate::d3d11_com::IID_ID3D11_DEVICE_CHILD
         {
-            *pp_surface = d11_state
-                .get_or_create_swapchain_texture2d(res_id, width, height, format, &iid)
-                .cast();
+            ptr::write_unaligned(
+                pp_surface,
+                d11_state
+                    .get_or_create_swapchain_texture2d(res_id, width, height, format, &iid)
+                    .cast(),
+            );
             return S_OK;
         }
     }
@@ -1746,7 +1756,10 @@ pub(super) unsafe fn dxgi_swapchain_get_buffer_impl(
             return E_NOINTERFACE;
         }
     }
-    *pp_surface = obj.bridge.alloc_com(ComObjectKind::D3d12Resource, res_id);
+    ptr::write_unaligned(
+        pp_surface,
+        obj.bridge.alloc_com(ComObjectKind::D3d12Resource, res_id),
+    );
     S_OK
 }
 

@@ -590,22 +590,28 @@ fn validate_load_config_table(
     if count == 0 {
         return Ok(());
     }
-    if matches!(table_va, Some(0) | None) {
+    let Some(va) = table_va.filter(|&va| va != 0) else {
         return Err(AlError::parse(
             "pe64::load_config",
             format!("{label} has non-zero count ({count}) with null table VA"),
         ));
-    }
+    };
     if count > MAX_LOAD_CONFIG_TABLE_ENTRIES {
         return Err(AlError::parse(
             "pe64::load_config",
             format!("{label} count ({count}) exceeds safety cap ({MAX_LOAD_CONFIG_TABLE_ENTRIES})"),
         ));
     }
-    if count.checked_mul(entry_stride).is_none() {
-        return Err(AlError::parse(
+    let byte_span = count.checked_mul(entry_stride).ok_or_else(|| {
+        AlError::parse(
             "pe64::load_config",
             format!("{label} byte span overflows u64"),
+        )
+    })?;
+    if va.checked_add(byte_span).is_none() {
+        return Err(AlError::parse(
+            "pe64::load_config",
+            format!("{label} VA 0x{va:016x} + {byte_span} bytes overflows u64"),
         ));
     }
     Ok(())

@@ -52,6 +52,12 @@ const GP_OBJECT_BUSY: i32 = 4;
 const MAX_GDIPLUS_DIM: u32 = 4096;
 const DEFAULT_CANVAS_W: u32 = 1024;
 const DEFAULT_CANVAS_H: u32 = 768;
+const MAX_GDIPLUS_OBJECTS_PER_KIND: usize = 8192;
+const MAX_GDIPLUS_STATE_STACK: usize = 256;
+const MAX_GDIPLUS_PATH_POINTS: usize = 4096;
+const MAX_GDIPLUS_TOTAL_PATH_POINTS: usize = 65_536;
+const MAX_GDIPLUS_PEN_WIDTH: f32 = 1024.0;
+const MAX_GDIPLUS_FONT_EM_SIZE: f32 = 2048.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -335,6 +341,9 @@ impl PathData {
     }
 
     fn append_point(&mut self, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() || self.point_count() >= MAX_GDIPLUS_TOTAL_PATH_POINTS {
+            return;
+        }
         if self.need_new_figure || self.subpaths.is_empty() {
             self.subpaths.push(PathSubpath {
                 points: vec![(x, y)],
@@ -455,6 +464,9 @@ impl PathData {
         let mut max_y = f32::NEG_INFINITY;
         for sp in &self.subpaths {
             for &(px, py) in &sp.points {
+                if !px.is_finite() || !py.is_finite() {
+                    continue;
+                }
                 if px < min_x {
                     min_x = px;
                 }
@@ -469,12 +481,17 @@ impl PathData {
                 }
             }
         }
-        if min_x.is_finite() {
+        if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
+            let width = (max_x - min_x).max(0.0);
+            let height = (max_y - min_y).max(0.0);
+            if !width.is_finite() || !height.is_finite() {
+                return None;
+            }
             Some(GpRectF {
                 x: min_x,
                 y: min_y,
-                width: (max_x - min_x).max(0.0),
-                height: (max_y - min_y).max(0.0),
+                width,
+                height,
             })
         } else {
             None
@@ -656,8 +673,12 @@ fn fill_path_aa(gfx: &GraphicsData, path: &PathData, brush: &BrushData) {
     };
     let min_x = (bounds.x.floor() as i32).max(0);
     let min_y = (bounds.y.floor() as i32).max(0);
-    let max_x = ((bounds.x + bounds.width).ceil() as i32 + 1).clamp(0, MAX_GDIPLUS_DIM as i32);
-    let max_y = ((bounds.y + bounds.height).ceil() as i32 + 1).clamp(0, MAX_GDIPLUS_DIM as i32);
+    let max_x = ((bounds.x + bounds.width).ceil() as i32)
+        .saturating_add(1)
+        .clamp(0, MAX_GDIPLUS_DIM as i32);
+    let max_y = ((bounds.y + bounds.height).ceil() as i32)
+        .saturating_add(1)
+        .clamp(0, MAX_GDIPLUS_DIM as i32);
     if min_x >= max_x || min_y >= max_y {
         return;
     }
@@ -775,13 +796,16 @@ fn fill_path_aa(gfx: &GraphicsData, path: &PathData, brush: &BrushData) {
 
 #[inline]
 fn add_scan_coverage(cov: &mut [f32], x0: i32, x1: i32, sx: f32, ex: f32, weight: f32) {
+    if !sx.is_finite() || !ex.is_finite() || !weight.is_finite() {
+        return;
+    }
     let lx = sx.max(x0 as f32);
     let rx = ex.min(x1 as f32);
     if rx <= lx {
         return;
     }
     let first = lx.floor() as i32;
-    let last = (rx.ceil() as i32 - 1).max(first);
+    let last = (rx.ceil() as i32).saturating_sub(1).max(first);
     for px in first..=last {
         if px < x0 || px >= x1 {
             continue;
@@ -798,13 +822,27 @@ fn stroke_path_aa(gfx: &GraphicsData, path: &PathData, pen: &PenData) {
     let Some(bounds) = xformed.bounds() else {
         return;
     };
-    let eff_width = (pen.width * gfx.transform.avg_scale()).max(0.75);
+    let pen_w = if pen.width.is_finite() {
+        pen.width.clamp(0.0, MAX_GDIPLUS_PEN_WIDTH)
+    } else {
+        1.0
+    };
+    let scale = gfx.transform.avg_scale();
+    let eff_width = if scale.is_finite() {
+        (pen_w * scale).clamp(0.75, MAX_GDIPLUS_PEN_WIDTH)
+    } else {
+        1.0
+    };
     let half_w = eff_width * 0.5;
-    let pad = (half_w + 2.0).ceil() as i32;
-    let min_x = (bounds.x.floor() as i32 - pad).max(0);
-    let min_y = (bounds.y.floor() as i32 - pad).max(0);
-    let max_x = ((bounds.x + bounds.width).ceil() as i32 + pad).clamp(0, MAX_GDIPLUS_DIM as i32);
-    let max_y = ((bounds.y + bounds.height).ceil() as i32 + pad).clamp(0, MAX_GDIPLUS_DIM as i32);
+    let pad = (half_w + 2.0).ceil().clamp(1.0, MAX_GDIPLUS_PEN_WIDTH) as i32;
+    let min_x = (bounds.x.floor() as i32).saturating_sub(pad).max(0);
+    let min_y = (bounds.y.floor() as i32).saturating_sub(pad).max(0);
+    let max_x = ((bounds.x + bounds.width).ceil() as i32)
+        .saturating_add(pad)
+        .clamp(0, MAX_GDIPLUS_DIM as i32);
+    let max_y = ((bounds.y + bounds.height).ceil() as i32)
+        .saturating_add(pad)
+        .clamp(0, MAX_GDIPLUS_DIM as i32);
     if min_x >= max_x || min_y >= max_y {
         return;
     }
@@ -871,10 +909,10 @@ fn stroke_path_aa(gfx: &GraphicsData, path: &PathData, pen: &PenData) {
         let mut best_cov = vec![0.0f32; ((x1 - x0) as usize) * ((y1 - y0) as usize)];
         let bw = (x1 - x0) as usize;
         for (si, &((ax, ay), (bx, by))) in segs.iter().enumerate() {
-            let sx0 = (ax.min(bx).floor() as i32 - pad).max(x0);
-            let sy0 = (ay.min(by).floor() as i32 - pad).max(y0);
-            let sx1 = (ax.max(bx).ceil() as i32 + pad).min(x1);
-            let sy1 = (ay.max(by).ceil() as i32 + pad).min(y1);
+            let sx0 = (ax.min(bx).floor() as i32).saturating_sub(pad).max(x0);
+            let sy0 = (ay.min(by).floor() as i32).saturating_sub(pad).max(y0);
+            let sx1 = (ax.max(bx).ceil() as i32).saturating_add(pad).min(x1);
+            let sy1 = (ay.max(by).ceil() as i32).saturating_add(pad).min(y1);
             let vx = bx - ax;
             let vy = by - ay;
             let len_sq = (vx * vx + vy * vy).max(1e-6);
@@ -1282,6 +1320,9 @@ gpv_abi_fn!(pub hle_gdip_create_from_hdc(hdc: *mut c_void, graphics: *mut *mut c
         return GP_INVALID_PARAMETER;
     }
     let mut reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if reg.graphics.len() >= MAX_GDIPLUS_OBJECTS_PER_KIND {
+        return GP_OUT_OF_MEMORY;
+    }
     let id = reg.alloc_id();
     reg.graphics.insert(
         id,
@@ -1608,6 +1649,9 @@ gpv_abi_fn!(pub hle_gdip_save_graphics(graphics: *mut c_void, state: *mut u32) -
         return GP_INVALID_PARAMETER;
     }
     match with_gfx_mut(graphics, |g| {
+        if g.stack.len() >= MAX_GDIPLUS_STATE_STACK {
+            return None;
+        }
         let sid = g.next_state_id;
         g.next_state_id = g.next_state_id.wrapping_add(1).max(1);
         g.stack.push((
@@ -1622,12 +1666,13 @@ gpv_abi_fn!(pub hle_gdip_save_graphics(graphics: *mut c_void, state: *mut u32) -
                 pixel_offset_mode: g.pixel_offset_mode,
             },
         ));
-        sid
+        Some(sid)
     }) {
-        Some(sid) => {
+        Some(Some(sid)) => {
             ptr::write_unaligned(state, sid);
             GP_OK
         }
+        Some(None) => GP_OUT_OF_MEMORY,
         None => GP_INVALID_PARAMETER,
     }
 });
@@ -1730,8 +1775,20 @@ gpv_abi_fn!(pub hle_gdip_create_matrix(matrix: *mut *mut c_void) -> i32 {
     GP_OK
 });
 gpv_abi_fn!(pub hle_gdip_create_matrix2(m11: f32, m12: f32, m21: f32, m22: f32, dx: f32, dy: f32, matrix: *mut *mut c_void) -> i32 {
-    if !is_valid_mut_ptr(matrix) { return GP_INVALID_PARAMETER; }
+    if !is_valid_mut_ptr(matrix)
+        || !m11.is_finite()
+        || !m12.is_finite()
+        || !m21.is_finite()
+        || !m22.is_finite()
+        || !dx.is_finite()
+        || !dy.is_finite()
+    {
+        return GP_INVALID_PARAMETER;
+    }
     let mut reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if reg.matrices.len() >= MAX_GDIPLUS_OBJECTS_PER_KIND {
+        return GP_OUT_OF_MEMORY;
+    }
     let id = reg.alloc_id();
     reg.matrices.insert(id, Matrix2D { m11, m12, m21, m22, dx, dy });
     *matrix = id as *mut c_void;
@@ -1878,19 +1935,21 @@ gpv_abi_fn!(pub hle_gdip_delete_brush(brush: *mut c_void) -> i32 {
 });
 
 gpv_abi_fn!(pub hle_gdip_create_pen1(color: u32, width: f32, _unit: i32, pen: *mut *mut c_void) -> i32 {
-    if !is_valid_mut_ptr(pen) { return GP_INVALID_PARAMETER; }
+    if !is_valid_mut_ptr(pen) || !width.is_finite() { return GP_INVALID_PARAMETER; }
     let mut reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if reg.pens.len() >= MAX_GDIPLUS_OBJECTS_PER_KIND { return GP_OUT_OF_MEMORY; }
     let id = reg.alloc_id();
-    reg.pens.insert(id, PenData { brush: BrushData::Solid { argb: color }, width: width.max(0.0), dash_style: 0, start_cap: 0, end_cap: 0, line_join: 0 });
+    reg.pens.insert(id, PenData { brush: BrushData::Solid { argb: color }, width: width.clamp(0.0, MAX_GDIPLUS_PEN_WIDTH), dash_style: 0, start_cap: 0, end_cap: 0, line_join: 0 });
     *pen = id as *mut c_void;
     GP_OK
 });
 gpv_abi_fn!(pub hle_gdip_create_pen2(brush: *mut c_void, width: f32, _unit: i32, pen: *mut *mut c_void) -> i32 {
-    if !is_valid_mut_ptr(pen) { return GP_INVALID_PARAMETER; }
+    if !is_valid_mut_ptr(pen) || !width.is_finite() { return GP_INVALID_PARAMETER; }
     let Some(b) = get_brush(brush) else { return GP_INVALID_PARAMETER; };
     let mut reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if reg.pens.len() >= MAX_GDIPLUS_OBJECTS_PER_KIND { return GP_OUT_OF_MEMORY; }
     let id = reg.alloc_id();
-    reg.pens.insert(id, PenData { brush: b, width: width.max(0.0), dash_style: 0, start_cap: 0, end_cap: 0, line_join: 0 });
+    reg.pens.insert(id, PenData { brush: b, width: width.clamp(0.0, MAX_GDIPLUS_PEN_WIDTH), dash_style: 0, start_cap: 0, end_cap: 0, line_join: 0 });
     *pen = id as *mut c_void;
     GP_OK
 });
@@ -1899,8 +1958,9 @@ gpv_abi_fn!(pub hle_gdip_delete_pen(pen: *mut c_void) -> i32 {
     if reg.pens.remove(&(pen as usize)).is_some() { GP_OK } else { GP_INVALID_PARAMETER }
 });
 gpv_abi_fn!(pub hle_gdip_set_pen_width(pen: *mut c_void, width: f32) -> i32 {
+    if !width.is_finite() { return GP_INVALID_PARAMETER; }
     let mut reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    match reg.pens.get_mut(&(pen as usize)) { Some(p) => { p.width = width.max(0.0); GP_OK } None => GP_INVALID_PARAMETER }
+    match reg.pens.get_mut(&(pen as usize)) { Some(p) => { p.width = width.clamp(0.0, MAX_GDIPLUS_PEN_WIDTH); GP_OK } None => GP_INVALID_PARAMETER }
 });
 gpv_abi_fn!(pub hle_gdip_get_pen_width(pen: *mut c_void, width: *mut f32) -> i32 {
     if !is_valid_mut_ptr(width) { return GP_INVALID_PARAMETER; }
@@ -2015,7 +2075,7 @@ gpv_abi_fn!(pub hle_gdip_add_path_bezier(path: *mut c_void, x1: f32, y1: f32, x2
     if with_path_mut(path, |p| p.add_cubic(x1, y1, x2, y2, x3, y3, x4, y4)).is_some() { GP_OK } else { GP_INVALID_PARAMETER }
 });
 gpv_abi_fn!(pub hle_gdip_add_path_beziers(path: *mut c_void, pts: *const GpPointF, count: i32) -> i32 {
-    if !is_valid_ptr(pts) || count < 4 || (count - 1) % 3 != 0 { return GP_INVALID_PARAMETER; }
+    if !is_valid_ptr(pts) || count < 4 || (count - 1) % 3 != 0 || (count as usize) > MAX_GDIPLUS_PATH_POINTS { return GP_INVALID_PARAMETER; }
     let segs = ((count - 1) / 3) as usize;
     if with_path_mut(path, |p| {
         for s in 0..segs {
@@ -2299,11 +2359,12 @@ gpv_abi_fn!(pub hle_gdip_delete_font_family(family: *mut c_void) -> i32 {
     if reg.font_families.remove(&(family as usize)).is_some() { GP_OK } else { GP_INVALID_PARAMETER }
 });
 gpv_abi_fn!(pub hle_gdip_create_font(family: *mut c_void, em_size: f32, style: i32, unit: i32, font: *mut *mut c_void) -> i32 {
-    if !is_valid_mut_ptr(font) { return GP_INVALID_PARAMETER; }
+    if !is_valid_mut_ptr(font) || !em_size.is_finite() { return GP_INVALID_PARAMETER; }
     let mut reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if reg.fonts.len() >= MAX_GDIPLUS_OBJECTS_PER_KIND { return GP_OUT_OF_MEMORY; }
     let fam = reg.font_families.get(&(family as usize)).cloned().unwrap_or(FontFamilyData { _name: "Sans".to_owned(), generic_kind: 0 });
     let id = reg.alloc_id();
-    reg.fonts.insert(id, FontData { family: fam, em_size: em_size.max(1.0), style, unit });
+    reg.fonts.insert(id, FontData { family: fam, em_size: em_size.clamp(1.0, MAX_GDIPLUS_FONT_EM_SIZE), style, unit });
     *font = id as *mut c_void;
     GP_OK
 });
