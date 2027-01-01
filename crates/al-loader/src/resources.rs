@@ -1670,10 +1670,10 @@ fn read_dir_string_u16(
 ) -> Result<String, AlError> {
     let len_units = read_u16_checked(rsrc, offset)? as usize;
     if len_units == 0 {
-        return Err(AlError::parse(
-            "pe64::resources",
-            format!("empty resource name string at 0x{offset:x}"),
-        ));
+        // Real-world Windows PE images (for example Godot icon-patched executables)
+        // can contain an empty `IMAGE_RESOURCE_DIR_STRING_U` name (`Length == 0`),
+        // which the Windows loader accepts as `""`.
+        return Ok(String::new());
     }
     if len_units > MAX_RESOURCE_STRING_UNITS {
         return Err(AlError::parse(
@@ -2527,5 +2527,28 @@ mod tests {
         bad_lang.write_dir_header(d2, 0, 1);
         bad_lang.write_dir_entry(d2 + 16, 0x0001_0409, de_lang);
         assert!(list_resources(&bad_lang.buf, 0, bad_lang.buf.len() as u32).is_err());
+    }
+
+    #[test]
+    fn empty_resource_name_string_is_accepted() {
+        let mut r = RsrcBuilder::new();
+        let d0 = r.alloc_zeroed(24);
+        let d1 = r.alloc_zeroed(24);
+        let d2 = r.alloc_zeroed(24);
+        let empty_name = r.alloc_zeroed(2);
+        let de = r.push_data_entry(0, 4, 0);
+        r.write_dir_header(d0, 0, 1);
+        r.write_dir_entry(d0 + 16, 14, IMAGE_RESOURCE_DATA_IS_DIRECTORY | (d1 as u32));
+        r.write_dir_header(d1, 1, 0);
+        r.write_dir_entry(
+            d1 + 16,
+            IMAGE_RESOURCE_NAME_IS_STRING | (empty_name as u32),
+            IMAGE_RESOURCE_DATA_IS_DIRECTORY | (d2 as u32),
+        );
+        r.write_dir_header(d2, 0, 1);
+        r.write_dir_entry(d2 + 16, 0x0409, de);
+        let entries = list_resources(&r.buf, 0, r.buf.len() as u32).expect("empty name allowed");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].res_name, ResourceId::Name(String::new()));
     }
 }
