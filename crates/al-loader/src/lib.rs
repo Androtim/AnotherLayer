@@ -87,9 +87,9 @@ pub use security::{
     WIN_CERT_TYPE_TS_STACK_SIGNED, WIN_CERT_TYPE_X509,
 };
 pub use tls::{
-    parse_static_tls, parse_static_tls_from_mapped, parse_tls_directory,
-    parse_tls_directory_from_mapped, DecodedTlsDirectory, ImageTlsDirectory64, StaticTlsPlan,
-    TlsSlotManager,
+    build_tls_slot0_trampoline_stub, parse_static_tls, parse_static_tls_from_mapped,
+    parse_tls_directory, parse_tls_directory_from_mapped, rewrite_guest_tls_slot0_in_mapped_image,
+    DecodedTlsDirectory, ImageTlsDirectory64, StaticTlsPlan, TlsSlot0RewriteReport, TlsSlotManager,
 };
 
 use al_core::{AlError, FlightRecorder};

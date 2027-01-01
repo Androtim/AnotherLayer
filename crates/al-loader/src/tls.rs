@@ -2,6 +2,7 @@
 //! parser, template extractor, and per-thread TLS slot initializer.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-section
 
+use crate::pdata_isa::{decode_x64_instruction_len, RuntimeFunction};
 use crate::{read_u32, read_u64, rva_raw_remaining, Pe64Image, IMAGE_DIRECTORY_ENTRY_TLS};
 use al_core::{AlError, FlightRecorder};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -831,6 +832,320 @@ fn va_to_rva(va: u64, image_base: u64, size_of_image: u32) -> Result<u32, AlErro
     Ok(rva)
 }
 
+const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+const TEB_TLS_POINTER_OFFSET: u32 = 0x58;
+
+/// Summary of `gs:[0x58]` static TLS Slot-0 redirection applied to a mapped PE64 image.
+///
+/// Windows `.exe` binaries compiled with `local-exec` static TLS emit both `_tls_index`-indexed
+/// loads (`mov eax, [_tls_index]; mov rdx, gs:[0x58]; mov rax, [rdx + rax*8]`) and hardcoded
+/// Slot-0 loads (`mov reg, gs:[0x58]; mov reg, [reg]`). When a host runner manually maps the
+/// guest executable, the OS loader reserves `gs:[0x58][0]` for the host process and assigns the
+/// guest a non-zero slot `K`.
+///
+/// Setting the guest's `_tls_index` to `0` and rewriting each guest `mov r64, gs:[0x58]` to call
+/// a shared per-GPR stub returning `gs:[0x58] + K*8` makes both access forms resolve to the exact
+/// same OS-managed per-thread guest TLS block on every thread (main, worker, threadpool, and TLS
+/// callbacks) without touching host `slot[0]` (`std::thread_local!` or `LdrShutdownThread`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TlsSlot0RewriteReport {
+    pub guest_tls_index: u32,
+    pub sites_rewritten: usize,
+    pub stub_bytes_written: usize,
+    pub distinct_gprs: usize,
+}
+
+/// Builds a flag-preserving x86-64 trampoline stub that loads `&TEB.ThreadLocalStoragePointer[slot_index]`
+/// into `dst_reg` (`0..16`, excluding `4` = `rsp`) and returns via `ret`.
+///
+/// Machine code emitted (17 bytes, or 18 bytes for `r12`):
+/// - `mov rA, qword ptr gs:[0x58]` (9 bytes)
+/// - `lea rA, [rA + slot_index * 8]` (7 bytes, or 8 bytes for `r12`; preserves all `RFLAGS`)
+/// - `ret` (1 byte)
+pub fn build_tls_slot0_trampoline_stub(dst_reg: u8, slot_index: u32) -> Result<Vec<u8>, AlError> {
+    if dst_reg >= 16 || dst_reg == 4 {
+        return Err(AlError::invalid_input(
+            "pe64::tls",
+            format!("invalid TLS trampoline destination GPR {dst_reg}"),
+        ));
+    }
+    let byte_offset_i64 = i64::from(slot_index)
+        .checked_mul(8)
+        .ok_or_else(|| AlError::invalid_input("pe64::tls", "TLS slot byte offset overflow"))?;
+    let disp32 = i32::try_from(byte_offset_i64).map_err(|_| {
+        AlError::invalid_input(
+            "pe64::tls",
+            format!("TLS slot index {slot_index} byte offset exceeds i32"),
+        )
+    })?;
+
+    let hi = dst_reg >> 3;
+    let lo = dst_reg & 0x07;
+    let mut stub = Vec::with_capacity(18);
+
+    // mov rA, qword ptr gs:[0x58]
+    stub.push(0x65);
+    stub.push(0x48 | (hi << 2)); // REX.W | REX.R
+    stub.push(0x8B);
+    stub.push((lo << 3) | 0x04); // ModRM: mod=00, reg=lo, rm=100 (SIB)
+    stub.push(0x25); // SIB: scale=0, index=4 (none), base=5 (disp32)
+    stub.extend_from_slice(&TEB_TLS_POINTER_OFFSET.to_le_bytes());
+
+    // lea rA, [rA + disp32] (preserves RFLAGS)
+    stub.push(0x48 | (hi << 2) | hi); // REX.W | REX.R | REX.B
+    stub.push(0x8D);
+    stub.push(0x80 | (lo << 3) | lo); // ModRM: mod=10 (disp32), reg=lo, rm=lo
+    if lo == 4 {
+        // r12 (rm=4) requires SIB byte 0x24 (index=none, base=r12).
+        stub.push(0x24);
+    }
+    stub.extend_from_slice(&disp32.to_le_bytes());
+
+    // ret
+    stub.push(0xC3);
+    Ok(stub)
+}
+
+/// Matches an x86-64 `mov r64, qword ptr gs:[0x58]` instruction at `bytes[0..]` and returns
+/// `(insn_len, dst_reg)` if matched (excluding `rsp` as a sanity guard).
+#[must_use]
+fn match_mov_r64_gs_58(bytes: &[u8]) -> Option<(usize, u8)> {
+    // Form 1 (9 bytes): 65 (48|4C) 8B [mod=00, rm=100] 25 58 00 00 00
+    if bytes.len() >= 9
+        && bytes[0] == 0x65
+        && (bytes[1] == 0x48 || bytes[1] == 0x4C)
+        && bytes[2] == 0x8B
+        && (bytes[3] & 0xC7) == 0x04
+        && bytes[4] == 0x25
+        && bytes[5..9] == TEB_TLS_POINTER_OFFSET.to_le_bytes()
+    {
+        let hi = (bytes[1] >> 2) & 1;
+        let lo = (bytes[3] >> 3) & 0x07;
+        let dst_reg = (hi << 3) | lo;
+        if dst_reg != 4 {
+            return Some((9, dst_reg));
+        }
+    }
+
+    // Form 2 (11 bytes): 65 48 A1 58 00 00 00 00 00 00 00 (mov rax, gs:[moffs64])
+    if bytes.len() >= 11
+        && bytes[0] == 0x65
+        && bytes[1] == 0x48
+        && bytes[2] == 0xA1
+        && bytes[3..11] == u64::from(TEB_TLS_POINTER_OFFSET).to_le_bytes()
+    {
+        return Some((11, 0));
+    }
+
+    None
+}
+
+/// Rewrites all `mov r64, qword ptr gs:[0x58]` sites across executable sections of a mapped PE64
+/// image (both inside `.pdata` functions and non-`.pdata` leaf functions) to call shared per-GPR
+/// stubs placed at `trampoline_base_rva` that return `&TEB.ThreadLocalStoragePointer[guest_tls_index]`.
+///
+/// Must be called while the mapped image (including its executable trampoline tail) is still
+/// writable (`PAGE_READWRITE`) and before `finalize_wx_protections`.
+pub fn rewrite_guest_tls_slot0_in_mapped_image(
+    mapped_with_tail: &mut [u8],
+    pe: &Pe64Image,
+    runtime_functions: &[RuntimeFunction],
+    guest_tls_index: u32,
+    trampoline_base_rva: u32,
+) -> Result<TlsSlot0RewriteReport, AlError> {
+    if guest_tls_index == 0 {
+        return Ok(TlsSlot0RewriteReport {
+            guest_tls_index: 0,
+            sites_rewritten: 0,
+            stub_bytes_written: 0,
+            distinct_gprs: 0,
+        });
+    }
+
+    let image_limit = (pe.optional.size_of_image as usize).min(mapped_with_tail.len());
+    let tramp_base = trampoline_base_rva as usize;
+    if tramp_base > mapped_with_tail.len() {
+        return Err(AlError::invalid_input(
+            "pe64::tls",
+            format!(
+                "TLS trampoline base RVA 0x{trampoline_base_rva:08x} exceeds mapped buffer ({})",
+                mapped_with_tail.len()
+            ),
+        ));
+    }
+
+    // Merge `.pdata` ranges so instructions inside registered functions are walked strictly at
+    // decoded x86-64 boundaries.
+    let mut pdata_ranges: Vec<(usize, usize)> = runtime_functions
+        .iter()
+        .filter(|rf| rf.end_rva > rf.begin_rva)
+        .map(|rf| (rf.begin_rva as usize, rf.end_rva as usize))
+        .collect();
+    pdata_ranges.sort_unstable();
+    let mut merged_pdata: Vec<(usize, usize)> = Vec::with_capacity(pdata_ranges.len());
+    for (b, e) in pdata_ranges {
+        if let Some(last) = merged_pdata.last_mut() {
+            if b <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged_pdata.push((b, e));
+    }
+
+    let mut sites: Vec<(u32, usize, u8)> = Vec::new();
+
+    for sec in &pe.sections {
+        if (sec.characteristics & IMAGE_SCN_MEM_EXECUTE) == 0 {
+            continue;
+        }
+        let sec_start = (sec.virtual_address as usize).min(image_limit);
+        let sec_end = sec_start
+            .saturating_add(sec.mapped_span() as usize)
+            .min(image_limit);
+        if sec_end <= sec_start {
+            continue;
+        }
+
+        // Partition `[sec_start, sec_end)` into `.pdata` intervals (walked via instruction decoder)
+        // and non-`.pdata` gaps (e.g. leaf functions or images without `.pdata`, scanned for exact
+        // 9-byte/11-byte `mov r64, gs:[0x58]` encodings).
+        let mut cursor = sec_start;
+        for &(pb, pe_end) in &merged_pdata {
+            if pe_end <= cursor {
+                continue;
+            }
+            if pb >= sec_end {
+                break;
+            }
+            let gap_end = pb.min(sec_end);
+            if gap_end > cursor {
+                scan_non_pdata_gap_for_gs_58(mapped_with_tail, cursor, gap_end, &mut sites);
+            }
+            let fn_start = pb.max(cursor);
+            let fn_end = pe_end.min(sec_end);
+            if fn_end > fn_start {
+                scan_pdata_range_for_gs_58(mapped_with_tail, fn_start, fn_end, &mut sites);
+            }
+            cursor = fn_end;
+        }
+        if cursor < sec_end {
+            scan_non_pdata_gap_for_gs_58(mapped_with_tail, cursor, sec_end, &mut sites);
+        }
+    }
+
+    if sites.is_empty() {
+        return Ok(TlsSlot0RewriteReport {
+            guest_tls_index,
+            sites_rewritten: 0,
+            stub_bytes_written: 0,
+            distinct_gprs: 0,
+        });
+    }
+
+    let mut stub_rvas: [Option<u32>; 16] = [None; 16];
+    let mut stub_cursor = tramp_base;
+    let mut distinct_gprs = 0usize;
+
+    for &(site_rva, insn_len, dst_reg) in &sites {
+        let stub_rva = if let Some(existing) = stub_rvas[usize::from(dst_reg)] {
+            existing
+        } else {
+            let aligned_cursor = stub_cursor
+                .checked_add(15)
+                .map(|v| v & !15)
+                .ok_or_else(|| AlError::parse("pe64::tls", "TLS trampoline cursor overflow"))?;
+            let stub_bytes = build_tls_slot0_trampoline_stub(dst_reg, guest_tls_index)?;
+            let stub_end = aligned_cursor
+                .checked_add(stub_bytes.len())
+                .ok_or_else(|| AlError::parse("pe64::tls", "TLS trampoline end overflow"))?;
+            if stub_end > mapped_with_tail.len() {
+                return Err(AlError::parse(
+                    "pe64::tls",
+                    format!(
+                        "TLS trampoline tail exhausted at 0x{aligned_cursor:x} (need {} B, buffer len {})",
+                        stub_bytes.len(),
+                        mapped_with_tail.len()
+                    ),
+                ));
+            }
+            mapped_with_tail[aligned_cursor..stub_end].copy_from_slice(&stub_bytes);
+            let rva = u32::try_from(aligned_cursor)
+                .map_err(|_| AlError::parse("pe64::tls", "TLS trampoline stub RVA exceeds u32"))?;
+            stub_rvas[usize::from(dst_reg)] = Some(rva);
+            stub_cursor = stub_end;
+            distinct_gprs += 1;
+            rva
+        };
+
+        let next_ip = i64::from(site_rva) + 5;
+        let disp = i64::from(stub_rva) - next_ip;
+        let rel32 = i32::try_from(disp).map_err(|_| {
+            AlError::parse(
+                "pe64::tls",
+                format!(
+                    "TLS trampoline CALL rel32 out of range from 0x{site_rva:08x} to 0x{stub_rva:08x}"
+                ),
+            )
+        })?;
+
+        let site_off = site_rva as usize;
+        let site_end = site_off + insn_len;
+        mapped_with_tail[site_off] = 0xE8;
+        mapped_with_tail[site_off + 1..site_off + 5].copy_from_slice(&rel32.to_le_bytes());
+        mapped_with_tail[site_off + 5..site_end].fill(0x90);
+    }
+
+    Ok(TlsSlot0RewriteReport {
+        guest_tls_index,
+        sites_rewritten: sites.len(),
+        stub_bytes_written: stub_cursor.saturating_sub(tramp_base),
+        distinct_gprs,
+    })
+}
+
+fn scan_pdata_range_for_gs_58(
+    mapped: &[u8],
+    start: usize,
+    end: usize,
+    sites: &mut Vec<(u32, usize, u8)>,
+) {
+    let mut off = start;
+    while off < end {
+        let slice = &mapped[off..end];
+        if let Some((len, dst_reg)) = match_mov_r64_gs_58(slice) {
+            if let Ok(rva) = u32::try_from(off) {
+                sites.push((rva, len, dst_reg));
+            }
+            off += len;
+            continue;
+        }
+        let step = usize::from(decode_x64_instruction_len(slice)).min(end - off);
+        off += step.max(1);
+    }
+}
+
+fn scan_non_pdata_gap_for_gs_58(
+    mapped: &[u8],
+    start: usize,
+    end: usize,
+    sites: &mut Vec<(u32, usize, u8)>,
+) {
+    let mut off = start;
+    while off + 9 <= end {
+        if mapped[off] == 0x65 {
+            if let Some((len, dst_reg)) = match_mov_r64_gs_58(&mapped[off..end]) {
+                if let Ok(rva) = u32::try_from(off) {
+                    sites.push((rva, len, dst_reg));
+                }
+                off += len;
+                continue;
+            }
+        }
+        off += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -996,5 +1311,103 @@ mod tests {
                 .unwrap()
                 .is_none());
         }
+    }
+
+    #[test]
+    fn builds_tls_slot0_stubs_for_all_valid_gprs_and_rejects_rsp() {
+        assert!(build_tls_slot0_trampoline_stub(4, 7).is_err());
+        assert!(build_tls_slot0_trampoline_stub(16, 7).is_err());
+
+        for reg in 0u8..16 {
+            if reg == 4 {
+                continue;
+            }
+            let stub = build_tls_slot0_trampoline_stub(reg, 7).expect("valid GPR stub");
+            let expected_len = if reg == 12 { 18 } else { 17 };
+            assert_eq!(
+                stub.len(),
+                expected_len,
+                "unexpected stub length for r{reg}"
+            );
+            assert_eq!(stub[0], 0x65);
+            assert_eq!(stub[2], 0x8B);
+            assert_eq!(stub[4], 0x25);
+            assert_eq!(&stub[5..9], &0x58u32.to_le_bytes());
+            assert_eq!(stub[10], 0x8D); // LEA preserves RFLAGS
+            if reg == 12 {
+                assert_eq!(stub[12], 0x24); // SIB for r12
+                assert_eq!(&stub[13..17], &(7i32 * 8).to_le_bytes());
+            } else {
+                assert_eq!(&stub[12..16], &(7i32 * 8).to_le_bytes());
+            }
+            assert_eq!(*stub.last().unwrap(), 0xC3); // ret
+        }
+    }
+
+    #[test]
+    fn rewrites_gs_58_in_pdata_and_non_pdata_leaf_functions() {
+        let bytes = build_synthetic_pe64_with_extras();
+        let pe = Pe64Image::parse(&bytes).unwrap();
+        let mut mapped = pe.map_image_buffer(&bytes, None).unwrap();
+        let tail_rva = mapped.len() as u32;
+        mapped.resize(mapped.len() + 4096, 0xCC);
+
+        // Place 3 sites in `.text` (RVA 0x1000):
+        // 1) inside a `.pdata` function: mov rax, gs:[0x58] (9 B) + mov r12, gs:[0x58] (9 B)
+        // 2) outside `.pdata` (leaf function): mov rax, gs:[moffs64 0x58] (11 B)
+        let fn_start = 0x1040usize;
+        let mov_rax_gs58 = [0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00];
+        let mov_r12_gs58 = [0x65, 0x4C, 0x8B, 0x24, 0x25, 0x58, 0x00, 0x00, 0x00];
+        let mov_rax_moffs = [
+            0x65, 0x48, 0xA1, 0x58, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        mapped[fn_start..fn_start + 9].copy_from_slice(&mov_rax_gs58);
+        mapped[fn_start + 9..fn_start + 18].copy_from_slice(&mov_r12_gs58);
+        mapped[fn_start + 18] = 0xC3;
+
+        let leaf_start = 0x1080usize;
+        mapped[leaf_start..leaf_start + 11].copy_from_slice(&mov_rax_moffs);
+        mapped[leaf_start + 11] = 0xC3;
+
+        let rfs = [RuntimeFunction {
+            begin_rva: fn_start as u32,
+            end_rva: (fn_start + 19) as u32,
+            unwind_info_rva: 0,
+        }];
+
+        // Index 0 is a no-op.
+        let noop =
+            rewrite_guest_tls_slot0_in_mapped_image(&mut mapped, &pe, &rfs, 0, tail_rva).unwrap();
+        assert_eq!(noop.sites_rewritten, 0);
+        assert_eq!(&mapped[fn_start..fn_start + 9], &mov_rax_gs58);
+
+        // Non-zero index rewrites all 3 sites into CALL rel32 + NOPs targeting 2 shared stubs.
+        let rep =
+            rewrite_guest_tls_slot0_in_mapped_image(&mut mapped, &pe, &rfs, 7, tail_rva).unwrap();
+        assert_eq!(rep.guest_tls_index, 7);
+        assert_eq!(rep.sites_rewritten, 3);
+        assert_eq!(rep.distinct_gprs, 2); // rax + r12
+        assert!(rep.stub_bytes_written >= 35);
+
+        // Verify site 1 and site 3 share the same rax stub, while site 2 calls the r12 stub.
+        assert_eq!(mapped[fn_start], 0xE8);
+        assert_eq!(&mapped[fn_start + 5..fn_start + 9], &[0x90; 4]);
+        let rel1 = i32::from_le_bytes(mapped[fn_start + 1..fn_start + 5].try_into().unwrap());
+        let target1 = (fn_start as i64 + 5 + i64::from(rel1)) as usize;
+
+        assert_eq!(mapped[fn_start + 9], 0xE8);
+        assert_eq!(&mapped[fn_start + 14..fn_start + 18], &[0x90; 4]);
+        let rel2 = i32::from_le_bytes(mapped[fn_start + 10..fn_start + 14].try_into().unwrap());
+        let target2 = (fn_start as i64 + 14 + i64::from(rel2)) as usize;
+
+        assert_eq!(mapped[leaf_start], 0xE8);
+        assert_eq!(&mapped[leaf_start + 5..leaf_start + 11], &[0x90; 6]);
+        let rel3 = i32::from_le_bytes(mapped[leaf_start + 1..leaf_start + 5].try_into().unwrap());
+        let target3 = (leaf_start as i64 + 5 + i64::from(rel3)) as usize;
+
+        assert_eq!(target1, target3, "both rax sites share one stub");
+        assert_ne!(target1, target2, "r12 uses its own stub");
+        assert_eq!(target1, tail_rva as usize);
+        assert_eq!(target2 % 16, 0);
     }
 }

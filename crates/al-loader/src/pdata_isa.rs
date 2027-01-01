@@ -1148,6 +1148,15 @@ struct DecodedInsn {
     is_fallback: bool,
 }
 
+/// Returns the decoded byte length (at least 1 when `bytes` is non-empty) of the x86-64
+/// instruction at the start of `bytes`.
+pub(crate) fn decode_x64_instruction_len(bytes: &[u8]) -> u8 {
+    if bytes.is_empty() {
+        return 0;
+    }
+    decode_x64_instruction(bytes).len.max(1)
+}
+
 fn decode_x64_instruction(bytes: &[u8]) -> DecodedInsn {
     if bytes.is_empty() {
         return DecodedInsn {

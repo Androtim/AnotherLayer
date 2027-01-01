@@ -423,6 +423,7 @@ const fn align_up_page(val: usize) -> usize {
 pub struct MappedPe64Image {
     base: NonNull<u8>,
     aligned_size: usize,
+    total_alloc_size: usize,
     image_size: usize,
     entry_point_rva: u32,
     size_of_headers: u32,
@@ -438,6 +439,18 @@ impl MappedPe64Image {
     pub fn map_from_pe(
         bytes: &[u8],
         pe: &Pe64Image,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<Self, AlError> {
+        Self::map_from_pe_with_exec_tail(bytes, pe, 0, recorder)
+    }
+
+    /// Same as [`Self::map_from_pe`], optionally reserving `exec_tail_pages` extra contiguous
+    /// 4 KiB pages immediately after `aligned_size` (guaranteed within `+/- 2 GiB` for `CALL rel32`
+    /// loader trampolines, initialized to `0xCC` and locked to `PAGE_EXECUTE_READ` on `W^X` finalize).
+    pub fn map_from_pe_with_exec_tail(
+        bytes: &[u8],
+        pe: &Pe64Image,
+        exec_tail_pages: usize,
         recorder: Option<&FlightRecorder>,
     ) -> Result<Self, AlError> {
         let image_size = pe.optional.size_of_image as usize;
@@ -509,21 +522,27 @@ impl MappedPe64Image {
         }
 
         let aligned_size = align_up_page(image_size);
+        let tail_bytes = exec_tail_pages.checked_mul(PAGE_SIZE).ok_or_else(|| {
+            AlError::invalid_input("runtime::mapper", "exec_tail_pages byte size overflow")
+        })?;
+        let total_alloc_size = aligned_size.checked_add(tail_bytes).ok_or_else(|| {
+            AlError::invalid_input("runtime::mapper", "PE64 total allocation size overflow")
+        })?;
         let relocs_stripped = (pe.coff.characteristics & IMAGE_FILE_RELOCS_STRIPPED) != 0;
         let no_reloc_dir = pe.reloc_directory().is_none();
         let (raw_ptr, os_backed) =
             if (relocs_stripped || no_reloc_dir) && pe.optional.image_base != 0 {
-                match unsafe { os_vm::alloc_rw_at(pe.optional.image_base, aligned_size) } {
+                match unsafe { os_vm::alloc_rw_at(pe.optional.image_base, total_alloc_size) } {
                     Ok(res) => res,
                     Err(err) => {
                         if relocs_stripped {
                             return Err(err);
                         }
-                        unsafe { os_vm::alloc_rw(aligned_size)? }
+                        unsafe { os_vm::alloc_rw(total_alloc_size)? }
                     }
                 }
             } else {
-                unsafe { os_vm::alloc_rw(aligned_size)? }
+                unsafe { os_vm::alloc_rw(total_alloc_size)? }
             };
         let base = NonNull::new(raw_ptr).ok_or_else(|| {
             AlError::new(
@@ -533,9 +552,16 @@ impl MappedPe64Image {
             )
         })?;
 
+        if tail_bytes > 0 {
+            unsafe {
+                ptr::write_bytes(base.as_ptr().add(aligned_size), 0xCC, tail_bytes);
+            }
+        }
+
         let mapped = Self {
             base,
             aligned_size,
+            total_alloc_size,
             image_size,
             entry_point_rva: pe.optional.address_of_entry_point,
             size_of_headers: pe.optional.size_of_headers,
@@ -605,6 +631,16 @@ impl MappedPe64Image {
         self.aligned_size
     }
 
+    /// Starting RVA of the contiguous executable trampoline tail, if reserved.
+    #[must_use]
+    pub fn exec_tail_rva(&self) -> Option<u32> {
+        if self.total_alloc_size > self.aligned_size {
+            u32::try_from(self.aligned_size).ok()
+        } else {
+            None
+        }
+    }
+
     /// Entry-point RVA from the Optional Header.
     #[must_use]
     pub const fn entry_point_rva(&self) -> u32 {
@@ -666,6 +702,19 @@ impl MappedPe64Image {
             ));
         }
         Ok(unsafe { slice::from_raw_parts_mut(self.base.as_ptr(), self.image_size) })
+    }
+
+    /// Mutable view covering both the mapped image and its contiguous executable trampoline tail
+    /// (rejected once `W^X` is finalized).
+    pub fn as_mut_slice_with_exec_tail(&mut self) -> Result<&mut [u8], AlError> {
+        if self.wx_finalized {
+            return Err(AlError::new(
+                ErrorKind::InvalidInput,
+                "runtime::mapper",
+                "cannot mutate mapped PE64 image after W^X protections are finalized",
+            ));
+        }
+        Ok(unsafe { slice::from_raw_parts_mut(self.base.as_ptr(), self.total_alloc_size) })
     }
 
     /// Mutable view of an `RW`-protected section region (for example `.didat` lazy delay-IAT
@@ -767,6 +816,17 @@ impl MappedPe64Image {
             }
         }
 
+        if self.total_alloc_size > self.aligned_size {
+            unsafe {
+                os_vm::protect_range(
+                    self.base.as_ptr(),
+                    self.aligned_size,
+                    self.total_alloc_size - self.aligned_size,
+                    PageProtection::ExecuteRead,
+                )?;
+            }
+        }
+
         self.wx_finalized = true;
 
         if let Some(rec) = recorder {
@@ -796,7 +856,7 @@ impl MappedPe64Image {
 impl Drop for MappedPe64Image {
     fn drop(&mut self) {
         unsafe {
-            os_vm::free_vm(self.base.as_ptr(), self.aligned_size, self.os_backed);
+            os_vm::free_vm(self.base.as_ptr(), self.total_alloc_size, self.os_backed);
         }
     }
 }

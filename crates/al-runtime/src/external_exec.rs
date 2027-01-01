@@ -2485,7 +2485,7 @@ mod win64_exec {
     };
     use al_loader::{
         apply_base_relocations, parse_static_tls_from_mapped, rewrite_amd_isa_in_mapped_image,
-        TlsSlotManager,
+        rewrite_guest_tls_slot0_in_mapped_image, TlsSlotManager, IMAGE_DIRECTORY_ENTRY_TLS,
     };
     use al_rhi::{resolve_cache_root, D3D12Device, GraphicsDevice, VulkanDevice};
     use al_shader::LocalShaderCache;
@@ -6440,7 +6440,17 @@ mod win64_exec {
 
         // 1. Parse + map PE64 with strict W^X, relocations, static TLS, and AMD-ISA rewrite
         let pe = Pe64Image::parse(pe_bytes)?;
-        let mut mapped = MappedPe64Image::map_from_pe(pe_bytes, &pe, Some(&recorder))?;
+        let has_tls_dir = pe
+            .optional
+            .data_directories
+            .get(IMAGE_DIRECTORY_ENTRY_TLS)
+            .is_some_and(|d| d.virtual_address != 0);
+        let mut mapped = MappedPe64Image::map_from_pe_with_exec_tail(
+            pe_bytes,
+            &pe,
+            usize::from(has_tls_dir),
+            Some(&recorder),
+        )?;
         let actual_base = mapped.base_addr();
         let reloc_table = parse_base_relocations(pe_bytes, &pe)?;
         let reloc_report = {
@@ -6457,18 +6467,23 @@ mod win64_exec {
         let tls_plan =
             parse_static_tls_from_mapped(mapped.as_slice(), &pe, actual_base, Some(&recorder))?;
         // Held until the guest has finished: dropping it releases the guest's TLS slot.
-        let (_guest_tls, tls_callback_vas) = if let Some(plan) = tls_plan {
+        // We always present `_tls_index = 0` to the guest (matching Windows' main-executable ABI)
+        // and rewrite guest `mov r64, gs:[0x58]` instructions to return `&teb_tls[os_tls_index]`
+        // via shared per-GPR stubs in the W^X-protected trampoline tail, so both `_tls_index`-
+        // indexed and hardcoded `local-exec` Slot-0 accesses share the exact same per-thread block
+        // without touching the host's `slot[0]`.
+        let (_guest_tls, guest_os_tls_index, tls_callback_vas) = if let Some(plan) = tls_plan {
             let guest_tls = GuestTlsModule::load(&plan)?;
+            let os_tls_index = guest_tls.index();
             let cb_vas: Vec<u64> = plan
                 .callback_rvas
                 .iter()
                 .map(|&rva| actual_base.wrapping_add(u64::from(rva)))
                 .collect();
-            TlsSlotManager::new(plan, guest_tls.index())
-                .install_index_in_image(mapped.as_mut_slice()?)?;
-            (Some(guest_tls), cb_vas)
+            TlsSlotManager::new(plan, 0).install_index_in_image(mapped.as_mut_slice()?)?;
+            (Some(guest_tls), Some(os_tls_index), cb_vas)
         } else {
-            (None, Vec::new())
+            (None, None, Vec::new())
         };
 
         let pdata_scan = scan_pdata_amd_isa(pe_bytes, &pe, Some(&recorder))?;
@@ -6477,6 +6492,25 @@ mod win64_exec {
             let slice = mapped.as_mut_slice()?;
             rewrite_amd_isa_in_mapped_image(slice, &pdata_scan, trampoline_cursor, Some(&recorder))?
         };
+        if let Some(os_tls_index) = guest_os_tls_index {
+            if os_tls_index != 0 {
+                let tail_rva = mapped.exec_tail_rva().ok_or_else(|| {
+                    AlError::new(
+                        ErrorKind::BackendFailure,
+                        "runtime::external_exec",
+                        "missing executable trampoline tail for guest static TLS Slot-0 redirect",
+                    )
+                })?;
+                let slice = mapped.as_mut_slice_with_exec_tail()?;
+                let _tls_rewrite = rewrite_guest_tls_slot0_in_mapped_image(
+                    slice,
+                    &pe,
+                    &pdata_scan.runtime_functions,
+                    os_tls_index,
+                    tail_rva,
+                )?;
+            }
+        }
 
         // 2. Register .pdata SEH functions in both HLE SysServicesRuntime and Windows OS unwinder
         let sys_services = Arc::new(SysServicesRuntime::new(next_handle, Arc::clone(&threading)));
