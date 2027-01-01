@@ -8270,7 +8270,9 @@ pub(crate) fn eval_method_call(
                         })
                         .unwrap_or(Ty::Scalar(ScalarTy::Uint64))
                 } else {
-                    Ty::Scalar(ScalarTy::Uint)
+                    inferred_rhs
+                        .filter(|t| matches!(t.scalar_kind(), Some(ScalarTy::Int | ScalarTy::Uint)))
+                        .unwrap_or(Ty::Scalar(ScalarTy::Uint))
                 };
                 return emit_interlocked_op(
                     l,
