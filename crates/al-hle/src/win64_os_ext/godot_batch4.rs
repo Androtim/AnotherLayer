@@ -442,7 +442,7 @@ impl GodotBatch4State {
         }
     }
 
-    fn set_wsa_error(&self, err: i32) {
+    pub(super) fn set_wsa_error(&self, err: i32) {
         self.wsa_last_error.store(err, Ordering::Relaxed);
         self.standalone_winsock.set_last_error(err);
         if let Some(hooks) = active_hooks() {

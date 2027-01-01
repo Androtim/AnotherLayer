@@ -379,7 +379,7 @@ impl CliBatch8State {
             .clone()
     }
 
-    fn alloc_local_zeroed(&self, len: usize) -> *mut c_void {
+    pub(super) fn alloc_local_zeroed(&self, len: usize) -> *mut c_void {
         if let Some(hooks) = active_hooks() {
             return (hooks.local_alloc)(0x0040, len);
         }
@@ -392,7 +392,7 @@ impl CliBatch8State {
         ptr
     }
 
-    fn free_local_mem(&self, ptr: *mut c_void) {
+    pub(super) fn free_local_mem(&self, ptr: *mut c_void) {
         if ptr.is_null() {
             return;
         }
