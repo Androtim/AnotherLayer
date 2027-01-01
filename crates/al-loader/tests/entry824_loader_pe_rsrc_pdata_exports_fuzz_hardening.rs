@@ -257,15 +257,15 @@ fn entry824_pe64_section_cap_header_overlap_empty_imports_and_sweep_overlaps() {
 
 #[test]
 fn entry824_rsrc_cycles_depth_empty_or_nul_names_and_manifest_construct_cap() {
-    // 1. Empty resource name string (len_units == 0) must be rejected.
+    // 1. Empty resource name string (len_units == 0) is accepted as "" to match the Windows
+    // loader on real-world PE images (e.g. Godot icon-patched executables; Entry #950).
     let mut rsrc_empty_name = vec![0u8; 64];
     write_u16(&mut rsrc_empty_name, 12, 1); // 1 named entry
     write_u32(&mut rsrc_empty_name, 16, 0x8000_0020); // name string at 0x20 (len=0)
     write_u32(&mut rsrc_empty_name, 20, 0x8000_0028); // subdir at 0x28
-    assert!(
-        list_resource_types(&rsrc_empty_name, 0, rsrc_empty_name.len() as u32).is_err(),
-        "empty UTF-16 resource name must be rejected"
-    );
+    let empty_types = list_resource_types(&rsrc_empty_name, 0, rsrc_empty_name.len() as u32)
+        .expect("empty UTF-16 resource name should be accepted like Windows loader");
+    assert_eq!(empty_types.len(), 1);
 
     // 2. Interior NUL in UTF-16 resource name must be rejected.
     let mut rsrc_nul_name = vec![0u8; 64];
