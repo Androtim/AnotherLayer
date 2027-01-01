@@ -43,6 +43,12 @@ const FIXED_INFO_X64_SIZE: u32 = 600;
 const CURSORINFO_X64_MIN_SIZE: u32 = 24;
 const MAX_PATH_SCAN_UNITS: usize = 32_768;
 const MAX_PIDL_HOPS: usize = 256;
+const SCANF_EOF: i32 = -1;
+const SCANF_SEEK_CUR: i32 = 1;
+const SCANF_OPT_SECURECRT: u64 = 1;
+const MAX_SCANF_FORMAT_BYTES: usize = 8_192;
+const MAX_SCANF_TOKEN_BYTES: usize = 65_536;
+const MAX_SCANF_FLOAT_BYTES: usize = 512;
 
 static PROGRAM_PATH_A: &[u8] = b"app.exe\0";
 static mut PROGRAM_PTR_CELL: *mut u8 = PROGRAM_PATH_A.as_ptr() as *mut u8;
@@ -103,14 +109,822 @@ b8_abi_fn!(pub hle_copysignf(x: f32, y: f32) -> f32 {
     x.copysign(y)
 });
 
-b8_abi_fn!(pub hle_stdio_common_vfscanf(
-    _options: u64,
-    _stream: *mut c_void,
-    _format: *const u8,
-    _locale: *mut c_void,
-    _arg_list: *mut c_void,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VfScanLength {
+    Default,
+    Char,
+    Short,
+    Long,
+    LongLong,
+}
+
+struct FileScanReader {
+    stream: *mut c_void,
+    unread: Vec<u8>,
+    bytes_consumed: usize,
+    hit_eof: bool,
+    hit_error: bool,
+    use_local_fallback: bool,
+}
+
+impl FileScanReader {
+    fn new(stream: *mut c_void) -> Self {
+        Self {
+            stream,
+            unread: Vec::new(),
+            bytes_consumed: 0,
+            hit_eof: false,
+            hit_error: false,
+            use_local_fallback: false,
+        }
+    }
+
+    fn read_byte_raw(&mut self) -> Option<u8> {
+        if let Some(b) = self.unread.pop() {
+            return Some(b);
+        }
+        if self.hit_eof || self.hit_error {
+            return None;
+        }
+        if !self.use_local_fallback {
+            if let Some(hooks) = super::crt_gdi_ext::active_hooks() {
+                match (hooks.stream_read_byte)(self.stream) {
+                    super::crt_gdi_ext::CrtReadByte::Byte(b) => return Some(b),
+                    super::crt_gdi_ext::CrtReadByte::Eof => {
+                        self.hit_eof = true;
+                        return None;
+                    }
+                    super::crt_gdi_ext::CrtReadByte::Error => {
+                        self.hit_error = true;
+                        return None;
+                    }
+                    super::crt_gdi_ext::CrtReadByte::UnknownStream => {
+                        self.use_local_fallback = true;
+                    }
+                }
+            } else {
+                self.use_local_fallback = true;
+            }
+        }
+        let mut one = [0u8; 1];
+        match super::default_os_ext()
+            .crt_gdi
+            .read_local_stream(self.stream, &mut one)
+        {
+            Some(1) => Some(one[0]),
+            Some(_) => {
+                self.hit_eof = true;
+                None
+            }
+            None => {
+                self.hit_error = true;
+                None
+            }
+        }
+    }
+
+    fn next_byte(&mut self) -> Option<u8> {
+        let b = self.read_byte_raw()?;
+        self.bytes_consumed = self.bytes_consumed.saturating_add(1);
+        Some(b)
+    }
+
+    fn peek_byte(&mut self) -> Option<u8> {
+        let b = self.read_byte_raw()?;
+        self.unread.push(b);
+        Some(b)
+    }
+
+    fn unread_byte(&mut self, b: u8) {
+        self.unread.push(b);
+        self.bytes_consumed = self.bytes_consumed.saturating_sub(1);
+    }
+
+    fn unread_slice(&mut self, bytes: &[u8]) {
+        for &b in bytes.iter().rev() {
+            self.unread_byte(b);
+        }
+    }
+
+    fn finish(self) {
+        let n = self.unread.len();
+        if n == 0 {
+            return;
+        }
+        if let Ok(back) = i32::try_from(n) {
+            // Rewind pushed-back lookahead bytes on seekable FILE* streams.
+            // On non-seekable streams (e.g. stdin) fseek safely returns -1.
+            unsafe {
+                let _ = super::crt_gdi_ext::hle_crt_fseek(self.stream, -back, SCANF_SEEK_CUR);
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_scanf_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
+}
+
+#[inline]
+fn is_digit_in_radix(b: u8, radix: u32) -> bool {
+    let val = match b {
+        b'0'..=b'9' => u32::from(b - b'0'),
+        b'a'..=b'z' => u32::from(b - b'a') + 10,
+        b'A'..=b'Z' => u32::from(b - b'A') + 10,
+        _ => return false,
+    };
+    val < radix
+}
+
+unsafe fn write_vfscanf_int(out: *mut c_void, val: i64, unsigned: bool, len: VfScanLength) {
+    if !is_valid_mut_ptr(out) {
+        return;
+    }
+    unsafe {
+        match (len, unsigned) {
+            (VfScanLength::Char, _) => ptr::write_unaligned(out.cast::<u8>(), val as u8),
+            (VfScanLength::Short, _) => ptr::write_unaligned(out.cast::<u16>(), val as u16),
+            // On Win64 LLP64, both `int` and `long` are 32-bit.
+            (VfScanLength::Default | VfScanLength::Long, false) => {
+                ptr::write_unaligned(out.cast::<i32>(), val as i32)
+            }
+            (VfScanLength::Default | VfScanLength::Long, true) => {
+                ptr::write_unaligned(out.cast::<u32>(), val as u32)
+            }
+            (VfScanLength::LongLong, _) => ptr::write_unaligned(out.cast::<i64>(), val),
+        }
+    }
+}
+
+fn read_int_token(reader: &mut FileScanReader, radix_req: u32, max_w: usize) -> Option<i64> {
+    if max_w == 0 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(32);
+    let first = reader.next_byte()?;
+    buf.push(first);
+    let mut radix = radix_req;
+    let mut saw_digit = false;
+
+    if first == b'-' || first == b'+' {
+        if buf.len() >= max_w {
+            reader.unread_slice(&buf);
+            return None;
+        }
+        let Some(after_sign) = reader.next_byte() else {
+            reader.unread_slice(&buf);
+            return None;
+        };
+        buf.push(after_sign);
+    }
+
+    let num_start = if matches!(buf[0], b'-' | b'+') { 1 } else { 0 };
+    let head = buf[num_start];
+
+    if radix == 0 {
+        if head == b'0' {
+            if buf.len() < max_w {
+                if let Some(p1) = reader.peek_byte() {
+                    if matches!(p1, b'x' | b'X') {
+                        let _ = reader.next_byte();
+                        buf.push(p1);
+                        if buf.len() < max_w {
+                            if let Some(p2) = reader.peek_byte() {
+                                if is_digit_in_radix(p2, 16) {
+                                    radix = 16;
+                                } else {
+                                    let popped = buf.pop();
+                                    if let Some(b) = popped {
+                                        reader.unread_byte(b);
+                                    }
+                                    radix = 8;
+                                    saw_digit = true;
+                                }
+                            } else {
+                                let popped = buf.pop();
+                                if let Some(b) = popped {
+                                    reader.unread_byte(b);
+                                }
+                                radix = 8;
+                                saw_digit = true;
+                            }
+                        } else {
+                            let popped = buf.pop();
+                            if let Some(b) = popped {
+                                reader.unread_byte(b);
+                            }
+                            radix = 8;
+                            saw_digit = true;
+                        }
+                    } else {
+                        radix = 8;
+                        saw_digit = true;
+                    }
+                } else {
+                    radix = 8;
+                    saw_digit = true;
+                }
+            } else {
+                radix = 8;
+                saw_digit = true;
+            }
+        } else {
+            radix = 10;
+            saw_digit = is_digit_in_radix(head, 10);
+        }
+    } else if radix == 16 && head == b'0' {
+        saw_digit = true;
+        if buf.len() < max_w {
+            if let Some(p1) = reader.peek_byte() {
+                if matches!(p1, b'x' | b'X') {
+                    let _ = reader.next_byte();
+                    buf.push(p1);
+                    if buf.len() < max_w {
+                        if let Some(p2) = reader.peek_byte() {
+                            if !is_digit_in_radix(p2, 16) {
+                                if let Some(b) = buf.pop() {
+                                    reader.unread_byte(b);
+                                }
+                            }
+                        } else if let Some(b) = buf.pop() {
+                            reader.unread_byte(b);
+                        }
+                    } else if let Some(b) = buf.pop() {
+                        reader.unread_byte(b);
+                    }
+                }
+            }
+        }
+    } else {
+        saw_digit = is_digit_in_radix(head, radix);
+    }
+
+    if !saw_digit && radix != 16 {
+        reader.unread_slice(&buf);
+        return None;
+    }
+
+    while buf.len() < max_w && buf.len() < MAX_SCANF_TOKEN_BYTES {
+        let Some(b) = reader.peek_byte() else {
+            break;
+        };
+        if !is_digit_in_radix(b, radix) {
+            break;
+        }
+        let _ = reader.next_byte();
+        buf.push(b);
+    }
+
+    match super::godot_batch4::scan_integer_token(&buf, radix_req) {
+        Some((val, used)) => {
+            if used < buf.len() {
+                reader.unread_slice(&buf[used..]);
+            }
+            Some(val)
+        }
+        None => {
+            reader.unread_slice(&buf);
+            None
+        }
+    }
+}
+
+fn read_float_token(reader: &mut FileScanReader, max_w: usize) -> Option<f64> {
+    if max_w == 0 {
+        return None;
+    }
+    let limit = max_w.min(MAX_SCANF_FLOAT_BYTES);
+    let mut buf = Vec::with_capacity(64);
+    let first = reader.peek_byte()?;
+    let mut idx = 0usize;
+
+    // Optional leading sign.
+    if matches!(first, b'+' | b'-') {
+        let _ = reader.next_byte();
+        buf.push(first);
+        idx += 1;
+        if idx >= limit {
+            reader.unread_slice(&buf);
+            return None;
+        }
+    }
+
+    // Handle inf / infinity / nan (case-insensitive).
+    if let Some(ch) = reader.peek_byte() {
+        let lower = ch.to_ascii_lowercase();
+        if lower == b'i' || lower == b'n' {
+            let word: &[u8] = if lower == b'i' { b"inf" } else { b"nan" };
+            let mut tmp = Vec::with_capacity(8);
+            for &expected in word {
+                if idx + tmp.len() >= limit {
+                    break;
+                }
+                match reader.peek_byte() {
+                    Some(b) if b.to_ascii_lowercase() == expected => {
+                        let _ = reader.next_byte();
+                        tmp.push(b);
+                    }
+                    _ => break,
+                }
+            }
+            if tmp.len() == word.len() {
+                buf.extend_from_slice(&tmp);
+                if lower == b'i' {
+                    let tail = b"inity";
+                    for &expected in tail {
+                        if buf.len() >= limit {
+                            break;
+                        }
+                        match reader.peek_byte() {
+                            Some(b) if b.to_ascii_lowercase() == expected => {
+                                let _ = reader.next_byte();
+                                buf.push(b);
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                let s = std::str::from_utf8(&buf).ok()?;
+                if let Ok(v) = s.parse::<f64>() {
+                    return Some(v);
+                }
+            } else {
+                reader.unread_slice(&tmp);
+            }
+            reader.unread_slice(&buf);
+            return None;
+        }
+    }
+
+    let mut has_digits = false;
+    while buf.len() < limit {
+        let Some(b) = reader.peek_byte() else {
+            break;
+        };
+        if !b.is_ascii_digit() {
+            break;
+        }
+        let _ = reader.next_byte();
+        buf.push(b);
+        has_digits = true;
+    }
+
+    if buf.len() < limit {
+        if let Some(b'.') = reader.peek_byte() {
+            let _ = reader.next_byte();
+            buf.push(b'.');
+            while buf.len() < limit {
+                let Some(b) = reader.peek_byte() else {
+                    break;
+                };
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                let _ = reader.next_byte();
+                buf.push(b);
+                has_digits = true;
+            }
+        }
+    }
+
+    if !has_digits {
+        reader.unread_slice(&buf);
+        return None;
+    }
+
+    // Optional exponent part: [eE][+-]?[0-9]+
+    if buf.len() < limit {
+        if let Some(e @ (b'e' | b'E')) = reader.peek_byte() {
+            let exp_mark = buf.len();
+            let _ = reader.next_byte();
+            buf.push(e);
+            if buf.len() < limit {
+                if let Some(sgn @ (b'+' | b'-')) = reader.peek_byte() {
+                    let _ = reader.next_byte();
+                    buf.push(sgn);
+                }
+            }
+            let mut exp_digits = false;
+            while buf.len() < limit {
+                let Some(b) = reader.peek_byte() else {
+                    break;
+                };
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                let _ = reader.next_byte();
+                buf.push(b);
+                exp_digits = true;
+            }
+            if !exp_digits {
+                let tail = buf.split_off(exp_mark);
+                reader.unread_slice(&tail);
+            }
+        }
+    }
+
+    let s = match std::str::from_utf8(&buf) {
+        Ok(s) => s,
+        Err(_) => {
+            reader.unread_slice(&buf);
+            return None;
+        }
+    };
+    match s.parse::<f64>() {
+        Ok(v) => Some(v),
+        Err(_) => {
+            reader.unread_slice(&buf);
+            None
+        }
+    }
+}
+
+unsafe fn vfscanf_core(
+    options: u64,
+    stream: *mut c_void,
+    format: *const u8,
+    mut next_arg: impl FnMut() -> Option<u64>,
 ) -> i32 {
-    0
+    if !is_valid_mut_ptr(stream) || !is_valid_ptr(format) {
+        return SCANF_EOF;
+    }
+    let Some(fmt_bytes) = (unsafe { read_cstr_bytes_bounded(format, MAX_SCANF_FORMAT_BYTES) })
+    else {
+        return SCANF_EOF;
+    };
+    let secure_crt = (options & SCANF_OPT_SECURECRT) != 0;
+    let mut reader = FileScanReader::new(stream);
+    let mut fi = 0usize;
+    let mut assigned = 0i32;
+    let mut any_conversion = false;
+
+    let result = loop {
+        if fi >= fmt_bytes.len() {
+            break assigned;
+        }
+        let fb = fmt_bytes[fi];
+        if is_scanf_space(fb) {
+            while fi < fmt_bytes.len() && is_scanf_space(fmt_bytes[fi]) {
+                fi += 1;
+            }
+            while let Some(b) = reader.peek_byte() {
+                if is_scanf_space(b) {
+                    let _ = reader.next_byte();
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if fb != b'%' {
+            let Some(b) = reader.peek_byte() else {
+                break if assigned == 0 && !any_conversion {
+                    SCANF_EOF
+                } else {
+                    assigned
+                };
+            };
+            if b != fb {
+                break assigned;
+            }
+            let _ = reader.next_byte();
+            fi += 1;
+            continue;
+        }
+
+        fi += 1;
+        if fi >= fmt_bytes.len() {
+            break assigned;
+        }
+        if fmt_bytes[fi] == b'%' {
+            let Some(b) = reader.peek_byte() else {
+                break if assigned == 0 && !any_conversion {
+                    SCANF_EOF
+                } else {
+                    assigned
+                };
+            };
+            if b != b'%' {
+                break assigned;
+            }
+            let _ = reader.next_byte();
+            fi += 1;
+            continue;
+        }
+
+        let mut suppress = false;
+        if fmt_bytes[fi] == b'*' {
+            suppress = true;
+            fi += 1;
+        }
+
+        let mut width: Option<usize> = None;
+        while fi < fmt_bytes.len() && fmt_bytes[fi].is_ascii_digit() {
+            let cur = width.unwrap_or(0);
+            width = Some(
+                cur.saturating_mul(10)
+                    .saturating_add(usize::from(fmt_bytes[fi] - b'0')),
+            );
+            fi += 1;
+        }
+
+        let mut len_mod = VfScanLength::Default;
+        if fmt_bytes.get(fi..fi + 3) == Some(b"I64") {
+            len_mod = VfScanLength::LongLong;
+            fi += 3;
+        } else if fmt_bytes.get(fi..fi + 3) == Some(b"I32") {
+            len_mod = VfScanLength::Long;
+            fi += 3;
+        } else if fmt_bytes.get(fi..fi + 2) == Some(b"hh") {
+            len_mod = VfScanLength::Char;
+            fi += 2;
+        } else if fmt_bytes.get(fi..fi + 2) == Some(b"ll") {
+            len_mod = VfScanLength::LongLong;
+            fi += 2;
+        } else if fi < fmt_bytes.len() {
+            match fmt_bytes[fi] {
+                b'h' => {
+                    len_mod = VfScanLength::Short;
+                    fi += 1;
+                }
+                b'l' => {
+                    len_mod = VfScanLength::Long;
+                    fi += 1;
+                }
+                b'L' | b'z' | b't' | b'j' | b'I' => {
+                    len_mod = VfScanLength::LongLong;
+                    fi += 1;
+                }
+                _ => {}
+            }
+        }
+
+        if fi >= fmt_bytes.len() {
+            break assigned;
+        }
+        let spec = fmt_bytes[fi];
+        fi += 1;
+
+        if spec == b'n' {
+            if !suppress {
+                if let Some(raw_ptr) = next_arg() {
+                    unsafe {
+                        write_vfscanf_int(
+                            raw_ptr as usize as *mut c_void,
+                            reader.bytes_consumed as i64,
+                            false,
+                            len_mod,
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Specifiers other than `%c` and `%[...]` skip leading whitespace.
+        if !matches!(spec, b'c' | b'[') {
+            while let Some(b) = reader.peek_byte() {
+                if is_scanf_space(b) {
+                    let _ = reader.next_byte();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        if reader.peek_byte().is_none() {
+            break if assigned == 0 && !any_conversion {
+                SCANF_EOF
+            } else {
+                assigned
+            };
+        }
+        any_conversion = true;
+        let max_w = width.unwrap_or(MAX_SCANF_TOKEN_BYTES);
+
+        match spec {
+            b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'p' => {
+                let (radix, unsigned) = match spec {
+                    b'd' => (10, false),
+                    b'i' => (0, false),
+                    b'u' => (10, true),
+                    b'o' => (8, true),
+                    b'x' | b'X' | b'p' => (16, true),
+                    _ => (10, false),
+                };
+                let eff_len = if spec == b'p' {
+                    VfScanLength::LongLong
+                } else {
+                    len_mod
+                };
+                let Some(val) = read_int_token(&mut reader, radix, max_w) else {
+                    break assigned;
+                };
+                if !suppress {
+                    let Some(raw_ptr) = next_arg() else {
+                        break assigned;
+                    };
+                    unsafe {
+                        write_vfscanf_int(raw_ptr as usize as *mut c_void, val, unsigned, eff_len);
+                    }
+                    assigned += 1;
+                }
+            }
+            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
+                let Some(val) = read_float_token(&mut reader, max_w) else {
+                    break assigned;
+                };
+                if !suppress {
+                    let Some(raw_ptr) = next_arg() else {
+                        break assigned;
+                    };
+                    let out = raw_ptr as usize as *mut c_void;
+                    if is_valid_mut_ptr(out) {
+                        unsafe {
+                            if matches!(len_mod, VfScanLength::Long | VfScanLength::LongLong) {
+                                ptr::write_unaligned(out.cast::<f64>(), val);
+                            } else {
+                                ptr::write_unaligned(out.cast::<f32>(), val as f32);
+                            }
+                        }
+                    }
+                    assigned += 1;
+                }
+            }
+            b's' => {
+                let mut token = Vec::new();
+                while token.len() < max_w {
+                    let Some(b) = reader.peek_byte() else {
+                        break;
+                    };
+                    if is_scanf_space(b) {
+                        break;
+                    }
+                    let _ = reader.next_byte();
+                    token.push(b);
+                }
+                if token.is_empty() {
+                    break assigned;
+                }
+                if !suppress {
+                    let Some(raw_ptr) = next_arg() else {
+                        break assigned;
+                    };
+                    let dst = raw_ptr as usize as *mut u8;
+                    let max_copy = if secure_crt {
+                        let Some(cap_raw) = next_arg() else {
+                            break assigned;
+                        };
+                        let cap = (cap_raw as u32) as usize;
+                        if cap == 0 || token.len() >= cap {
+                            break assigned;
+                        }
+                        token.len()
+                    } else {
+                        token.len()
+                    };
+                    if is_valid_mut_ptr(dst) {
+                        unsafe {
+                            ptr::copy_nonoverlapping(token.as_ptr(), dst, max_copy);
+                            *dst.add(max_copy) = 0;
+                        }
+                    }
+                    assigned += 1;
+                }
+            }
+            b'c' => {
+                let count = width.unwrap_or(1);
+                if count == 0 || count > MAX_SCANF_TOKEN_BYTES {
+                    break assigned;
+                }
+                let mut token = Vec::with_capacity(count);
+                while token.len() < count {
+                    let Some(b) = reader.next_byte() else {
+                        break;
+                    };
+                    token.push(b);
+                }
+                if token.len() < count {
+                    reader.unread_slice(&token);
+                    break if assigned == 0 { SCANF_EOF } else { assigned };
+                }
+                if !suppress {
+                    let Some(raw_ptr) = next_arg() else {
+                        break assigned;
+                    };
+                    let dst = raw_ptr as usize as *mut u8;
+                    if secure_crt {
+                        let Some(cap_raw) = next_arg() else {
+                            break assigned;
+                        };
+                        let cap = (cap_raw as u32) as usize;
+                        if cap < count {
+                            break assigned;
+                        }
+                    }
+                    if is_valid_mut_ptr(dst) {
+                        unsafe {
+                            ptr::copy_nonoverlapping(token.as_ptr(), dst, count);
+                        }
+                    }
+                    assigned += 1;
+                }
+            }
+            b'[' => {
+                let Some((negate, table, next_fi)) =
+                    super::godot_batch4::match_scanset(fmt_bytes, fi)
+                else {
+                    break assigned;
+                };
+                fi = next_fi;
+                let mut token = Vec::new();
+                while token.len() < max_w {
+                    let Some(b) = reader.peek_byte() else {
+                        break;
+                    };
+                    let in_set = table[usize::from(b)];
+                    let ok = if negate { !in_set } else { in_set };
+                    if !ok {
+                        break;
+                    }
+                    let _ = reader.next_byte();
+                    token.push(b);
+                }
+                if token.is_empty() {
+                    break assigned;
+                }
+                if !suppress {
+                    let Some(raw_ptr) = next_arg() else {
+                        break assigned;
+                    };
+                    let dst = raw_ptr as usize as *mut u8;
+                    let max_copy = if secure_crt {
+                        let Some(cap_raw) = next_arg() else {
+                            break assigned;
+                        };
+                        let cap = (cap_raw as u32) as usize;
+                        if cap == 0 || token.len() >= cap {
+                            break assigned;
+                        }
+                        token.len()
+                    } else {
+                        token.len()
+                    };
+                    if is_valid_mut_ptr(dst) {
+                        unsafe {
+                            ptr::copy_nonoverlapping(token.as_ptr(), dst, max_copy);
+                            *dst.add(max_copy) = 0;
+                        }
+                    }
+                    assigned += 1;
+                }
+            }
+            _ => break assigned,
+        }
+    };
+
+    reader.finish();
+    result
+}
+
+unsafe fn read_cstr_bytes_bounded<'a>(ptr: *const u8, max_bytes: usize) -> Option<&'a [u8]> {
+    if !is_valid_ptr(ptr) {
+        return None;
+    }
+    let mut len = 0usize;
+    while len < max_bytes {
+        let b = unsafe { ptr::read(ptr.add(len)) };
+        if b == 0 {
+            return Some(unsafe { std::slice::from_raw_parts(ptr, len) });
+        }
+        len += 1;
+    }
+    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+b8_abi_fn!(pub hle_stdio_common_vfscanf(
+    options: u64,
+    stream: *mut c_void,
+    format: *const u8,
+    _locale: *mut c_void,
+    arg_list: *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(stream) || !is_valid_ptr(format) {
+        return SCANF_EOF;
+    }
+    let slots = arg_list as *const u64;
+    let mut arg_idx = 0usize;
+    unsafe {
+        vfscanf_core(options, stream, format, || {
+            if !is_valid_ptr(slots) {
+                return None;
+            }
+            let val = ptr::read_unaligned(slots.add(arg_idx));
+            arg_idx += 1;
+            Some(val)
+        })
+    }
 });
 
 b8_abi_fn!(pub hle_wcstoui64(nptr: *const u16, endptr: *mut *mut u16, base: i32) -> u64 {
@@ -1063,7 +1877,7 @@ mod tests {
                     ptr::null_mut(),
                     ptr::null_mut()
                 ),
-                0
+                SCANF_EOF
             );
 
             // _wcstoui64 parsing
@@ -1521,6 +2335,249 @@ mod tests {
                 0
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vfscanf_parses_ncnn_param_and_standard_specifiers() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let dir = std::env::temp_dir().join(format!(
+            "al_entry858_vfscanf_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let vfs = std::sync::Arc::new(crate::vfs::VfsRouter::new(std::sync::Arc::new(
+            std::sync::atomic::AtomicU64::new(0x5200_0000),
+        )));
+        vfs.mount_root("C:\\", &dir).expect("mount C:");
+        super::super::default_os_ext().crt_gdi.attach_vfs(vfs);
+
+        let open_temp = |name: &str, body: &[u8]| -> *mut c_void {
+            let host = dir.join(name);
+            std::fs::write(&host, body).expect("write fixture");
+            let gpath = format!("C:\\{name}\0");
+            let mode = b"rb\0";
+            let mut fp: *mut c_void = ptr::null_mut();
+            let rc = unsafe {
+                super::super::crt_gdi_ext::hle_crt_fopen_s(&mut fp, gpath.as_ptr(), mode.as_ptr())
+            };
+            assert_eq!(rc, 0, "fopen_s failed for {name}");
+            assert!(!fp.is_null());
+            fp
+        };
+
+        let call_vfscanf = |opts: u64, fp: *mut c_void, fmt: &[u8], args: &mut [u64]| -> i32 {
+            unsafe {
+                hle_stdio_common_vfscanf(
+                    opts,
+                    fp,
+                    fmt.as_ptr(),
+                    ptr::null_mut(),
+                    args.as_mut_ptr().cast::<c_void>(),
+                )
+            }
+        };
+
+        // 1. Real ncnn .param sequential parsing
+        let param_body =
+            b"7767517\n2 2\nInput data 0 1 data 0=4 1=4 2=1\nReLU relu1 1 1 data relu1\n";
+        let fp = open_temp("tiny.param", param_body);
+        let mut magic = 0i32;
+        assert_eq!(
+            call_vfscanf(0, fp, b"%d\0", &mut [&raw mut magic as u64]),
+            1
+        );
+        assert_eq!(magic, 7767517);
+
+        let (mut lc, mut bc) = (0i32, 0i32);
+        assert_eq!(
+            call_vfscanf(
+                0,
+                fp,
+                b"%d %d\0",
+                &mut [&raw mut lc as u64, &raw mut bc as u64]
+            ),
+            2
+        );
+        assert_eq!((lc, bc), (2, 2));
+
+        let mut ltype = [0u8; 64];
+        let mut lname = [0u8; 64];
+        let (mut nbot, mut ntop) = (0i32, 0i32);
+        let mut blob = [0u8; 64];
+        assert_eq!(
+            call_vfscanf(
+                0,
+                fp,
+                b"%63s %63s %d %d %63s\0",
+                &mut [
+                    ltype.as_mut_ptr() as u64,
+                    lname.as_mut_ptr() as u64,
+                    &raw mut nbot as u64,
+                    &raw mut ntop as u64,
+                    blob.as_mut_ptr() as u64,
+                ]
+            ),
+            5
+        );
+        assert_eq!(&ltype[..5], b"Input");
+        assert_eq!(&lname[..4], b"data");
+        assert_eq!((nbot, ntop), (0, 1));
+        assert_eq!(&blob[..4], b"data");
+
+        let (mut k0, mut v0) = (-1i32, -1i32);
+        assert_eq!(
+            call_vfscanf(
+                0,
+                fp,
+                b"%d=%d\0",
+                &mut [&raw mut k0 as u64, &raw mut v0 as u64]
+            ),
+            2
+        );
+        assert_eq!((k0, v0), (0, 4));
+        super::super::default_os_ext()
+            .crt_gdi
+            .close_standalone_stream(fp);
+
+        // 2. Integer bases, lengths, suppression, %n, literals, and floats
+        let fp2 = open_temp(
+            "specs.txt",
+            b"-42 0x1A 077 255 FF 1234567890123 3.5 2.5e-2 -1.25e+3 skipme 7 100%\n",
+        );
+        let mut d_val = 0i32;
+        let mut i_hex = 0i32;
+        let mut i_oct = 0i32;
+        let mut u_val = 0u32;
+        let mut x_val = 0u32;
+        let mut ll_val = 0i64;
+        let mut f_val = 0.0f32;
+        let mut g_val = 0.0f64;
+        let mut e_val = 0.0f64;
+        let mut hd_val = 0i16;
+        let mut h_pct = 0u32;
+        let mut n_pos = 0i32;
+        let matched = call_vfscanf(
+            0,
+            fp2,
+            b"%d %i %o %u %X %lld %f %lg %le %*s %hd %u%%%n\0",
+            &mut [
+                &raw mut d_val as u64,
+                &raw mut i_hex as u64,
+                &raw mut i_oct as u64,
+                &raw mut u_val as u64,
+                &raw mut x_val as u64,
+                &raw mut ll_val as u64,
+                &raw mut f_val as u64,
+                &raw mut g_val as u64,
+                &raw mut e_val as u64,
+                &raw mut hd_val as u64,
+                &raw mut h_pct as u64,
+                &raw mut n_pos as u64,
+            ],
+        );
+        assert_eq!(matched, 11);
+        assert_eq!(d_val, -42);
+        assert_eq!(i_hex, 0x1A);
+        assert_eq!(i_oct, 0o77);
+        assert_eq!(u_val, 255);
+        assert_eq!(x_val, 0xFF);
+        assert_eq!(ll_val, 1_234_567_890_123);
+        assert!((f_val - 3.5).abs() < 1e-6);
+        assert!((g_val - 0.025).abs() < 1e-12);
+        assert!((e_val - (-1250.0)).abs() < 1e-9);
+        assert_eq!(hd_val, 7);
+        assert_eq!(h_pct, 100);
+        assert!(n_pos > 0);
+        super::super::default_os_ext()
+            .crt_gdi
+            .close_standalone_stream(fp2);
+
+        // 3. Width limits, %c, %[...], %zu, %ld, %hhd, and SECURECRT buffer sizes
+        let fp3 = open_temp("width.txt", b"abcdef XY,42 99 -5");
+        let mut s4 = [0u8; 8];
+        let mut c2 = [0u8; 2];
+        let mut scan = [0u8; 8];
+        let mut zu_val = 0usize;
+        let mut ld_val = 0i32;
+        let mut hhd_val = 0i8;
+        assert_eq!(
+            call_vfscanf(
+                0,
+                fp3,
+                b"%4s %2c%[^,],%zu %ld %hhd\0",
+                &mut [
+                    s4.as_mut_ptr() as u64,
+                    c2.as_mut_ptr() as u64,
+                    scan.as_mut_ptr() as u64,
+                    &raw mut zu_val as u64,
+                    &raw mut ld_val as u64,
+                    &raw mut hhd_val as u64,
+                ]
+            ),
+            6
+        );
+        assert_eq!(&s4[..5], b"abcd\0");
+        assert_eq!(&c2, b"ef");
+        assert_eq!(&scan[..4], b" XY\0");
+        assert_eq!(zu_val, 42);
+        assert_eq!(ld_val, 99);
+        assert_eq!(hhd_val, -5);
+        super::super::default_os_ext()
+            .crt_gdi
+            .close_standalone_stream(fp3);
+
+        // 4. EOF, mismatch rewind, and SECURECRT clamping
+        let fp_empty = open_temp("empty.txt", b"");
+        let mut dummy = 0i32;
+        assert_eq!(
+            call_vfscanf(0, fp_empty, b"%d\0", &mut [&raw mut dummy as u64]),
+            SCANF_EOF
+        );
+        super::super::default_os_ext()
+            .crt_gdi
+            .close_standalone_stream(fp_empty);
+
+        let fp_mis = open_temp("mis.txt", b"hello");
+        assert_eq!(
+            call_vfscanf(0, fp_mis, b"%d\0", &mut [&raw mut dummy as u64]),
+            0
+        );
+        let mut word = [0u8; 16];
+        assert_eq!(
+            call_vfscanf(
+                SCANF_OPT_SECURECRT,
+                fp_mis,
+                b"%s\0",
+                &mut [word.as_mut_ptr() as u64, 16]
+            ),
+            1
+        );
+        assert_eq!(&word[..6], b"hello\0");
+        // Secure CRT rejects buffer that is too small without overflowing
+        let fp_too_small = open_temp("small.txt", b"overflow");
+        let mut tiny = [0xCCu8; 4];
+        assert_eq!(
+            call_vfscanf(
+                SCANF_OPT_SECURECRT,
+                fp_too_small,
+                b"%s\0",
+                &mut [tiny.as_mut_ptr() as u64, 4]
+            ),
+            0
+        );
+        assert_eq!(tiny, [0xCC; 4]);
+        super::super::default_os_ext()
+            .crt_gdi
+            .close_standalone_stream(fp_mis);
+        super::super::default_os_ext()
+            .crt_gdi
+            .close_standalone_stream(fp_too_small);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
