@@ -14270,3 +14270,269 @@ fn entry717_begin_paint_populates_rc_paint_and_set_window_pos_updates_dialog_con
 
     let _ = fs::remove_dir_all(&vfs_dir);
 }
+
+#[test]
+fn entry894_comctl32_statusbar_listview_hardening_and_1mib_fuzz() {
+    let vfs_dir = std::env::temp_dir().join(format!("al_entry894_comctl_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&vfs_dir);
+    fs::create_dir_all(&vfs_dir).unwrap();
+
+    let env = build_unit_test_exec_env(&vfs_dir);
+
+    let sb_hwnd = env
+        .windows
+        .create_window_for_class(
+            true,
+            true,
+            CreateWindowDesc {
+                ex_style: 0,
+                class_name: "msctls_statusbar32".to_owned(),
+                title: String::new(),
+                style: 0x5000_0000,
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 24,
+            },
+            &env.recorder,
+        )
+        .unwrap();
+
+    let lv_hwnd = env
+        .windows
+        .create_window_for_class(
+            true,
+            true,
+            CreateWindowDesc {
+                ex_style: 0,
+                class_name: "SysListView32".to_owned(),
+                title: String::new(),
+                style: 0x5000_1001, // LVS_OWNERDATA | LVS_REPORT
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 200,
+            },
+            &env.recorder,
+        )
+        .unwrap();
+
+    unsafe {
+        // 1. StatusBar must reject non-canonical high lparam pointers without crashing.
+        let bogus_lparams: &[i64] = &[
+            0,
+            0x10,
+            -1,
+            i64::MIN,
+            0x0001_0000_0000_0000,
+            0x7FFF_FFFF_FFFF_FFFF,
+        ];
+        for &bad_lp in bogus_lparams {
+            let _ = dispatch_builtin_control_message(
+                &env,
+                sb_hwnd as usize as *mut c_void,
+                0x0404, // SB_SETPARTS
+                4,
+                bad_lp,
+                true,
+            );
+            let _ = dispatch_builtin_control_message(
+                &env,
+                sb_hwnd as usize as *mut c_void,
+                0x0406, // SB_GETPARTS
+                4,
+                bad_lp,
+                true,
+            );
+            let _ = dispatch_builtin_control_message(
+                &env,
+                sb_hwnd as usize as *mut c_void,
+                0x0407, // SB_GETBORDERS
+                0,
+                bad_lp,
+                true,
+            );
+            let _ = dispatch_builtin_control_message(
+                &env,
+                sb_hwnd as usize as *mut c_void,
+                0x040A, // SB_GETRECT
+                0,
+                bad_lp,
+                true,
+            );
+            // SBT_OWNERDRAW (0x1000): lparam is a cookie, never dereferenced as string.
+            let _ = dispatch_builtin_control_message(
+                &env,
+                sb_hwnd as usize as *mut c_void,
+                0x040B, // SB_SETTEXTW
+                0x1000,
+                0x123456,
+                true,
+            );
+        }
+
+        // 2. Virtual ListView with 1_000_000 items: LVM_GETNEXTITEM must be O(item_states.len()),
+        // not a 1_000_000-iteration linear scan under mutex.
+        assert_eq!(
+            dispatch_builtin_control_message(
+                &env,
+                lv_hwnd as usize as *mut c_void,
+                0x102F, // LVM_SETITEMCOUNT
+                1_000_000,
+                0,
+                true,
+            ),
+            1
+        );
+        let mut lvi = [0u8; 64];
+        ptr::write_unaligned(lvi.as_mut_ptr().add(12).cast::<u32>(), 0x0002); // LVIS_SELECTED
+        ptr::write_unaligned(lvi.as_mut_ptr().add(16).cast::<u32>(), 0x0002);
+        assert_eq!(
+            dispatch_builtin_control_message(
+                &env,
+                lv_hwnd as usize as *mut c_void,
+                0x102B, // LVM_SETITEMSTATE
+                999_999,
+                lvi.as_ptr() as usize as i64,
+                true,
+            ),
+            1
+        );
+        assert_eq!(
+            dispatch_builtin_control_message(
+                &env,
+                lv_hwnd as usize as *mut c_void,
+                0x100C, // LVM_GETNEXTITEM
+                u64::MAX,
+                0x0002, // LVNI_SELECTED
+                true,
+            ),
+            999_999
+        );
+        // Clearing state to 0 must evict the entry from item_states.
+        ptr::write_unaligned(lvi.as_mut_ptr().add(12).cast::<u32>(), 0);
+        assert_eq!(
+            dispatch_builtin_control_message(
+                &env,
+                lv_hwnd as usize as *mut c_void,
+                0x102B,
+                999_999,
+                lvi.as_ptr() as usize as i64,
+                true,
+            ),
+            1
+        );
+        assert_eq!(
+            dispatch_builtin_control_message(
+                &env,
+                lv_hwnd as usize as *mut c_void,
+                0x100C,
+                u64::MAX,
+                0x0002,
+                true,
+            ),
+            -1
+        );
+    }
+
+    // 3. 1,000-case COMCTL32 StatusBar + ListView fuzz on a tight 1 MiB stack.
+    let env_fuzz = Arc::clone(&env);
+    std::thread::Builder::new()
+        .name("entry894-comctl-fuzz".to_owned())
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            let mut x = 0xE894_1020_C0C1_3232u64;
+            let mut next = || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
+            };
+            let sb_msgs: &[u32] = &[
+                0x0401, 0x0402, 0x0403, 0x0404, 0x0406, 0x0407, 0x040A, 0x040B, 0x040C, 0x040D,
+            ];
+            let lv_msgs: &[u32] = &[
+                0x1005, 0x1006, 0x1007, 0x1008, 0x1009, 0x100C, 0x101B, 0x101C, 0x102B, 0x102C,
+                0x102D, 0x102E, 0x102F, 0x104B, 0x104C, 0x104D, 0x1073, 0x1074,
+            ];
+            let bogus_lps: &[i64] = &[0, 0x100, -1, i64::MIN, 0x0001_0000_0000_0000, i64::MAX];
+            let mut scratch_text_w = [b'O' as u16, b'K' as u16, 0u16];
+            let mut scratch_buf_w = [0u16; 32];
+            let mut scratch_parts = [0i32; 32];
+            scratch_parts[0] = 100;
+            scratch_parts[1] = 200;
+            scratch_parts[2] = 300;
+            scratch_parts[3] = -1;
+            let mut scratch_lv = [0u8; 64];
+
+            for i in 0..1_000usize {
+                let is_sb = (i & 1) == 0;
+                unsafe {
+                    if is_sb {
+                        let msg = sb_msgs[(next() as usize) % sb_msgs.len()];
+                        let wp = next();
+                        let lp = match (next() as usize) % 4 {
+                            0 => bogus_lps[(next() as usize) % bogus_lps.len()],
+                            1 => scratch_text_w.as_mut_ptr() as usize as i64,
+                            2 => scratch_buf_w.as_mut_ptr() as usize as i64,
+                            _ => scratch_parts.as_mut_ptr() as usize as i64,
+                        };
+                        let _ = dispatch_builtin_control_message(
+                            &env_fuzz,
+                            sb_hwnd as usize as *mut c_void,
+                            msg,
+                            wp,
+                            lp,
+                            (next() & 1) != 0,
+                        );
+                    } else {
+                        let msg = lv_msgs[(next() as usize) % lv_msgs.len()];
+                        let wp = next();
+                        let lp = if (next() & 1) == 0 {
+                            bogus_lps[(next() as usize) % bogus_lps.len()]
+                        } else {
+                            ptr::write_unaligned(
+                                scratch_lv.as_mut_ptr().cast::<u32>(),
+                                (next() & 0xF) as u32,
+                            );
+                            ptr::write_unaligned(
+                                scratch_lv.as_mut_ptr().add(4).cast::<i32>(),
+                                (next() % 16) as i32,
+                            );
+                            ptr::write_unaligned(
+                                scratch_lv.as_mut_ptr().add(8).cast::<i32>(),
+                                (next() % 8) as i32,
+                            );
+                            ptr::write_unaligned(
+                                scratch_lv.as_mut_ptr().add(12).cast::<u32>(),
+                                (next() & 0xF) as u32,
+                            );
+                            ptr::write_unaligned(
+                                scratch_lv.as_mut_ptr().add(16).cast::<u32>(),
+                                (next() & 0xF) as u32,
+                            );
+                            ptr::write_unaligned(
+                                scratch_lv.as_mut_ptr().add(24).cast::<usize>(),
+                                scratch_buf_w.as_mut_ptr() as usize,
+                            );
+                            ptr::write_unaligned(scratch_lv.as_mut_ptr().add(32).cast::<i32>(), 16);
+                            scratch_lv.as_mut_ptr() as usize as i64
+                        };
+                        let _ = dispatch_builtin_control_message(
+                            &env_fuzz,
+                            lv_hwnd as usize as *mut c_void,
+                            msg,
+                            wp,
+                            lp,
+                            (next() & 1) != 0,
+                        );
+                    }
+                }
+            }
+        })
+        .expect("spawn comctl fuzz thread")
+        .join()
+        .expect("comctl fuzz thread panicked");
+
+    let _ = fs::remove_dir_all(&vfs_dir);
+}

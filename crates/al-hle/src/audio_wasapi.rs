@@ -410,7 +410,12 @@ impl ParsedWaveFormat {
 /// If `ptr` is non-null and >= `0x10000`, it must point to a readable `WAVEFORMATEX`
 /// (and, when `wFormatTag == 0xFFFE` and `cbSize >= 22`, a readable `WAVEFORMATEXTENSIBLE`).
 pub unsafe fn parse_wave_format_ex(ptr: *const c_void) -> Result<ParsedWaveFormat, String> {
-    if ptr.is_null() || (ptr as usize) < 0x10000 {
+    let addr = ptr as usize;
+    #[cfg(target_arch = "x86_64")]
+    const MAX_CANONICAL_USER_PTR: usize = 0x0000_7FFF_FFFF_FFFF;
+    #[cfg(not(target_arch = "x86_64"))]
+    const MAX_CANONICAL_USER_PTR: usize = usize::MAX;
+    if ptr.is_null() || !(0x10000..=MAX_CANONICAL_USER_PTR).contains(&addr) {
         return Err("null or invalid WAVEFORMATEX pointer".to_owned());
     }
     let bytes = ptr.cast::<u8>();
@@ -1231,14 +1236,21 @@ pub mod guest_wasapi {
 
     const COM_MAGIC: u32 = 0x5741_5341; // "WASA"
 
+    #[cfg(target_arch = "x86_64")]
+    const MAX_VALID_USER_PTR: usize = 0x0000_7FFF_FFFF_FFFF;
+    #[cfg(not(target_arch = "x86_64"))]
+    const MAX_VALID_USER_PTR: usize = usize::MAX;
+
     #[inline]
     fn valid_ptr<T>(p: *const T) -> bool {
-        !p.is_null() && (p as usize) >= 0x10000
+        let addr = p as usize;
+        !p.is_null() && (0x10000..=MAX_VALID_USER_PTR).contains(&addr)
     }
 
     #[inline]
     fn valid_mut_ptr<T>(p: *mut T) -> bool {
-        !p.is_null() && (p as usize) >= 0x10000
+        let addr = p as usize;
+        !p.is_null() && (0x10000..=MAX_VALID_USER_PTR).contains(&addr)
     }
 
     #[derive(Clone, Copy)]
@@ -1364,18 +1376,31 @@ pub mod guest_wasapi {
                 self.buffer_frames_native.load(Ordering::Acquire).max(1),
             );
             let in_frames = stereo_48k.len() / WASAPI_CHANNELS;
-            if in_frames == 0 {
+            if in_frames == 0
+                || fmt.sample_rate_hz == 0
+                || fmt.channels == 0
+                || fmt.block_align == 0
+            {
                 return;
             }
-            let out_frames = ((in_frames as u64 * u64::from(fmt.sample_rate_hz)
-                + u64::from(WASAPI_SAMPLE_RATE_HZ) / 2)
-                / u64::from(WASAPI_SAMPLE_RATE_HZ)) as usize;
+            let out_frames_u128 = (in_frames as u128 * u128::from(fmt.sample_rate_hz)
+                + u128::from(WASAPI_SAMPLE_RATE_HZ) / 2)
+                / u128::from(WASAPI_SAMPLE_RATE_HZ);
+            let out_frames = usize::try_from(out_frames_u128)
+                .unwrap_or(super::MAX_RESAMPLED_STEREO_FRAMES)
+                .min(super::MAX_RESAMPLED_STEREO_FRAMES);
             if out_frames == 0 {
                 return;
             }
             let step = f64::from(WASAPI_SAMPLE_RATE_HZ) / f64::from(fmt.sample_rate_hz);
+            if !step.is_finite() || step <= 0.0 {
+                return;
+            }
             let last = in_frames - 1;
-            let mut interleaved = Vec::with_capacity(out_frames * usize::from(fmt.channels));
+            let Some(interleaved_cap) = out_frames.checked_mul(usize::from(fmt.channels)) else {
+                return;
+            };
+            let mut interleaved = Vec::with_capacity(interleaved_cap);
             for i in 0..out_frames {
                 let pos = i as f64 * step;
                 let a = (pos as usize).min(last);
@@ -1427,7 +1452,10 @@ pub mod guest_wasapi {
                 }
             }
             let frame_bytes = usize::from(fmt.block_align);
-            if bytes.len() < out_frames * frame_bytes {
+            let Some(expected_bytes) = out_frames.checked_mul(frame_bytes) else {
+                return;
+            };
+            if expected_bytes == 0 || bytes.len() < expected_bytes {
                 return;
             }
             let mut new_packets = Vec::new();
@@ -2417,6 +2445,14 @@ pub mod guest_wasapi {
         if core.outstanding_frames.load(Ordering::Acquire) != 0 {
             return AUDCLNT_E_BUFFER_OPERATION_PENDING;
         }
+        if core
+            .capture_acquired
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        {
+            return AUDCLNT_E_BUFFER_OPERATION_PENDING;
+        }
         let mut q = core
             .queue
             .0
@@ -2557,7 +2593,11 @@ pub mod guest_wasapi {
             .format
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let bytes_needed = (num_frames_requested as usize) * usize::from(fmt.block_align);
+        let Some(bytes_needed) =
+            (num_frames_requested as usize).checked_mul(usize::from(fmt.block_align))
+        else {
+            return AUDCLNT_E_BUFFER_TOO_LARGE;
+        };
         let mut staging = core
             .staging_buf
             .lock()
@@ -2607,11 +2647,20 @@ pub mod guest_wasapi {
                     .min(MAX_BUFFER_FRAMES);
                 stereo_48k.resize(out_frames * WASAPI_CHANNELS, 0.0);
             } else {
-                let byte_len = (num_frames_written as usize) * usize::from(fmt.block_align);
+                let Some(byte_len) =
+                    (num_frames_written as usize).checked_mul(usize::from(fmt.block_align))
+                else {
+                    core.outstanding_frames.store(0, Ordering::Release);
+                    return E_INVALIDARG;
+                };
                 let staging = core
                     .staging_buf
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if byte_len > staging.len() {
+                    core.outstanding_frames.store(0, Ordering::Release);
+                    return E_INVALIDARG;
+                }
                 let mut decoded = Vec::new();
                 if decode_pcm_to_f32(
                     &staging[..byte_len],
@@ -2713,9 +2762,9 @@ pub mod guest_wasapi {
             return E_POINTER;
         }
         unsafe {
-            *pp_data = ptr::null_mut();
-            *p_num_frames_to_read = 0;
-            *pdw_flags = 0;
+            ptr::write_unaligned(pp_data, ptr::null_mut());
+            ptr::write_unaligned(p_num_frames_to_read, 0);
+            ptr::write_unaligned(pdw_flags, 0);
         }
         let Some(obj) = (unsafe { WasapiComObj::from_ptr(this) }) else {
             return E_INVALIDARG;
@@ -2748,14 +2797,14 @@ pub mod guest_wasapi {
         let flags = packet.flags;
         let device_position = packet.device_position;
         unsafe {
-            *pp_data = packet.bytes.as_mut_ptr();
-            *p_num_frames_to_read = frames;
-            *pdw_flags = flags;
+            ptr::write_unaligned(pp_data, packet.bytes.as_mut_ptr());
+            ptr::write_unaligned(p_num_frames_to_read, frames);
+            ptr::write_unaligned(pdw_flags, flags);
             if valid_mut_ptr(pu64_device_position) {
-                *pu64_device_position = device_position;
+                ptr::write_unaligned(pu64_device_position, device_position);
             }
             if valid_mut_ptr(pu64_qpc_position) {
-                *pu64_qpc_position = 0;
+                ptr::write_unaligned(pu64_qpc_position, 0);
             }
         }
         *acquired = Some(packet);
@@ -2824,7 +2873,10 @@ pub mod guest_wasapi {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         unsafe {
-            *p_num_frames_in_next_packet = ring.front().map_or(0, |p| p.frames);
+            ptr::write_unaligned(
+                p_num_frames_in_next_packet,
+                ring.front().map_or(0, |p| p.frames),
+            );
         }
         S_OK
     }
@@ -3478,14 +3530,21 @@ pub mod winmm_waveout {
         REG.get_or_init(|| Mutex::new(BTreeMap::new()))
     }
 
+    #[cfg(target_arch = "x86_64")]
+    const MAX_VALID_USER_PTR: usize = 0x0000_7FFF_FFFF_FFFF;
+    #[cfg(not(target_arch = "x86_64"))]
+    const MAX_VALID_USER_PTR: usize = usize::MAX;
+
     #[inline]
     fn valid_ptr<T>(p: *const T) -> bool {
-        !p.is_null() && (p as usize) >= 0x10000
+        let addr = p as usize;
+        !p.is_null() && (0x10000..=MAX_VALID_USER_PTR).contains(&addr)
     }
 
     #[inline]
     fn valid_mut_ptr<T>(p: *mut T) -> bool {
-        !p.is_null() && (p as usize) >= 0x10000
+        let addr = p as usize;
+        !p.is_null() && (0x10000..=MAX_VALID_USER_PTR).contains(&addr)
     }
 
     /// Returns the number of waveform-audio output devices (`1` default output device).

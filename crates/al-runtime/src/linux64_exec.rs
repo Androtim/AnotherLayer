@@ -16688,7 +16688,12 @@ unsafe fn dispatch_builtin_control_message(
                     // SBT_* drawing flags are packed in the high byte of the low word
                     // (bits 8..15). The high word of wParam is ignored by Win32.
                     let flags = (wparam & 0xFF00) as u16;
-                    let text = read_str(lparam as usize, is_w);
+                    // SBT_OWNERDRAW (0x1000): lParam is an app-defined value, not a string pointer.
+                    let text = if (flags & 0x1000) != 0 {
+                        String::new()
+                    } else {
+                        read_str(lparam as usize, is_w)
+                    };
                     let mut map = linux_statusbar_states()
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -16756,9 +16761,15 @@ unsafe fn dispatch_builtin_control_message(
                 if cl.contains("statusbar") {
                     let count = (wparam as usize).min(32);
                     let mut rights = Vec::with_capacity(count);
-                    if lparam >= 0x10000 && count > 0 {
+                    let raw = lparam as usize;
+                    let ptr_ok = raw >= 0x10000
+                        && raw != usize::MAX
+                        && raw
+                            .checked_add(count * 4)
+                            .is_some_and(|end| end <= 0x0000_7FFF_FFFF_FFFF);
+                    if ptr_ok && count > 0 {
                         for i in 0..count {
-                            let val = ptr::read_unaligned((lparam as usize + i * 4) as *const i32);
+                            let val = ptr::read_unaligned((raw + i * 4) as *const i32);
                             rights.push(val);
                         }
                     }
@@ -16785,22 +16796,30 @@ unsafe fn dispatch_builtin_control_message(
                     let map = linux_statusbar_states()
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let raw = lparam as usize;
                     if let Some(entry) = map.get(&h) {
                         if !entry.rights.is_empty() {
                             let n = (wparam as usize).min(entry.rights.len());
-                            if lparam >= 0x10000 {
+                            let ptr_ok = raw >= 0x10000
+                                && raw != usize::MAX
+                                && raw
+                                    .checked_add(n * 4)
+                                    .is_some_and(|end| end <= 0x0000_7FFF_FFFF_FFFF);
+                            if ptr_ok {
                                 for (i, &right) in entry.rights.iter().enumerate().take(n) {
-                                    ptr::write_unaligned(
-                                        (lparam as usize + i * 4) as *mut i32,
-                                        right,
-                                    );
+                                    ptr::write_unaligned((raw + i * 4) as *mut i32, right);
                                 }
                             }
                             return entry.rights.len() as isize;
                         }
                     }
-                    if lparam >= 0x10000 {
-                        ptr::write_unaligned(lparam as usize as *mut i32, -1);
+                    if raw >= 0x10000
+                        && raw != usize::MAX
+                        && raw
+                            .checked_add(4)
+                            .is_some_and(|end| end <= 0x0000_7FFF_FFFF_FFFF)
+                    {
+                        ptr::write_unaligned(raw as *mut i32, -1);
                     }
                     return 1;
                 }
@@ -16809,8 +16828,15 @@ unsafe fn dispatch_builtin_control_message(
         0x0407 => {
             // SB_GETBORDERS
             if let Some(st) = env.windows.window_state(h) {
-                if st.class_name.to_ascii_lowercase().contains("statusbar") && lparam >= 0x10000 {
-                    ptr::write_unaligned(lparam as usize as *mut [i32; 3], [0, 0, 2]);
+                let raw = lparam as usize;
+                if st.class_name.to_ascii_lowercase().contains("statusbar")
+                    && raw >= 0x10000
+                    && raw != usize::MAX
+                    && raw
+                        .checked_add(12)
+                        .is_some_and(|end| end <= 0x0000_7FFF_FFFF_FFFF)
+                {
+                    ptr::write_unaligned(raw as *mut [i32; 3], [0, 0, 2]);
                     return 1;
                 }
             }
@@ -16822,9 +16848,16 @@ unsafe fn dispatch_builtin_control_message(
                 if cl.contains("rebarwindow") {
                     return 1;
                 }
-                if cl.contains("statusbar") && lparam >= 0x10000 {
+                let raw = lparam as usize;
+                if cl.contains("statusbar")
+                    && raw >= 0x10000
+                    && raw != usize::MAX
+                    && raw
+                        .checked_add(16)
+                        .is_some_and(|end| end <= 0x0000_7FFF_FFFF_FFFF)
+                {
                     ptr::write_unaligned(
-                        lparam as usize as *mut [i32; 4],
+                        raw as *mut [i32; 4],
                         [0, 0, st.width.max(120) as i32, 22],
                     );
                     return 1;
@@ -17312,8 +17345,14 @@ unsafe fn dispatch_builtin_control_message(
                             let lv = map.entry(h).or_default();
                             if (mask & 0x0008) != 0 {
                                 let cur = lv.item_states.get(&idx).copied().unwrap_or(0);
-                                lv.item_states
-                                    .insert(idx, (cur & !state_mask) | (state & state_mask));
+                                let next = (cur & !state_mask) | (state & state_mask);
+                                if next == 0 {
+                                    lv.item_states.remove(&idx);
+                                } else if lv.item_states.contains_key(&idx)
+                                    || lv.item_states.len() < 4096
+                                {
+                                    lv.item_states.insert(idx, next);
+                                }
                             }
                             if (mask & 0x0004) != 0 && idx < lv.item_params.len() {
                                 lv.item_params[idx] = item_param;
@@ -17391,8 +17430,9 @@ unsafe fn dispatch_builtin_control_message(
                     lv.item_params
                         .insert(idx, if (mask & 0x0004) != 0 { item_param } else { 0 });
                     lv.item_cb_flags.insert(idx, is_text_cb);
+                    return idx as isize;
                 }
-                return idx as isize;
+                return -1;
             }
             return -1;
         }
@@ -17474,11 +17514,16 @@ unsafe fn dispatch_builtin_control_message(
                         if want_state == 0 {
                             return if start < count { start as isize } else { -1 };
                         }
-                        for idx in start..count {
-                            let s = lv.item_states.get(&idx).copied().unwrap_or(0);
-                            if (s & want_state) == want_state {
-                                return idx as isize;
-                            }
+                        if let Some(found) = lv
+                            .item_states
+                            .iter()
+                            .filter(|(&idx, &s)| {
+                                idx >= start && idx < count && (s & want_state) == want_state
+                            })
+                            .map(|(&idx, _)| idx)
+                            .min()
+                        {
+                            return found as isize;
                         }
                     }
                     return -1;
@@ -17565,8 +17610,9 @@ unsafe fn dispatch_builtin_control_message(
                 let idx = (wparam as usize).min(lv.columns.len());
                 if lv.columns.len() < 64 {
                     lv.columns.insert(idx, (cx, title));
+                    return idx as isize;
                 }
-                return idx as isize;
+                return -1;
             }
             return -1;
         }
@@ -17616,14 +17662,22 @@ unsafe fn dispatch_builtin_control_message(
                     .min(4096);
                     for idx in 0..count {
                         let cur = lv.item_states.get(&idx).copied().unwrap_or(0);
-                        lv.item_states
-                            .insert(idx, (cur & !state_mask) | (state & state_mask));
+                        let next = (cur & !state_mask) | (state & state_mask);
+                        if next == 0 {
+                            lv.item_states.remove(&idx);
+                        } else if lv.item_states.contains_key(&idx) || lv.item_states.len() < 4096 {
+                            lv.item_states.insert(idx, next);
+                        }
                     }
                 } else {
                     let idx = target as usize;
                     let cur = lv.item_states.get(&idx).copied().unwrap_or(0);
-                    lv.item_states
-                        .insert(idx, (cur & !state_mask) | (state & state_mask));
+                    let next = (cur & !state_mask) | (state & state_mask);
+                    if next == 0 {
+                        lv.item_states.remove(&idx);
+                    } else if lv.item_states.contains_key(&idx) || lv.item_states.len() < 4096 {
+                        lv.item_states.insert(idx, next);
+                    }
                 }
                 return 1;
             }

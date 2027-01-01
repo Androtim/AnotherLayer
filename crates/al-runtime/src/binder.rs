@@ -1229,7 +1229,7 @@ mod win64_abi_mem {
     use al_hle::{VfsFileAttributeData, VfsFindData};
 
     const MIN_VALID_USER_ADDR: u64 = 0x1_0000;
-    const MAX_VALID_USER_ADDR: u64 = 0x0100_0000_0000_0000;
+    const MAX_VALID_USER_ADDR: u64 = 0x0000_7FFF_FFFF_FFFF;
 
     #[inline]
     pub fn is_canonical_user_range(ptr_val: u64, len: usize) -> bool {
@@ -1619,7 +1619,7 @@ fn dispatch_iat_call(
                 .sys_services_handle();
             let ticks = sys.query_performance_counter(&env.recorder);
             #[cfg(all(windows, target_arch = "x86_64"))]
-            if arg0 >= 0x10000 {
+            if win64_abi_mem::is_canonical_user_range(arg0, 8) {
                 win64_abi_mem::write_u64(arg0, ticks);
                 return Ok(1);
             }
@@ -1633,7 +1633,7 @@ fn dispatch_iat_call(
                 .sys_services_handle();
             let freq = sys.query_performance_frequency(&env.recorder);
             #[cfg(all(windows, target_arch = "x86_64"))]
-            if arg0 >= 0x10000 {
+            if win64_abi_mem::is_canonical_user_range(arg0, 8) {
                 win64_abi_mem::write_u64(arg0, freq);
                 return Ok(1);
             }
@@ -1651,7 +1651,7 @@ fn dispatch_iat_call(
                 sys.get_system_time_as_file_time(&env.recorder)
             };
             #[cfg(all(windows, target_arch = "x86_64"))]
-            if arg0 >= 0x10000 {
+            if win64_abi_mem::is_canonical_user_range(arg0, 8) {
                 win64_abi_mem::write_u64(arg0, ft);
                 return Ok(0);
             }
@@ -1665,7 +1665,7 @@ fn dispatch_iat_call(
                 .sys_services_handle();
             let cycles = sys.query_thread_cycle_time(arg0, &env.recorder);
             #[cfg(all(windows, target_arch = "x86_64"))]
-            if arg1 >= 0x10000 {
+            if win64_abi_mem::is_canonical_user_range(arg1, 8) {
                 win64_abi_mem::write_u64(arg1, cycles);
                 return Ok(1);
             }

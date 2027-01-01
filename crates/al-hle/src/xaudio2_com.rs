@@ -429,14 +429,19 @@ fn default_output_matrix(src_ch: usize, dst_ch: usize) -> Vec<f32> {
     matrix
 }
 
+/// Anti-OOM upper bound on resampled frames produced by a single voice quantum.
+const MAX_RESAMPLED_FRAMES: usize = 1_048_576;
+
 /// Frame count after a linear sample-rate conversion, rounded to nearest with
-/// a minimum of one frame for non-empty input.
+/// a minimum of one frame for non-empty input and bounded to [`MAX_RESAMPLED_FRAMES`].
 fn resampled_frame_count(frames: usize, dst_sr: u32, src_sr: u32) -> usize {
     if frames == 0 || src_sr == 0 || dst_sr == 0 || dst_sr == src_sr {
-        return frames;
+        return frames.min(MAX_RESAMPLED_FRAMES);
     }
-    let n = (frames as u64 * u64::from(dst_sr) + u64::from(src_sr) / 2) / u64::from(src_sr);
-    n.max(1) as usize
+    let n = (frames as u128 * u128::from(dst_sr) + u128::from(src_sr) / 2) / u128::from(src_sr);
+    usize::try_from(n.max(1))
+        .unwrap_or(MAX_RESAMPLED_FRAMES)
+        .min(MAX_RESAMPLED_FRAMES)
 }
 
 /// Linearly resamples interleaved `f32` frames from `src_sr` to `dst_sr`.
@@ -447,23 +452,40 @@ fn resample_frames(
     src_sr: u32,
     dst_sr: u32,
 ) -> Vec<f32> {
-    let needed = src_frames.saturating_mul(src_ch);
-    if src_sr == dst_sr || src_frames == 0 || src_ch == 0 {
-        return input[..needed.min(input.len())].to_vec();
+    if src_frames == 0 || src_ch == 0 {
+        return Vec::new();
     }
-    let dst_frames = resampled_frame_count(src_frames, dst_sr, src_sr);
+    let avail_frames = (input.len() / src_ch).min(src_frames);
+    if avail_frames == 0 {
+        return Vec::new();
+    }
+    if src_sr == 0 || dst_sr == 0 || src_sr == dst_sr {
+        let needed = avail_frames.saturating_mul(src_ch).min(input.len());
+        return input[..needed]
+            .iter()
+            .copied()
+            .map(sanitize_sample)
+            .collect();
+    }
+    let dst_frames = resampled_frame_count(avail_frames, dst_sr, src_sr);
     let step = f64::from(src_sr) / f64::from(dst_sr);
-    let last = src_frames - 1;
-    let mut out = Vec::with_capacity(dst_frames.saturating_mul(src_ch));
+    if !step.is_finite() || step <= 0.0 {
+        return Vec::new();
+    }
+    let last = avail_frames - 1;
+    let Some(out_cap) = dst_frames.checked_mul(src_ch) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(out_cap);
     for i in 0..dst_frames {
         let pos = i as f64 * step;
         let a = (pos as usize).min(last);
         let b = (a + 1).min(last);
-        let t = (pos - a as f64) as f32;
+        let t = ((pos - a as f64) as f32).clamp(0.0, 1.0);
         for c in 0..src_ch {
-            let s0 = input[a * src_ch + c];
-            let s1 = input[b * src_ch + c];
-            out.push(s0 + (s1 - s0) * t);
+            let s0 = sanitize_sample(input[a * src_ch + c]);
+            let s1 = sanitize_sample(input[b * src_ch + c]);
+            out.push(sanitize_sample(s0 + (s1 - s0) * t));
         }
     }
     out
@@ -1221,11 +1243,17 @@ impl EngineState {
             else {
                 continue;
             };
-            if src_ch == 0 {
+            if src_ch == 0 || src_sr == 0 || !freq_ratio.is_finite() || freq_ratio <= 0.0 {
                 continue;
             }
             let step = (f64::from(src_sr) * f64::from(freq_ratio)) / f64::from(master_sr);
-            let mut rendered = vec![0.0f32; frames * src_ch];
+            if !step.is_finite() || step <= 0.0 {
+                continue;
+            }
+            let Some(rendered_len) = frames.checked_mul(src_ch) else {
+                continue;
+            };
+            let mut rendered = vec![0.0f32; rendered_len];
             let mut events: Vec<PendingVoiceEvent> = Vec::new();
 
             if let Some(src) = self.voices.get_mut(&src_id) {
@@ -1413,17 +1441,24 @@ impl EngineState {
             else {
                 continue;
             };
-            if dst_ch == 0 || dst_sr == 0 || src_sr == 0 || src_frames == 0 {
+            if dst_ch == 0 || dst_sr == 0 || src_sr == 0 || src_ch == 0 || src_frames == 0 {
                 continue;
             }
-            let frames = resampled_frame_count(src_frames, dst_sr, src_sr);
             let resampled = if dst_sr == src_sr {
                 None
             } else {
                 Some(resample_frames(src_buf, src_ch, src_frames, src_sr, dst_sr))
             };
             let src_converted: &[f32] = resampled.as_deref().unwrap_or(src_buf);
-            let mut tmp = vec![0.0f32; frames * dst_ch];
+            let frames =
+                resampled_frame_count(src_frames, dst_sr, src_sr).min(src_converted.len() / src_ch);
+            if frames == 0 {
+                continue;
+            }
+            let Some(tmp_len) = frames.checked_mul(dst_ch) else {
+                continue;
+            };
+            let mut tmp = vec![0.0f32; tmp_len];
             let m_src = send.matrix_src_ch;
             let m_dst = send.matrix_dst_ch;
             let use_custom =

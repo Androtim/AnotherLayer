@@ -458,6 +458,8 @@ fn inspect_plugin_subdir(
 
     let entry_lib_path = Path::new(&manifest.entry_library);
     if manifest.entry_library.contains('\0')
+        || manifest.entry_library.contains('\\')
+        || manifest.entry_library.contains('/')
         || entry_lib_path.is_absolute()
         || has_parent_dir_traversal(entry_lib_path)
         || entry_lib_path.components().any(|c| {
@@ -657,8 +659,26 @@ impl PluginRegistry {
             ));
         }
 
-        // Re-verify library containment, non-symlink status, and size cap right before reading
-        // or dlopen/LoadLibraryW so crafted DiscoveredPlugin values or TOCTOU swaps are blocked.
+        // Re-verify plugin directory and library containment, non-symlink status, and size cap
+        // right before reading or dlopen/LoadLibraryW so crafted DiscoveredPlugin values or
+        // TOCTOU swaps are blocked.
+        let dir_raw = item.plugin_dir.to_string_lossy();
+        if dir_raw.trim().is_empty()
+            || dir_raw.contains('\0')
+            || has_parent_dir_traversal(&item.plugin_dir)
+        {
+            return Err(ManifestRejectionReason::OutsidePluginsRoot);
+        }
+        let dir_meta = match fs::symlink_metadata(&item.plugin_dir) {
+            Ok(m) => m,
+            Err(_) => return Err(ManifestRejectionReason::OutsidePluginsRoot),
+        };
+        if is_symlink_or_reparse(&dir_meta) {
+            return Err(ManifestRejectionReason::SymlinkOrReparse);
+        }
+        if !dir_meta.is_dir() {
+            return Err(ManifestRejectionReason::NotADirectory);
+        }
         let lib_raw = item.library_path.to_string_lossy();
         if lib_raw.contains('\0') || has_parent_dir_traversal(&item.library_path) {
             return Err(ManifestRejectionReason::OutsidePluginsRoot);
