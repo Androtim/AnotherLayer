@@ -175,11 +175,13 @@ pub fn resolve_ordinal_symbol(dll_name: &str, ordinal: u16) -> Option<&'static s
         ("oleaut32", 418) => Some("OleLoadPicture"),
         ("xaudio2_9redist", 1) => Some("XAudio2Create"),
         ("d2d1", 1) => Some("D2D1CreateFactory"),
+        ("aclui", 1) => Some("CreateSecurityPage"),
         ("comctl32", 2) => Some("MenuHelp"),
         ("comctl32", 4) => Some("GetEffectiveClientRect"),
         ("comctl32", 6) => Some("CreateStatusWindowA"),
         ("comctl32", 8) => Some("CreateMappedBitmap"),
         ("comctl32", 17) => Some("InitCommonControls"),
+        ("comctl32", 345) => Some("TaskDialogIndirect"),
         ("comctl32", 381) => Some("LoadIconWithScaleDown"),
         ("comctl32", 410) => Some("SetWindowSubclass"),
         ("comctl32", 411) => Some("GetWindowSubclass"),
@@ -192,6 +194,7 @@ pub fn resolve_ordinal_symbol(dll_name: &str, ordinal: u16) -> Option<&'static s
         ("shell32", 180) => Some("SHGetNewLinkInfoW"),
         ("shell32", 190) => Some("ILCreateFromPathW"),
         ("shlwapi", 157) => Some("StrCmpICA"),
+        ("shlwapi", 176) => Some("IUnknown_QueryService"),
         _ => None,
     }
 }
