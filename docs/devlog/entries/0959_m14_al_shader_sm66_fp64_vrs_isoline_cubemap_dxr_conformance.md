@@ -1,0 +1,39 @@
+# Entry #959: M14 `al-shader` Real DXC SM6.6 Conformance & 1 MiB Stack Fuzzer (Part 10: FP64 Double-Precision N-Body, Bitwise/Exchange UAV & Groupshared Atomics, Wave Butterfly FFT, VRS `SV_ShadingRate` + `SV_IsFrontFace` + `clip`, `SV_DepthLessEqual` + `SV_Coverage` + `SV_SampleIndex`, Pull-Model Vertex Shader, Decal Cluster AS+MS, Isoline Catmull-Rom Hair Strand HS+DS, 6-Face Cubemap Instanced GS, DXR 1.1 Recursive Fresnel Glass Library, Compute `RayQuery` Soft Shadow Penumbra, and Embedded RootSignature 1.1 Static Samplers)
+
+**Date:** 2027-01-01
+**Branch:** `feat/entry959-m14-al-shader-sm66-fp64-vrs-isoline-cubemap-dxr`
+**Milestone:** M14 (14 new real Microsoft DXC SM6.6 shader fixtures covering FP64 `double`/`double2` `fma`/`asuint`/`asdouble` gravitational N-body compute, `InterlockedAnd`/`InterlockedOr`/`InterlockedXor`/`InterlockedExchange` on `RWByteAddressBuffer` and `groupshared` bitmasks, `WaveReadLaneAt`/`WaveGetLaneIndex`/`WaveGetLaneCount`/`WaveActiveCountBits` radix-2 butterfly FFT, `SV_ShadingRate` + `SV_IsFrontFace` + `clip`, `SV_DepthLessEqual` + `SV_Coverage` + `SV_SampleIndex`, vertex-pulling VS with `StructuredBuffer<PullVertex>` + `ByteAddressBuffer` instance matrix, decal box cluster culling/generation AS+MS, `[domain("isoline")]` cubic Catmull-Rom hair/cable strand HS+DS, `[instance(6)]` 6-face cubemap emitter GS with `SV_RenderTargetArrayIndex`, 4-export DXR 1.1 recursive Fresnel glass reflection/refraction library with `RayTCurrent` and `HitKind`, compute `RayQuery` multi-sample area-light penumbra shadow test, and `[RootSignature(...)]` embedded RootSignature 1.1 with root constants, CBV/SRV/UAV descriptor tables, and static border/comparison samplers, all validated pre-opt and post-opt across Wave64 and Wave32 with Khronos `spirv-val --target-env vulkan1.2` + internal `validate_spirv`, `spv_opt` fixed-point idempotence, RDNA2/RDNA4 cache and subgroup audit, and a 1,050-case deterministic fuzzer on a 1 MiB thread stack)
+
+## Summary
+
+1. **14 New Real Microsoft DXC SM6.6 Shader Fixtures Compiled and Audited (`crates/al-shader/tests/fixtures/entry959/*.dxil`):**
+   - Compiled 14 distinct HLSL SM6.6 shaders with official Microsoft `dxc.exe` (Windows SDK `10.0.22000.0`, `-O3`):
+     - `cs_6_6_fp64_double_precision_nbody.dxil`: `double` / `double2` (`fma`, `asuint`/`asdouble`) gravitational step compute shader (`Capability::Float64`, `OpTypeFloat 64`, `StorageBuffer`).
+     - `cs_6_6_atomic_bitwise_and_or_xor_uav.dxil`: `InterlockedAnd`, `InterlockedOr`, `InterlockedXor`, and `InterlockedExchange` over both `RWByteAddressBuffer` and `groupshared` bitmasks (`Workgroup`, `StorageBuffer`, `OpAtomicAnd`, `OpAtomicOr`, `OpAtomicXor`, `OpAtomicExchange`).
+     - `cs_6_6_wave_butterfly_fft.dxil`: Radix-2 butterfly FFT stage using `WaveReadLaneAt` (`OpGroupNonUniformShuffle`), `WaveGetLaneIndex` (`BuiltIn::SubgroupLocalInvocationId`), `WaveGetLaneCount` (`BuiltIn::SubgroupSize`), and `WaveActiveCountBits` (`GroupNonUniformShuffle`, `GroupNonUniformBallot`).
+     - `ps_6_6_vrs_shading_rate_combiner.dxil`: Variable Rate Shading pixel shader combining `SV_ShadingRate` (`Capability::FragmentShadingRateKHR`, `BuiltIn::ShadingRateKHR`), `SV_IsFrontFace` (`BuiltIn::FrontFacing`), and `clip` (`OpKill` / `OpDemoteToHelperInvocationEXT`).
+     - `ps_6_6_depth_le_sample_mask_out.dxil`: Per-sample pixel shader emitting `SV_DepthLessEqual` (`ExecutionMode::DepthReplacing`, `ExecutionMode::DepthLess`, `BuiltIn::FragDepth`), `SV_Coverage` (`BuiltIn::SampleMask`), and reading `SV_SampleIndex` (`Capability::SampleRateShading`, `BuiltIn::SampleId`).
+     - `vs_6_6_pull_model_structured_mesh.dxil`: Vertex-pulling VS with zero IA vertex inputs, reading `StructuredBuffer<PullVertex>` by `SV_VertexID` (`BuiltIn::VertexIndex`) and a `ByteAddressBuffer` 4x4 instance transform by `SV_InstanceID` (`BuiltIn::InstanceIndex`).
+     - `as_6_6_decal_cluster_cull.dxil` + `ms_6_6_decal_cluster_gen.dxil`: Amplification + Mesh shader projected decal box generator with `groupshared` payload (`TaskPayloadWorkgroupEXT`), `WavePrefixCountBits`/`WaveActiveCountBits`, `DispatchMesh` (`OpEmitMeshTasksEXT`), and `SetMeshOutputCounts(8, 12)` (`OpSetMeshOutputsEXT`, `OutputTrianglesEXT`).
+     - `hs_6_6_isoline_hair_strand.dxil` + `ds_6_6_isoline_hair_strand.dxil`: `[domain("isoline")]` cubic Catmull-Rom hair/cable strand tessellation (`Capability::Tessellation`, `OutputVertices(4)`, `Isolines`, `TessLevelOuter`, `TessCoord`).
+     - `gs_6_6_cubemap_6face_emitter.dxil`: `[instance(6)]` single-pass 6-face cubemap emitter (`Capability::Geometry`, `Invocations(6)`, `Triangles`, `OutputTriangleStrip`, `OutputVertices(3)`, `BuiltIn::InvocationId`, `BuiltIn::Layer`, `OpEmitVertex`, `OpEndPrimitive`).
+     - `lib_6_6_dxr11_recursive_refraction_glass.dxil`: DXR 1.1 library exporting 4 shaders (`GlassRayGen`, `GlassAnyHit` with `RayTCurrent` and `IgnoreHit`, `GlassClosestHit` with recursive Fresnel reflection + refraction `TraceRay`, `RayTCurrent` -> `BuiltIn::RayTmaxKHR`, and `HitKind` -> `BuiltIn::HitKindKHR`, plus `GlassMiss`), all validated across Wave64 and Wave32.
+     - `cs_6_6_rayquery_soft_shadow_penumbra.dxil`: Compute `RayQuery` multi-sample area-light penumbra shadow test (`Capability::RayQueryKHR`, `OpRayQueryInitializeKHR`, `OpRayQueryProceedKHR`, `OpRayQueryGetIntersectionTypeKHR`, `OpRayQueryGetIntersectionTKHR`, `OpImageWrite`).
+     - `ps_6_6_embedded_rootsig_1_1_static_samplers.dxil`: `[RootSignature(...)]` SM6.6 embedded RootSignature 1.1 with 4 root constants, CBV/SRV/UAV descriptor table, and 2 static samplers (opaque-black border linear sampler + `LESS_EQUAL` comparison sampler), verifying deterministic `parse_dxbc_root_signature` reflection alongside `OpImageSampleImplicitLod`, `OpImageSampleDrefExplicitLod`, and `OpAtomicIAdd`.
+
+2. **Conformance, Optimizer Fixed-Point, RDNA2/RDNA4 Audit & 1,050-Case 1 MiB Stack Fuzzer (`crates/al-shader/tests/entry959_dxc_sm66_fp64_vrs_isoline_cubemap_dxr_fuzz.rs`):**
+   - Verified deterministic PSV0, binding/workgroup, and RootSignature 1.1 reflection, unique SPIR-V bindings, bit-identical SPIR-V emission, `spv_opt` fixed-point idempotence, internal `validate_spirv`, and external Khronos `spirv-val --target-env vulkan1.2` pre-opt and post-opt across both Wave64 and Wave32 for all 13 single-entry fixtures plus all 4 DXR 1.1 library exports (68 shader validations plus 2 RDNA2/RDNA4 IR wave-lowered modules = 70 unique external validations; zero `al-shader/src/` bugs triggered).
+   - Verified `LocalShaderCache` key separation across RDNA2 (`0x73BF`), RDNA4 (`0x7550`), Wave32, and Wave64, plus RDNA2/RDNA4 IR `lower_wave64_to_wave32` subgroup lowering.
+   - Added `entry959_fuzz_1050_fp64_vrs_isoline_cubemap_dxr_1mib_stack` executing 800 deterministic DXIL mutations across all 14 fixtures (including DXR library export compilation) plus 250 direct SPIR-V mutations inside an explicit 1 MiB worker thread stack without `RUST_MIN_STACK`, completing with zero panics (`dxbc_ok=569, lower_ok=433, opt_ok=433, spv_mut_ok=250`).
+
+## Verification
+
+- **Khronos `spirv-val.exe` (`--target-env vulkan1.2`):** PASS on all 13 single-entry SM6.6 fixtures and all 4 DXR 1.1 library exports across both Wave64 and Wave32 (pre-opt and post-opt) plus 2 RDNA2/RDNA4 IR wave-lowered modules (70 unique external validations).
+- **WSL Linux (`/home/androtim/al-cache/target-slot1-wsl`, `-j 3`, `unset RUST_MIN_STACK`):**
+  - `cargo fmt --all -- --check`: PASS.
+  - `cargo clippy --workspace --all-targets -j 3 -- -D warnings`: PASS.
+  - `cargo test -p al-shader --lib -j 3`: PASS.
+  - `cargo test -p al-shader --test entry959_dxc_sm66_fp64_vrs_isoline_cubemap_dxr_fuzz -j 3`: PASS (6 Entry #959 tests).
+- **Repository policy & devlog checks:**
+  - `cargo run -p xtask -j 3 -- policy`: PASS.
+  - `cargo run -p xtask -j 3 -- devlog-check`: PASS.
