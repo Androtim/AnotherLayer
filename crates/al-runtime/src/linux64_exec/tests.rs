@@ -9725,12 +9725,13 @@ fn statusbar_multipart_parts_and_text_a_w() {
             1
         );
         let items = wide("Items: 3");
+        // SBT_NOBORDERS (0x0100) is in the high byte of the low word (bits 8..15).
         assert_eq!(
             dispatch_builtin_control_message(
                 &env,
                 hwnd,
                 0x040B,
-                (0x0100u64 << 16) | 1,
+                0x0100u64 | 1,
                 items.as_ptr() as i64,
                 true
             ),

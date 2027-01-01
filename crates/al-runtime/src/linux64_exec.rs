@@ -15878,6 +15878,8 @@ unsafe fn write_guest_lv_text(dst: usize, cap: i32, text: &str, is_w: bool) -> u
 /// is supplied, write the full stored text (bounded to what `SB_SETTEXT*`
 /// accepts) into the valid destination pointer.
 fn statusbar_write_text(dst: usize, wparam: u64, text: &str, is_w: bool) {
+    // SB_GETTEXT[A/W]: high word of wParam is the output buffer size in chars.
+    // (SBT_* draw flags use the high byte of the LOW word for SB_SETTEXT only.)
     let cap_from_wparam = ((wparam >> 16) & 0xFFFF) as i32;
     let cap = if cap_from_wparam > 0 {
         cap_from_wparam
@@ -16585,7 +16587,9 @@ unsafe fn dispatch_builtin_control_message(
             if let Some(st) = env.windows.window_state(h) {
                 if st.class_name.to_ascii_lowercase().contains("statusbar") {
                     let part_idx = (wparam & 0xFF) as usize;
-                    let flags = (wparam >> 16) as u16;
+                    // SBT_* drawing flags are packed in the high byte of the low word
+                    // (bits 8..15). The high word of wParam is ignored by Win32.
+                    let flags = (wparam & 0xFF00) as u16;
                     let text = read_str(lparam as usize, is_w);
                     let mut map = linux_statusbar_states()
                         .lock()
