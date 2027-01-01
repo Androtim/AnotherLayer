@@ -537,3 +537,137 @@ fn alr2_pso_creation_paths_compute_graphics_and_stream_with_root_sig() {
     }
     assert_eq!(bridge.leaked_com_object_count(), 0);
 }
+
+#[test]
+fn alr2_infer_missing_bindings_handles_storage_images_and_dynamic_ubo_size() {
+    use al_shader::{Rdna2Encoder, Rdna2Operand};
+
+    let mut enc = Rdna2Encoder::new();
+    // s[0:3] (slot 0): SMEM s_buffer_load_dwordx16 at offset 320 -> vec4_index 20..23 -> vec4_count >= 24.
+    enc.s_buffer_load_dwordx16(16, 0, 320);
+    // s[4:7] (slot 1): MIMG image_load -> StorageImage2d.
+    enc.image_load(4, 0, 4, 0xF);
+    // s[8:11] (slot 2): MIMG image_store -> StorageImage2d.
+    enc.v_add_f32(4, Rdna2Operand::Vgpr(4), 5);
+    enc.image_store(4, 0, 8, 0xF);
+    enc.s_endpgm();
+
+    let words = enc.finish();
+    let mut bindings = Vec::new();
+    infer_missing_rdna2_bindings(&words, &mut bindings)
+        .expect("infer_missing_rdna2_bindings succeeds");
+    assert_eq!(bindings.len(), 3);
+    assert_eq!(
+        bindings[0].kind,
+        BindingKind::UniformBuffer { vec4_count: 24 }
+    );
+    assert_eq!(bindings[1].kind, BindingKind::StorageImage2d);
+    assert_eq!(bindings[2].kind, BindingKind::StorageImage2d);
+    // Verify no duplicate binding numbers.
+    let unique: std::collections::BTreeSet<u32> = bindings.iter().map(|b| b.binding).collect();
+    assert_eq!(unique.len(), bindings.len());
+}
+
+#[test]
+fn alr2_roundtrip_cs_storage_image_and_vs_mubuf_x2_x3_with_large_smem() {
+    use al_shader::{Rdna2Encoder, Rdna2Operand};
+
+    let bridge = make_alr2_test_bridge();
+    let dev = bridge.alloc_com(ComObjectKind::D3d12Device, 1);
+
+    // 1. Compute shader using image_load + image_store + s_buffer_load_dwordx16 (no root sig).
+    let mut cs_enc = Rdna2Encoder::new();
+    cs_enc.s_buffer_load_dwordx16(16, 0, 320);
+    cs_enc.image_load(4, 0, 4, 0xF);
+    cs_enc.v_add_f32(4, Rdna2Operand::Sgpr(31), 4);
+    cs_enc.image_store(4, 0, 8, 0xF);
+    cs_enc.s_endpgm();
+    let cs_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_CS,
+        ALR2_WAVE_64,
+        [8, 8, 1],
+        0,
+        &cs_enc.finish(),
+    );
+    let mut cs_desc = [0u64; 5];
+    cs_desc[0] = 0; // null root signature (pure ISA binding inference)
+    cs_desc[1] = cs_blob.as_ptr() as usize as u64;
+    cs_desc[2] = cs_blob.len() as u64;
+    let mut pso_cs: *mut GuestComObject = ptr::null_mut();
+    let hr_cs = unsafe {
+        d3d12_dev_create_compute_pso_impl(
+            dev,
+            cs_desc.as_ptr().cast::<c_void>(),
+            ptr::null(),
+            &mut pso_cs,
+        )
+    };
+    assert_eq!(hr_cs, S_OK);
+    assert!(!pso_cs.is_null());
+    {
+        let pso_id = unsafe { (*pso_cs).id };
+        let st = bridge.state.lock().unwrap();
+        let entry = st.psos.get(&pso_id).expect("CS PSO entry");
+        assert!(entry.cs_spirv.as_ref().is_some_and(|w| w[0] == SPIRV_MAGIC));
+    }
+
+    // 2. Vertex shader using buffer_load_dwordx2 (0x0D), buffer_load_dwordx3 (0x0F),
+    //    and s_buffer_load_dwordx16 (0x0C) paired with a simple PS.
+    let mut vs_enc = Rdna2Encoder::new();
+    vs_enc.s_buffer_load_dwordx16(16, 0, 256);
+    vs_enc.buffer_load_dwordx2(2, 0, 4, 0);
+    vs_enc.buffer_load_dwordx3(4, 0, 4, 8);
+    vs_enc.v_add_f32(4, Rdna2Operand::Sgpr(16), 4);
+    vs_enc.v_add_f32(5, Rdna2Operand::Sgpr(17), 5);
+    vs_enc.exp(12, 0xF, false, true, [4, 5, 6, 3]);
+    vs_enc.s_endpgm();
+    let vs_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_VS,
+        ALR2_WAVE_32,
+        [1, 1, 1],
+        0,
+        &vs_enc.finish(),
+    );
+    let ps_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_PS,
+        ALR2_WAVE_32,
+        [1, 1, 1],
+        0,
+        &build_rdna2_3d_fragment_program(),
+    );
+    let mut gfx_desc: D3d12GraphicsPipelineStateDesc = unsafe { std::mem::zeroed() };
+    gfx_desc.vs = D3d12ShaderBytecode {
+        p_shader_bytecode: vs_blob.as_ptr() as usize as u64,
+        bytecode_length: vs_blob.len() as u64,
+    };
+    gfx_desc.ps = D3d12ShaderBytecode {
+        p_shader_bytecode: ps_blob.as_ptr() as usize as u64,
+        bytecode_length: ps_blob.len() as u64,
+    };
+    gfx_desc.num_render_targets = 1;
+    gfx_desc.rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    gfx_desc.sample_desc.count = 1;
+
+    let mut pso_gfx: *mut GuestComObject = ptr::null_mut();
+    let hr_gfx =
+        unsafe { d3d12_dev_create_graphics_pso_impl(dev, &gfx_desc, ptr::null(), &mut pso_gfx) };
+    assert_eq!(hr_gfx, S_OK);
+    assert!(!pso_gfx.is_null());
+    {
+        let pso_id = unsafe { (*pso_gfx).id };
+        let st = bridge.state.lock().unwrap();
+        let entry = st.psos.get(&pso_id).expect("GFX PSO entry");
+        assert!(entry.vs_spirv.as_ref().is_some_and(|w| w[0] == SPIRV_MAGIC));
+        assert!(entry.ps_spirv.as_ref().is_some_and(|w| w[0] == SPIRV_MAGIC));
+    }
+
+    unsafe {
+        raw_iunknown_release(pso_gfx as usize);
+        raw_iunknown_release(pso_cs as usize);
+        raw_iunknown_release(dev as usize);
+    }
+    assert_eq!(bridge.leaked_com_object_count(), 0);
+}

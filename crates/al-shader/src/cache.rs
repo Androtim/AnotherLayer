@@ -1211,6 +1211,7 @@ fn encode_binding_kind(buf: &mut Vec<u8>, kind: BindingKind) {
             buf.push(u8::from(readonly));
         }
         BindingKind::BindlessSamplerArray => buf.push(10),
+        BindingKind::StorageImage2d => buf.push(11),
     }
 }
 

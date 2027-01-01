@@ -8081,6 +8081,41 @@ fn bridge_shader_device_ids(bridge: &D3D12ComBridge) -> (u32, u32, u32) {
     })
 }
 
+const MIN_ALR2_UBO_VEC4S: u32 = 16;
+const MAX_ALR2_UBO_VEC4S: u32 = 4096;
+
+fn log_pso_shader_error(bridge: &D3D12ComBridge, stage_label: &str, msg: String) {
+    if std::env::var_os("AL_LOG_SHADER_ERRORS")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        eprintln!("[al-hle] pso shader error ({stage_label}): {msg}");
+    }
+    bridge.recorder.emit_event(
+        SubsystemDomain::Rhi,
+        "hle.d3d12_pso_shader_error",
+        None,
+        msg,
+        BTreeMap::new(),
+    );
+}
+
+fn smem_required_vec4s(op: MemOp, offset: i32) -> u32 {
+    let off_bytes = offset.max(0) as u32;
+    let dwords: u32 = match op {
+        MemOp::SLoadDwordx16 | MemOp::SBufferLoadDwordx16 => 16,
+        MemOp::SLoadDwordx8 | MemOp::SBufferLoadDwordx8 => 8,
+        MemOp::SLoadDwordx4 | MemOp::SBufferLoadDwordx4 => 4,
+        MemOp::SLoadDwordx2 | MemOp::SBufferLoadDwordx2 => 2,
+        _ => 1,
+    };
+    let req = if dwords >= 4 {
+        (off_bytes / 16).saturating_add(dwords / 4)
+    } else {
+        ((off_bytes / 4).saturating_add(dwords - 1) / 4).saturating_add(1)
+    };
+    req.clamp(MIN_ALR2_UBO_VEC4S, MAX_ALR2_UBO_VEC4S)
+}
+
 fn infer_missing_rdna2_bindings(
     rdna2_words: &[u32],
     rdna2_bindings: &mut Vec<BindingDesc>,
@@ -8092,15 +8127,20 @@ fn infer_missing_rdna2_bindings(
             Rdna2InsnKind::Memory {
                 op,
                 sbase_or_srsrc,
+                offset,
                 is_scalar,
                 ..
             } => {
                 let slot = usize::from(*sbase_or_srsrc / 4);
                 let kind = if *is_scalar {
-                    BindingKind::UniformBuffer { vec4_count: 16 }
+                    BindingKind::UniformBuffer {
+                        vec4_count: smem_required_vec4s(*op, *offset),
+                    }
                 } else if matches!(
                     op,
                     MemOp::BufferStoreDword
+                        | MemOp::BufferStoreDwordx2
+                        | MemOp::BufferStoreDwordx3
                         | MemOp::BufferStoreDwordx4
                         | MemOp::BufferAtomicAdd
                         | MemOp::GlobalStoreDword
@@ -8112,12 +8152,30 @@ fn infer_missing_rdna2_bindings(
                 };
                 inferred
                     .entry(slot)
-                    .and_modify(|existing| {
-                        if matches!(kind, BindingKind::StorageBufferF32 { readonly: false })
-                            && matches!(existing, BindingKind::StorageBufferF32 { readonly: true })
-                        {
+                    .and_modify(|existing| match (*existing, kind) {
+                        (
+                            BindingKind::UniformBuffer { vec4_count: cur },
+                            BindingKind::UniformBuffer { vec4_count: req },
+                        ) => {
+                            *existing = BindingKind::UniformBuffer {
+                                vec4_count: cur.max(req),
+                            };
+                        }
+                        // If a slot is accessed by both SMEM and MUBUF, keep StorageBufferF32
+                        // (SPIR-V UniformLoadScalar/UniformLoadVec4 and MUBUF both support it).
+                        (
+                            BindingKind::UniformBuffer { .. },
+                            BindingKind::StorageBufferF32 { .. },
+                        ) => {
                             *existing = kind;
                         }
+                        (
+                            BindingKind::StorageBufferF32 { readonly: true },
+                            BindingKind::StorageBufferF32 { readonly: false },
+                        ) => {
+                            *existing = kind;
+                        }
+                        _ => {}
                     })
                     .or_insert(kind);
             }
@@ -8126,6 +8184,17 @@ fn infer_missing_rdna2_bindings(
                 let samp_slot = usize::from(desc.ssamp_sgpr / 4);
                 inferred.insert(img_slot, BindingKind::SampledImage2d);
                 inferred.insert(samp_slot, BindingKind::Sampler);
+            }
+            Rdna2InsnKind::ImageLoadStore(desc) => {
+                let img_slot = usize::from(desc.srsrc_sgpr / 4);
+                inferred
+                    .entry(img_slot)
+                    .and_modify(|existing| {
+                        if desc.is_store || !matches!(existing, BindingKind::SampledImage2d) {
+                            *existing = BindingKind::StorageImage2d;
+                        }
+                    })
+                    .or_insert(BindingKind::StorageImage2d);
             }
             Rdna2InsnKind::Bvh64IntersectRay(desc) => {
                 let slot = usize::from(desc.srsrc_sgpr / 4);
@@ -8141,15 +8210,27 @@ fn infer_missing_rdna2_bindings(
     for slot in 0..target_len {
         let inferred_kind = inferred.get(&slot).copied();
         if slot < rdna2_bindings.len() {
-            // If an explicit root-sig slot is a placeholder buffer but the ISA samples an image
-            // or sampler in this SGPR quad, refine the BindingKind to match the ISA.
-            if let Some(
-                k @ (BindingKind::SampledImage2d
-                | BindingKind::Sampler
-                | BindingKind::AccelerationStructure),
-            ) = inferred_kind
-            {
-                rdna2_bindings[slot].kind = k;
+            // If an explicit root-sig slot is a placeholder buffer but the ISA accesses an image,
+            // sampler, or acceleration structure in this SGPR quad, refine the BindingKind.
+            match (rdna2_bindings[slot].kind, inferred_kind) {
+                (
+                    _,
+                    Some(
+                        k @ (BindingKind::SampledImage2d
+                        | BindingKind::StorageImage2d
+                        | BindingKind::Sampler
+                        | BindingKind::AccelerationStructure),
+                    ),
+                ) => {
+                    rdna2_bindings[slot].kind = k;
+                }
+                (
+                    BindingKind::UniformBuffer { vec4_count: cur },
+                    Some(BindingKind::UniformBuffer { vec4_count: req }),
+                ) if req > cur => {
+                    rdna2_bindings[slot].kind = BindingKind::UniformBuffer { vec4_count: req };
+                }
+                _ => {}
             }
         } else {
             let mut next_binding = slot as u32;
@@ -8176,12 +8257,10 @@ fn decode_alr2_shader_bytecode(
     let parsed = match parse_alr2_container(raw) {
         Ok(p) => p,
         Err(err) => {
-            bridge.recorder.emit_event(
-                SubsystemDomain::Rhi,
-                "hle.d3d12_pso_shader_error",
-                None,
+            log_pso_shader_error(
+                bridge,
+                stage_label,
                 format!("{stage_label}: malformed ALR2 container: {err}"),
-                BTreeMap::new(),
             );
             return Err(E_INVALIDARG);
         }
@@ -8200,12 +8279,10 @@ fn decode_alr2_shader_bytecode(
         (Vec::new(), Vec::new())
     };
     if let Err(err) = infer_missing_rdna2_bindings(&parsed.rdna2_words, &mut rdna2_bindings) {
-        bridge.recorder.emit_event(
-            SubsystemDomain::Rhi,
-            "hle.d3d12_pso_shader_error",
-            None,
+        log_pso_shader_error(
+            bridge,
+            stage_label,
             format!("{stage_label}: invalid ALR2 RDNA2 ISA: {err}"),
-            BTreeMap::new(),
         );
         return Err(E_INVALIDARG);
     }
@@ -8261,12 +8338,10 @@ fn decode_alr2_shader_bytecode(
         match cache_ref.load_or_compile(stage_label, &key_input, Some(&bridge.recorder)) {
             Ok(art) => (art.spirv_words, art.cache_hit),
             Err(err) => {
-                bridge.recorder.emit_event(
-                    SubsystemDomain::Rhi,
-                    "hle.d3d12_pso_shader_error",
-                    None,
+                log_pso_shader_error(
+                    bridge,
+                    stage_label,
                     format!("{stage_label}: ALR2 compile/cache error: {err}"),
-                    BTreeMap::new(),
                 );
                 return Err(E_INVALIDARG);
             }
@@ -8283,12 +8358,10 @@ fn decode_alr2_shader_bytecode(
         ) {
             Ok(compiled) => (compiled.spirv.words, false),
             Err(err) => {
-                bridge.recorder.emit_event(
-                    SubsystemDomain::Rhi,
-                    "hle.d3d12_pso_shader_error",
-                    None,
+                log_pso_shader_error(
+                    bridge,
+                    stage_label,
                     format!("{stage_label}: ALR2 compile error: {err}"),
-                    BTreeMap::new(),
                 );
                 return Err(E_INVALIDARG);
             }
@@ -8351,12 +8424,10 @@ fn decode_shader_bytecode_or_dxbc(
             if byte_len > MAX_ALR2_BYTECODE_BYTES as u64
                 || !is_valid_slice_range(ptr_addr as usize as *const u8, byte_len as usize)
             {
-                bridge.recorder.emit_event(
-                    SubsystemDomain::Rhi,
-                    "hle.d3d12_pso_shader_error",
-                    None,
+                log_pso_shader_error(
+                    bridge,
+                    stage_label,
                     format!("{stage_label}: ALR2 container exceeds size cap or invalid pointer range (len={byte_len})"),
-                    BTreeMap::new(),
                 );
                 return Err(E_INVALIDARG);
             }
@@ -8454,12 +8525,10 @@ fn decode_shader_bytecode_or_dxbc(
                 }))
             }
             Err(err) => {
-                bridge.recorder.emit_event(
-                    SubsystemDomain::Rhi,
-                    "hle.d3d12_pso_shader_error",
-                    None,
+                log_pso_shader_error(
+                    bridge,
+                    stage_label,
                     format!("{stage_label}: shader lower error: {err}"),
-                    BTreeMap::new(),
                 );
                 Ok(None)
             }

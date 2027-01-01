@@ -487,8 +487,12 @@ pub enum MemOp {
     SBufferLoadDwordx8,
     SBufferLoadDwordx16,
     BufferLoadDword,
+    BufferLoadDwordx2,
+    BufferLoadDwordx3,
     BufferLoadDwordx4,
     BufferStoreDword,
+    BufferStoreDwordx2,
+    BufferStoreDwordx3,
     BufferStoreDwordx4,
     BufferAtomicAdd,
     GlobalLoadDword,
@@ -1418,9 +1422,13 @@ impl Rdna2Decoder {
         // Spec: https://gpuopen.com/machine-readable-isa/ (ENC_MUBUF)
         let op = match op_raw {
             0x0C => MemOp::BufferLoadDword,
+            0x0D => MemOp::BufferLoadDwordx2,
             0x0E => MemOp::BufferLoadDwordx4,
+            0x0F => MemOp::BufferLoadDwordx3,
             0x1C => MemOp::BufferStoreDword,
+            0x1D => MemOp::BufferStoreDwordx2,
             0x1E => MemOp::BufferStoreDwordx4,
+            0x1F => MemOp::BufferStoreDwordx3,
             0x32 => MemOp::BufferAtomicAdd,
             other => MemOp::Unknown(other),
         };
@@ -2296,20 +2304,44 @@ impl Rdna2Encoder {
         self.encode_vopc(0xC2, src0, vsrc1);
     }
 
-    pub fn buffer_load_dword(&mut self, vdata: u8, vaddr: u8, srsrc_sgpr: u8, offset: u16) {
+    fn encode_mubuf(&mut self, op: u32, vdata: u8, vaddr: u8, srsrc_sgpr: u8, offset: u16) {
         self.words
-            .push((0b111000 << 26) | (0x0Cu32 << 18) | u32::from(offset & 0xFFF));
+            .push((0b111000 << 26) | ((op & 0x7F) << 18) | u32::from(offset & 0xFFF));
         self.words.push(
             (u32::from((srsrc_sgpr / 4) & 0x1F) << 16) | (u32::from(vdata) << 8) | u32::from(vaddr),
         );
     }
 
+    pub fn buffer_load_dword(&mut self, vdata: u8, vaddr: u8, srsrc_sgpr: u8, offset: u16) {
+        self.encode_mubuf(0x0C, vdata, vaddr, srsrc_sgpr, offset);
+    }
+
+    pub fn buffer_load_dwordx2(&mut self, vdata: u8, vaddr: u8, srsrc_sgpr: u8, offset: u16) {
+        self.encode_mubuf(0x0D, vdata, vaddr, srsrc_sgpr, offset);
+    }
+
+    pub fn buffer_load_dwordx3(&mut self, vdata: u8, vaddr: u8, srsrc_sgpr: u8, offset: u16) {
+        self.encode_mubuf(0x0F, vdata, vaddr, srsrc_sgpr, offset);
+    }
+
+    pub fn buffer_load_dwordx4(&mut self, vdata: u8, vaddr: u8, srsrc_sgpr: u8, offset: u16) {
+        self.encode_mubuf(0x0E, vdata, vaddr, srsrc_sgpr, offset);
+    }
+
     pub fn buffer_store_dword(&mut self, vdata: u8, vaddr: u8, srsrc_sgpr: u8, offset: u16) {
-        self.words
-            .push((0b111000 << 26) | (0x1Cu32 << 18) | u32::from(offset & 0xFFF));
-        self.words.push(
-            (u32::from((srsrc_sgpr / 4) & 0x1F) << 16) | (u32::from(vdata) << 8) | u32::from(vaddr),
-        );
+        self.encode_mubuf(0x1C, vdata, vaddr, srsrc_sgpr, offset);
+    }
+
+    pub fn buffer_store_dwordx2(&mut self, vdata: u8, vaddr: u8, srsrc_sgpr: u8, offset: u16) {
+        self.encode_mubuf(0x1D, vdata, vaddr, srsrc_sgpr, offset);
+    }
+
+    pub fn buffer_store_dwordx3(&mut self, vdata: u8, vaddr: u8, srsrc_sgpr: u8, offset: u16) {
+        self.encode_mubuf(0x1F, vdata, vaddr, srsrc_sgpr, offset);
+    }
+
+    pub fn buffer_store_dwordx4(&mut self, vdata: u8, vaddr: u8, srsrc_sgpr: u8, offset: u16) {
+        self.encode_mubuf(0x1E, vdata, vaddr, srsrc_sgpr, offset);
     }
 
     /// Encodes AMD RDNA2 `BUFFER_ATOMIC_ADD` (`MUBUF` opcode `0x32` / `50`).
@@ -3224,11 +3256,13 @@ mod tests {
     fn mubuf_opcodes_match_amd_rdna2_isa() {
         for (op, want) in [
             (0x0C, MemOp::BufferLoadDword),
+            (0x0D, MemOp::BufferLoadDwordx2),
             (0x0E, MemOp::BufferLoadDwordx4),
+            (0x0F, MemOp::BufferLoadDwordx3),
             (0x1C, MemOp::BufferStoreDword),
+            (0x1D, MemOp::BufferStoreDwordx2),
             (0x1E, MemOp::BufferStoreDwordx4),
-            // 0x1F is BUFFER_STORE_DWORDX3.
-            (0x1F, MemOp::Unknown(0x1F)),
+            (0x1F, MemOp::BufferStoreDwordx3),
             (0x32, MemOp::BufferAtomicAdd),
         ] {
             let insns = Rdna2Decoder::decode(&[(0b111000 << 26) | (op << 18), 0]).unwrap();

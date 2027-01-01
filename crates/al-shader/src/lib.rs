@@ -1365,4 +1365,211 @@ mod tests {
             .iter()
             .any(|o| matches!(o, IrOp::StoreStorageF32 { binding: 1, .. })));
     }
+
+    #[test]
+    fn rdna2_mubuf_x2_x3_loads_and_stores_lower_to_valid_spirv15() {
+        let mut enc = Rdna2Encoder::new();
+        // Load 2 dwords into v[2:3] (MUBUF 0x0D) and 3 dwords into v[4:6] (MUBUF 0x0F).
+        enc.buffer_load_dwordx2(2, 0, 0, 0);
+        enc.buffer_load_dwordx3(4, 0, 0, 8);
+        // Combine loaded components and store back via x2 (0x1D) and x3 (0x1F).
+        enc.v_add_f32(2, Rdna2Operand::Vgpr(2), 4);
+        enc.v_add_f32(3, Rdna2Operand::Vgpr(3), 5);
+        enc.buffer_store_dwordx2(2, 0, 4, 0);
+        enc.buffer_store_dwordx3(4, 0, 4, 8);
+        enc.s_endpgm();
+
+        let words = enc.finish();
+        let decoded = Rdna2Decoder::decode(&words).expect("decode MUBUF x2/x3");
+        assert!(decoded.iter().any(|i| matches!(
+            i.kind,
+            Rdna2InsnKind::Memory {
+                op: MemOp::BufferLoadDwordx2,
+                data_reg: 2,
+                ..
+            }
+        )));
+        assert!(decoded.iter().any(|i| matches!(
+            i.kind,
+            Rdna2InsnKind::Memory {
+                op: MemOp::BufferLoadDwordx3,
+                data_reg: 4,
+                ..
+            }
+        )));
+
+        let bindings = vec![
+            BindingDesc {
+                set: 0,
+                binding: 0,
+                kind: BindingKind::StorageBufferF32 { readonly: true },
+                name: "in_buf".to_owned(),
+            },
+            BindingDesc {
+                set: 0,
+                binding: 1,
+                kind: BindingKind::StorageBufferF32 { readonly: false },
+                name: "out_buf".to_owned(),
+            },
+        ];
+        let compiled = compile_rdna2_to_spirv(
+            "mubuf_x2_x3_cs",
+            ShaderStage::Compute,
+            [64, 1, 1],
+            bindings,
+            &words,
+            WaveTarget::Wave32,
+            None,
+        )
+        .expect("MUBUF 0x0D/0x0F/0x1D/0x1F compile to valid SPIR-V 1.5");
+        assert_eq!(compiled.spirv.words[0], SPIRV_MAGIC);
+        assert_eq!(compiled.spirv.words[1], SPIRV_VERSION_1_5);
+        let ops: Vec<&IrOp> = compiled
+            .ir_module
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter())
+            .map(|i| &i.op)
+            .collect();
+        let load_count = ops
+            .iter()
+            .filter(|o| matches!(o, IrOp::LoadStorageF32 { binding: 0, .. }))
+            .count();
+        let store_count = ops
+            .iter()
+            .filter(|o| matches!(o, IrOp::StoreStorageF32 { binding: 1, .. }))
+            .count();
+        assert_eq!(load_count, 5, "x2 + x3 should emit 5 storage loads");
+        assert_eq!(store_count, 5, "x2 + x3 should emit 5 storage stores");
+    }
+
+    #[test]
+    fn rdna2_uniform_load_vec4_supports_large_ubo_and_storage_buffers() {
+        // Test 1: UniformBuffer with declared vec4_count smaller than max accessed vec4_index
+        // (s_buffer_load_dwordx16 at byte offset 320 -> vec4_index 20..23 -> requires >= 24 vec4s).
+        let mut enc_ubo = Rdna2Encoder::new();
+        enc_ubo.s_buffer_load_dwordx16(16, 0, 320);
+        enc_ubo.v_mov_b32(1, Rdna2Operand::Sgpr(31));
+        enc_ubo.buffer_store_dword(1, 0, 4, 0);
+        enc_ubo.s_endpgm();
+
+        let compiled_ubo = compile_rdna2_to_spirv(
+            "large_ubo_vec4_cs",
+            ShaderStage::Compute,
+            [64, 1, 1],
+            vec![
+                BindingDesc {
+                    set: 0,
+                    binding: 0,
+                    kind: BindingKind::UniformBuffer { vec4_count: 16 },
+                    name: "cb0".to_owned(),
+                },
+                BindingDesc {
+                    set: 0,
+                    binding: 1,
+                    kind: BindingKind::StorageBufferF32 { readonly: false },
+                    name: "out0".to_owned(),
+                },
+            ],
+            &enc_ubo.finish(),
+            WaveTarget::Wave32,
+            None,
+        )
+        .expect("UniformLoadVec4 auto-grows UniformBuffer vec4_count cleanly");
+        assert_eq!(compiled_ubo.spirv.words[0], SPIRV_MAGIC);
+        assert_eq!(compiled_ubo.spirv.words[1], SPIRV_VERSION_1_5);
+
+        // Test 2: UniformLoadVec4 reading from StorageBufferF32 (and StorageBufferU32).
+        for kind in [
+            BindingKind::StorageBufferF32 { readonly: true },
+            BindingKind::StorageBufferU32 { readonly: true },
+        ] {
+            let mut enc_ssbo = Rdna2Encoder::new();
+            enc_ssbo.s_buffer_load_dwordx16(16, 0, 64);
+            enc_ssbo.v_mov_b32(1, Rdna2Operand::Sgpr(19));
+            enc_ssbo.buffer_store_dword(1, 0, 4, 0);
+            enc_ssbo.s_endpgm();
+
+            let compiled_ssbo = compile_rdna2_to_spirv(
+                "ssbo_uniform_vec4_cs",
+                ShaderStage::Compute,
+                [64, 1, 1],
+                vec![
+                    BindingDesc {
+                        set: 0,
+                        binding: 0,
+                        kind,
+                        name: "ssbo_cb0".to_owned(),
+                    },
+                    BindingDesc {
+                        set: 0,
+                        binding: 1,
+                        kind: BindingKind::StorageBufferF32 { readonly: false },
+                        name: "out0".to_owned(),
+                    },
+                ],
+                &enc_ssbo.finish(),
+                WaveTarget::Wave32,
+                None,
+            )
+            .expect("UniformLoadVec4 reads from StorageBuffer bindings cleanly");
+            assert_eq!(compiled_ssbo.spirv.words[0], SPIRV_MAGIC);
+            assert_eq!(compiled_ssbo.spirv.words[1], SPIRV_VERSION_1_5);
+        }
+    }
+
+    #[test]
+    fn rdna2_storage_image2d_load_and_store_compile_to_valid_spirv15() {
+        let mut enc = Rdna2Encoder::new();
+        enc.image_load(4, 0, 0, 0xF);
+        enc.image_store(4, 0, 4, 0xF);
+        enc.s_endpgm();
+
+        let compiled = compile_rdna2_to_spirv(
+            "storage_image_rw_cs",
+            ShaderStage::Compute,
+            [8, 8, 1],
+            vec![
+                BindingDesc {
+                    set: 0,
+                    binding: 0,
+                    kind: BindingKind::StorageImage2d,
+                    name: "src_img".to_owned(),
+                },
+                BindingDesc {
+                    set: 0,
+                    binding: 1,
+                    kind: BindingKind::StorageImage2d,
+                    name: "dst_img".to_owned(),
+                },
+            ],
+            &enc.finish(),
+            WaveTarget::Wave64,
+            None,
+        )
+        .expect("StorageImage2d image_load + image_store compiles to valid SPIR-V 1.5");
+        assert_eq!(compiled.spirv.words[0], SPIRV_MAGIC);
+        assert_eq!(compiled.spirv.words[1], SPIRV_VERSION_1_5);
+        let ops: Vec<&IrOp> = compiled
+            .ir_module
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter())
+            .map(|i| &i.op)
+            .collect();
+        assert!(ops.iter().any(|o| matches!(
+            o,
+            IrOp::LoadStorageImage2d {
+                image_binding: 0,
+                ..
+            }
+        )));
+        assert!(ops.iter().any(|o| matches!(
+            o,
+            IrOp::StoreStorageImage2d {
+                image_binding: 1,
+                ..
+            }
+        )));
+    }
 }

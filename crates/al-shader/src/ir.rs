@@ -75,6 +75,7 @@ pub enum BindingKind {
     SampledImage2d,
     SampledDepthImage2d,
     SampledImage2dArray,
+    StorageImage2d,
     Sampler,
     BindlessStorageBufferArray { readonly: bool },
     BindlessSamplerArray,
@@ -291,6 +292,17 @@ pub enum IrOp {
         image_binding: u32,
         x: ValueId,
         y: ValueId,
+    },
+    LoadStorageImage2d {
+        image_binding: u32,
+        x: ValueId,
+        y: ValueId,
+    },
+    StoreStorageImage2d {
+        image_binding: u32,
+        x: ValueId,
+        y: ValueId,
+        value: ValueId,
     },
 
     UniformLoadScalar {
@@ -1586,9 +1598,17 @@ pub fn lift_rdna2_to_ir_with_inputs(
                             state.vgpr_val.insert(*data_reg, (old_val, IrType::U32));
                         }
                         MemOp::BufferLoadDword
+                        | MemOp::BufferLoadDwordx2
+                        | MemOp::BufferLoadDwordx3
+                        | MemOp::BufferLoadDwordx4
                         | MemOp::GlobalLoadDword
+                        | MemOp::GlobalLoadDwordx4
                         | MemOp::BufferStoreDword
-                        | MemOp::GlobalStoreDword => {
+                        | MemOp::BufferStoreDwordx2
+                        | MemOp::BufferStoreDwordx3
+                        | MemOp::BufferStoreDwordx4
+                        | MemOp::GlobalStoreDword
+                        | MemOp::GlobalStoreDwordx4 => {
                             let idx_val = resolve_operand_u32(
                                 &mut module,
                                 cur_blk,
@@ -1603,39 +1623,55 @@ pub fn lift_rdna2_to_ir_with_inputs(
                                 .is_some_and(|b| {
                                     matches!(b.kind, BindingKind::StorageBufferU32 { .. })
                                 });
+                            let dword_count: u32 = match op {
+                                MemOp::BufferLoadDword
+                                | MemOp::GlobalLoadDword
+                                | MemOp::BufferStoreDword
+                                | MemOp::GlobalStoreDword => 1,
+                                MemOp::BufferLoadDwordx2 | MemOp::BufferStoreDwordx2 => 2,
+                                MemOp::BufferLoadDwordx3 | MemOp::BufferStoreDwordx3 => 3,
+                                MemOp::BufferLoadDwordx4
+                                | MemOp::GlobalLoadDwordx4
+                                | MemOp::BufferStoreDwordx4
+                                | MemOp::GlobalStoreDwordx4 => 4,
+                                _ => 1,
+                            };
+                            let is_store = matches!(
+                                op,
+                                MemOp::BufferStoreDword
+                                    | MemOp::BufferStoreDwordx2
+                                    | MemOp::BufferStoreDwordx3
+                                    | MemOp::BufferStoreDwordx4
+                                    | MemOp::GlobalStoreDword
+                                    | MemOp::GlobalStoreDwordx4
+                            );
+                            let base_off_dwords = (*offset).max(0) as u32 / 4;
 
-                            match op {
-                                MemOp::BufferLoadDword | MemOp::GlobalLoadDword => {
-                                    if is_u32_buf {
-                                        let loaded = module.push_op(
-                                            cur_blk,
-                                            IrType::U32,
-                                            IrOp::LoadStorageU32 {
-                                                binding,
-                                                index: idx_val,
-                                            },
-                                            StageTag::Shared,
-                                        );
-                                        state.vgpr_val.insert(*data_reg, (loaded, IrType::U32));
-                                    } else {
-                                        let loaded = module.push_op(
-                                            cur_blk,
-                                            IrType::F32,
-                                            IrOp::LoadStorageF32 {
-                                                binding,
-                                                index: idx_val,
-                                            },
-                                            StageTag::Shared,
-                                        );
-                                        state.vgpr_val.insert(*data_reg, (loaded, IrType::F32));
-                                    }
-                                }
-                                MemOp::BufferStoreDword | MemOp::GlobalStoreDword => {
+                            for lane in 0..dword_count {
+                                let off_dwords = base_off_dwords.saturating_add(lane);
+                                let elem_idx = if off_dwords == 0 {
+                                    idx_val
+                                } else {
+                                    let off_c = module.push_op(
+                                        cur_blk,
+                                        IrType::U32,
+                                        IrOp::ConstU32(off_dwords),
+                                        StageTag::Shared,
+                                    );
+                                    module.push_op(
+                                        cur_blk,
+                                        IrType::U32,
+                                        IrOp::AddU32(idx_val, off_c),
+                                        StageTag::Shared,
+                                    )
+                                };
+                                let reg = data_reg.saturating_add(lane as u8);
+                                if is_store {
                                     if is_u32_buf {
                                         let val = resolve_operand_u32(
                                             &mut module,
                                             cur_blk,
-                                            Rdna2Operand::Vgpr(*data_reg),
+                                            Rdna2Operand::Vgpr(reg),
                                             &state.vgpr_val,
                                             &state.sgpr_val,
                                         );
@@ -1643,7 +1679,7 @@ pub fn lift_rdna2_to_ir_with_inputs(
                                             cur_blk,
                                             IrOp::StoreStorageU32 {
                                                 binding,
-                                                index: idx_val,
+                                                index: elem_idx,
                                                 value: val,
                                             },
                                             StageTag::Shared,
@@ -1652,7 +1688,7 @@ pub fn lift_rdna2_to_ir_with_inputs(
                                         let val = resolve_operand_f32(
                                             &mut module,
                                             cur_blk,
-                                            Rdna2Operand::Vgpr(*data_reg),
+                                            Rdna2Operand::Vgpr(reg),
                                             &state.vgpr_val,
                                             &state.sgpr_val,
                                         );
@@ -1660,14 +1696,35 @@ pub fn lift_rdna2_to_ir_with_inputs(
                                             cur_blk,
                                             IrOp::StoreStorageF32 {
                                                 binding,
-                                                index: idx_val,
+                                                index: elem_idx,
                                                 value: val,
                                             },
                                             StageTag::Shared,
                                         );
                                     }
+                                } else if is_u32_buf {
+                                    let loaded = module.push_op(
+                                        cur_blk,
+                                        IrType::U32,
+                                        IrOp::LoadStorageU32 {
+                                            binding,
+                                            index: elem_idx,
+                                        },
+                                        StageTag::Shared,
+                                    );
+                                    state.vgpr_val.insert(reg, (loaded, IrType::U32));
+                                } else {
+                                    let loaded = module.push_op(
+                                        cur_blk,
+                                        IrType::F32,
+                                        IrOp::LoadStorageF32 {
+                                            binding,
+                                            index: elem_idx,
+                                        },
+                                        StageTag::Shared,
+                                    );
+                                    state.vgpr_val.insert(reg, (loaded, IrType::F32));
                                 }
-                                _ => {}
                             }
                         }
                         _ => {}
@@ -1995,7 +2052,45 @@ pub fn lift_rdna2_to_ir_with_inputs(
                         .map(|b| b.kind);
                     let mask = if desc.dmask == 0 { 0xF } else { desc.dmask };
                     if desc.is_store {
-                        if let Some(
+                        if matches!(binding_kind, Some(BindingKind::StorageImage2d)) {
+                            let mut src_reg = desc.vdata_vgpr;
+                            let mut comps = [ValueId(0); 4];
+                            for (lane, comp) in comps.iter_mut().enumerate() {
+                                if (mask & (1 << lane)) != 0 {
+                                    *comp = resolve_vgpr_f32(
+                                        &mut module,
+                                        cur_blk,
+                                        src_reg,
+                                        &state.vgpr_val,
+                                    );
+                                    src_reg = src_reg.saturating_add(1);
+                                } else {
+                                    *comp = module.push_op(
+                                        cur_blk,
+                                        IrType::F32,
+                                        IrOp::ConstF32(0.0),
+                                        StageTag::Shared,
+                                    );
+                                }
+                            }
+                            let val_vec = module.push_op(
+                                cur_blk,
+                                IrType::Vec4F32,
+                                IrOp::MakeVec4F32(comps[0], comps[1], comps[2], comps[3]),
+                                StageTag::Shared,
+                            );
+                            module.push_void_op(
+                                cur_blk,
+                                IrOp::StoreStorageImage2d {
+                                    image_binding,
+                                    x,
+                                    y,
+                                    value: val_vec,
+                                },
+                                StageTag::Shared,
+                            );
+                            module.telemetry.image_sample_ops += 1;
+                        } else if let Some(
                             BindingKind::StorageBufferF32 { .. }
                             | BindingKind::StorageBufferU32 { .. },
                         ) = binding_kind
@@ -2055,17 +2150,24 @@ pub fn lift_rdna2_to_ir_with_inputs(
                                 }
                             }
                         }
-                    } else if matches!(binding_kind, Some(BindingKind::SampledImage2d)) {
-                        let texel = module.push_op(
-                            cur_blk,
-                            IrType::Vec4F32,
+                    } else if matches!(
+                        binding_kind,
+                        Some(BindingKind::StorageImage2d | BindingKind::SampledImage2d)
+                    ) {
+                        let op = if matches!(binding_kind, Some(BindingKind::StorageImage2d)) {
+                            IrOp::LoadStorageImage2d {
+                                image_binding,
+                                x,
+                                y,
+                            }
+                        } else {
                             IrOp::FetchTexture2d {
                                 image_binding,
                                 x,
                                 y,
-                            },
-                            StageTag::Shared,
-                        );
+                            }
+                        };
+                        let texel = module.push_op(cur_blk, IrType::Vec4F32, op, StageTag::Shared);
                         module.telemetry.image_sample_ops += 1;
                         let mut dst_reg = desc.vdata_vgpr;
                         for lane in 0..4u32 {
@@ -2537,14 +2639,24 @@ fn collect_written_regs(
                     for lane in 0..2u8 {
                         sgprs.insert(data_reg.saturating_add(lane));
                     }
+                } else if matches!(op, MemOp::BufferLoadDwordx4 | MemOp::GlobalLoadDwordx4) {
+                    for lane in 0..4u8 {
+                        vgprs.insert(data_reg.saturating_add(lane));
+                    }
+                } else if matches!(op, MemOp::BufferLoadDwordx3) {
+                    for lane in 0..3u8 {
+                        vgprs.insert(data_reg.saturating_add(lane));
+                    }
+                } else if matches!(op, MemOp::BufferLoadDwordx2) {
+                    for lane in 0..2u8 {
+                        vgprs.insert(data_reg.saturating_add(lane));
+                    }
                 } else if matches!(
                     op,
                     MemOp::SLoadDword
                         | MemOp::SBufferLoadDword
                         | MemOp::BufferLoadDword
-                        | MemOp::BufferLoadDwordx4
                         | MemOp::GlobalLoadDword
-                        | MemOp::GlobalLoadDwordx4
                 ) {
                     if *is_scalar {
                         sgprs.insert(*data_reg);

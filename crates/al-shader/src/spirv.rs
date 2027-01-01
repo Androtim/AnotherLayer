@@ -363,6 +363,8 @@ const OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR: u16 = 6032;
 const CAP_SHADER: u32 = 1;
 const CAP_GEOMETRY: u32 = 2;
 const CAP_GEOMETRY_STREAMS: u32 = 54;
+const CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
+const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
 const CAP_TESSELLATION: u32 = 3;
 const CAP_VECTOR16: u32 = 7;
 const CAP_FLOAT16: u32 = 9;
@@ -712,6 +714,10 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
     let mut uses_ray_query = false;
     let mut uses_image_sampling = false;
     let mut uses_depth_image_sampling = false;
+    let mut uses_storage_image_2d = false;
+    let mut uses_storage_image_read = false;
+    let mut uses_storage_image_write = false;
+    let mut ubo_required_vec4s: BTreeMap<u32, u32> = BTreeMap::new();
     let mut uses_frexp_struct = false;
     let mut uses_bindless_descriptors = false;
     let mut uses_bindless_sampled_image = false;
@@ -814,18 +820,56 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                 IrOp::FetchTexture2d { .. } => {
                     uses_image_sampling = true;
                 }
+                IrOp::LoadStorageImage2d { .. } => {
+                    uses_storage_image_2d = true;
+                    uses_storage_image_read = true;
+                }
+                IrOp::StoreStorageImage2d { .. } => {
+                    uses_storage_image_2d = true;
+                    uses_storage_image_write = true;
+                }
                 IrOp::BfeU32 { .. } | IrOp::BfeI32 { .. } => {
                     const_u32s.insert(0x1F);
                 }
                 IrOp::FrexpMantF32(_) => {
                     uses_frexp_struct = true;
                 }
-                IrOp::UniformLoadScalar { dword_index, .. } => {
+                IrOp::UniformLoadScalar {
+                    binding,
+                    dword_index,
+                } => {
                     const_u32s.insert(*dword_index);
-                    const_u32s.insert(dword_index / 4);
+                    let v4 = dword_index / 4;
+                    const_u32s.insert(v4);
+                    let req = v4.saturating_add(1);
+                    ubo_required_vec4s
+                        .entry(*binding)
+                        .and_modify(|n| *n = (*n).max(req))
+                        .or_insert(req);
                 }
-                IrOp::UniformLoadVec4 { vec4_index, .. } => {
+                IrOp::UniformLoadVec4 {
+                    binding,
+                    vec4_index,
+                } => {
                     const_u32s.insert(*vec4_index);
+                    let req = vec4_index.saturating_add(1);
+                    ubo_required_vec4s
+                        .entry(*binding)
+                        .and_modify(|n| *n = (*n).max(req))
+                        .or_insert(req);
+                    if module.bindings.iter().any(|b| {
+                        b.binding == *binding
+                            && matches!(
+                                b.kind,
+                                BindingKind::StorageBufferF32 { .. }
+                                    | BindingKind::StorageBufferU32 { .. }
+                            )
+                    }) {
+                        let base = vec4_index.saturating_mul(4);
+                        for lane in 0..4u32 {
+                            const_u32s.insert(base.saturating_add(lane));
+                        }
+                    }
                 }
                 IrOp::AtomicAddStorageU32 { .. } => {
                     const_u32s.insert(SCOPE_DEVICE);
@@ -909,6 +953,9 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
             BindingKind::SampledImage2d | BindingKind::Sampler => {
                 uses_image_sampling = true;
             }
+            BindingKind::StorageImage2d => {
+                uses_storage_image_2d = true;
+            }
             BindingKind::SampledDepthImage2d => {
                 uses_image_sampling = true;
                 uses_depth_image_sampling = true;
@@ -928,7 +975,10 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                 uses_bindless_storage_buf = true;
             }
             BindingKind::UniformBuffer { vec4_count } => {
-                const_u32s.insert(vec4_count.max(1));
+                let effective = vec4_count
+                    .max(1)
+                    .max(ubo_required_vec4s.get(&b.binding).copied().unwrap_or(0));
+                const_u32s.insert(effective);
             }
             _ => {}
         }
@@ -1083,6 +1133,16 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
     } else {
         None
     };
+    let t_storage_img_2d = if uses_storage_image_2d {
+        Some(w.alloc_id())
+    } else {
+        None
+    };
+    let t_ptr_storage_img_2d = if uses_storage_image_2d {
+        Some(w.alloc_id())
+    } else {
+        None
+    };
     let t_frexp_struct = if uses_frexp_struct {
         Some(w.alloc_id())
     } else {
@@ -1102,12 +1162,27 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
     let mut binding_infos = Vec::new();
     for b in &module.bindings {
         match b.kind {
-            BindingKind::StorageBufferF32 { .. }
-            | BindingKind::StorageBufferU32 { .. }
-            | BindingKind::UniformBuffer { .. } => {
+            BindingKind::StorageBufferF32 { .. } | BindingKind::StorageBufferU32 { .. } => {
                 binding_infos.push(BindingTypes {
                     binding: b.binding,
                     kind: b.kind,
+                    inner_arr_ty: 0,
+                    arr_ty: w.alloc_id(),
+                    struct_ty: w.alloc_id(),
+                    ptr_struct_ty: w.alloc_id(),
+                    ptr_elem_ty: w.alloc_id(),
+                    var_id: w.alloc_id(),
+                });
+            }
+            BindingKind::UniformBuffer { vec4_count } => {
+                let effective = vec4_count
+                    .max(1)
+                    .max(ubo_required_vec4s.get(&b.binding).copied().unwrap_or(0));
+                binding_infos.push(BindingTypes {
+                    binding: b.binding,
+                    kind: BindingKind::UniformBuffer {
+                        vec4_count: effective,
+                    },
                     inner_arr_ty: 0,
                     arr_ty: w.alloc_id(),
                     struct_ty: w.alloc_id(),
@@ -1148,6 +1223,18 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                     arr_ty: 0,
                     struct_ty: 0,
                     ptr_struct_ty: t_ptr_img_2d.unwrap_or_else(|| w.alloc_id()),
+                    ptr_elem_ty: 0,
+                    var_id: w.alloc_id(),
+                });
+            }
+            BindingKind::StorageImage2d => {
+                binding_infos.push(BindingTypes {
+                    binding: b.binding,
+                    kind: b.kind,
+                    inner_arr_ty: 0,
+                    arr_ty: 0,
+                    struct_ty: 0,
+                    ptr_struct_ty: t_ptr_storage_img_2d.unwrap_or_else(|| w.alloc_id()),
                     ptr_elem_ty: 0,
                     var_id: w.alloc_id(),
                 });
@@ -1262,6 +1349,12 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
     }
     if uses_ray_query {
         w.emit(OP_CAPABILITY, &[CAP_RAY_QUERY_KHR]);
+    }
+    if uses_storage_image_read {
+        w.emit(OP_CAPABILITY, &[CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT]);
+    }
+    if uses_storage_image_write {
+        w.emit(OP_CAPABILITY, &[CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]);
     }
     if uses_bindless_descriptors {
         if uses_non_uniform {
@@ -1415,6 +1508,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
             | BindingKind::SampledImage2d
             | BindingKind::SampledDepthImage2d
             | BindingKind::SampledImage2dArray
+            | BindingKind::StorageImage2d
             | BindingKind::BindlessSamplerArray
             | BindingKind::Sampler => {
                 w.emit(OP_DECORATE, &[bi.var_id, DEC_DESCRIPTOR_SET, 0]);
@@ -1537,6 +1631,11 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
         w.emit(OP_TYPE_POINTER, &[ptr_dimg, SC_UNIFORM_CONSTANT, dimg]);
         w.emit(OP_TYPE_SAMPLED_IMAGE, &[sdimg, dimg]);
     }
+    if let (Some(simg), Some(ptr_simg)) = (t_storage_img_2d, t_ptr_storage_img_2d) {
+        // OpTypeImage %f32 2D(1) Depth=0 Arrayed=0 MS=0 Sampled=2(storage) Unknown(0)
+        w.emit(OP_TYPE_IMAGE, &[simg, t_f32, 1, 0, 0, 0, 2, 0]);
+        w.emit(OP_TYPE_POINTER, &[ptr_simg, SC_UNIFORM_CONSTANT, simg]);
+    }
     if let Some(frexp_st) = t_frexp_struct {
         w.emit(OP_TYPE_STRUCT, &[frexp_st, t_f32, t_i32]);
     }
@@ -1639,6 +1738,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
             BindingKind::AccelerationStructure
             | BindingKind::SampledImage2d
             | BindingKind::SampledDepthImage2d
+            | BindingKind::StorageImage2d
             | BindingKind::Sampler => {}
         }
     }
@@ -1668,6 +1768,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
             | BindingKind::SampledImage2d
             | BindingKind::SampledDepthImage2d
             | BindingKind::SampledImage2dArray
+            | BindingKind::StorageImage2d
             | BindingKind::BindlessSamplerArray
             | BindingKind::Sampler => SC_UNIFORM_CONSTANT,
             BindingKind::UniformBuffer { .. } => SC_UNIFORM,
@@ -2639,6 +2740,65 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                     );
                     val_map.insert(inst.result.unwrap(), texel_id);
                 }
+                IrOp::LoadStorageImage2d {
+                    image_binding,
+                    x,
+                    y,
+                } => {
+                    let img_bi = binding_infos
+                        .iter()
+                        .find(|b| {
+                            b.binding == *image_binding
+                                && matches!(b.kind, BindingKind::StorageImage2d)
+                        })
+                        .ok_or_else(|| {
+                            AlError::invalid_input(
+                                "shader::spirv",
+                                format!("missing StorageImage2d binding {image_binding}"),
+                            )
+                        })?;
+                    let img_ty = t_storage_img_2d.unwrap();
+                    let img_val = w.alloc_id();
+                    let xi = w.alloc_id();
+                    let yi = w.alloc_id();
+                    let coord = w.alloc_id();
+                    let texel_id = w.alloc_id();
+                    w.emit(OP_LOAD, &[img_ty, img_val, img_bi.var_id]);
+                    w.emit(OP_BITCAST, &[t_i32, xi, lookup(*x)?]);
+                    w.emit(OP_BITCAST, &[t_i32, yi, lookup(*y)?]);
+                    w.emit(OP_COMPOSITE_CONSTRUCT, &[t_v2i32, coord, xi, yi]);
+                    w.emit(OP_IMAGE_READ, &[t_v4f32, texel_id, img_val, coord]);
+                    val_map.insert(inst.result.unwrap(), texel_id);
+                }
+                IrOp::StoreStorageImage2d {
+                    image_binding,
+                    x,
+                    y,
+                    value,
+                } => {
+                    let img_bi = binding_infos
+                        .iter()
+                        .find(|b| {
+                            b.binding == *image_binding
+                                && matches!(b.kind, BindingKind::StorageImage2d)
+                        })
+                        .ok_or_else(|| {
+                            AlError::invalid_input(
+                                "shader::spirv",
+                                format!("missing StorageImage2d binding {image_binding}"),
+                            )
+                        })?;
+                    let img_ty = t_storage_img_2d.unwrap();
+                    let img_val = w.alloc_id();
+                    let xi = w.alloc_id();
+                    let yi = w.alloc_id();
+                    let coord = w.alloc_id();
+                    w.emit(OP_LOAD, &[img_ty, img_val, img_bi.var_id]);
+                    w.emit(OP_BITCAST, &[t_i32, xi, lookup(*x)?]);
+                    w.emit(OP_BITCAST, &[t_i32, yi, lookup(*y)?]);
+                    w.emit(OP_COMPOSITE_CONSTRUCT, &[t_v2i32, coord, xi, yi]);
+                    w.emit(OP_IMAGE_WRITE, &[img_val, coord, lookup(*value)?]);
+                }
                 IrOp::SampleTexture2dArray {
                     image_array_binding,
                     image_index,
@@ -2928,11 +3088,24 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                             w.emit(OP_LOAD, &[t_f32, scalar_id, ptr_id]);
                             val_map.insert(inst.result.unwrap(), scalar_id);
                         }
+                        BindingKind::StorageBufferU32 { .. } => {
+                            let idx_id = u32_map[dword_index];
+                            let ptr_id = w.alloc_id();
+                            let raw_u32 = w.alloc_id();
+                            let scalar_id = w.alloc_id();
+                            w.emit(
+                                OP_ACCESS_CHAIN,
+                                &[bi.ptr_elem_ty, ptr_id, bi.var_id, c_i32_0, idx_id],
+                            );
+                            w.emit(OP_LOAD, &[t_u32, raw_u32, ptr_id]);
+                            w.emit(OP_BITCAST, &[t_f32, scalar_id, raw_u32]);
+                            val_map.insert(inst.result.unwrap(), scalar_id);
+                        }
                         _ => {
                             return Err(AlError::invalid_input(
                                 "shader::spirv",
                                 format!(
-                                    "binding {binding} is not a UniformBuffer or StorageBufferF32"
+                                    "binding {binding} is not a UniformBuffer or StorageBuffer"
                                 ),
                             ));
                         }
@@ -2944,25 +3117,78 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                 } => {
                     let bi = binding_infos
                         .iter()
-                        .find(|b| {
-                            b.binding == *binding
-                                && matches!(b.kind, BindingKind::UniformBuffer { .. })
-                        })
+                        .find(|b| b.binding == *binding)
                         .ok_or_else(|| {
                             AlError::invalid_input(
                                 "shader::spirv",
-                                format!("missing UniformBuffer binding {binding}"),
+                                format!("unknown uniform binding {binding}"),
                             )
                         })?;
-                    let idx_id = u32_map[vec4_index];
-                    let ptr_id = w.alloc_id();
-                    let vec_val = w.alloc_id();
-                    w.emit(
-                        OP_ACCESS_CHAIN,
-                        &[bi.ptr_elem_ty, ptr_id, bi.var_id, c_i32_0, idx_id],
-                    );
-                    w.emit(OP_LOAD, &[t_v4f32, vec_val, ptr_id]);
-                    val_map.insert(inst.result.unwrap(), vec_val);
+                    match bi.kind {
+                        BindingKind::UniformBuffer { .. } => {
+                            let idx_id = u32_map[vec4_index];
+                            let ptr_id = w.alloc_id();
+                            let vec_val = w.alloc_id();
+                            w.emit(
+                                OP_ACCESS_CHAIN,
+                                &[bi.ptr_elem_ty, ptr_id, bi.var_id, c_i32_0, idx_id],
+                            );
+                            w.emit(OP_LOAD, &[t_v4f32, vec_val, ptr_id]);
+                            val_map.insert(inst.result.unwrap(), vec_val);
+                        }
+                        BindingKind::StorageBufferF32 { .. } => {
+                            let base = vec4_index.saturating_mul(4);
+                            let mut comps = [0u32; 4];
+                            for (lane, comp) in comps.iter_mut().enumerate() {
+                                let idx_id = u32_map[&base.saturating_add(lane as u32)];
+                                let ptr_id = w.alloc_id();
+                                let scalar_id = w.alloc_id();
+                                w.emit(
+                                    OP_ACCESS_CHAIN,
+                                    &[bi.ptr_elem_ty, ptr_id, bi.var_id, c_i32_0, idx_id],
+                                );
+                                w.emit(OP_LOAD, &[t_f32, scalar_id, ptr_id]);
+                                *comp = scalar_id;
+                            }
+                            let vec_val = w.alloc_id();
+                            w.emit(
+                                OP_COMPOSITE_CONSTRUCT,
+                                &[t_v4f32, vec_val, comps[0], comps[1], comps[2], comps[3]],
+                            );
+                            val_map.insert(inst.result.unwrap(), vec_val);
+                        }
+                        BindingKind::StorageBufferU32 { .. } => {
+                            let base = vec4_index.saturating_mul(4);
+                            let mut comps = [0u32; 4];
+                            for (lane, comp) in comps.iter_mut().enumerate() {
+                                let idx_id = u32_map[&base.saturating_add(lane as u32)];
+                                let ptr_id = w.alloc_id();
+                                let raw_u32 = w.alloc_id();
+                                let scalar_id = w.alloc_id();
+                                w.emit(
+                                    OP_ACCESS_CHAIN,
+                                    &[bi.ptr_elem_ty, ptr_id, bi.var_id, c_i32_0, idx_id],
+                                );
+                                w.emit(OP_LOAD, &[t_u32, raw_u32, ptr_id]);
+                                w.emit(OP_BITCAST, &[t_f32, scalar_id, raw_u32]);
+                                *comp = scalar_id;
+                            }
+                            let vec_val = w.alloc_id();
+                            w.emit(
+                                OP_COMPOSITE_CONSTRUCT,
+                                &[t_v4f32, vec_val, comps[0], comps[1], comps[2], comps[3]],
+                            );
+                            val_map.insert(inst.result.unwrap(), vec_val);
+                        }
+                        _ => {
+                            return Err(AlError::invalid_input(
+                                "shader::spirv",
+                                format!(
+                                    "binding {binding} is not a UniformBuffer or StorageBuffer"
+                                ),
+                            ));
+                        }
+                    }
                 }
                 IrOp::SubgroupBallot { pred } => {
                     let scope = u32_map[&SCOPE_SUBGROUP];
