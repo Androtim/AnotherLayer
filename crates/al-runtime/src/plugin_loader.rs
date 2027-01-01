@@ -6,10 +6,11 @@
 
 use crate::diagnostics::redact_and_sanitize_diagnostic;
 use al_core::plugin_abi::{
-    validate_plugin_info_and_vtable, verify_bytes_sha256, AlHostServices, AlPluginCapabilities,
-    AlPluginDescribeFn, AlPluginInfo, AlPluginVtable, PluginManifest, PluginPolicy,
-    ValidatedPluginInfo, AL_PLUGIN_DESCRIBE_SYMBOL, MAX_PLUGIN_MANIFEST_BYTES,
-    PLUGIN_MANIFEST_FILE_NAME,
+    validate_plugin_info_and_vtable, validate_plugin_info_and_vtable_v2, verify_bytes_sha256,
+    AlHostServices, AlPluginCapabilities, AlPluginDescribeFn, AlPluginDescribeV2Fn, AlPluginInfo,
+    AlPluginVtable, AlPluginVtableV2, PluginManifest, PluginPolicy, ValidatedPluginInfo,
+    AL_PLUGIN_ABI_V1, AL_PLUGIN_ABI_V2, AL_PLUGIN_DESCRIBE_SYMBOL, AL_PLUGIN_DESCRIBE_V2_SYMBOL,
+    MAX_PLUGIN_MANIFEST_BYTES, PLUGIN_MANIFEST_FILE_NAME,
 };
 use al_core::{AlError, ErrorKind};
 use std::collections::BTreeSet;
@@ -82,7 +83,7 @@ impl fmt::Display for ManifestRejectionReason {
             Self::LibraryLoadFailed(msg) => write!(f, "library load failed: {msg}"),
             Self::MissingDescribeSymbol(msg) => write!(f, "missing describe symbol: {msg}"),
             Self::DescribeFailed(code) => {
-                write!(f, "al_plugin_describe_v1 returned status {code}")
+                write!(f, "plugin describe entry point returned status {code}")
             }
             Self::AbiValidationFailed(msg) => write!(f, "ABI validation failed: {msg}"),
             Self::InitFailed(code) => write!(f, "plugin init returned status {code}"),
@@ -180,9 +181,15 @@ impl PluginLoadReport {
         }
         let dir_note = if self.dir_exists { "" } else { ", missing" };
         let mut out = String::new();
+        let ip_count = registry.import_provider_count();
+        let ip_note = if ip_count > 0 {
+            format!(", {ip_count} import_provider")
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "Plugins: enabled (dir={}{dir_note}; {} active, {} disabled-in-manifest, {} rejected)",
+            "Plugins: enabled (dir={}{dir_note}; {} active, {} disabled-in-manifest, {} rejected{ip_note})",
             self.plugins_dir.display(),
             registry.len(),
             self.skipped_disabled.len(),
@@ -550,6 +557,23 @@ pub struct PluginRegistry {
     plugins: Vec<LoadedPlugin>,
 }
 
+// SAFETY: `AlHostServices.host_version` points to a `'static` NUL-terminated C string,
+// `DynamicLibrary` holds an OS module handle (`NonZeroUsize`), and C-ABI vtable callbacks
+// remain valid while the `PluginRegistry` owns the mapped `DynamicLibrary` handles.
+unsafe impl Send for PluginRegistry {}
+unsafe impl Sync for PluginRegistry {}
+
+impl fmt::Debug for PluginRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ids: Vec<&str> = self.plugins.iter().map(|p| p.info.id.as_str()).collect();
+        f.debug_struct("PluginRegistry")
+            .field("active_count", &self.plugins.len())
+            .field("import_providers", &self.import_provider_count())
+            .field("ids", &ids)
+            .finish()
+    }
+}
+
 impl PluginRegistry {
     /// Creates an empty registry with default host services.
     #[must_use]
@@ -738,26 +762,66 @@ impl PluginRegistry {
         let library = DynamicLibrary::open(&canon_lib)
             .map_err(|err| ManifestRejectionReason::LibraryLoadFailed(err.message().to_owned()))?;
 
-        let describe_ptr = library.symbol(AL_PLUGIN_DESCRIBE_SYMBOL).map_err(|err| {
-            ManifestRejectionReason::MissingDescribeSymbol(err.message().to_owned())
-        })?;
+        let (abi_info, raw_vtable) = match item.manifest.abi_version {
+            AL_PLUGIN_ABI_V1 => {
+                let describe_ptr = library.symbol(AL_PLUGIN_DESCRIBE_SYMBOL).map_err(|err| {
+                    ManifestRejectionReason::MissingDescribeSymbol(err.message().to_owned())
+                })?;
 
-        // SAFETY: `AL_PLUGIN_DESCRIBE_SYMBOL` matches `AlPluginDescribeFn` per ABI v1.
-        let describe_fn: AlPluginDescribeFn = unsafe { std::mem::transmute_copy(&describe_ptr) };
+                // SAFETY: `AL_PLUGIN_DESCRIBE_SYMBOL` matches `AlPluginDescribeFn` per ABI v1.
+                let describe_fn: AlPluginDescribeFn =
+                    unsafe { std::mem::transmute_copy(&describe_ptr) };
 
-        let mut raw_info = AlPluginInfo::zeroed();
-        let mut raw_vtable = AlPluginVtable::zeroed();
-        // SAFETY: `raw_info` and `raw_vtable` are valid, aligned writable buffers.
-        let describe_status = unsafe { describe_fn(&mut raw_info, &mut raw_vtable) };
-        if describe_status != 0 {
-            return Err(ManifestRejectionReason::DescribeFailed(describe_status));
-        }
+                let mut raw_info = AlPluginInfo::zeroed();
+                let mut raw_vtable_v1 = AlPluginVtable::zeroed();
+                // SAFETY: `raw_info` and `raw_vtable_v1` are valid, aligned writable buffers.
+                let describe_status = unsafe { describe_fn(&mut raw_info, &mut raw_vtable_v1) };
+                if describe_status != 0 {
+                    return Err(ManifestRejectionReason::DescribeFailed(describe_status));
+                }
 
-        // SAFETY: `library` remains mapped while reading static C strings in `raw_info`.
-        let abi_info =
-            unsafe { validate_plugin_info_and_vtable(&raw_info, &raw_vtable) }.map_err(|err| {
-                ManifestRejectionReason::AbiValidationFailed(err.message().to_owned())
-            })?;
+                // SAFETY: `library` remains mapped while reading static C strings in `raw_info`.
+                let abi_info =
+                    unsafe { validate_plugin_info_and_vtable(&raw_info, &raw_vtable_v1) }.map_err(
+                        |err| {
+                            ManifestRejectionReason::AbiValidationFailed(err.message().to_owned())
+                        },
+                    )?;
+                (abi_info, AlPluginVtableV2::from_v1(raw_vtable_v1))
+            }
+            AL_PLUGIN_ABI_V2 => {
+                let describe_ptr = library
+                    .symbol(AL_PLUGIN_DESCRIBE_V2_SYMBOL)
+                    .map_err(|err| {
+                        ManifestRejectionReason::MissingDescribeSymbol(err.message().to_owned())
+                    })?;
+
+                // SAFETY: `AL_PLUGIN_DESCRIBE_V2_SYMBOL` matches `AlPluginDescribeV2Fn` per ABI v2.
+                let describe_fn: AlPluginDescribeV2Fn =
+                    unsafe { std::mem::transmute_copy(&describe_ptr) };
+
+                let mut raw_info = AlPluginInfo::zeroed();
+                let mut raw_vtable_v2 = AlPluginVtableV2::zeroed();
+                // SAFETY: `raw_info` and `raw_vtable_v2` are valid, aligned writable buffers.
+                let describe_status = unsafe { describe_fn(&mut raw_info, &mut raw_vtable_v2) };
+                if describe_status != 0 {
+                    return Err(ManifestRejectionReason::DescribeFailed(describe_status));
+                }
+
+                // SAFETY: `library` remains mapped while reading static C strings in `raw_info`.
+                let abi_info =
+                    unsafe { validate_plugin_info_and_vtable_v2(&raw_info, &raw_vtable_v2) }
+                        .map_err(|err| {
+                            ManifestRejectionReason::AbiValidationFailed(err.message().to_owned())
+                        })?;
+                (abi_info, raw_vtable_v2)
+            }
+            other => {
+                return Err(ManifestRejectionReason::AbiValidationFailed(format!(
+                    "unsupported manifest abi_version {other}"
+                )));
+            }
+        };
 
         if !policy.allowed_capabilities.contains(abi_info.capabilities) {
             return Err(ManifestRejectionReason::DisallowedCapabilities(
@@ -766,9 +830,10 @@ impl PluginRegistry {
         }
 
         if let Some(init_fn) = raw_vtable.init {
-            // SAFETY: `self.host_services` is an initialized `#[repr(C)]` v1 host services struct
-            // and `library` remains mapped throughout `init_fn`.
-            let status = unsafe { init_fn(&self.host_services) };
+            let plugin_host_services = self.host_services.with_abi_version(abi_info.abi_version);
+            // SAFETY: `plugin_host_services` is an initialized `#[repr(C)]` host services struct
+            // matching the plugin's validated ABI version, and `library` remains mapped throughout.
+            let status = unsafe { init_fn(&plugin_host_services) };
             if status != 0 {
                 return Err(ManifestRejectionReason::InitFailed(status));
             }
@@ -899,6 +964,127 @@ impl PluginRegistry {
         self.dispatch_poll_input()
     }
 
+    /// Returns the number of loaded plugins that provide `IMPORT_PROVIDER` resolution.
+    #[must_use]
+    pub fn import_provider_count(&self) -> usize {
+        self.plugins
+            .iter()
+            .filter(|p| {
+                p.info
+                    .effective_capabilities()
+                    .contains(AlPluginCapabilities::IMPORT_PROVIDER)
+                    && p.vtable.resolve_import.is_some()
+            })
+            .count()
+    }
+
+    /// Returns `true` when at least one active plugin exports a live `IMPORT_PROVIDER` hook.
+    #[must_use]
+    pub fn has_import_providers(&self) -> bool {
+        self.import_provider_count() > 0
+    }
+
+    /// Queries enabled `IMPORT_PROVIDER` plugins in load order for a Win64-ABI function pointer
+    /// matching `(dll_name, sym_name, ordinal)`.
+    ///
+    /// When resolving by ordinal only, pass `sym_name = None` (`sym_len = 0`) and `ordinal != 0`.
+    /// Returns `Some((fn_ptr, plugin_id))` from the first plugin that returns a non-null pointer.
+    #[must_use]
+    pub fn resolve_import(
+        &self,
+        dll_name: &str,
+        sym_name: Option<&str>,
+        ordinal: u16,
+    ) -> Option<(*const std::ffi::c_void, &str)> {
+        let dll_bytes = dll_name.as_bytes();
+        let (sym_ptr, sym_len) = match sym_name {
+            Some(s) if !s.is_empty() => (s.as_bytes().as_ptr(), s.len()),
+            _ => (std::ptr::null(), 0usize),
+        };
+        for plugin in &self.plugins {
+            if !plugin
+                .info
+                .effective_capabilities()
+                .contains(AlPluginCapabilities::IMPORT_PROVIDER)
+            {
+                continue;
+            }
+            let Some(resolve_fn) = plugin.vtable.resolve_import else {
+                continue;
+            };
+            // SAFETY: `plugin.library` stays mapped while `&self` is borrowed; `dll_bytes` and
+            // `sym_ptr` remain valid for the duration of the synchronous FFI call.
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                resolve_fn(
+                    dll_bytes.as_ptr(),
+                    dll_bytes.len(),
+                    sym_ptr,
+                    sym_len,
+                    ordinal,
+                )
+            }));
+            if let Ok(ptr) = res {
+                if !ptr.is_null() {
+                    return Some((ptr, plugin.info.id.as_str()));
+                }
+            }
+        }
+        None
+    }
+
+    /// Invokes optional ABI v2 `on_guest_start` hooks in load order before guest entry.
+    ///
+    /// Only plugins declaring `IMPORT_PROVIDER` or `RUNTIME_EXT` in both their manifest and
+    /// C-ABI descriptor receive `on_guest_start`.
+    #[must_use]
+    pub fn dispatch_guest_start(&self, image_base: u64, image_size: u64) -> Vec<(&str, i32)> {
+        const GUEST_LIFECYCLE_CAPS: AlPluginCapabilities =
+            AlPluginCapabilities::IMPORT_PROVIDER.union(AlPluginCapabilities::RUNTIME_EXT);
+        let mut results = Vec::new();
+        for plugin in &self.plugins {
+            if !plugin
+                .info
+                .effective_capabilities()
+                .intersects(GUEST_LIFECYCLE_CAPS)
+            {
+                continue;
+            }
+            let Some(on_guest_start) = plugin.vtable.on_guest_start else {
+                continue;
+            };
+            // SAFETY: `plugin.library` stays mapped while `&self` is borrowed.
+            let rc = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                on_guest_start(image_base, image_size)
+            }))
+            .unwrap_or(-1);
+            results.push((plugin.info.id.as_str(), rc));
+        }
+        results
+    }
+
+    /// Invokes optional ABI v2 `on_guest_exit` hooks in reverse load order when guest execution
+    /// finishes.
+    pub fn dispatch_guest_exit(&self, exit_code: i32) {
+        const GUEST_LIFECYCLE_CAPS: AlPluginCapabilities =
+            AlPluginCapabilities::IMPORT_PROVIDER.union(AlPluginCapabilities::RUNTIME_EXT);
+        for plugin in self.plugins.iter().rev() {
+            if !plugin
+                .info
+                .effective_capabilities()
+                .intersects(GUEST_LIFECYCLE_CAPS)
+            {
+                continue;
+            }
+            let Some(on_guest_exit) = plugin.vtable.on_guest_exit else {
+                continue;
+            };
+            // SAFETY: `plugin.library` stays mapped while `&self` is borrowed.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                on_guest_exit(exit_code);
+            }));
+        }
+    }
+
     /// Shuts down and unloads a single plugin by `id`, returning `true` if found.
     pub fn unload(&mut self, id: &str) -> bool {
         let Some(pos) = self.plugins.iter().position(|p| p.info.id == id) else {
@@ -931,7 +1117,7 @@ impl Drop for PluginRegistry {
 
 struct LoadedPlugin {
     info: LoadedPluginInfo,
-    vtable: AlPluginVtable,
+    vtable: AlPluginVtableV2,
     initialized: bool,
     library: Option<DynamicLibrary>,
 }

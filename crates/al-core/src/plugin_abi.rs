@@ -8,24 +8,36 @@
 use crate::hash::sha256_hex;
 use crate::{AlError, ErrorKind};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, c_void, CStr};
 use std::fmt;
 use std::fs;
 use std::mem::{align_of, offset_of, size_of};
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not};
 use std::path::Path;
 
-/// Current major plugin ABI version.
-pub const AL_PLUGIN_ABI_VERSION: u32 = 1;
+/// ABI v1 major version constant.
+pub const AL_PLUGIN_ABI_V1: u32 = 1;
+
+/// ABI v2 major version constant (adds `IMPORT_PROVIDER` and guest lifecycle hooks).
+pub const AL_PLUGIN_ABI_V2: u32 = 2;
+
+/// Default major plugin ABI version (kept at v1 for backward compatibility).
+pub const AL_PLUGIN_ABI_VERSION: u32 = AL_PLUGIN_ABI_V1;
 
 /// Magic header (`"ALPG"`) required on every [`AlPluginInfo`].
 pub const AL_PLUGIN_MAGIC: u32 = 0x414C_5047;
 
-/// Exported entry symbol name resolved from dynamic plugin libraries.
+/// Exported v1 entry symbol name resolved from dynamic plugin libraries.
 pub const AL_PLUGIN_DESCRIBE_SYMBOL_NAME: &str = "al_plugin_describe_v1";
 
-/// NUL-terminated entry symbol name passed to `GetProcAddress` / `dlsym`.
+/// NUL-terminated v1 entry symbol name passed to `GetProcAddress` / `dlsym`.
 pub const AL_PLUGIN_DESCRIBE_SYMBOL: &CStr = c"al_plugin_describe_v1";
+
+/// Exported v2 entry symbol name resolved from ABI v2 dynamic plugin libraries.
+pub const AL_PLUGIN_DESCRIBE_V2_SYMBOL_NAME: &str = "al_plugin_describe_v2";
+
+/// NUL-terminated v2 entry symbol name passed to `GetProcAddress` / `dlsym`.
+pub const AL_PLUGIN_DESCRIBE_V2_SYMBOL: &CStr = c"al_plugin_describe_v2";
 
 /// Manifest filename required inside each `plugins/<plugin-id>/` subdirectory.
 pub const PLUGIN_MANIFEST_FILE_NAME: &str = "plugin.json";
@@ -65,11 +77,37 @@ pub type AlPluginOnFrameEndFn = unsafe extern "C" fn(frame_index: u64, delta_us:
 /// Optional input polling hook invoked by the runtime host.
 pub type AlPluginPollInputFn = unsafe extern "C" fn() -> i32;
 
+/// Optional PE64 dynamic import provider callback (ABI v2).
+///
+/// Returns a non-null Win64-ABI (`extern "win64"`) function pointer when the plugin provides
+/// `(dll, sym)` (or `(dll, ordinal)` when `sym_len == 0`), or `null()` when not provided.
+pub type AlPluginResolveImportFn = unsafe extern "C" fn(
+    dll_utf8: *const u8,
+    dll_len: usize,
+    sym_utf8: *const u8,
+    sym_len: usize,
+    ordinal: u16,
+) -> *const c_void;
+
+/// Optional guest lifecycle start hook invoked before guest entry (ABI v2).
+///
+/// Must return `0` on success; a non-zero status aborts guest startup cleanly.
+pub type AlPluginOnGuestStartFn = unsafe extern "C" fn(image_base: u64, image_size: u64) -> i32;
+
+/// Optional guest lifecycle exit hook invoked when guest execution finishes (ABI v2).
+pub type AlPluginOnGuestExitFn = unsafe extern "C" fn(exit_code: i32);
+
 /// Entry point exported by every v1 dynamic plugin library.
 ///
 /// Must populate `*out_info` and `*out_vtable` and return `0` on success.
 pub type AlPluginDescribeFn =
     unsafe extern "C" fn(out_info: *mut AlPluginInfo, out_vtable: *mut AlPluginVtable) -> i32;
+
+/// Entry point exported by every v2 dynamic plugin library.
+///
+/// Must populate `*out_info` and `*out_vtable` and return `0` on success.
+pub type AlPluginDescribeV2Fn =
+    unsafe extern "C" fn(out_info: *mut AlPluginInfo, out_vtable: *mut AlPluginVtableV2) -> i32;
 
 /// Default no-op host log handler used when callers do not supply a custom callback.
 ///
@@ -94,9 +132,15 @@ impl AlPluginCapabilities {
     pub const INPUT: Self = Self(1 << 2);
     /// Frame telemetry / profiler sink capability.
     pub const TELEMETRY: Self = Self(1 << 3);
-    /// Bitwise union of all known ABI v1 capabilities.
-    pub const ALL: Self =
+    /// Dynamic PE64 import provider capability (ABI v2).
+    pub const IMPORT_PROVIDER: Self = Self(1 << 4);
+    /// Generic runtime extension / guest lifecycle hook capability (ABI v2).
+    pub const RUNTIME_EXT: Self = Self(1 << 5);
+    /// Bitwise union of all ABI v1 capabilities.
+    pub const ALL_V1: Self =
         Self(Self::UPSCALER.0 | Self::OVERLAY.0 | Self::INPUT.0 | Self::TELEMETRY.0);
+    /// Bitwise union of all known capabilities across ABI v1 and v2.
+    pub const ALL: Self = Self(Self::ALL_V1.0 | Self::IMPORT_PROVIDER.0 | Self::RUNTIME_EXT.0);
 
     /// Converts raw bits to [`AlPluginCapabilities`], returning `None` if unknown bits are set.
     #[must_use]
@@ -157,6 +201,8 @@ impl AlPluginCapabilities {
             "overlay" => Ok(Self::OVERLAY),
             "input" => Ok(Self::INPUT),
             "telemetry" => Ok(Self::TELEMETRY),
+            "import_provider" => Ok(Self::IMPORT_PROVIDER),
+            "runtime_ext" => Ok(Self::RUNTIME_EXT),
             other => Err(AlError::invalid_input(
                 "core::plugin_abi",
                 format!("unknown plugin capability `{other}`"),
@@ -173,6 +219,8 @@ impl AlPluginCapabilities {
             (Self::OVERLAY, "overlay"),
             (Self::INPUT, "input"),
             (Self::TELEMETRY, "telemetry"),
+            (Self::IMPORT_PROVIDER, "import_provider"),
+            (Self::RUNTIME_EXT, "runtime_ext"),
         ] {
             if self.contains(flag) {
                 names.push(label);
@@ -242,6 +290,8 @@ impl fmt::Display for AlPluginCapabilities {
             (Self::OVERLAY, "OVERLAY"),
             (Self::INPUT, "INPUT"),
             (Self::TELEMETRY, "TELEMETRY"),
+            (Self::IMPORT_PROVIDER, "IMPORT_PROVIDER"),
+            (Self::RUNTIME_EXT, "RUNTIME_EXT"),
         ];
         let mut first = true;
         for (flag, label) in flags {
@@ -273,12 +323,31 @@ impl AlHostServices {
     #[must_use]
     pub const fn new(host_version: &'static CStr, log_fn: Option<AlHostLogFn>) -> Self {
         Self {
-            abi_version: AL_PLUGIN_ABI_VERSION,
+            abi_version: AL_PLUGIN_ABI_V1,
             struct_size: size_of::<Self>() as u32,
             host_version: host_version.as_ptr(),
             log_fn,
             reserved: [0; 4],
         }
+    }
+
+    /// Builds a v2 [`AlHostServices`] table using a static NUL-terminated host version string.
+    #[must_use]
+    pub const fn new_v2(host_version: &'static CStr, log_fn: Option<AlHostLogFn>) -> Self {
+        Self {
+            abi_version: AL_PLUGIN_ABI_V2,
+            struct_size: size_of::<Self>() as u32,
+            host_version: host_version.as_ptr(),
+            log_fn,
+            reserved: [0; 4],
+        }
+    }
+
+    /// Returns a copy of this host services table tagged with `abi_version`.
+    #[must_use]
+    pub const fn with_abi_version(mut self, abi_version: u32) -> Self {
+        self.abi_version = abi_version;
+        self
     }
 }
 
@@ -352,6 +421,55 @@ impl AlPluginVtable {
     }
 }
 
+/// C-ABI v2 function pointer table populated by a plugin inside `al_plugin_describe_v2`.
+///
+/// Strictly prefix-compatible with [`AlPluginVtable`], appending `resolve_import`,
+/// `on_guest_start`, and `on_guest_exit`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AlPluginVtableV2 {
+    pub struct_size: u32,
+    pub init: Option<AlPluginInitFn>,
+    pub shutdown: Option<AlPluginShutdownFn>,
+    pub on_frame_end: Option<AlPluginOnFrameEndFn>,
+    pub poll_input: Option<AlPluginPollInputFn>,
+    pub resolve_import: Option<AlPluginResolveImportFn>,
+    pub on_guest_start: Option<AlPluginOnGuestStartFn>,
+    pub on_guest_exit: Option<AlPluginOnGuestExitFn>,
+}
+
+impl AlPluginVtableV2 {
+    /// Returns a zero-initialized [`AlPluginVtableV2`] buffer ready for `al_plugin_describe_v2`.
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            struct_size: 0,
+            init: None,
+            shutdown: None,
+            on_frame_end: None,
+            poll_input: None,
+            resolve_import: None,
+            on_guest_start: None,
+            on_guest_exit: None,
+        }
+    }
+
+    /// Lifts a validated v1 [`AlPluginVtable`] into an [`AlPluginVtableV2`] with v2 hooks unset.
+    #[must_use]
+    pub const fn from_v1(v1: AlPluginVtable) -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            init: v1.init,
+            shutdown: v1.shutdown,
+            on_frame_end: v1.on_frame_end,
+            poll_input: v1.poll_input,
+            resolve_import: None,
+            on_guest_start: None,
+            on_guest_exit: None,
+        }
+    }
+}
+
 // Compile-time C-ABI layout checks for all handshake structs.
 const _: () = assert!(size_of::<AlPluginCapabilities>() == 4);
 const _: () = assert!(align_of::<AlPluginCapabilities>() == 4);
@@ -385,6 +503,17 @@ const _: () = assert!(offset_of!(AlPluginVtable, shutdown) == 2 * size_of::<usiz
 const _: () = assert!(offset_of!(AlPluginVtable, on_frame_end) == 3 * size_of::<usize>());
 const _: () = assert!(offset_of!(AlPluginVtable, poll_input) == 4 * size_of::<usize>());
 
+const _: () = assert!(size_of::<AlPluginVtableV2>() <= u32::MAX as usize);
+const _: () = assert!(align_of::<AlPluginVtableV2>() == align_of::<usize>());
+const _: () = assert!(offset_of!(AlPluginVtableV2, struct_size) == 0);
+const _: () = assert!(offset_of!(AlPluginVtableV2, init) == size_of::<usize>());
+const _: () = assert!(offset_of!(AlPluginVtableV2, shutdown) == 2 * size_of::<usize>());
+const _: () = assert!(offset_of!(AlPluginVtableV2, on_frame_end) == 3 * size_of::<usize>());
+const _: () = assert!(offset_of!(AlPluginVtableV2, poll_input) == 4 * size_of::<usize>());
+const _: () = assert!(offset_of!(AlPluginVtableV2, resolve_import) == 5 * size_of::<usize>());
+const _: () = assert!(offset_of!(AlPluginVtableV2, on_guest_start) == 6 * size_of::<usize>());
+const _: () = assert!(offset_of!(AlPluginVtableV2, on_guest_exit) == 7 * size_of::<usize>());
+
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<AlHostServices>() == 56);
@@ -393,6 +522,8 @@ const _: () = {
     assert!(align_of::<AlPluginInfo>() == 8);
     assert!(size_of::<AlPluginVtable>() == 40);
     assert!(align_of::<AlPluginVtable>() == 8);
+    assert!(size_of::<AlPluginVtableV2>() == 64);
+    assert!(align_of::<AlPluginVtableV2>() == 8);
 };
 
 /// Owned, validated metadata decoded from a plugin's C-ABI [`AlPluginInfo`].
@@ -454,6 +585,88 @@ pub unsafe fn validate_plugin_info_and_vtable(
             "core::plugin_abi",
             format!(
                 "invalid AlPluginVtable struct_size {} (expected {expected_vtable_size})",
+                vtable.struct_size
+            ),
+        ));
+    }
+
+    let capabilities = AlPluginCapabilities::from_bits(info.capabilities).ok_or_else(|| {
+        AlError::invalid_input(
+            "core::plugin_abi",
+            format!(
+                "plugin declares unknown capability bits 0x{:08X}",
+                info.capabilities
+            ),
+        )
+    })?;
+
+    // SAFETY: Caller guarantees non-null pointers reference readable NUL-terminated strings.
+    let name = unsafe { read_c_utf8(info.name, "name")? };
+    // SAFETY: Same precondition as `info.name`.
+    let version = unsafe { read_c_utf8(info.version, "version")? };
+    // SAFETY: Same precondition as `info.name`.
+    let author = unsafe { read_c_utf8(info.author, "author")? };
+    // SAFETY: Same precondition as `info.name`.
+    let license = unsafe { read_c_utf8(info.license, "license")? };
+
+    Ok(ValidatedPluginInfo {
+        abi_version: info.abi_version,
+        capabilities,
+        name,
+        version,
+        author,
+        license,
+    })
+}
+
+/// Validates a raw C-ABI v2 [`AlPluginInfo`] and [`AlPluginVtableV2`] pair before calling `init`.
+///
+/// # Safety
+///
+/// Any non-null `name`, `version`, `author`, or `license` pointer in `info` must point to a
+/// readable NUL-terminated string valid for the duration of this call.
+pub unsafe fn validate_plugin_info_and_vtable_v2(
+    info: &AlPluginInfo,
+    vtable: &AlPluginVtableV2,
+) -> Result<ValidatedPluginInfo, AlError> {
+    if info.magic != AL_PLUGIN_MAGIC {
+        return Err(AlError::parse(
+            "core::plugin_abi",
+            format!(
+                "invalid plugin magic 0x{:08X} (expected 0x{:08X})",
+                info.magic, AL_PLUGIN_MAGIC
+            ),
+        ));
+    }
+
+    if info.abi_version != AL_PLUGIN_ABI_V2 {
+        return Err(AlError::new(
+            ErrorKind::Unsupported,
+            "core::plugin_abi",
+            format!(
+                "unsupported plugin ABI version {} (expected {})",
+                info.abi_version, AL_PLUGIN_ABI_V2
+            ),
+        ));
+    }
+
+    let expected_info_size = size_of::<AlPluginInfo>() as u32;
+    if info.struct_size != expected_info_size {
+        return Err(AlError::parse(
+            "core::plugin_abi",
+            format!(
+                "invalid AlPluginInfo struct_size {} (expected {expected_info_size})",
+                info.struct_size
+            ),
+        ));
+    }
+
+    let expected_vtable_size = size_of::<AlPluginVtableV2>() as u32;
+    if vtable.struct_size != expected_vtable_size {
+        return Err(AlError::parse(
+            "core::plugin_abi",
+            format!(
+                "invalid AlPluginVtableV2 struct_size {} (expected {expected_vtable_size})",
                 vtable.struct_size
             ),
         ));
@@ -907,12 +1120,12 @@ fn require_abi_version(obj: &BTreeMap<String, JsonVal>) -> Result<u32, AlError> 
             "plugin.json field `abi_version` must be a non-negative integer",
         )
     })?;
-    if version != AL_PLUGIN_ABI_VERSION {
+    if version != AL_PLUGIN_ABI_V1 && version != AL_PLUGIN_ABI_V2 {
         return Err(AlError::new(
             ErrorKind::Unsupported,
             "core::plugin_abi",
             format!(
-                "plugin.json abi_version {version} does not match host ABI version {AL_PLUGIN_ABI_VERSION}"
+                "plugin.json abi_version {version} is unsupported (expected {AL_PLUGIN_ABI_V1} or {AL_PLUGIN_ABI_V2})"
             ),
         ));
     }
@@ -1390,10 +1603,19 @@ mod tests {
         );
 
         // Major ABI version mismatch.
-        let bad_abi = r#"{"id":"x","name":"X","version":"1.0","abi_version":2,"entry_library":"x.dll","capabilities":["overlay"]}"#;
+        let bad_abi = r#"{"id":"x","name":"X","version":"1.0","abi_version":99,"entry_library":"x.dll","capabilities":["overlay"]}"#;
         assert_eq!(
             PluginManifest::parse_str(bad_abi).unwrap_err().kind(),
             ErrorKind::Unsupported
+        );
+
+        // ABI v2 manifest with import_provider + runtime_ext capabilities parses cleanly.
+        let v2_json = r#"{"id":"sample-ext","name":"Sample Ext","version":"2.0.0","abi_version":2,"entry_library":"sample_ext.dll","capabilities":["import_provider","runtime_ext"]}"#;
+        let v2_manifest = PluginManifest::parse_str(v2_json).expect("valid v2 manifest");
+        assert_eq!(v2_manifest.abi_version, AL_PLUGIN_ABI_V2);
+        assert_eq!(
+            v2_manifest.capabilities,
+            AlPluginCapabilities::IMPORT_PROVIDER | AlPluginCapabilities::RUNTIME_EXT
         );
 
         // Path traversal / absolute paths / slashes in entry_library.
@@ -1505,6 +1727,38 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             ErrorKind::Unsupported
+        );
+
+        // Validate ABI v2 info + vtable.
+        let info_v2 = AlPluginInfo {
+            abi_version: AL_PLUGIN_ABI_V2,
+            magic: AL_PLUGIN_MAGIC,
+            struct_size: size_of::<AlPluginInfo>() as u32,
+            capabilities: (AlPluginCapabilities::IMPORT_PROVIDER
+                | AlPluginCapabilities::RUNTIME_EXT)
+                .bits(),
+            name: c"Sample Import Provider".as_ptr(),
+            version: c"2.0.0".as_ptr(),
+            author: c"AnotherLayer Contributors".as_ptr(),
+            license: c"MIT".as_ptr(),
+        };
+        let vtable_v2 = AlPluginVtableV2 {
+            struct_size: size_of::<AlPluginVtableV2>() as u32,
+            init: None,
+            shutdown: None,
+            on_frame_end: None,
+            poll_input: None,
+            resolve_import: None,
+            on_guest_start: None,
+            on_guest_exit: None,
+        };
+        // SAFETY: All pointers in `info_v2` point to static C strings.
+        let validated_v2 = unsafe { validate_plugin_info_and_vtable_v2(&info_v2, &vtable_v2) }
+            .expect("valid v2 C-ABI descriptor");
+        assert_eq!(validated_v2.abi_version, AL_PLUGIN_ABI_V2);
+        assert_eq!(
+            validated_v2.capabilities,
+            AlPluginCapabilities::IMPORT_PROVIDER | AlPluginCapabilities::RUNTIME_EXT
         );
     }
 }

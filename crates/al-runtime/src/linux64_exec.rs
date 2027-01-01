@@ -36,6 +36,7 @@ use crate::linux_abi::{
     GuestStaticTlsTemplate, GuestTeb, LinuxVmMapping, LinuxVmProt, Win64ExceptionPointers,
 };
 use crate::mapper::{ExecutableThunkArena, MappedPe64Image, PageProtection};
+use crate::plugin_loader::PluginRegistry;
 use crate::seh::{RuntimeFunctionEntry, SehUnwindTable};
 use crate::seh_dispatch::{
     c_specific_handler_dispatch, context_bytes_to_unwind, rtl_capture_context,
@@ -413,6 +414,16 @@ impl HleExportLookup for LinuxHleLookup<'_> {
 
     fn lookup_direct_export(&self, canonical_dll: &str, symbol_name: &str) -> Option<u64> {
         resolve_linux_hle_target(self.env, canonical_dll, symbol_name)
+    }
+
+    fn lookup_plugin_export(
+        &self,
+        canonical_dll: &str,
+        symbol_name: Option<&str>,
+        ordinal: u16,
+    ) -> Option<u64> {
+        self.env
+            .resolve_plugin_import(canonical_dll, canonical_dll, symbol_name, ordinal)
     }
 }
 
@@ -1048,6 +1059,9 @@ struct LinuxExecEnv {
     hle_thunks: Mutex<BTreeMap<(String, String), u64>>,
     synthetic_hmods: Mutex<BTreeMap<String, u64>>,
     hmod_to_canonical: Mutex<BTreeMap<u64, String>>,
+    plugins: Option<Arc<PluginRegistry>>,
+    plugin_provided_imports: AtomicUsize,
+    next_plugin_hmod: AtomicU64,
     loaded_guest_modules: Mutex<BTreeMap<u64, LoadedGuestModule>>,
     loading_guest_dlls: Mutex<BTreeSet<String>>,
     last_dll_load_error: Mutex<Option<String>>,
@@ -1135,6 +1149,42 @@ impl LinuxExecEnv {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map(Arc::clone)
+    }
+
+    fn resolve_plugin_import(
+        &self,
+        dll_name: &str,
+        canonical_dll: &str,
+        sym_name: Option<&str>,
+        ordinal: u16,
+    ) -> Option<u64> {
+        let reg = self.plugins.as_ref()?;
+        if let Some((ptr, _)) = reg.resolve_import(dll_name, sym_name, ordinal) {
+            return Some(ptr as usize as u64);
+        }
+        if !canonical_dll.eq_ignore_ascii_case(dll_name) {
+            if let Some((ptr, _)) = reg.resolve_import(canonical_dll, sym_name, ordinal) {
+                return Some(ptr as usize as u64);
+            }
+        }
+        None
+    }
+
+    fn ensure_plugin_hmod(&self, canonical_dll: &str) -> u64 {
+        let mut syn = self
+            .synthetic_hmods
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&h) = syn.get(canonical_dll) {
+            return h;
+        }
+        let h = self.next_plugin_hmod.fetch_add(0x10000, Ordering::Relaxed);
+        syn.insert(canonical_dll.to_owned(), h);
+        self.hmod_to_canonical
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(h, canonical_dll.to_owned());
+        h
     }
 
     fn heap_shard(
@@ -2585,6 +2635,36 @@ fn resolve_import_address_for_linux_staged(
         }
     }
 
+    if allow_guest_load {
+        let (plugin_sym, plugin_ord) = match &query {
+            ForwardedSymbol::Name(name) => (Some(name.as_str()), 0u16),
+            ForwardedSymbol::Ordinal(ord) => (None, *ord),
+        };
+        if let Some(plugin_addr) =
+            env.resolve_plugin_import(desc_dll_name, &canonical, plugin_sym, plugin_ord)
+        {
+            let ctr = env.alloc_counter(
+                desc_dll_name,
+                sym_name,
+                ExternalSymbolBindingKind::PluginProvided,
+            );
+            let addr = emit_counter_tail_jump(thunk_arena, ctr, plugin_addr).map_err(|e| {
+                format!("thunk emission failed for `{desc_dll_name}!{sym_name}`: {e}")
+            })?;
+            if let Some(ref mut staged) = staged_thunks {
+                staged.push((canonical.clone(), sym_name.to_owned(), addr));
+            } else {
+                env.hle_thunks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert((canonical.clone(), sym_name.to_owned()), addr);
+            }
+            env.ensure_plugin_hmod(&canonical);
+            env.plugin_provided_imports.fetch_add(1, Ordering::Relaxed);
+            return Ok((addr, false));
+        }
+    }
+
     Err(format!("{desc_dll_name}!{sym_name}"))
 }
 
@@ -3234,6 +3314,20 @@ fn load_library_common(env: &LinuxExecEnv, raw_name: &str, wide: bool, flags: u3
                 set_last_error(err_code);
                 return ptr::null_mut();
             }
+        }
+    }
+
+    if let Some(ref reg) = env.plugins {
+        let canonical = canonical_module_name(trimmed);
+        if reg.resolve_import(trimmed, None, 0).is_some()
+            || (!canonical.eq_ignore_ascii_case(trimmed)
+                && reg.resolve_import(&canonical, None, 0).is_some())
+        {
+            let h = env.ensure_plugin_hmod(&canonical);
+            env.recorder
+                .record_hle_call("KERNEL32.dll", api_sym, HleCallDisposition::Handled);
+            set_last_error(0);
+            return h as usize as *mut c_void;
         }
     }
 
@@ -25175,6 +25269,7 @@ pub(super) fn run_native_linux64(
     mut inspection: ExternalPe64Inspection,
     guest_exe_path: &str,
     config: &ExternalExecConfig,
+    plugins: Option<Arc<PluginRegistry>>,
 ) -> Result<ExternalExecReport, AlError> {
     if config.host_dx_passthrough {
         return Err(AlError::new(
@@ -25595,6 +25690,9 @@ pub(super) fn run_native_linux64(
         hle_thunks: Mutex::new(BTreeMap::new()),
         synthetic_hmods: Mutex::new(synthetic_hmods),
         hmod_to_canonical: Mutex::new(hmod_to_canonical),
+        plugins,
+        plugin_provided_imports: AtomicUsize::new(0),
+        next_plugin_hmod: AtomicU64::new(0x0000_7FFE_5000_0000),
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
         last_dll_load_error: Mutex::new(None),
@@ -26028,14 +26126,40 @@ pub(super) fn run_native_linux64(
                 ));
             }
 
+            if let Some(ref reg) = run_env.plugins {
+                for (plugin_id, status) in
+                    reg.dispatch_guest_start(run_env.guest_base, run_env.guest_size)
+                {
+                    if status != 0 {
+                        reg.dispatch_guest_exit(-1);
+                        return Err(AlError::new(
+                            ErrorKind::BackendFailure,
+                            "runtime::external_exec",
+                            format!(
+                                "plugin `{plugin_id}` on_guest_start failed with status {status}"
+                            ),
+                        ));
+                    }
+                }
+            }
+
             clear_last_unhandled_fault();
             unsafe {
                 run_tls_callbacks(&run_env.tls_callback_vas, run_env.guest_base, 1);
             }
             let outcome = unsafe { call_win64_with_exit_guard(entry_addr, 0) };
             DLL_TLS_BLOCKS.with(|b| b.borrow_mut().clear());
+            let thread_exit_code = run_env.finish_main(outcome);
+            if let Some(ref reg) = run_env.plugins {
+                let effective_exit = if run_env.guest_exited.load(Ordering::Acquire) {
+                    run_env.guest_exit_code.load(Ordering::Acquire)
+                } else {
+                    thread_exit_code
+                };
+                reg.dispatch_guest_exit(effective_exit as i32);
+            }
             Ok(GuestMainSpawnOutput {
-                thread_exit_code: run_env.finish_main(outcome),
+                thread_exit_code,
                 resolved_total,
                 wx_violations,
                 data_slots,
@@ -26328,6 +26452,7 @@ pub(super) fn run_native_linux64(
     let _ = env.d3d12_com.flush_pipeline_cache();
     let d3d12_stats = env.d3d12_com.stats();
     let exec_cache_stats = env.d3d12_com.cache_stats();
+    let plugin_provided_imports = env.plugin_provided_imports.load(Ordering::Relaxed);
     drop(env);
     if remaining_workers > 0 {
         // Keep guest code, thunks, sidecar memory, and unwind tables mapped if a
@@ -26361,6 +26486,7 @@ pub(super) fn run_native_linux64(
         amd_isa_rewritten: isa_rewrite_plan.rewritten_inline_or_trampoline,
         hle_calls_recorded,
         host_forwarded_calls_recorded,
+        plugin_provided_imports,
         dynamic_load_library_calls: dyn_ll,
         dynamic_get_proc_address_calls: dyn_gpa,
         per_dll_call_counts,

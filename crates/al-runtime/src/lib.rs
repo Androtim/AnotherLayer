@@ -49,10 +49,11 @@ pub use dxgi_window_boot::{
     run_dxgi_window_self_test, DxgiWindowSelfTestOutput, DxgiWindowSelfTestReport,
 };
 pub use external_exec::{
-    execute_external_pe64_bytes, execute_external_pe64_file, inspect_external_pe64_bytes,
-    inspect_external_pe64_file, parse_guest_args_string, ExternalDllAudit, ExternalExecConfig,
-    ExternalExecReport, ExternalPe64Inspection, ExternalSectionInfo, ExternalSymbolBinding,
-    ExternalSymbolBindingKind, SymbolCallStat,
+    execute_external_pe64_bytes, execute_external_pe64_bytes_with_plugins,
+    execute_external_pe64_file, execute_external_pe64_file_with_plugins,
+    inspect_external_pe64_bytes, inspect_external_pe64_file, parse_guest_args_string,
+    ExternalDllAudit, ExternalExecConfig, ExternalExecReport, ExternalPe64Inspection,
+    ExternalSectionInfo, ExternalSymbolBinding, ExternalSymbolBindingKind, SymbolCallStat,
 };
 pub use frame_pacer::{FramePaceStats, FramePaceTarget, FramePacer, PacedFrameSample};
 pub use full_com_boot::{

@@ -20,6 +20,7 @@ use crate::diagnostics::{
     pe_arch_diagnostic, redact_and_sanitize_diagnostic, GuestFaultDiagnostic, MissingImportSummary,
 };
 use crate::mapper::PageProtection;
+use crate::plugin_loader::PluginRegistry;
 use al_core::{
     build_info, sanitize_label, AlError, ErrorKind, FlightRecorder, HostCpuFeatures,
     ProvenanceMetadata, RunKind, TelemetrySnapshot,
@@ -34,6 +35,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Execution configuration for loading and running an external PE64 binary.
 #[derive(Debug, Clone)]
@@ -69,6 +71,7 @@ pub enum ExternalSymbolBindingKind {
     HleIntercepted,
     HostForwardedFunc,
     HostForwardedData,
+    PluginProvided,
     HleStubbed,
     Unresolved,
 }
@@ -80,6 +83,7 @@ impl ExternalSymbolBindingKind {
             Self::HleIntercepted => "hle_intercepted",
             Self::HostForwardedFunc => "host_forwarded_func",
             Self::HostForwardedData => "host_forwarded_data",
+            Self::PluginProvided => "plugin_provided",
             Self::HleStubbed => "hle_stubbed",
             Self::Unresolved => "unresolved",
         }
@@ -398,6 +402,7 @@ pub struct ExternalExecReport {
     pub amd_isa_rewritten: u64,
     pub hle_calls_recorded: u64,
     pub host_forwarded_calls_recorded: u64,
+    pub plugin_provided_imports: usize,
     pub dynamic_load_library_calls: u64,
     pub dynamic_get_proc_address_calls: u64,
     pub per_dll_call_counts: BTreeMap<String, u64>,
@@ -506,6 +511,11 @@ impl ExternalExecReport {
             i.host_forwarded_imports
         );
         let _ = writeln!(out, "    \"unresolved_imports\": {},", i.unresolved_imports);
+        let _ = writeln!(
+            out,
+            "    \"plugin_provided_imports\": {},",
+            self.plugin_provided_imports
+        );
         if let Some(ref diag) = self.fault_diagnostic {
             let _ = writeln!(out, "    \"fault_diagnostic\": {},", diag.to_json());
         }
@@ -964,7 +974,8 @@ pub fn inspect_external_pe64_bytes(
             let kind = classify_external_binding(dll_name, sym, &sym_name, host_dx_passthrough);
             total_imports += 1;
             match kind {
-                ExternalSymbolBindingKind::HleIntercepted => {
+                ExternalSymbolBindingKind::HleIntercepted
+                | ExternalSymbolBindingKind::PluginProvided => {
                     dll_audit.hle_intercepted += 1;
                     hle_intercepted_imports += 1;
                 }
@@ -1955,6 +1966,16 @@ pub fn execute_external_pe64_file(
     path: &Path,
     config: &ExternalExecConfig,
 ) -> Result<ExternalExecReport, AlError> {
+    execute_external_pe64_file_with_plugins(path, config, None)
+}
+
+/// Loads, maps, binds, and executes an external compiled PE64 executable on disk with an
+/// optional live [`PluginRegistry`] (ABI v2 `IMPORT_PROVIDER` and guest lifecycle hooks).
+pub fn execute_external_pe64_file_with_plugins(
+    path: &Path,
+    config: &ExternalExecConfig,
+    plugins: Option<Arc<PluginRegistry>>,
+) -> Result<ExternalExecReport, AlError> {
     let bytes = fs::read(path).map_err(|err| {
         AlError::new(
             ErrorKind::Io,
@@ -1971,7 +1992,7 @@ pub fn execute_external_pe64_file(
         .file_name()
         .and_then(|n| n.to_str())
         .map_or_else(|| "external.exe".to_owned(), sanitize_label);
-    execute_external_pe64_bytes(&bytes, &binary_name, &win_path_str, config)
+    execute_external_pe64_bytes_with_plugins(&bytes, &binary_name, &win_path_str, config, plugins)
 }
 
 /// Loads, maps, binds, and executes an external PE64 executable buffer.
@@ -1981,22 +2002,34 @@ pub fn execute_external_pe64_bytes(
     guest_exe_path: &str,
     config: &ExternalExecConfig,
 ) -> Result<ExternalExecReport, AlError> {
+    execute_external_pe64_bytes_with_plugins(pe_bytes, binary_name, guest_exe_path, config, None)
+}
+
+/// Loads, maps, binds, and executes an external PE64 executable buffer with an optional live
+/// [`PluginRegistry`] (ABI v2 `IMPORT_PROVIDER` and guest lifecycle hooks).
+pub fn execute_external_pe64_bytes_with_plugins(
+    pe_bytes: &[u8],
+    binary_name: &str,
+    guest_exe_path: &str,
+    config: &ExternalExecConfig,
+    plugins: Option<Arc<PluginRegistry>>,
+) -> Result<ExternalExecReport, AlError> {
     let inspection =
         inspect_external_pe64_bytes(pe_bytes, binary_name, config.host_dx_passthrough)?;
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
-        win64_exec::run_native_win64(pe_bytes, inspection, guest_exe_path, config)
+        win64_exec::run_native_win64(pe_bytes, inspection, guest_exe_path, config, plugins)
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        linux64_exec::run_native_linux64(pe_bytes, inspection, guest_exe_path, config)
+        linux64_exec::run_native_linux64(pe_bytes, inspection, guest_exe_path, config, plugins)
     }
     #[cfg(not(any(
         all(windows, target_arch = "x86_64"),
         all(target_os = "linux", target_arch = "x86_64")
     )))]
     {
-        let _ = guest_exe_path;
+        let _ = (guest_exe_path, plugins);
         Err(AlError::new(
             ErrorKind::Unsupported,
             "runtime::external_exec",
@@ -2852,6 +2885,8 @@ mod win64_exec {
         hle_thunks: Mutex<BTreeMap<(String, String), u64>>,
         synthetic_hmods: Mutex<BTreeMap<String, u64>>,
         hmod_to_canonical: Mutex<BTreeMap<u64, String>>,
+        plugins: Option<Arc<PluginRegistry>>,
+        next_plugin_hmod: AtomicU64,
         patched_sidecar_hmods: Mutex<BTreeSet<u64>>,
         patched_sidecar_iat_slots: Mutex<Vec<(usize, u64)>>,
         guest_veh_handles: Mutex<Vec<usize>>,
@@ -2895,6 +2930,42 @@ mod win64_exec {
                 counter,
             });
             ptr
+        }
+
+        fn resolve_plugin_import(
+            &self,
+            dll_name: &str,
+            canonical_dll: &str,
+            sym_name: Option<&str>,
+            ordinal: u16,
+        ) -> Option<u64> {
+            let reg = self.plugins.as_ref()?;
+            if let Some((ptr, _)) = reg.resolve_import(dll_name, sym_name, ordinal) {
+                return Some(ptr as usize as u64);
+            }
+            if !canonical_dll.eq_ignore_ascii_case(dll_name) {
+                if let Some((ptr, _)) = reg.resolve_import(canonical_dll, sym_name, ordinal) {
+                    return Some(ptr as usize as u64);
+                }
+            }
+            None
+        }
+
+        fn ensure_plugin_hmod(&self, canonical_dll: &str) -> u64 {
+            let mut syn = self
+                .synthetic_hmods
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(&h) = syn.get(canonical_dll) {
+                return h;
+            }
+            let h = self.next_plugin_hmod.fetch_add(0x10000, Ordering::Relaxed);
+            syn.insert(canonical_dll.to_owned(), h);
+            self.hmod_to_canonical
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(h, canonical_dll.to_owned());
+            h
         }
 
         fn run_guest_onexit_callbacks(&self) {
@@ -3492,6 +3563,21 @@ mod win64_exec {
             }
             unsafe { SetLastError(0) };
         } else {
+            if let Some(ref reg) = env.plugins {
+                if reg.resolve_import(raw_name, None, 0).is_some()
+                    || (!canonical.eq_ignore_ascii_case(raw_name)
+                        && reg.resolve_import(&canonical, None, 0).is_some())
+                {
+                    let h = env.ensure_plugin_hmod(&canonical);
+                    env.recorder.record_hle_call(
+                        "KERNEL32.dll",
+                        if wide { "LoadLibraryW" } else { "LoadLibraryA" },
+                        HleCallDisposition::Handled,
+                    );
+                    unsafe { SetLastError(0) };
+                    return h as usize as *mut c_void;
+                }
+            }
             let err = unsafe { GetLastError() };
             if err == 0 {
                 unsafe { SetLastError(ERROR_MOD_NOT_FOUND) };
@@ -3648,6 +3734,19 @@ mod win64_exec {
                     .record_hle_call(&canon, &sym_label, HleCallDisposition::Handled);
                 SetLastError(0);
                 return hle_addr as usize as *const c_void;
+            }
+            let (plugin_sym, plugin_ord) = if (proc_name as usize) <= 0xFFFF {
+                (None, proc_name as usize as u16)
+            } else {
+                (Some(sym_label.as_str()), 0u16)
+            };
+            if let Some(plugin_addr) =
+                env.resolve_plugin_import(&canon, &canon, plugin_sym, plugin_ord)
+            {
+                env.recorder
+                    .record_hle_call(&canon, &sym_label, HleCallDisposition::Handled);
+                SetLastError(0);
+                return plugin_addr as usize as *const c_void;
             }
             if is_syn {
                 SetLastError(ERROR_PROC_NOT_FOUND);
@@ -5793,6 +5892,7 @@ mod win64_exec {
         mut inspection: ExternalPe64Inspection,
         guest_exe_path: &str,
         config: &ExternalExecConfig,
+        plugins: Option<Arc<PluginRegistry>>,
     ) -> Result<ExternalExecReport, AlError> {
         let _serial = EXEC_SERIAL_LOCK
             .lock()
@@ -6128,6 +6228,8 @@ mod win64_exec {
             hle_thunks: Mutex::new(BTreeMap::new()),
             synthetic_hmods: Mutex::new(synthetic_hmods),
             hmod_to_canonical: Mutex::new(hmod_to_canonical),
+            plugins,
+            next_plugin_hmod: AtomicU64::new(0x0000_7FFE_5000_0000),
             patched_sidecar_hmods: Mutex::new(BTreeSet::new()),
             patched_sidecar_iat_slots: Mutex::new(Vec::new()),
             guest_veh_handles: Mutex::new(Vec::new()),
@@ -6171,6 +6273,7 @@ mod win64_exec {
         }
 
         let mut resolved_total = 0usize;
+        let mut plugin_provided_imports = 0usize;
         let mut unresolved_list = Vec::new();
         {
             let mapped_slice = mapped.as_mut_slice()?;
@@ -6258,6 +6361,33 @@ mod win64_exec {
                     }
 
                     if host_hmod.is_null() {
+                        let (plugin_sym, plugin_ord) = match sym {
+                            ImportSymbol::ByName { name, .. } => (Some(name.as_str()), 0u16),
+                            ImportSymbol::ByOrdinal(ord) => (None, *ord),
+                        };
+                        if let Some(plugin_addr) = env.resolve_plugin_import(
+                            &desc.dll_name,
+                            &canonical,
+                            plugin_sym,
+                            plugin_ord,
+                        ) {
+                            let ctr = env.alloc_counter(
+                                &desc.dll_name,
+                                &sym_name,
+                                ExternalSymbolBindingKind::PluginProvided,
+                            );
+                            let addr = emit_counter_tail_jump(&mut thunk_arena, ctr, plugin_addr)?;
+                            env.ensure_plugin_hmod(&canonical);
+                            if let Some(dll_audit) = inspection.per_dll.get_mut(desc_idx) {
+                                if let Some(sb) = dll_audit.symbols.get_mut(sym_idx) {
+                                    sb.kind = ExternalSymbolBindingKind::PluginProvided;
+                                }
+                            }
+                            slot_dst.copy_from_slice(&addr.to_le_bytes());
+                            resolved_total += 1;
+                            plugin_provided_imports += 1;
+                            continue;
+                        }
                         unresolved_list.push(format!("{}!{}", desc.dll_name, sym_name));
                         continue;
                     }
@@ -6274,6 +6404,32 @@ mod win64_exec {
                         }
                     };
                     if host_ptr.is_null() {
+                        let (plugin_sym, plugin_ord) = match sym {
+                            ImportSymbol::ByName { name, .. } => (Some(name.as_str()), 0u16),
+                            ImportSymbol::ByOrdinal(ord) => (None, *ord),
+                        };
+                        if let Some(plugin_addr) = env.resolve_plugin_import(
+                            &desc.dll_name,
+                            &canonical,
+                            plugin_sym,
+                            plugin_ord,
+                        ) {
+                            let ctr = env.alloc_counter(
+                                &desc.dll_name,
+                                &sym_name,
+                                ExternalSymbolBindingKind::PluginProvided,
+                            );
+                            let addr = emit_counter_tail_jump(&mut thunk_arena, ctr, plugin_addr)?;
+                            if let Some(dll_audit) = inspection.per_dll.get_mut(desc_idx) {
+                                if let Some(sb) = dll_audit.symbols.get_mut(sym_idx) {
+                                    sb.kind = ExternalSymbolBindingKind::PluginProvided;
+                                }
+                            }
+                            slot_dst.copy_from_slice(&addr.to_le_bytes());
+                            resolved_total += 1;
+                            plugin_provided_imports += 1;
+                            continue;
+                        }
                         unresolved_list.push(format!("{}!{}", desc.dll_name, sym_name));
                         continue;
                     }
@@ -6363,12 +6519,31 @@ mod win64_exec {
             }
         }
 
-        // 6. Install active environment and run guest inside controlled OS thread
+        // 6. Install active environment, invoke plugin on_guest_start, and run guest inside controlled OS thread
         {
             let mut active = ACTIVE_ENV
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *active = Some(Arc::clone(&env));
+        }
+
+        if let Some(ref reg) = env.plugins {
+            for (plugin_id, status) in
+                reg.dispatch_guest_start(actual_base, u64::from(pe.optional.size_of_image))
+            {
+                if status != 0 {
+                    reg.dispatch_guest_exit(-1);
+                    let mut active = ACTIVE_ENV
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *active = None;
+                    return Err(AlError::new(
+                        ErrorKind::BackendFailure,
+                        "runtime::external_exec",
+                        format!("plugin `{plugin_id}` on_guest_start failed with status {status}"),
+                    ));
+                }
+            }
         }
 
         let guest_thread_payload = Box::into_raw(Box::new(GuestMainThreadArgs {
@@ -6389,6 +6564,9 @@ mod win64_exec {
         if thread_handle.is_null() {
             unsafe {
                 drop(Box::from_raw(guest_thread_payload));
+            }
+            if let Some(ref reg) = env.plugins {
+                reg.dispatch_guest_exit(-1);
             }
             let mut active = ACTIVE_ENV
                 .lock()
@@ -6422,6 +6600,9 @@ mod win64_exec {
         } else {
             thread_exit_code
         };
+        if let Some(ref reg) = env.plugins {
+            reg.dispatch_guest_exit(guest_exit_code as i32);
+        }
         let exit_intercepted_via = env
             .exit_via
             .lock()
@@ -6519,6 +6700,7 @@ mod win64_exec {
             amd_isa_rewritten: isa_rewrite_plan.rewritten_inline_or_trampoline,
             hle_calls_recorded,
             host_forwarded_calls_recorded,
+            plugin_provided_imports,
             dynamic_load_library_calls: dyn_ll,
             dynamic_get_proc_address_calls: dyn_gpa,
             per_dll_call_counts,

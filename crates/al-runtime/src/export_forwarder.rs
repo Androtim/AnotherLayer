@@ -163,6 +163,16 @@ pub trait HleExportLookup {
     /// Looks up a direct HLE export address (e.g., runtime `hle_*` handler or
     /// `al_hle::win64_os_ext::lookup_win64_os_export`) for `(canonical_dll, symbol_name)`.
     fn lookup_direct_export(&self, canonical_dll: &str, symbol_name: &str) -> Option<u64>;
+
+    /// Optional fallback lookup for ABI v2 `IMPORT_PROVIDER` plugins.
+    fn lookup_plugin_export(
+        &self,
+        _canonical_dll: &str,
+        _symbol_name: Option<&str>,
+        _ordinal: u16,
+    ) -> Option<u64> {
+        None
+    }
 }
 
 const KERNEL_NTDLL_FORWARDERS: &[(&str, &str)] = &[
@@ -580,6 +590,23 @@ pub fn resolve_runtime_export_detailed<'a, H: HleExportLookup + ?Sized>(
                     return Ok(ResolvedRuntimeExport::SyntheticHle {
                         canonical_dll: canon_dll,
                         symbol_name: resolved_name,
+                        address: addr,
+                        hops,
+                        chain,
+                    });
+                }
+
+                // 3b. Opt-in ABI v2 `IMPORT_PROVIDER` plugin lookup.
+                let (plugin_sym, plugin_ord, plugin_label) = match &current_symbol {
+                    ForwardedSymbol::Name(name) => (Some(name.as_str()), 0u16, name.clone()),
+                    ForwardedSymbol::Ordinal(ord) => (None, *ord, format!("#{ord}")),
+                };
+                if let Some(addr) =
+                    hle_lookup.lookup_plugin_export(&canon_dll, plugin_sym, plugin_ord)
+                {
+                    return Ok(ResolvedRuntimeExport::SyntheticHle {
+                        canonical_dll: canon_dll,
+                        symbol_name: plugin_label,
                         address: addr,
                         hops,
                         chain,

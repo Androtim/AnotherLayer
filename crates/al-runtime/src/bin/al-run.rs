@@ -38,7 +38,7 @@ use al_runtime::plugin_loader::{
     discover_manifests, PluginLoadReport, PluginRegistry, DEFAULT_PLUGINS_DIR,
 };
 use al_runtime::{
-    bind_and_prepare_pe64, execute_external_pe64_file, inspect_external_pe64_file,
+    bind_and_prepare_pe64, execute_external_pe64_file_with_plugins, inspect_external_pe64_file,
     inspect_prewarm_manifest, path_has_parent_traversal, pe_arch_diagnostic,
     redact_and_sanitize_diagnostic, run_d3d12_com_pipeline, run_dxgi_window_self_test,
     run_full_com_pipeline, run_pe64_boot_pipeline, validate_cli_path, validate_plugin_id_arg,
@@ -51,6 +51,7 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const HELP_TEXT: &str = "\
@@ -3110,7 +3111,7 @@ fn run_exec(
     out_path: Option<&Path>,
     capture_path: Option<&Path>,
     max_frames: Option<u64>,
-    plugins: Option<&PluginRegistry>,
+    plugins: Option<Arc<PluginRegistry>>,
 ) -> ExitCode {
     if path.is_dir() {
         let safe_name = sanitize_label(&path.to_string_lossy());
@@ -3173,7 +3174,7 @@ fn run_exec(
             max_present_frames: max_frames,
             capture_present_png: capture_path.map(Path::to_path_buf),
         };
-        match execute_external_pe64_file(path, &config) {
+        match execute_external_pe64_file_with_plugins(path, &config, plugins.clone()) {
             Ok(report) => {
                 let completed_frames = report
                     .swapchain_metrics
@@ -3185,10 +3186,15 @@ fn run_exec(
                     .checked_div(completed_frames)
                     .unwrap_or(report.wall_time_us)
                     .max(1);
-                dispatch_completed_frames(plugins, completed_frames, frame_dt_us);
+                dispatch_completed_frames(plugins.as_deref(), completed_frames, frame_dt_us);
                 let i = &report.inspection;
+                let plugin_suffix = if report.plugin_provided_imports > 0 {
+                    format!(" | plugin_imports={}", report.plugin_provided_imports)
+                } else {
+                    String::new()
+                };
                 println!(
-                    "[exec] {} | host_dx_passthrough={} | exit_code={} ({}) | base=0x{:016x} (pref=0x{:016x}, delta={}) | relocs={} | wx_violations={}",
+                    "[exec] {} | host_dx_passthrough={} | exit_code={} ({}) | base=0x{:016x} (pref=0x{:016x}, delta={}) | relocs={} | wx_violations={}{}",
                     i.binary_name,
                     report.host_dx_passthrough,
                     report.guest_exit_code,
@@ -3197,7 +3203,8 @@ fn run_exec(
                     report.preferred_base,
                     report.reloc_delta,
                     report.relocs_applied,
-                    report.wx_violations
+                    report.wx_violations,
+                    plugin_suffix
                 );
                 println!(
                     "  Loader/SEH: sections={} reloc_blocks={} tls_callbacks={} seh_entries={} amd_rewritten={} | imports={} (hle={} host={} unresolved={})",
@@ -3476,7 +3483,7 @@ const HOST_VERSION_CSTR: &std::ffi::CStr = match std::ffi::CStr::from_bytes_with
 };
 
 struct LivePluginSession {
-    registry: PluginRegistry,
+    registry: Arc<PluginRegistry>,
     report: PluginLoadReport,
 }
 
@@ -3499,7 +3506,7 @@ fn start_live_plugins(
         plugin_host_log_stdout
     };
     let host_services = AlHostServices::new(HOST_VERSION_CSTR, Some(log_fn));
-    let policy = PluginPolicy::opt_in_default();
+    let policy = PluginPolicy::opt_in_default().with_require_sha256(strict);
 
     let (mut registry, report) =
         match PluginRegistry::discover_and_load(dir, &policy, host_services) {
@@ -3536,7 +3543,10 @@ fn start_live_plugins(
         ));
     }
 
-    Ok(Some(LivePluginSession { registry, report }))
+    Ok(Some(LivePluginSession {
+        registry: Arc::new(registry),
+        report,
+    }))
 }
 
 fn dispatch_completed_frames(
@@ -3629,7 +3639,12 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-    let plugins_ref = live_plugins.as_ref().map(|session| &session.registry);
+    let plugins_ref = live_plugins
+        .as_ref()
+        .map(|session| session.registry.as_ref());
+    let plugins_arc = live_plugins
+        .as_ref()
+        .map(|session| Arc::clone(&session.registry));
 
     let exit_code = match parsed.command {
         CliCommand::Help
@@ -3745,13 +3760,15 @@ fn main() -> ExitCode {
             out_path.as_deref(),
             capture_path.as_deref(),
             max_frames,
-            plugins_ref,
+            plugins_arc,
         ),
     };
 
     if let Some(ref mut session) = live_plugins {
         let _ = session.report.enabled;
-        session.registry.shutdown_all();
+        if let Some(reg) = Arc::get_mut(&mut session.registry) {
+            reg.shutdown_all();
+        }
     }
 
     match host_session.finish() {
@@ -4309,8 +4326,10 @@ pub unsafe extern "C" fn al_plugin_describe_v1(
             .expect("live plugin session active");
         assert_eq!(session.registry.len(), 2);
         assert_eq!(session.report.rejected.len(), 1);
-        dispatch_completed_frames(Some(&session.registry), 2, 16_000);
-        session.registry.shutdown_all();
+        dispatch_completed_frames(Some(session.registry.as_ref()), 2, 16_000);
+        if let Some(reg) = Arc::get_mut(&mut session.registry) {
+            reg.shutdown_all();
+        }
         drop(session);
 
         let events = fs::read_to_string(&marker_log).unwrap();
