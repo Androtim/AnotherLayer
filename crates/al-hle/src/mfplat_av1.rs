@@ -3596,9 +3596,10 @@ impl Av1Decoder {
         } else {
             hdr.refresh_frame_flags
         };
+        let boxed = Box::new(slot);
         for i in 0..NUM_REF_FRAMES {
             if (mask & (1 << i)) != 0 {
-                self.refs.slots[i] = Some(slot.clone());
+                self.refs.slots[i] = Some(boxed.clone());
             }
         }
     }
@@ -6505,7 +6506,7 @@ fn read_coeffs(
             }
             level = ((1 << length) - 1) + rem + 15;
         }
-        cul_level += level;
+        cul_level = cul_level.saturating_add(level);
         tctx.quant_buf[q_idx] = if sign != 0 { -level } else { level };
     }
 

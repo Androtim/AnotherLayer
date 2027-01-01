@@ -3330,25 +3330,19 @@ pub fn build_aac_window(n: usize, shape: u8) -> Vec<f64> {
 }
 
 struct AacWindows {
-    long_sine: [f64; 2048],
-    long_kbd: [f64; 2048],
-    short_sine: [f64; 256],
-    short_kbd: [f64; 256],
+    long_sine: Vec<f64>,
+    long_kbd: Vec<f64>,
+    short_sine: Vec<f64>,
+    short_kbd: Vec<f64>,
 }
 
 fn aac_windows() -> &'static AacWindows {
     static WINS: OnceLock<AacWindows> = OnceLock::new();
-    WINS.get_or_init(|| {
-        let ls: [f64; 2048] = build_aac_window(2048, 0).try_into().expect("2048");
-        let lk: [f64; 2048] = build_aac_window(2048, 1).try_into().expect("2048");
-        let ss: [f64; 256] = build_aac_window(256, 0).try_into().expect("256");
-        let sk: [f64; 256] = build_aac_window(256, 1).try_into().expect("256");
-        AacWindows {
-            long_sine: ls,
-            long_kbd: lk,
-            short_sine: ss,
-            short_kbd: sk,
-        }
+    WINS.get_or_init(|| AacWindows {
+        long_sine: build_aac_window(2048, 0),
+        long_kbd: build_aac_window(2048, 1),
+        short_sine: build_aac_window(256, 0),
+        short_kbd: build_aac_window(256, 1),
     })
 }
 

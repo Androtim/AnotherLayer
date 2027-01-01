@@ -213,7 +213,7 @@ pub(crate) struct RefFrameSlot {
 
 #[derive(Clone)]
 pub(crate) struct RefFrameStore {
-    pub(crate) slots: [Option<RefFrameSlot>; NUM_REF_FRAMES],
+    pub(crate) slots: [Option<Box<RefFrameSlot>>; NUM_REF_FRAMES],
 }
 
 impl Default for RefFrameStore {
@@ -461,27 +461,19 @@ pub(crate) fn setup_shear(warp_params: &[i32; 6]) -> (bool, i16, i16, i16, i16) 
     if (warp_params[2] & !0x3F) == 0 {
         return (false, 0, 0, 0, 0);
     }
-    let alpha0 = clip3(
-        i16::MIN as i32,
-        i16::MAX as i32,
-        warp_params[2] - (1 << WARPEDMODEL_PREC_BITS),
-    );
+    let alpha0 = (i64::from(warp_params[2]) - (1i64 << WARPEDMODEL_PREC_BITS))
+        .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i32;
     let beta0 = clip3(i16::MIN as i32, i16::MAX as i32, warp_params[3]);
     let (div_factor, div_shift) = resolve_divisor_32(warp_params[2]);
-    let v = i64::from(warp_params[4]) << WARPEDMODEL_PREC_BITS;
-    let gamma0 = clip3(
-        i16::MIN as i32,
-        i16::MAX as i32,
-        round2_signed_i64(v * i64::from(div_factor), div_shift as u32) as i32,
-    );
-    let w = i64::from(warp_params[3]) * i64::from(warp_params[4]);
-    let delta0 = clip3(
-        i16::MIN as i32,
-        i16::MAX as i32,
-        warp_params[5]
-            - round2_signed_i64(w * i64::from(div_factor), div_shift as u32) as i32
-            - (1 << WARPEDMODEL_PREC_BITS),
-    );
+    let v = i128::from(warp_params[4]) << WARPEDMODEL_PREC_BITS;
+    let gamma0 = round2_signed_i128(v * i128::from(div_factor), div_shift as u32)
+        .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i32;
+    let w = i128::from(warp_params[3]) * i128::from(warp_params[4]);
+    let w_term = round2_signed_i128(w * i128::from(div_factor), div_shift as u32);
+    let delta0 = i64::from(warp_params[5])
+        .saturating_sub(w_term)
+        .saturating_sub(1i64 << WARPEDMODEL_PREC_BITS)
+        .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i32;
 
     let alpha = round2_signed(alpha0, WARP_PARAM_REDUCE_BITS) << WARP_PARAM_REDUCE_BITS;
     let beta = round2_signed(beta0, WARP_PARAM_REDUCE_BITS) << WARP_PARAM_REDUCE_BITS;
@@ -4001,4 +3993,23 @@ pub(crate) fn compute_block_lf_levels_full(
 // Unused helper kept minimal
 pub(crate) fn _unused_keep() {
     let _ = (MF_E_UNSUPPORTED_BYTESTREAM_TYPE,);
+}
+
+#[cfg(test)]
+mod entry953_tests {
+    use super::*;
+
+    #[test]
+    fn entry953_setup_shear_extreme_warp_params_no_overflow() {
+        let extreme_cases = [
+            [0, 0, i32::MIN, i32::MAX, i32::MAX, i32::MIN],
+            [0, 0, i32::MAX, i32::MIN, i32::MIN, i32::MAX],
+            [0, 0, 1 << 16, i32::MAX, i32::MAX, i32::MIN],
+            [0, 0, -(1 << 16), i32::MAX, i32::MIN, i32::MAX],
+            [i32::MIN, i32::MAX, 0x40, i32::MAX, i32::MAX, 0],
+        ];
+        for params in &extreme_cases {
+            let _ = setup_shear(params);
+        }
+    }
 }

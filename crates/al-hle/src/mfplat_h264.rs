@@ -3454,6 +3454,7 @@ fn dequant_idct4x4_add(
     bit_depth: u8,
 ) {
     let max_val = (1i64 << bit_depth) - 1;
+    let qp_prime = qp_prime.clamp(0, 87);
     let qp_div6 = qp_prime / 6;
     let mut d = [0i64; 16];
     for r in 0..4 {
@@ -3542,6 +3543,7 @@ fn dequant_idct8x8_add_bd(
     bit_depth: u8,
 ) {
     let max_val = (1i64 << bit_depth) - 1;
+    let qp_prime = qp_prime.clamp(0, 87);
     let qp_div6 = qp_prime / 6;
     let mut d = [0i64; 64];
     for idx in 0..64usize {
