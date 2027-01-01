@@ -671,3 +671,168 @@ fn alr2_roundtrip_cs_storage_image_and_vs_mubuf_x2_x3_with_large_smem() {
     }
     assert_eq!(bridge.leaked_com_object_count(), 0);
 }
+
+#[test]
+fn alr2_roundtrip_large_sgpr_smem_mimg_null_root_sig_and_reused_sgpr_quad() {
+    use al_shader::{Rdna2Encoder, Rdna2Operand};
+
+    let bridge = make_alr2_test_bridge();
+    let dev = bridge.alloc_com(ComObjectKind::D3d12Device, 1);
+
+    // 1. Large-SGPR-number (s[88:91] / s[84:87] / s[92:95]) SMEM + MIMG compute shader
+    //    with null root signature (pure ISA binding inference).
+    let mut hi_enc = Rdna2Encoder::new();
+    hi_enc.s_buffer_load_dwordx16(16, 88, 128);
+    hi_enc.image_load(4, 0, 88, 0xF);
+    hi_enc.v_add_f32(4, Rdna2Operand::Sgpr(16), 4);
+    hi_enc.image_store(4, 0, 92, 0xF);
+    hi_enc.s_endpgm();
+    let hi_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_CS,
+        ALR2_WAVE_64,
+        [8, 8, 1],
+        0,
+        &hi_enc.finish(),
+    );
+    let mut hi_desc = [0u64; 5];
+    hi_desc[0] = 0; // null root signature
+    hi_desc[1] = hi_blob.as_ptr() as usize as u64;
+    hi_desc[2] = hi_blob.len() as u64;
+    let mut pso_hi: *mut GuestComObject = ptr::null_mut();
+    let hr_hi = unsafe {
+        d3d12_dev_create_compute_pso_impl(
+            dev,
+            hi_desc.as_ptr().cast::<c_void>(),
+            ptr::null(),
+            &mut pso_hi,
+        )
+    };
+    assert_eq!(hr_hi, S_OK);
+    assert!(!pso_hi.is_null());
+    {
+        let pso_id = unsafe { (*pso_hi).id };
+        let st = bridge.state.lock().unwrap();
+        let entry = st.psos.get(&pso_id).expect("high-SGPR CS PSO entry");
+        assert!(entry.cs_spirv.as_ref().is_some_and(|w| w[0] == SPIRV_MAGIC));
+    }
+
+    // 2. Compute shader reusing s[4:7] (slot 1) and s[16:19] (slot 4) across phases for
+    //    both StorageImage2d (image_load / image_store) and SMEM / MUBUF buffers.
+    let mut reuse_enc = Rdna2Encoder::new();
+    reuse_enc.s_buffer_load_dwordx16(16, 4, 64);
+    reuse_enc.buffer_load_dword(2, 0, 4, 0);
+    reuse_enc.image_load(4, 0, 4, 0xF);
+    reuse_enc.v_add_f32(4, Rdna2Operand::Sgpr(16), 4);
+    reuse_enc.v_add_f32(4, Rdna2Operand::Vgpr(2), 4);
+    reuse_enc.image_store(4, 0, 16, 0xF);
+    reuse_enc.s_buffer_load_dwordx4(20, 16, 0);
+    reuse_enc.s_endpgm();
+    let reuse_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_CS,
+        ALR2_WAVE_64,
+        [8, 8, 1],
+        0,
+        &reuse_enc.finish(),
+    );
+
+    // 2a. Null root signature.
+    let mut reuse_null_desc = [0u64; 5];
+    reuse_null_desc[0] = 0;
+    reuse_null_desc[1] = reuse_blob.as_ptr() as usize as u64;
+    reuse_null_desc[2] = reuse_blob.len() as u64;
+    let mut pso_reuse_null: *mut GuestComObject = ptr::null_mut();
+    let hr_reuse_null = unsafe {
+        d3d12_dev_create_compute_pso_impl(
+            dev,
+            reuse_null_desc.as_ptr().cast::<c_void>(),
+            ptr::null(),
+            &mut pso_reuse_null,
+        )
+    };
+    assert_eq!(hr_reuse_null, S_OK);
+    assert!(!pso_reuse_null.is_null());
+
+    // 2b. Explicit root signature with CBVs, SRVs, UAVs, and a static sampler.
+    let rs = bridge.alloc_com(ComObjectKind::D3d12RootSignature, 1);
+    let rs_id = unsafe { (*rs).id };
+    {
+        let mut st = bridge.state.lock().unwrap();
+        st.parsed_root_sigs.insert(
+            rs_id,
+            ParsedRootSignature {
+                params: vec![
+                    ParsedRootParam::Descriptor {
+                        kind: 2, // CBV b0
+                        shader_reg: 0,
+                        reg_space: 0,
+                        visibility: 0,
+                    },
+                    ParsedRootParam::Descriptor {
+                        kind: 3, // SRV t0
+                        shader_reg: 0,
+                        reg_space: 0,
+                        visibility: 0,
+                    },
+                    ParsedRootParam::Descriptor {
+                        kind: 4, // UAV u0
+                        shader_reg: 0,
+                        reg_space: 0,
+                        visibility: 0,
+                    },
+                    ParsedRootParam::Descriptor {
+                        kind: 4, // UAV u1
+                        shader_reg: 1,
+                        reg_space: 0,
+                        visibility: 0,
+                    },
+                ],
+                static_samplers: vec![ParsedStaticSampler {
+                    shader_reg: 0,
+                    reg_space: 0,
+                    filter: 0,
+                    address_u: 1,
+                    address_v: 1,
+                    address_w: 1,
+                    mip_lod_bias: 0.0,
+                    max_anisotropy: 1,
+                    comparison_func: 1,
+                    border_color: 0,
+                    min_lod: 0.0,
+                    max_lod: f32::MAX,
+                }],
+            },
+        );
+    }
+    let mut reuse_rs_desc = [0u64; 5];
+    reuse_rs_desc[0] = rs as usize as u64;
+    reuse_rs_desc[1] = reuse_blob.as_ptr() as usize as u64;
+    reuse_rs_desc[2] = reuse_blob.len() as u64;
+    let mut pso_reuse_rs: *mut GuestComObject = ptr::null_mut();
+    let hr_reuse_rs = unsafe {
+        d3d12_dev_create_compute_pso_impl(
+            dev,
+            reuse_rs_desc.as_ptr().cast::<c_void>(),
+            ptr::null(),
+            &mut pso_reuse_rs,
+        )
+    };
+    assert_eq!(hr_reuse_rs, S_OK);
+    assert!(!pso_reuse_rs.is_null());
+    {
+        let pso_id = unsafe { (*pso_reuse_rs).id };
+        let st = bridge.state.lock().unwrap();
+        let entry = st.psos.get(&pso_id).expect("reused-SGPR RS CS PSO entry");
+        assert!(entry.cs_spirv.as_ref().is_some_and(|w| w[0] == SPIRV_MAGIC));
+    }
+
+    unsafe {
+        raw_iunknown_release(pso_reuse_rs as usize);
+        raw_iunknown_release(pso_reuse_null as usize);
+        raw_iunknown_release(pso_hi as usize);
+        raw_iunknown_release(rs as usize);
+        raw_iunknown_release(dev as usize);
+    }
+    assert_eq!(bridge.leaked_com_object_count(), 0);
+}

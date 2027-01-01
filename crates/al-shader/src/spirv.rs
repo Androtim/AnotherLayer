@@ -2440,6 +2440,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                 }
                 IrOp::LoadStorageF32 { binding, index }
                 | IrOp::LoadStorageU32 { binding, index } => {
+                    let expects_u32 = matches!(inst.op, IrOp::LoadStorageU32 { .. });
                     let bi = binding_infos
                         .iter()
                         .find(|b| b.binding == *binding)
@@ -2449,6 +2450,24 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                                 format!("unknown storage binding {binding}"),
                             )
                         })?;
+                    let kind_ok = if expects_u32 {
+                        matches!(bi.kind, BindingKind::StorageBufferU32 { .. })
+                    } else {
+                        matches!(bi.kind, BindingKind::StorageBufferF32 { .. })
+                    };
+                    if !kind_ok {
+                        return Err(AlError::invalid_input(
+                            "shader::spirv",
+                            format!(
+                                "binding {binding} is not a {}",
+                                if expects_u32 {
+                                    "StorageBufferU32"
+                                } else {
+                                    "StorageBufferF32"
+                                }
+                            ),
+                        ));
+                    }
                     let ptr_id = w.alloc_id();
                     let loaded_id = w.alloc_id();
                     w.emit(
@@ -2468,6 +2487,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                     index,
                     value,
                 } => {
+                    let expects_u32 = matches!(inst.op, IrOp::StoreStorageU32 { .. });
                     let bi = binding_infos
                         .iter()
                         .find(|b| b.binding == *binding)
@@ -2477,6 +2497,24 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                                 format!("unknown storage binding {binding}"),
                             )
                         })?;
+                    let kind_ok = if expects_u32 {
+                        matches!(bi.kind, BindingKind::StorageBufferU32 { .. })
+                    } else {
+                        matches!(bi.kind, BindingKind::StorageBufferF32 { .. })
+                    };
+                    if !kind_ok {
+                        return Err(AlError::invalid_input(
+                            "shader::spirv",
+                            format!(
+                                "binding {binding} is not a {}",
+                                if expects_u32 {
+                                    "StorageBufferU32"
+                                } else {
+                                    "StorageBufferF32"
+                                }
+                            ),
+                        ));
+                    }
                     let ptr_id = w.alloc_id();
                     w.emit(
                         OP_ACCESS_CHAIN,
@@ -2498,6 +2536,12 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                                 format!("unknown storage binding {binding}"),
                             )
                         })?;
+                    if !matches!(bi.kind, BindingKind::StorageBufferU32 { .. }) {
+                        return Err(AlError::invalid_input(
+                            "shader::spirv",
+                            format!("binding {binding} is not a StorageBufferU32"),
+                        ));
+                    }
                     let ptr_id = w.alloc_id();
                     let old_id = w.alloc_id();
                     w.emit(

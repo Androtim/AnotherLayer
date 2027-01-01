@@ -589,6 +589,156 @@ impl ShaderModule {
     }
 }
 
+/// Resource class required by an RDNA2 instruction accessing an SGPR descriptor quad.
+/// Used to disambiguate SGPR reuse across lifetimes in large shaders where the same
+/// SGPR quad holds e.g. a buffer descriptor in one phase and an image descriptor in another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SrsrcAccessClass {
+    /// SMEM scalar/buffer loads (`UniformLoadScalar` / `UniformLoadVec4`).
+    UniformOrStorageBuffer,
+    /// MUBUF / MTBUF / FLAT loads and stores (`LoadStorage*` / `StoreStorage*`).
+    StorageBuffer,
+    /// MUBUF atomic U32 operations (`AtomicAddStorageU32`).
+    StorageBufferU32,
+    /// MIMG `image_sample` / `image_gather4` / `image_sample_c`.
+    SampledImage,
+    /// MIMG sampler descriptor (`ssamp_sgpr`).
+    Sampler,
+    /// MIMG `image_load` / `image_store`.
+    StorageImage,
+    /// BVH64 ray intersection (`Bvh64IntersectRay`).
+    AccelerationStructure,
+}
+
+fn binding_kind_matches_access(
+    kind: BindingKind,
+    access: SrsrcAccessClass,
+    needs_write: bool,
+) -> bool {
+    match access {
+        SrsrcAccessClass::UniformOrStorageBuffer => matches!(
+            kind,
+            BindingKind::UniformBuffer { .. }
+                | BindingKind::StorageBufferF32 { .. }
+                | BindingKind::StorageBufferU32 { .. }
+        ),
+        SrsrcAccessClass::StorageBuffer => matches!(
+            kind,
+            BindingKind::StorageBufferF32 { .. } | BindingKind::StorageBufferU32 { .. }
+        ),
+        SrsrcAccessClass::StorageBufferU32 => matches!(kind, BindingKind::StorageBufferU32 { .. }),
+        SrsrcAccessClass::SampledImage => matches!(
+            kind,
+            BindingKind::SampledImage2d
+                | BindingKind::SampledDepthImage2d
+                | BindingKind::SampledImage2dArray
+        ),
+        SrsrcAccessClass::Sampler => matches!(kind, BindingKind::Sampler),
+        SrsrcAccessClass::StorageImage => {
+            if needs_write {
+                matches!(
+                    kind,
+                    BindingKind::StorageImage2d
+                        | BindingKind::StorageBufferF32 { .. }
+                        | BindingKind::StorageBufferU32 { .. }
+                )
+            } else {
+                matches!(
+                    kind,
+                    BindingKind::StorageImage2d | BindingKind::SampledImage2d
+                )
+            }
+        }
+        SrsrcAccessClass::AccelerationStructure => {
+            matches!(kind, BindingKind::AccelerationStructure)
+        }
+    }
+}
+
+fn update_binding_for_access(kind: &mut BindingKind, needs_write: bool, min_ubo_vec4s: u32) {
+    match kind {
+        BindingKind::UniformBuffer { vec4_count } if min_ubo_vec4s > *vec4_count => {
+            *vec4_count = min_ubo_vec4s;
+        }
+        BindingKind::StorageBufferF32 { readonly } | BindingKind::StorageBufferU32 { readonly }
+            if needs_write =>
+        {
+            *readonly = false;
+        }
+        _ => {}
+    }
+}
+
+/// Resolves an SGPR descriptor quad to a descriptor binding whose `BindingKind` is
+/// compatible with `access`. If the slot's primary binding has a different resource kind
+/// (e.g. an SGPR quad reused between an `MIMG` image and an `SMEM` buffer), disambiguates
+/// by `(slot, access)` onto a fresh non-colliding binding appended to `module.bindings`.
+fn resolve_srsrc_binding(
+    module: &mut ShaderModule,
+    initial_bindings_empty: bool,
+    disambig_bindings: &mut BTreeMap<(u8, SrsrcAccessClass), u32>,
+    srsrc_sgpr: u8,
+    access: SrsrcAccessClass,
+    needs_write: bool,
+    min_ubo_vec4s: u32,
+) -> u32 {
+    let slot = srsrc_sgpr / 4;
+    if initial_bindings_empty {
+        return u32::from(slot);
+    }
+
+    if let Some(primary) = module.bindings.get_mut(usize::from(slot)) {
+        if binding_kind_matches_access(primary.kind, access, needs_write) {
+            update_binding_for_access(&mut primary.kind, needs_write, min_ubo_vec4s);
+            return primary.binding;
+        }
+    }
+
+    if let Some(&existing_binding) = disambig_bindings.get(&(slot, access)) {
+        if let Some(desc) = module
+            .bindings
+            .iter_mut()
+            .find(|b| b.binding == existing_binding)
+        {
+            update_binding_for_access(&mut desc.kind, needs_write, min_ubo_vec4s);
+        }
+        return existing_binding;
+    }
+
+    let mut next_binding = module
+        .bindings
+        .iter()
+        .map(|b| b.binding)
+        .max()
+        .map_or(0, |m| m.saturating_add(1));
+    while module.bindings.iter().any(|b| b.binding == next_binding) {
+        next_binding = next_binding.saturating_add(1);
+    }
+    let kind = match access {
+        SrsrcAccessClass::UniformOrStorageBuffer => BindingKind::UniformBuffer {
+            vec4_count: min_ubo_vec4s.max(16),
+        },
+        SrsrcAccessClass::StorageBuffer => BindingKind::StorageBufferF32 {
+            readonly: !needs_write,
+        },
+        SrsrcAccessClass::StorageBufferU32 => BindingKind::StorageBufferU32 {
+            readonly: !needs_write,
+        },
+        SrsrcAccessClass::SampledImage => BindingKind::SampledImage2d,
+        SrsrcAccessClass::Sampler => BindingKind::Sampler,
+        SrsrcAccessClass::StorageImage => BindingKind::StorageImage2d,
+        SrsrcAccessClass::AccelerationStructure => BindingKind::AccelerationStructure,
+    };
+    module.bindings.push(BindingDesc {
+        set: 0,
+        binding: next_binding,
+        kind,
+        name: format!("alr2_disambig_s{slot}_b{next_binding}"),
+    });
+    disambig_bindings.insert((slot, access), next_binding);
+    next_binding
+}
+
 #[derive(Clone, Default)]
 struct LifterRegState {
     vgpr_val: BTreeMap<u8, (ValueId, IrType)>,
@@ -764,6 +914,8 @@ pub fn lift_rdna2_to_ir_with_inputs(
         resolve_branch_target(insn, simm16, &word_to_idx, &start_idx_to_block)
     };
 
+    let initial_bindings_empty = bindings.is_empty();
+    let mut disambig_bindings: BTreeMap<(u8, SrsrcAccessClass), u32> = BTreeMap::new();
     let mut module = ShaderModule::new(name, stage, workgroup_size, bindings);
     module.blocks.clear();
     for b_idx in 0..ranges.len() {
@@ -1432,6 +1584,8 @@ pub fn lift_rdna2_to_ir_with_inputs(
                 Rdna2InsnKind::Mtbuf(desc) => {
                     lift_mtbuf(
                         &mut module,
+                        initial_bindings_empty,
+                        &mut disambig_bindings,
                         cur_blk,
                         *desc,
                         &mut input_loc_types,
@@ -1447,7 +1601,51 @@ pub fn lift_rdna2_to_ir_with_inputs(
                     offset,
                     ..
                 } => {
-                    let binding = module.binding_for_srsrc(*sbase_or_srsrc);
+                    let off_bytes = (*offset).max(0) as u32;
+                    let (access_class, needs_write, min_ubo_vec4s) = match op {
+                        MemOp::SLoadDword | MemOp::SBufferLoadDword => (
+                            SrsrcAccessClass::UniformOrStorageBuffer,
+                            false,
+                            (off_bytes / 16).saturating_add(1),
+                        ),
+                        MemOp::SLoadDwordx2 | MemOp::SBufferLoadDwordx2 => (
+                            SrsrcAccessClass::UniformOrStorageBuffer,
+                            false,
+                            ((off_bytes / 4).saturating_add(1) / 4).saturating_add(1),
+                        ),
+                        MemOp::SLoadDwordx4 | MemOp::SBufferLoadDwordx4 => (
+                            SrsrcAccessClass::UniformOrStorageBuffer,
+                            false,
+                            (off_bytes / 16).saturating_add(1),
+                        ),
+                        MemOp::SLoadDwordx8 | MemOp::SBufferLoadDwordx8 => (
+                            SrsrcAccessClass::UniformOrStorageBuffer,
+                            false,
+                            (off_bytes / 16).saturating_add(2),
+                        ),
+                        MemOp::SLoadDwordx16 | MemOp::SBufferLoadDwordx16 => (
+                            SrsrcAccessClass::UniformOrStorageBuffer,
+                            false,
+                            (off_bytes / 16).saturating_add(4),
+                        ),
+                        MemOp::BufferAtomicAdd => (SrsrcAccessClass::StorageBufferU32, true, 0),
+                        MemOp::BufferStoreDword
+                        | MemOp::BufferStoreDwordx2
+                        | MemOp::BufferStoreDwordx3
+                        | MemOp::BufferStoreDwordx4
+                        | MemOp::GlobalStoreDword
+                        | MemOp::GlobalStoreDwordx4 => (SrsrcAccessClass::StorageBuffer, true, 0),
+                        _ => (SrsrcAccessClass::StorageBuffer, false, 0),
+                    };
+                    let binding = resolve_srsrc_binding(
+                        &mut module,
+                        initial_bindings_empty,
+                        &mut disambig_bindings,
+                        *sbase_or_srsrc,
+                        access_class,
+                        needs_write,
+                        min_ubo_vec4s,
+                    );
                     match op {
                         MemOp::SLoadDword | MemOp::SBufferLoadDword => {
                             let dword_index = (*offset).max(0) as u32 / 4;
@@ -1744,7 +1942,15 @@ pub fn lift_rdna2_to_ir_with_inputs(
                     ));
                 }
                 Rdna2InsnKind::Bvh64IntersectRay(desc) => {
-                    let accel_binding = module.binding_for_srsrc(desc.srsrc_sgpr);
+                    let accel_binding = resolve_srsrc_binding(
+                        &mut module,
+                        initial_bindings_empty,
+                        &mut disambig_bindings,
+                        desc.srsrc_sgpr,
+                        SrsrcAccessClass::AccelerationStructure,
+                        false,
+                        0,
+                    );
                     let node_ptr =
                         module.push_op(cur_blk, IrType::U64, IrOp::ConstU64(0), StageTag::Shared);
                     let tmax =
@@ -1856,8 +2062,24 @@ pub fn lift_rdna2_to_ir_with_inputs(
                     }
                 }
                 Rdna2InsnKind::ImageSample(desc) => {
-                    let image_binding = module.binding_for_srsrc(desc.srsrc_sgpr);
-                    let sampler_binding = module.binding_for_srsrc(desc.ssamp_sgpr);
+                    let image_binding = resolve_srsrc_binding(
+                        &mut module,
+                        initial_bindings_empty,
+                        &mut disambig_bindings,
+                        desc.srsrc_sgpr,
+                        SrsrcAccessClass::SampledImage,
+                        false,
+                        0,
+                    );
+                    let sampler_binding = resolve_srsrc_binding(
+                        &mut module,
+                        initial_bindings_empty,
+                        &mut disambig_bindings,
+                        desc.ssamp_sgpr,
+                        SrsrcAccessClass::Sampler,
+                        false,
+                        0,
+                    );
                     if desc.depth_compare {
                         let dref_reg = desc.vaddr_base_vgpr;
                         let u_reg = desc.extra_vaddr_vgprs[0]
@@ -2027,7 +2249,15 @@ pub fn lift_rdna2_to_ir_with_inputs(
                     }
                 }
                 Rdna2InsnKind::ImageLoadStore(desc) => {
-                    let image_binding = module.binding_for_srsrc(desc.srsrc_sgpr);
+                    let image_binding = resolve_srsrc_binding(
+                        &mut module,
+                        initial_bindings_empty,
+                        &mut disambig_bindings,
+                        desc.srsrc_sgpr,
+                        SrsrcAccessClass::StorageImage,
+                        desc.is_store,
+                        0,
+                    );
                     let x_reg = desc.vaddr_base_vgpr;
                     let y_reg = desc.extra_vaddr_vgprs[0]
                         .unwrap_or_else(|| desc.vaddr_base_vgpr.saturating_add(1));
@@ -4165,15 +4395,33 @@ fn lift_vop3p(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lift_mtbuf(
     module: &mut ShaderModule,
+    initial_bindings_empty: bool,
+    disambig_bindings: &mut BTreeMap<(u8, SrsrcAccessClass), u32>,
     blk: BlockId,
     desc: MtbufDesc,
     input_loc_types: &mut BTreeMap<u32, IrType>,
     vgpr_val: &mut BTreeMap<u8, (ValueId, IrType)>,
     sgpr_val: &BTreeMap<u8, (ValueId, IrType)>,
 ) {
-    let binding = module.binding_for_srsrc(desc.srsrc);
+    let is_undeclared_vs_fetch = module.stage == ShaderStage::Vertex
+        && !desc.op.is_store()
+        && usize::from(desc.srsrc / 4) >= module.bindings.len();
+    let binding = if is_undeclared_vs_fetch {
+        module.binding_for_srsrc(desc.srsrc)
+    } else {
+        resolve_srsrc_binding(
+            module,
+            initial_bindings_empty,
+            disambig_bindings,
+            desc.srsrc,
+            SrsrcAccessClass::StorageBuffer,
+            desc.op.is_store(),
+            0,
+        )
+    };
     let comp_count = u32::from(desc.op.component_count());
     let binding_kind = module
         .bindings

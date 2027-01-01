@@ -1572,4 +1572,70 @@ mod tests {
             }
         )));
     }
+
+    #[test]
+    fn rdna2_disambiguates_reused_sgpr_quad_between_storage_image_and_buffer() {
+        // Phase 1: s[4:7] (slot 1) used as a buffer descriptor for SMEM + MUBUF.
+        // Phase 2: s[4:7] (slot 1) reused as a T# image descriptor for image_load + image_store.
+        let mut enc = Rdna2Encoder::new();
+        enc.s_buffer_load_dwordx16(16, 4, 64);
+        enc.buffer_load_dword(2, 0, 4, 0);
+        enc.v_add_f32(2, Rdna2Operand::Sgpr(16), 2);
+        enc.image_load(4, 0, 4, 0xF);
+        enc.v_add_f32(4, Rdna2Operand::Vgpr(2), 4);
+        enc.image_store(4, 0, 4, 0xF);
+        enc.s_endpgm();
+        let words = enc.finish();
+
+        // Test with slot 1 initially declared as StorageImage2d (and slot 0 as Sampler)
+        // to prove SMEM, MUBUF, and MIMG disambiguate cleanly onto distinct bindings.
+        let bindings = vec![
+            BindingDesc {
+                set: 0,
+                binding: 0,
+                kind: BindingKind::Sampler,
+                name: "s0".to_owned(),
+            },
+            BindingDesc {
+                set: 0,
+                binding: 4,
+                kind: BindingKind::StorageImage2d,
+                name: "img4".to_owned(),
+            },
+        ];
+
+        let compiled = compile_rdna2_to_spirv(
+            "reused_sgpr_disambig_cs",
+            ShaderStage::Compute,
+            [8, 8, 1],
+            bindings,
+            &words,
+            WaveTarget::Wave64,
+            None,
+        )
+        .expect("reused SGPR quad between StorageImage2d and SMEM/MUBUF compiles cleanly");
+        assert_eq!(compiled.spirv.words[0], SPIRV_MAGIC);
+        assert_eq!(compiled.spirv.words[1], SPIRV_VERSION_1_5);
+
+        // Verify all emitted bindings have strictly unique binding numbers.
+        let unique: std::collections::BTreeSet<u32> = compiled
+            .ir_module
+            .bindings
+            .iter()
+            .map(|b| b.binding)
+            .collect();
+        assert_eq!(unique.len(), compiled.ir_module.bindings.len());
+        assert!(compiled
+            .ir_module
+            .bindings
+            .iter()
+            .any(|b| b.binding == 4 && matches!(b.kind, BindingKind::StorageImage2d)));
+        assert!(compiled.ir_module.bindings.iter().any(|b| {
+            b.binding != 4
+                && matches!(
+                    b.kind,
+                    BindingKind::UniformBuffer { .. } | BindingKind::StorageBufferF32 { .. }
+                )
+        }));
+    }
 }

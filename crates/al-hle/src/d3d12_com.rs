@@ -8122,6 +8122,46 @@ fn infer_missing_rdna2_bindings(
 ) -> Result<(), AlError> {
     let insns = Rdna2Decoder::decode(rdna2_words)?;
     let mut inferred: BTreeMap<usize, BindingKind> = BTreeMap::new();
+    let mut buffer_slots: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+
+    let merge_buffer_kind =
+        |inferred: &mut BTreeMap<usize, BindingKind>, slot: usize, kind: BindingKind| {
+            inferred
+                .entry(slot)
+                .and_modify(|existing| match (*existing, kind) {
+                    (
+                        BindingKind::UniformBuffer { vec4_count: cur },
+                        BindingKind::UniformBuffer { vec4_count: req },
+                    ) => {
+                        *existing = BindingKind::UniformBuffer {
+                            vec4_count: cur.max(req),
+                        };
+                    }
+                    // If a slot is accessed by both SMEM and MUBUF/MTBUF, prefer StorageBuffer
+                    // (SPIR-V UniformLoadScalar/UniformLoadVec4 and MUBUF both support it).
+                    (
+                        BindingKind::UniformBuffer { .. },
+                        BindingKind::StorageBufferF32 { .. } | BindingKind::StorageBufferU32 { .. },
+                    ) => {
+                        *existing = kind;
+                    }
+                    (
+                        BindingKind::StorageBufferF32 { readonly: true },
+                        BindingKind::StorageBufferF32 { readonly: false },
+                    ) => {
+                        *existing = kind;
+                    }
+                    (
+                        BindingKind::StorageBufferU32 { readonly: true },
+                        BindingKind::StorageBufferU32 { readonly: false },
+                    ) => {
+                        *existing = kind;
+                    }
+                    _ => {}
+                })
+                .or_insert(kind);
+        };
+
     for insn in &insns {
         match &insn.kind {
             Rdna2InsnKind::Memory {
@@ -8132,17 +8172,19 @@ fn infer_missing_rdna2_bindings(
                 ..
             } => {
                 let slot = usize::from(*sbase_or_srsrc / 4);
+                buffer_slots.insert(slot);
                 let kind = if *is_scalar {
                     BindingKind::UniformBuffer {
                         vec4_count: smem_required_vec4s(*op, *offset),
                     }
+                } else if matches!(op, MemOp::BufferAtomicAdd) {
+                    BindingKind::StorageBufferU32 { readonly: false }
                 } else if matches!(
                     op,
                     MemOp::BufferStoreDword
                         | MemOp::BufferStoreDwordx2
                         | MemOp::BufferStoreDwordx3
                         | MemOp::BufferStoreDwordx4
-                        | MemOp::BufferAtomicAdd
                         | MemOp::GlobalStoreDword
                         | MemOp::GlobalStoreDwordx4
                 ) {
@@ -8150,55 +8192,48 @@ fn infer_missing_rdna2_bindings(
                 } else {
                     BindingKind::StorageBufferF32 { readonly: true }
                 };
-                inferred
-                    .entry(slot)
-                    .and_modify(|existing| match (*existing, kind) {
-                        (
-                            BindingKind::UniformBuffer { vec4_count: cur },
-                            BindingKind::UniformBuffer { vec4_count: req },
-                        ) => {
-                            *existing = BindingKind::UniformBuffer {
-                                vec4_count: cur.max(req),
-                            };
-                        }
-                        // If a slot is accessed by both SMEM and MUBUF, keep StorageBufferF32
-                        // (SPIR-V UniformLoadScalar/UniformLoadVec4 and MUBUF both support it).
-                        (
-                            BindingKind::UniformBuffer { .. },
-                            BindingKind::StorageBufferF32 { .. },
-                        ) => {
-                            *existing = kind;
-                        }
-                        (
-                            BindingKind::StorageBufferF32 { readonly: true },
-                            BindingKind::StorageBufferF32 { readonly: false },
-                        ) => {
-                            *existing = kind;
-                        }
-                        _ => {}
-                    })
-                    .or_insert(kind);
+                merge_buffer_kind(&mut inferred, slot, kind);
+            }
+            Rdna2InsnKind::Mtbuf(desc) => {
+                let slot = usize::from(desc.srsrc / 4);
+                buffer_slots.insert(slot);
+                let kind = BindingKind::StorageBufferF32 {
+                    readonly: !desc.op.is_store(),
+                };
+                merge_buffer_kind(&mut inferred, slot, kind);
             }
             Rdna2InsnKind::ImageSample(desc) => {
                 let img_slot = usize::from(desc.srsrc_sgpr / 4);
                 let samp_slot = usize::from(desc.ssamp_sgpr / 4);
-                inferred.insert(img_slot, BindingKind::SampledImage2d);
-                inferred.insert(samp_slot, BindingKind::Sampler);
+                inferred
+                    .entry(img_slot)
+                    .or_insert(BindingKind::SampledImage2d);
+                if !buffer_slots.contains(&img_slot) {
+                    inferred.insert(img_slot, BindingKind::SampledImage2d);
+                }
+                inferred.entry(samp_slot).or_insert(BindingKind::Sampler);
+                if !buffer_slots.contains(&samp_slot) {
+                    inferred.insert(samp_slot, BindingKind::Sampler);
+                }
             }
             Rdna2InsnKind::ImageLoadStore(desc) => {
                 let img_slot = usize::from(desc.srsrc_sgpr / 4);
-                inferred
-                    .entry(img_slot)
-                    .and_modify(|existing| {
-                        if desc.is_store || !matches!(existing, BindingKind::SampledImage2d) {
-                            *existing = BindingKind::StorageImage2d;
-                        }
-                    })
-                    .or_insert(BindingKind::StorageImage2d);
+                if !buffer_slots.contains(&img_slot) {
+                    inferred
+                        .entry(img_slot)
+                        .and_modify(|existing| {
+                            if desc.is_store || !matches!(existing, BindingKind::SampledImage2d) {
+                                *existing = BindingKind::StorageImage2d;
+                            }
+                        })
+                        .or_insert(BindingKind::StorageImage2d);
+                }
             }
             Rdna2InsnKind::Bvh64IntersectRay(desc) => {
                 let slot = usize::from(desc.srsrc_sgpr / 4);
-                inferred.insert(slot, BindingKind::AccelerationStructure);
+                if !buffer_slots.contains(&slot) {
+                    inferred.insert(slot, BindingKind::AccelerationStructure);
+                }
             }
             _ => {}
         }
@@ -8210,8 +8245,11 @@ fn infer_missing_rdna2_bindings(
     for slot in 0..target_len {
         let inferred_kind = inferred.get(&slot).copied();
         if slot < rdna2_bindings.len() {
-            // If an explicit root-sig slot is a placeholder buffer but the ISA accesses an image,
-            // sampler, or acceleration structure in this SGPR quad, refine the BindingKind.
+            // If an explicit root-sig slot is a placeholder buffer and the ISA only accesses
+            // an image, sampler, or acceleration structure in this SGPR quad (never a buffer),
+            // refine its BindingKind. When the same SGPR quad is reused across incompatible
+            // resource classes, preserve the primary binding and let `al-shader::ir` disambiguate
+            // secondary accesses onto fresh non-colliding bindings.
             match (rdna2_bindings[slot].kind, inferred_kind) {
                 (
                     _,
@@ -8221,7 +8259,7 @@ fn infer_missing_rdna2_bindings(
                         | BindingKind::Sampler
                         | BindingKind::AccelerationStructure),
                     ),
-                ) => {
+                ) if !buffer_slots.contains(&slot) => {
                     rdna2_bindings[slot].kind = k;
                 }
                 (
