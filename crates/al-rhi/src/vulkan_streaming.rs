@@ -1952,10 +1952,85 @@ impl ExternalVulkanPressure {
         Ok(self.allocated_bytes)
     }
 
+    /// Closed-loop pressure step driven directly by live `VK_EXT_memory_budget`
+    /// utilization rather than a fixed byte target.
+    ///
+    /// Stops once live utilization reaches `target_util` and strictly enforces
+    /// `max_total_util` (capped <= 0.89) and `min_headroom_ratio` against the live
+    /// budget, so escalation works identically whether the driver accounts for
+    /// secondary-device allocations by increasing `heapUsage` (WDDM) or decreasing
+    /// `heapBudget` (separate-FD DRM/RADV).
+    pub fn step_toward_utilization(
+        &mut self,
+        target_util: f64,
+        chunk_bytes: u64,
+        max_total_util: f64,
+        min_headroom_ratio: f64,
+        budget_probe: &dyn Fn() -> Result<MemoryBudgetSnapshot, AlError>,
+    ) -> Result<u64, AlError> {
+        let safe_max_util = if max_total_util.is_finite() {
+            max_total_util.clamp(0.0, 0.89)
+        } else {
+            0.0
+        };
+        let safe_target_util = if target_util.is_finite() {
+            target_util.clamp(0.0, safe_max_util)
+        } else {
+            0.0
+        };
+        if safe_target_util <= 0.0 {
+            return Ok(self.allocated_bytes);
+        }
+        let snap = budget_probe()?;
+        if !snap.is_valid() {
+            return Ok(self.allocated_bytes);
+        }
+        let cur_util = f64::from(snap.utilization_ratio());
+        if cur_util >= safe_target_util {
+            return Ok(self.allocated_bytes);
+        }
+        let clamped_headroom_ratio = if min_headroom_ratio.is_finite() {
+            min_headroom_ratio.clamp(0.05, 0.50)
+        } else {
+            0.10
+        };
+        let min_headroom_bytes = ((snap.budget_bytes as f64) * clamped_headroom_ratio) as u64;
+        let max_used_by_util = ((snap.budget_bytes as f64) * safe_max_util) as u64;
+        let max_used_by_headroom = snap.budget_bytes.saturating_sub(min_headroom_bytes);
+        let max_allowed_used = max_used_by_util.min(max_used_by_headroom);
+        let available_step = max_allowed_used.saturating_sub(snap.used_bytes);
+        let min_granularity = (16 * 1024 * 1024u64).min(chunk_bytes).max(1);
+        let raw_step = chunk_bytes.min(available_step);
+        let step = (raw_step / min_granularity) * min_granularity;
+        if step >= min_granularity {
+            let alloc_info = VkMemoryAllocateInfo {
+                s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                p_next: ptr::null(),
+                allocation_size: step,
+                memory_type_index: self.mem_type_index,
+            };
+            let mut mem: VkDeviceMemory = VK_NULL_HANDLE;
+            let res = unsafe {
+                (self.device_fns.allocate_memory)(self.device, &alloc_info, ptr::null(), &mut mem)
+            };
+            if res == VK_SUCCESS {
+                self.chunks.push((mem, step));
+                self.allocated_bytes = self.allocated_bytes.saturating_add(step);
+            }
+        }
+        Ok(self.allocated_bytes)
+    }
+
     /// Releases all secondary `DEVICE_LOCAL` allocations back to the driver.
     pub fn release_all(&mut self) {
+        unsafe {
+            let _ = (self.device_fns.device_wait_idle)(self.device);
+        }
         for (mem, _) in self.chunks.drain(..) {
             unsafe { (self.device_fns.free_memory)(self.device, mem, ptr::null()) };
+        }
+        unsafe {
+            let _ = (self.device_fns.device_wait_idle)(self.device);
         }
         self.allocated_bytes = 0;
     }

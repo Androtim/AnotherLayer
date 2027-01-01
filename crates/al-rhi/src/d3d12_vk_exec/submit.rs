@@ -382,25 +382,6 @@ impl D3d12VkExecutor {
         self.vk_dev.alloc_and_begin_cmd_in_pool(pool)
     }
 
-    pub(super) fn recycle_or_free_primary_cmd(
-        &mut self,
-        queue_slot: usize,
-        pool: VkCommandPool,
-        cmd: VkCommandBuffer,
-    ) {
-        if queue_slot < 3 && pool != 0 {
-            let slot = &mut self.free_cmds[queue_slot];
-            if slot.0 == 0 {
-                slot.0 = pool;
-            }
-            if slot.0 == pool && slot.1.len() < FREE_CMD_RECYCLE_CAP {
-                slot.1.push(cmd);
-                return;
-            }
-        }
-        self.vk_dev.free_cmd_in_pool(pool, cmd);
-    }
-
     pub(super) fn retire_completed_submissions(&mut self) {
         if self.pending_submits.is_empty()
             && self.pending_res_destroys.is_empty()
@@ -1561,7 +1542,11 @@ impl D3d12VkExecutor {
                     for sec in secondary_cmds {
                         self.vk_dev.free_cmd_in_pool(pool, sec);
                     }
-                    self.recycle_or_free_primary_cmd(queue_slot, pool, vk_cmd);
+                    // `vk_cmd` is still in the Vulkan recording state because
+                    // `vkEndCommandBuffer` was never reached. Free it instead of
+                    // recycling so the next `vkBeginCommandBuffer` never violates
+                    // VUID-vkBeginCommandBuffer-commandBuffer-00049 on strict drivers.
+                    self.vk_dev.free_cmd_in_pool(pool, vk_cmd);
                     return Err(e);
                 }
             };
@@ -5561,27 +5546,8 @@ impl D3d12VkExecutor {
                                 })
                             });
                         if use_pred_rt_ind {
-                            let (src_vk, src_sz) = self
-                                .buffers
-                                .get(arg_buf_id)
-                                .map(|b| (b.buffer, b.size_bytes))
-                                .ok_or_else(|| {
-                                    AlError::invalid_input(
-                                        "rhi::d3d12_vk_exec",
-                                        format!(
-                                        "missing DispatchRaysIndirect argument buffer {arg_buf_id}"
-                                    ),
-                                    )
-                                })?;
-                            if !arg_offset.checked_add(12).is_some_and(|end| end <= src_sz) {
-                                return Err(AlError::invalid_input(
-                                "rhi::d3d12_vk_exec",
-                                format!(
-                                    "DispatchRaysIndirect region [{arg_offset}..{}) exceeds buffer {arg_buf_id} size ({src_sz} B)",
-                                    arg_offset.saturating_add(12)
-                                ),
-                            ));
-                            }
+                            let (src_vk, src_sz) =
+                                self.validate_trace_rays_indirect_args(*arg_buf_id, *arg_offset)?;
                             let (tmp_vk, tmp_sz) = self.alloc_transient_predicated_rt_args()?;
                             unsafe {
                                 (self.fns.cmd_fill_buffer)(vk_cmd, tmp_vk, 0, 12, 0);

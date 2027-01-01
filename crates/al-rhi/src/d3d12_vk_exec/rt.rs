@@ -2173,29 +2173,13 @@ impl D3d12VkExecutor {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn record_trace_rays_indirect(
-        &mut self,
-        vk_cmd: VkCommandBuffer,
-        queue_kind: D3d12ExecQueueKind,
-        batch_pool: &mut super::descriptors::BatchDescPoolState,
-        pso_id: u64,
-        bindings: &[D3d12ExecBoundSlot],
-        raygen: &D3d12ExecRtDispatchTableRegion,
-        miss: &D3d12ExecRtDispatchTableRegion,
-        hit_group: &D3d12ExecRtDispatchTableRegion,
-        callable: &D3d12ExecRtDispatchTableRegion,
+    /// Validates `DispatchRaysIndirect` argument buffer existence, 4-byte offset alignment,
+    /// and 12-byte (`VkTraceRaysIndirectCommandKHR`) bounds before touching Vulkan.
+    pub(super) fn validate_trace_rays_indirect_args(
+        &self,
         arg_buf_id: u64,
         arg_offset: u64,
-        vk_barriers: &mut usize,
-    ) -> Result<(), AlError> {
-        let _ = self.rt_fns.cmd_trace_rays_indirect.ok_or_else(|| {
-            AlError::new(
-                ErrorKind::Unsupported,
-                "rhi::d3d12_vk_exec",
-                "vkCmdTraceRaysIndirectKHR unavailable on adapter",
-            )
-        })?;
+    ) -> Result<(VkBuffer, u64), AlError> {
         // Vulkan spec VUID-vkCmdTraceRaysIndirectKHR-indirectDeviceAddress-03634: 4-byte aligned.
         if (arg_offset & 3) != 0 {
             return Err(AlError::invalid_input(
@@ -2226,6 +2210,34 @@ impl D3d12VkExecutor {
                 ),
             ));
         }
+        Ok((arg_buf, arg_size))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_trace_rays_indirect(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        queue_kind: D3d12ExecQueueKind,
+        batch_pool: &mut super::descriptors::BatchDescPoolState,
+        pso_id: u64,
+        bindings: &[D3d12ExecBoundSlot],
+        raygen: &D3d12ExecRtDispatchTableRegion,
+        miss: &D3d12ExecRtDispatchTableRegion,
+        hit_group: &D3d12ExecRtDispatchTableRegion,
+        callable: &D3d12ExecRtDispatchTableRegion,
+        arg_buf_id: u64,
+        arg_offset: u64,
+        vk_barriers: &mut usize,
+    ) -> Result<(), AlError> {
+        let _ = self.rt_fns.cmd_trace_rays_indirect.ok_or_else(|| {
+            AlError::new(
+                ErrorKind::Unsupported,
+                "rhi::d3d12_vk_exec",
+                "vkCmdTraceRaysIndirectKHR unavailable on adapter",
+            )
+        })?;
+        let (arg_buf, _arg_size) =
+            self.validate_trace_rays_indirect_args(arg_buf_id, arg_offset)?;
         let indirect_bda = self
             .buffer_device_address(arg_buf)?
             .wrapping_add(arg_offset);

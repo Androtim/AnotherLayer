@@ -1341,4 +1341,85 @@ mod tests {
         let teardown_act = ctrl.update(&snap(0.03, budget_gib)).unwrap();
         assert_eq!(teardown_act.reported_budget_clamp_ratio, 1.0);
     }
+
+    #[test]
+    fn adaptive_controller_recovers_after_budget_contraction_and_delayed_settle() {
+        let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig {
+            ema_alpha: 0.30,
+            enter_elevated_ratio: 0.82,
+            exit_elevated_ratio: 0.74,
+            enter_critical_ratio: 0.92,
+            exit_critical_ratio: 0.85,
+            hysteresis_dwell_frames: 8,
+            min_reported_budget_scale: 0.65,
+        })
+        .unwrap();
+
+        let mib = 1024 * 1024u64;
+        // Phase 1: Nominal baseline (~60% of 6921 MiB live budget, matching 8 GB hardware).
+        for t in 0..10u64 {
+            let act = ctrl
+                .update(&MemoryBudgetSnapshot {
+                    used_bytes: 4096 * mib,
+                    budget_bytes: 6921 * mib,
+                    external_process_bytes: 0,
+                    timestamp_ns: (t + 1) * 1_000_000,
+                })
+                .unwrap();
+            assert_eq!(act.pressure_level, PressureLevel::Nominal);
+        }
+
+        // Phase 2: External pressure reduces live budget (RADV/separate-FD accounting)
+        // so utilization climbs to ~86% -> must enter Elevated.
+        let mut entered = false;
+        for t in 10..25u64 {
+            let act = ctrl
+                .update(&MemoryBudgetSnapshot {
+                    used_bytes: 4096 * mib,
+                    budget_bytes: 4760 * mib,
+                    external_process_bytes: 0,
+                    timestamp_ns: (t + 1) * 1_000_000,
+                })
+                .unwrap();
+            if act.pressure_level != PressureLevel::Nominal {
+                entered = true;
+            }
+        }
+        assert!(
+            entered,
+            "controller must enter pressure when live budget contracts"
+        );
+
+        // Phase 3: Delayed driver reclamation (15 frames still elevated), then budget settles
+        // to a slightly smaller live budget (6200 MiB) while streaming trims to ~60% (3720 MiB).
+        for t in 25..40u64 {
+            let _ = ctrl
+                .update(&MemoryBudgetSnapshot {
+                    used_bytes: 4096 * mib,
+                    budget_bytes: 5000 * mib,
+                    external_process_bytes: 0,
+                    timestamp_ns: (t + 1) * 1_000_000,
+                })
+                .unwrap();
+        }
+        let mut recovered = false;
+        for t in 40..70u64 {
+            let act = ctrl
+                .update(&MemoryBudgetSnapshot {
+                    used_bytes: 3720 * mib,
+                    budget_bytes: 6200 * mib,
+                    external_process_bytes: 0,
+                    timestamp_ns: (t + 1) * 1_000_000,
+                })
+                .unwrap();
+            if act.pressure_level == PressureLevel::Nominal && act.throttle_factor == 0.0 {
+                recovered = true;
+                break;
+            }
+        }
+        assert!(
+            recovered,
+            "controller must recover to Nominal with zero throttle after delayed settle"
+        );
+    }
 }

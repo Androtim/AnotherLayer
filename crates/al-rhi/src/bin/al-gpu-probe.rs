@@ -1274,10 +1274,9 @@ fn run_m3_pressure_soak(out_path: PathBuf) -> ExitCode {
     let base_streaming_target =
         (desired_total_nominal.saturating_sub(base_budget.used_bytes) / slab_bytes).max(4)
             * slab_bytes;
-    let external_target_bytes =
-        (((base_budget.budget_bytes as f64) * 0.28) as u64 / slab_bytes).max(2) * slab_bytes;
     let external_step_bytes: u64 = 256 * 1024 * 1024;
-    let min_safe_headroom_bytes: u64 = ((base_budget.budget_bytes as f64) * 0.10) as u64;
+    let target_pressure_util = 0.86f64;
+    let min_safe_headroom_ratio = 0.10f64;
     let max_safe_total_util = 0.885f64;
 
     let upload_chunk = vec![0x5Au8; 64 * 1024];
@@ -1353,7 +1352,7 @@ fn run_m3_pressure_soak(out_path: PathBuf) -> ExitCode {
         vk_dev.has_distinct_async_transfer_queue()
     );
 
-    let max_ticks = 80usize;
+    let max_ticks = 140usize;
     for tick in 0..max_ticks {
         let tick_start = Instant::now();
         engine.begin_frame();
@@ -1376,11 +1375,11 @@ fn run_m3_pressure_soak(out_path: PathBuf) -> ExitCode {
 
         if (15..40).contains(&tick) {
             if let Some(ext) = external_pressure.as_mut() {
-                if let Err(err) = ext.step_toward_safe(
-                    external_target_bytes,
+                if let Err(err) = ext.step_toward_utilization(
+                    target_pressure_util,
                     external_step_bytes,
                     max_safe_total_util,
-                    min_safe_headroom_bytes,
+                    min_safe_headroom_ratio,
                     &|| vk_dev.query_memory_budget(),
                 ) {
                     eprintln!("External pressure step failed: {err}");
@@ -1505,13 +1504,34 @@ fn run_m3_pressure_soak(out_path: PathBuf) -> ExitCode {
             return ExitCode::FAILURE;
         }
 
-        // Smoothly scale streaming cache footprint by reported_budget_clamp_ratio
-        let desired_streaming = (((base_streaming_target as f64)
+        // Smoothly scale streaming cache footprint against LIVE budget (never a stale
+        // startup snapshot) so a lower post-pressure OS/driver budget still yields clean
+        // headroom for hysteresis recovery to Nominal.
+        let live_nominal_total = ((live_budget.budget_bytes as f64) * 0.60) as u64;
+        let live_nominal_streaming =
+            (live_nominal_total.saturating_sub(base_budget.used_bytes) / slab_bytes).max(4)
+                * slab_bytes;
+        let mut desired_streaming = (((base_streaming_target.min(live_nominal_streaming) as f64)
             * f64::from(actuators.reported_budget_clamp_ratio))
             as u64
             / slab_bytes)
             .max(4)
             * slab_bytes;
+        if tick >= 48
+            && external_pressure.is_none()
+            && actuators.pressure_level != PressureLevel::Nominal
+            && live_budget.utilization_ratio() > 0.72
+        {
+            // Closed-loop trim when driver/OS overhead keeps utilization above the
+            // exit band even after external pressure has been freed.
+            let current_streaming = (streaming_slabs.len() as u64) * slab_bytes;
+            let excess_bytes = live_budget
+                .used_bytes
+                .saturating_sub(((live_budget.budget_bytes as f64) * 0.62) as u64);
+            let trimmed =
+                (current_streaming.saturating_sub(excess_bytes) / slab_bytes).max(4) * slab_bytes;
+            desired_streaming = desired_streaming.min(trimmed);
+        }
         let max_step = if tick >= 40 { 8 } else { 4 };
         if let Err(err) = sync_streaming_cache(
             &mut engine,
@@ -1600,13 +1620,22 @@ fn run_m3_pressure_soak(out_path: PathBuf) -> ExitCode {
 
         // Finish at the standard 60 ticks once pressure escalation, recovery, and
         // reuse-pool restoration have completed; otherwise allow bounded extra ticks
-        // (up to max_ticks) to absorb driver deferred-free or two-stage hysteresis dwell.
+        // (up to max_ticks) with brief wall-clock pacing so WDDM / amdgpu TTM drivers
+        // can flush deferred frees and refresh VK_EXT_memory_budget.
         if tick >= 59
             && (!entered_pressure
                 || (recovery_tick.is_some()
                     && stats.reuse_pool_cap_bytes == DEFAULT_REUSE_CACHE_CEILING_BYTES))
         {
             break;
+        }
+        if tick >= 40
+            && entered_pressure
+            && (recovery_tick.is_none()
+                || stats.reuse_pool_cap_bytes < DEFAULT_REUSE_CACHE_CEILING_BYTES)
+            && post_budget.utilization_ratio() > 0.74
+        {
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
     }
 

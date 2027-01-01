@@ -2015,7 +2015,7 @@ fn lavapipe_dispatch_rays_indirect_from_compute_matches_hit_miss_pixels() {
         .expect_err("unaligned DispatchRaysIndirect arg_offset must fail");
     assert_eq!(bad_align_err.kind(), al_core::ErrorKind::InvalidInput);
 
-    // Verify out-of-bounds arg_offset is rejected safely.
+    // Verify out-of-bounds arg_offset is rejected safely (even right after a failed batch).
     let oob_err = exec
         .execute_batch(
             &[],
@@ -2025,7 +2025,7 @@ fn lavapipe_dispatch_rays_indirect_from_compute_matches_hit_miss_pixels() {
             &[],
             &[D3d12ExecCommand::DispatchRaysIndirect {
                 pso_id: 28801,
-                bindings: rt_bindings,
+                bindings: rt_bindings.clone(),
                 raygen: sbt_layout.raygen.to_dispatch_region(6),
                 miss: sbt_layout.miss.to_dispatch_region(6),
                 hit_group: sbt_layout.hit_group.to_dispatch_region(6),
@@ -2037,4 +2037,80 @@ fn lavapipe_dispatch_rays_indirect_from_compute_matches_hit_miss_pixels() {
         )
         .expect_err("out-of-bounds DispatchRaysIndirect arg_offset must fail");
     assert_eq!(oob_err.kind(), al_core::ErrorKind::InvalidInput);
+
+    // Verify integer-overflow arg_offset and missing argument buffer also return InvalidInput.
+    let overflow_err = exec
+        .execute_batch(
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[D3d12ExecCommand::DispatchRaysIndirect {
+                pso_id: 28801,
+                bindings: rt_bindings.clone(),
+                raygen: sbt_layout.raygen.to_dispatch_region(6),
+                miss: sbt_layout.miss.to_dispatch_region(6),
+                hit_group: sbt_layout.hit_group.to_dispatch_region(6),
+                callable: sbt_layout.callable.to_dispatch_region(6),
+                arg_buf_id: 8,
+                arg_offset: u64::MAX - 3,
+            }],
+            None,
+        )
+        .expect_err("overflow DispatchRaysIndirect arg_offset must fail");
+    assert_eq!(overflow_err.kind(), al_core::ErrorKind::InvalidInput);
+
+    let missing_buf_err = exec
+        .execute_batch(
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[D3d12ExecCommand::DispatchRaysIndirect {
+                pso_id: 28801,
+                bindings: rt_bindings.clone(),
+                raygen: sbt_layout.raygen.to_dispatch_region(6),
+                miss: sbt_layout.miss.to_dispatch_region(6),
+                hit_group: sbt_layout.hit_group.to_dispatch_region(6),
+                callable: sbt_layout.callable.to_dispatch_region(6),
+                arg_buf_id: 99_999,
+                arg_offset: 0,
+            }],
+            None,
+        )
+        .expect_err("missing DispatchRaysIndirect argument buffer must fail");
+    assert_eq!(missing_buf_err.kind(), al_core::ErrorKind::InvalidInput);
+
+    // Verify the executor command buffer pool remains healthy after consecutive validation errors.
+    let recovery_out = exec
+        .execute_batch(
+            &[],
+            &[(7, &init_out)],
+            &[(7, 16)],
+            &[],
+            &[],
+            &[D3d12ExecCommand::DispatchRaysIndirect {
+                pso_id: 28801,
+                bindings: rt_bindings,
+                raygen: sbt_layout.raygen.to_dispatch_region(6),
+                miss: sbt_layout.miss.to_dispatch_region(6),
+                hit_group: sbt_layout.hit_group.to_dispatch_region(6),
+                callable: sbt_layout.callable.to_dispatch_region(6),
+                arg_buf_id: 8,
+                arg_offset: 0,
+            }],
+            None,
+        )
+        .expect("valid DispatchRaysIndirect must succeed after validation errors");
+    let rec_raw = &recovery_out.readback_buffers[0].1;
+    assert_eq!(
+        u32::from_le_bytes(rec_raw[0..4].try_into().unwrap()),
+        HIT_COLOR_RGBA
+    );
+    assert_eq!(
+        u32::from_le_bytes(rec_raw[12..16].try_into().unwrap()),
+        MISS_COLOR_RGBA
+    );
 }
