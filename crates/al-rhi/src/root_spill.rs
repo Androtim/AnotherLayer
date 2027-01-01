@@ -212,8 +212,8 @@ impl RootSpillRing {
                 let off = idx * 4;
                 push_constant_bytes[off..off + 4].copy_from_slice(&dw.to_le_bytes());
             }
-            self.total_allocations += 1;
-            self.inline_fast_path_count += 1;
+            self.total_allocations = self.total_allocations.saturating_add(1);
+            self.inline_fast_path_count = self.inline_fast_path_count.saturating_add(1);
             return Ok(RootArgumentAllocation {
                 push_constant_bytes,
                 inline_bytes: guest_dwords.len() * 4,
@@ -251,9 +251,13 @@ impl RootSpillRing {
             ));
         }
 
-        if self.write_cursor + aligned_bytes > self.capacity_bytes {
+        if self
+            .write_cursor
+            .checked_add(aligned_bytes)
+            .map_or(true, |end| end > self.capacity_bytes)
+        {
             self.write_cursor = 0;
-            self.wraparounds += 1;
+            self.wraparounds = self.wraparounds.saturating_add(1);
         }
         let ring_offset = self.write_cursor;
         debug_assert_eq!(ring_offset % ROOT_SPILL_ALIGN_BYTES, 0);
@@ -274,9 +278,9 @@ impl RootSpillRing {
         push_constant_bytes[120..124].copy_from_slice(&spill_dword_count.to_le_bytes());
         push_constant_bytes[124..128].copy_from_slice(&ROOT_SPILL_FLAG_ACTIVE.to_le_bytes());
 
-        self.total_allocations += 1;
-        self.spill_count += 1;
-        self.total_spilled_bytes += raw_spill_bytes;
+        self.total_allocations = self.total_allocations.saturating_add(1);
+        self.spill_count = self.spill_count.saturating_add(1);
+        self.total_spilled_bytes = self.total_spilled_bytes.saturating_add(raw_spill_bytes);
 
         Ok(RootArgumentAllocation {
             push_constant_bytes,

@@ -542,8 +542,10 @@ struct ExtImage {
 }
 
 impl ExtImage {
-    fn stride(&self) -> usize {
-        self.width as usize * self.format.bytes_per_pixel()
+    fn checked_stride(&self) -> Result<usize, i32> {
+        (self.width as usize)
+            .checked_mul(self.format.bytes_per_pixel())
+            .ok_or(WINCODEC_ERR_BADIMAGE)
     }
 
     fn copy_pixels(
@@ -553,10 +555,12 @@ impl ExtImage {
         dst: &mut [u8],
     ) -> Result<(), i32> {
         let (rx, ry, rw, rh) = validate_copy_rect(self.width, self.height, rect)?;
+        let bpp = self.format.bytes_per_pixel();
+        let src_stride = self.checked_stride()?;
         copy_packed_rows(
             &self.pixels,
-            self.stride(),
-            self.format.bytes_per_pixel(),
+            src_stride,
+            bpp,
             rx,
             ry,
             rw,
@@ -981,12 +985,17 @@ impl WicBuffer {
         let width = self.width();
         let height = self.height();
         let container = self.container();
+        let src_bpp = src_format.bytes_per_pixel();
+        let expected_src = validate_image_dims(width, height, src_bpp)?;
         let out_bytes = validate_image_dims(width, height, dst_format.bytes_per_pixel())?;
-        let src_pixels: &[u8] = match self {
+        let raw_src_pixels: &[u8] = match self {
             Self::Base(img) => &img.pixels,
             Self::HighDepth(img) => &img.pixels,
         };
-        let src_bpp = src_format.bytes_per_pixel();
+        if raw_src_pixels.len() < expected_src {
+            return Err(WINCODEC_ERR_BADIMAGE);
+        }
+        let src_pixels = &raw_src_pixels[..expected_src];
         let mut out = Vec::with_capacity(out_bytes);
 
         match (src_format, dst_format) {
@@ -1312,7 +1321,7 @@ impl DecodedImage {
     /// Tightly packed row stride in bytes (`width * bytes_per_pixel`).
     #[must_use]
     pub fn stride(&self) -> usize {
-        self.width as usize * self.format.bytes_per_pixel()
+        (self.width as usize).saturating_mul(self.format.bytes_per_pixel())
     }
 
     /// Copies the entire image or sub-rectangle `rect` into `dst` using `dst_stride`.
@@ -1323,10 +1332,14 @@ impl DecodedImage {
         dst: &mut [u8],
     ) -> Result<(), i32> {
         let (rx, ry, rw, rh) = validate_copy_rect(self.width, self.height, rect)?;
+        let bpp = self.format.bytes_per_pixel();
+        let src_stride = (self.width as usize)
+            .checked_mul(bpp)
+            .ok_or(WINCODEC_ERR_BADIMAGE)?;
         copy_packed_rows(
             &self.pixels,
-            self.stride(),
-            self.format.bytes_per_pixel(),
+            src_stride,
+            bpp,
             rx,
             ry,
             rw,

@@ -2291,8 +2291,20 @@ impl<'dev> AsyncComputeEnduranceEngine<'dev> {
             .fold(0.0f32, f32::max);
 
         // Read back final 1280x720 framebuffer in <= 4 MiB chunks
-        let fb_bytes =
-            usize::try_from(self.width).unwrap() * usize::try_from(self.height).unwrap() * 4;
+        let fb_bytes = usize::try_from(self.width)
+            .ok()
+            .and_then(|w| {
+                usize::try_from(self.height)
+                    .ok()
+                    .and_then(|h| w.checked_mul(h))
+            })
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| {
+                AlError::invalid_input(
+                    "rhi::async_compute",
+                    "framebuffer readback byte size overflow",
+                )
+            })?;
         let mut fb = Vec::with_capacity(fb_bytes);
         let mut row = 0u32;
         while row < self.height {
@@ -2322,8 +2334,16 @@ impl<'dev> AsyncComputeEnduranceEngine<'dev> {
                 );
             }
             self.vk_dev.submit_and_wait(cmd)?;
-            let slice_bytes =
-                usize::try_from(self.width).unwrap() * usize::try_from(rows).unwrap() * 4;
+            let slice_bytes = usize::try_from(self.width)
+                .ok()
+                .and_then(|w| usize::try_from(rows).ok().and_then(|r| w.checked_mul(r)))
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| {
+                    AlError::invalid_input(
+                        "rhi::async_compute",
+                        "framebuffer readback chunk byte size overflow",
+                    )
+                })?;
             let chunk =
                 unsafe { readback_host_vec::<u8>(self.vk_dev, self.fb_rb_mem, slice_bytes)? };
             fb.extend_from_slice(&chunk);

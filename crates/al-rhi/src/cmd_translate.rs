@@ -1712,7 +1712,12 @@ pub fn execute_translated_guest_command_list(
         } = op
         {
             let start = *first_index as usize;
-            let end = start + (*index_count as usize);
+            let end = start.checked_add(*index_count as usize).ok_or_else(|| {
+                AlError::invalid_input(
+                    "rhi::cmd_translate",
+                    "DrawIndexed index slice range overflows usize",
+                )
+            })?;
             let slice = assets.indices.get(start..end).ok_or_else(|| {
                 AlError::invalid_input(
                     "rhi::cmd_translate",
