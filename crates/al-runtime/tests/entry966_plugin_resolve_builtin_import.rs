@@ -559,7 +559,10 @@ fn e2e_import_override_plugin_chains_to_builtin_without_reentry() {
     // invokes the real built-in `GetCurrentProcessId`, and returns `real_pid ^ CHAIN_XOR_MASK`.
     let pe_bytes = build_pid_guest_pe64();
     let registry = Arc::new(registry);
-    let exec_cfg = ExternalExecConfig::default();
+    let exec_cfg = ExternalExecConfig {
+        live_gpu: false,
+        ..ExternalExecConfig::default()
+    };
     let report = execute_external_pe64_bytes_with_plugins(
         &pe_bytes,
         "entry966_guest.exe",
