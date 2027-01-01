@@ -892,7 +892,11 @@ struct PrintfSpec {
     conv: u8,
 }
 
-fn format_printf_with_reader<F>(fmt: &str, default_wide_str: bool, mut next_arg: F) -> String
+pub(super) fn format_printf_with_reader<F>(
+    fmt: &str,
+    default_wide_str: bool,
+    mut next_arg: F,
+) -> String
 where
     F: FnMut() -> Option<u64>,
 {

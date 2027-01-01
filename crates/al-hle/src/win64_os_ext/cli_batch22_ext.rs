@@ -299,7 +299,7 @@ impl CliBatch22State {
         self.next_keyed_event_handle.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn is_keyed_event_handle(handle: usize) -> bool {
+    pub(super) fn is_keyed_event_handle(handle: usize) -> bool {
         (KEYED_EVENT_HANDLE_BASE + 1..KEYED_EVENT_HANDLE_BASE + 0x10_000).contains(&handle)
     }
 }

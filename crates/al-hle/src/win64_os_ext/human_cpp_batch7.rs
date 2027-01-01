@@ -582,7 +582,7 @@ fn rpc_uuid_allocs() -> &'static Mutex<BTreeMap<usize, Box<[u16]>>> {
     MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn format_uuid_rfc4122(g: &Guid) -> String {
+pub(super) fn format_uuid_rfc4122(g: &Guid) -> String {
     format!(
         "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         g.data1,
