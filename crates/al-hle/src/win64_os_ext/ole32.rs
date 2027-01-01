@@ -4,8 +4,9 @@
 
 use super::bcrypt::fill_os_csprng;
 use super::{
-    default_os_ext, read_guid_unaligned, write_guid_unaligned, CLASS_E_NOAGGREGATION, E_INVALIDARG,
-    E_NOINTERFACE, E_POINTER, REGDB_E_CLASSNOTREG, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+    default_os_ext, is_canonical_user_ptr, read_guid_unaligned, write_guid_unaligned,
+    CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER,
+    REGDB_E_CLASSNOTREG, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
 };
 use crate::d3d12_com::Guid;
 use al_core::{FlightRecorder, HleCallDisposition};
@@ -44,6 +45,13 @@ const VT_BLOB: u16 = 65;
 const VT_VECTOR_LPWSTR: u16 = 0x101F;
 
 const TASK_MEM_ALIGN: usize = 16;
+
+/// Hard upper bound on a single `CoTaskMemAlloc` / `CoTaskMemRealloc` request (64 MiB).
+pub const MAX_TASK_MEM_ALLOC_BYTES: usize = 64 * 1024 * 1024;
+/// Hard upper bound on simultaneous live `CoTaskMem` allocations.
+pub const MAX_TASK_MEM_ALLOCS: usize = 65_536;
+/// Hard upper bound on simultaneous `CoIncrementMTAUsage` cookies.
+pub const MAX_MTA_COOKIES: usize = 65_536;
 
 #[derive(Debug, Clone, Copy)]
 struct TaskMemAlloc {
@@ -264,6 +272,18 @@ impl ComRuntimeState {
 
     /// Allocates `cb` bytes via the tracked 16-byte aligned COM task allocator.
     pub fn task_mem_alloc(&self, cb: usize, recorder: Option<&FlightRecorder>) -> *mut c_void {
+        if cb > MAX_TASK_MEM_ALLOC_BYTES {
+            return std::ptr::null_mut();
+        }
+        {
+            let allocs = self
+                .allocations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if allocs.len() >= MAX_TASK_MEM_ALLOCS {
+                return std::ptr::null_mut();
+            }
+        }
         let alloc_bytes = cb.max(1);
         let Ok(layout) = Layout::from_size_align(alloc_bytes, TASK_MEM_ALIGN) else {
             return std::ptr::null_mut();
@@ -304,6 +324,9 @@ impl ComRuntimeState {
         }
         if cb == 0 {
             self.task_mem_free(pv, recorder);
+            return std::ptr::null_mut();
+        }
+        if cb > MAX_TASK_MEM_ALLOC_BYTES {
             return std::ptr::null_mut();
         }
         let old = self
@@ -454,7 +477,7 @@ impl ComRuntimeState {
         if pvar.is_null() {
             return S_OK;
         }
-        if (pvar as usize) < 0x10000 {
+        if !is_canonical_user_ptr(pvar as usize) {
             return E_INVALIDARG;
         }
         let base = pvar.cast::<u8>();
@@ -476,9 +499,13 @@ impl ComRuntimeState {
                 let c_elems =
                     unsafe { std::ptr::read_unaligned(base.add(8).cast::<u32>()) } as usize;
                 let p_elems = unsafe { std::ptr::read_unaligned(base.add(16).cast::<usize>()) };
-                if p_elems >= 0x10000 {
+                if is_canonical_user_ptr(p_elems) {
+                    let max_elems = self
+                        .task_mem_size(p_elems as *const c_void)
+                        .map_or(65_536, |bytes| bytes / std::mem::size_of::<*mut c_void>());
+                    let bounded = c_elems.min(max_elems).min(65_536);
                     let elem_ptrs = p_elems as *const *mut c_void;
-                    for i in 0..c_elems.min(65_536) {
+                    for i in 0..bounded {
                         let s_ptr = unsafe { std::ptr::read_unaligned(elem_ptrs.add(i)) };
                         if !s_ptr.is_null() {
                             self.task_mem_free(s_ptr, None);
@@ -528,7 +555,7 @@ impl ComRuntimeState {
         factory: *mut *mut c_void,
         recorder: Option<&FlightRecorder>,
     ) -> i32 {
-        if !factory.is_null() && (factory as usize) >= 0x10000 {
+        if is_canonical_user_ptr(factory as usize) {
             // SAFETY: Validated non-null writable guest pointer above.
             unsafe { *factory = std::ptr::null_mut() };
         }
@@ -539,13 +566,11 @@ impl ComRuntimeState {
                 HleCallDisposition::Handled,
             );
         }
-        if factory.is_null() || (factory as usize) < 0x10000 {
+        if !is_canonical_user_ptr(factory as usize) {
             return E_POINTER;
         }
-        if activatable_class_id.is_null()
-            || (activatable_class_id as usize) < 0x10000
-            || riid.is_null()
-            || (riid as usize) < 0x10000
+        if !is_canonical_user_ptr(activatable_class_id as usize)
+            || !is_canonical_user_ptr(riid as usize)
         {
             return E_INVALIDARG;
         }
@@ -572,14 +597,19 @@ impl ComRuntimeState {
                 HleCallDisposition::Handled,
             );
         }
-        if p_cookie.is_null() || (p_cookie as usize) < 0x10000 {
+        if !is_canonical_user_ptr(p_cookie as usize) {
             return E_INVALIDARG;
         }
-        let cookie = self.next_mta_cookie.fetch_add(1, Ordering::Relaxed) as usize;
-        self.mta_cookies
+        let mut cookies = self
+            .mta_cookies
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(cookie);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cookies.len() >= MAX_MTA_COOKIES {
+            return E_OUTOFMEMORY;
+        }
+        let cookie = self.next_mta_cookie.fetch_add(1, Ordering::Relaxed) as usize;
+        cookies.insert(cookie);
+        drop(cookies);
         // SAFETY: Validated non-null writable guest pointer above.
         unsafe { *p_cookie = cookie as *mut c_void };
         S_OK
@@ -680,7 +710,7 @@ win64_abi_fn!(hle_co_task_mem_free(pv: *mut c_void) -> () {
 });
 
 win64_abi_fn!(hle_co_create_guid(pguid: *mut Guid) -> i32 {
-    if pguid.is_null() || (pguid as usize) < 0x10000 {
+    if !is_canonical_user_ptr(pguid as usize) {
         return E_INVALIDARG;
     }
     let ctx = default_os_ext();
@@ -698,10 +728,8 @@ win64_abi_fn!(hle_string_from_guid2(
     lpsz: *mut u16,
     cch_max: i32,
 ) -> i32 {
-    if rguid.is_null()
-        || (rguid as usize) < 0x10000
-        || lpsz.is_null()
-        || (lpsz as usize) < 0x10000
+    if !is_canonical_user_ptr(rguid as usize)
+        || !is_canonical_user_ptr(lpsz as usize)
         || cch_max < 39
     {
         return 0;
@@ -732,7 +760,7 @@ win64_abi_fn!(hle_co_create_instance(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> i32 {
-    if ppv.is_null() || (ppv as usize) < 0x10000 {
+    if !is_canonical_user_ptr(ppv as usize) {
         return E_POINTER;
     }
     unsafe { *ppv = std::ptr::null_mut() };

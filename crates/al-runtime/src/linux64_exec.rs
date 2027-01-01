@@ -3869,7 +3869,10 @@ fn vmem_alloc_impl_aligned(
     if (fl_allocation_type & MEM_REPLACE_PLACEHOLDER) != 0
         && (fl_allocation_type & MEM_RESERVE) != 0
     {
-        let aligned_size = dw_size.next_multiple_of(PAGE_SIZE);
+        let Some(aligned_size) = dw_size.checked_next_multiple_of(PAGE_SIZE) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return ptr::null_mut();
+        };
         if addr_u64 == 0 || (addr_u64 & ((PAGE_SIZE - 1) as u64)) != 0 {
             set_last_error(ERROR_INVALID_PARAMETER);
             return ptr::null_mut();
@@ -3923,7 +3926,7 @@ fn vmem_alloc_impl_aligned(
         let req_start = addr_u64 & !((PAGE_SIZE - 1) as u64);
         let Some(req_end) = addr_u64
             .checked_add(dw_size as u64)
-            .map(|end| end.next_multiple_of(PAGE_SIZE as u64))
+            .and_then(|end| end.checked_next_multiple_of(PAGE_SIZE as u64))
         else {
             set_last_error(ERROR_INVALID_PARAMETER);
             return ptr::null_mut();
@@ -3970,7 +3973,7 @@ fn vmem_alloc_impl_aligned(
         let req_start = addr_u64 & !((PAGE_SIZE - 1) as u64);
         let Some(req_end) = addr_u64
             .checked_add(dw_size as u64)
-            .map(|end| end.next_multiple_of(PAGE_SIZE as u64))
+            .and_then(|end| end.checked_next_multiple_of(PAGE_SIZE as u64))
         else {
             set_last_error(ERROR_INVALID_PARAMETER);
             return ptr::null_mut();
@@ -3983,7 +3986,10 @@ fn vmem_alloc_impl_aligned(
         return ptr::null_mut();
     }
 
-    let aligned_size = dw_size.next_multiple_of(PAGE_SIZE);
+    let Some(aligned_size) = dw_size.checked_next_multiple_of(PAGE_SIZE) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    };
     let is_placeholder = (fl_allocation_type & MEM_RESERVE_PLACEHOLDER) != 0;
     let is_commit = !is_placeholder && (fl_allocation_type & MEM_COMMIT) != 0;
     let initial_prot = if !is_commit || has_guard {
@@ -4305,6 +4311,11 @@ unsafe extern "win64" fn hle_virtual_alloc2(
     );
     let mut align = 65_536usize;
     if param_count > 0 && !ext_params.is_null() {
+        let ext_addr = ext_params as usize;
+        if !(0x10000..0x0000_8000_0000_0000).contains(&ext_addr) {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return ptr::null_mut();
+        }
         let params = std::slice::from_raw_parts(
             ext_params.cast::<Win64MemExtendedParameter>(),
             (param_count as usize).min(16),
@@ -4312,7 +4323,12 @@ unsafe extern "win64" fn hle_virtual_alloc2(
         for p in params {
             let ty = (p.type_and_reserved & 0xFF) as u32;
             if ty == 1 && p.value != 0 {
-                let req = &*(p.value as usize as *const Win64MemAddressRequirements);
+                let req_addr = p.value as usize;
+                if !(0x10000..0x0000_8000_0000_0000).contains(&req_addr) {
+                    set_last_error(ERROR_INVALID_PARAMETER);
+                    return ptr::null_mut();
+                }
+                let req = &*(req_addr as *const Win64MemAddressRequirements);
                 if req.alignment != 0 {
                     if !req.alignment.is_power_of_two() {
                         set_last_error(ERROR_INVALID_PARAMETER);
@@ -4438,9 +4454,13 @@ unsafe extern "win64" fn hle_virtual_protect(
     let addr = lp_address as usize as u64;
     let (wx_prot, has_guard) = LinuxVmProt::from_win32_wx(fl_new_protect);
     let page_start = addr & !((PAGE_SIZE - 1) as u64);
-    let page_end = addr
-        .saturating_add(dw_size as u64)
-        .next_multiple_of(PAGE_SIZE as u64);
+    let Some(page_end) = addr
+        .checked_add(dw_size as u64)
+        .and_then(|end| end.checked_next_multiple_of(PAGE_SIZE as u64))
+    else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
     let span = (page_end - page_start) as usize;
 
     let mut old_prot = PAGE_READWRITE;
@@ -4547,7 +4567,10 @@ unsafe extern "win64" fn hle_virtual_protect(
         unregister_rwx_range(page_start, page_end);
     }
     if !lpfl_old_protect.is_null() {
-        *lpfl_old_protect = old_prot;
+        let old_addr = lpfl_old_protect as usize;
+        if (0x10000..0x0000_8000_0000_0000).contains(&old_addr) {
+            *lpfl_old_protect = old_prot;
+        }
     }
     set_last_error(0);
     1
@@ -4591,7 +4614,10 @@ unsafe extern "win64" fn hle_virtual_free(
             set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         }
-        let split_size = dw_size.next_multiple_of(PAGE_SIZE);
+        let Some(split_size) = dw_size.checked_next_multiple_of(PAGE_SIZE) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
         let Some(split_end) = addr.checked_add(split_size as u64) else {
             set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
@@ -4639,7 +4665,10 @@ unsafe extern "win64" fn hle_virtual_free(
             set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         }
-        let total_size = dw_size.next_multiple_of(PAGE_SIZE);
+        let Some(total_size) = dw_size.checked_next_multiple_of(PAGE_SIZE) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
         let Some(end) = addr.checked_add(total_size as u64) else {
             set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
@@ -4691,9 +4720,13 @@ unsafe extern "win64" fn hle_virtual_free(
     }
     if (dw_free_type & MEM_DECOMMIT) != 0 && dw_size > 0 {
         let page_start = addr & !((PAGE_SIZE - 1) as u64);
-        let page_end = addr
-            .saturating_add(dw_size as u64)
-            .next_multiple_of(PAGE_SIZE as u64);
+        let Some(page_end) = addr
+            .checked_add(dw_size as u64)
+            .and_then(|end| end.checked_next_multiple_of(PAGE_SIZE as u64))
+        else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
         if let Some(spans) = collect_contiguous_vmem_spans(&regions, page_start, page_end) {
             let span = (page_end - page_start) as usize;
             unregister_rwx_range(page_start, page_end);
@@ -4753,7 +4786,8 @@ unsafe extern "win64" fn hle_virtual_query(
     dw_length: usize,
 ) -> usize {
     let mbi_sz = std::mem::size_of::<MemoryBasicInformation>();
-    if lp_buffer.is_null() || dw_length < mbi_sz {
+    let buf_addr = lp_buffer as usize;
+    if !(0x10000..0x0000_8000_0000_0000).contains(&buf_addr) || dw_length < mbi_sz {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }

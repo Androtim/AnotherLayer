@@ -409,6 +409,20 @@ impl UcrtCliState {
     }
 
     fn standalone_alloc_bytes(&self, len: usize) -> *mut u8 {
+        const MAX_STANDALONE_ALLOC_BYTES: usize = 16 * 1024 * 1024;
+        const MAX_STANDALONE_ALLOC_COUNT: usize = 4_096;
+        if len > MAX_STANDALONE_ALLOC_BYTES {
+            return ptr::null_mut();
+        }
+        {
+            let allocs = self
+                .standalone_allocs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if allocs.len() >= MAX_STANDALONE_ALLOC_COUNT {
+                return ptr::null_mut();
+            }
+        }
         let Ok(layout) = std::alloc::Layout::from_size_align(len.max(1), 1) else {
             return ptr::null_mut();
         };
@@ -426,12 +440,12 @@ impl UcrtCliState {
 
 #[inline]
 fn is_valid_guest_ptr<T>(p: *const T) -> bool {
-    !p.is_null() && (p as usize) >= MIN_VALID_GUEST_PTR
+    super::is_canonical_user_ptr(p as usize)
 }
 
 #[inline]
 fn is_valid_guest_mut_ptr<T>(p: *mut T) -> bool {
-    !p.is_null() && (p as usize) >= MIN_VALID_GUEST_PTR
+    super::is_canonical_user_ptr(p as usize)
 }
 
 #[inline]
@@ -871,6 +885,7 @@ ucrt_abi_fn!(pub hle_crt_mbsrtowcs(
         unsafe { ptr::write_unaligned(ps, 0) };
     }
 
+    const MAX_MBSRTOWCS_SCAN: usize = 1024 * 1024;
     let write_out = is_valid_guest_mut_ptr(dst);
     let mut byte_idx = 0usize;
     let mut unit_idx = 0usize;
@@ -879,6 +894,12 @@ ucrt_abi_fn!(pub hle_crt_mbsrtowcs(
         if write_out && unit_idx >= len {
             // SAFETY: `src` is valid and writable.
             unsafe { ptr::write_unaligned(src, start_ptr.add(byte_idx)) };
+            return unit_idx;
+        }
+        if byte_idx >= MAX_MBSRTOWCS_SCAN {
+            if write_out {
+                unsafe { ptr::write_unaligned(src, start_ptr.add(byte_idx)) };
+            }
             return unit_idx;
         }
         // SAFETY: Scanning NUL-terminated multibyte string `start_ptr`.
@@ -2278,6 +2299,8 @@ unsafe fn read_va_arg(ap: *const u64, idx: &mut usize) -> u64 {
 
 const MAX_PRINTF_WIDTH: usize = 65_536;
 const MAX_PRINTF_PRECISION: usize = 65_536;
+/// Hard upper bound on total formatted bytes emitted by a single UCRT printf call (1 MiB).
+pub const MAX_PRINTF_OUTPUT_BYTES: usize = 1024 * 1024;
 
 /// Pure-Rust argument representation for safe `format_ucrt_printf_safe` testing and formatting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2471,10 +2494,10 @@ fn format_ucrt_printf_impl<S: PrintfArgSource>(
 ) -> String {
     use std::fmt::Write as _;
     let bytes = fmt.as_bytes();
-    let mut out = String::with_capacity(fmt.len().saturating_add(32));
+    let mut out = String::with_capacity(fmt.len().saturating_add(32).min(MAX_PRINTF_OUTPUT_BYTES));
     let mut i = 0usize;
 
-    while i < bytes.len() {
+    while i < bytes.len() && out.len() < MAX_PRINTF_OUTPUT_BYTES {
         if bytes[i] != b'%' {
             let start = i;
             while i < bytes.len() && bytes[i] != b'%' {
@@ -2773,6 +2796,13 @@ fn format_ucrt_printf_impl<S: PrintfArgSource>(
             }
         }
     }
+    if out.len() > MAX_PRINTF_OUTPUT_BYTES {
+        let mut cut = MAX_PRINTF_OUTPUT_BYTES;
+        while cut > 0 && !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+    }
     out
 }
 
@@ -2960,9 +2990,10 @@ ucrt_abi_fn!(pub hle_crt_clearerr(stream: *mut c_void) -> () {
 // ---- 10. UCRT String Functions (strspn, wcsnlen) ----
 
 unsafe fn build_delim_table(control_ptr: *const u8) -> [bool; 256] {
+    const MAX_DELIM_SCAN: usize = 65_536;
     let mut table = [false; 256];
     let mut idx = 0usize;
-    loop {
+    while idx < MAX_DELIM_SCAN {
         // SAFETY: `control_ptr` is NUL-terminated.
         let b = unsafe { *control_ptr.add(idx) };
         if b == 0 {

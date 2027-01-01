@@ -6,8 +6,8 @@
 
 use super::ole32::ComRuntimeState;
 use super::{
-    default_os_ext, read_guid_unaligned, read_wstr_bounded, E_FAIL, E_INVALIDARG,
-    HRESULT_FILE_NOT_FOUND, S_OK,
+    default_os_ext, is_canonical_user_ptr, read_guid_unaligned, read_wstr_bounded, E_FAIL,
+    E_INVALIDARG, HRESULT_FILE_NOT_FOUND, S_OK,
 };
 use crate::d3d12_com::Guid;
 use crate::vfs::VfsRouter;
@@ -22,6 +22,10 @@ const SHELL32_DLL: &str = "shell32.dll";
 const SHLWAPI_DLL: &str = "shlwapi.dll";
 const MAX_PATH_UNITS: usize = 260;
 const MAX_ARGV_ALLOCS: usize = 4_096;
+/// Maximum number of characters scanned by [`parse_command_line_w`].
+pub const MAX_CMDLINE_CHARS: usize = 32_768;
+/// Maximum number of parsed tokens returned by [`parse_command_line_w`].
+pub const MAX_CMDLINE_ARGV_COUNT: usize = 4_096;
 
 // ---- Standard Windows Known Folder GUIDs (KnownFolders.h) ----
 
@@ -583,7 +587,7 @@ pub fn normalize_sandbox_key(path: &str) -> String {
 /// backslash-escaping rules.
 #[must_use]
 pub fn parse_command_line_w(cmdline: &str) -> Vec<String> {
-    let chars: Vec<char> = cmdline.chars().collect();
+    let chars: Vec<char> = cmdline.chars().take(MAX_CMDLINE_CHARS).collect();
     let n = chars.len();
     let mut i = 0usize;
     let mut args = Vec::new();
@@ -616,7 +620,7 @@ pub fn parse_command_line_w(cmdline: &str) -> Vec<String> {
     args.push(arg0);
 
     // Remaining arguments follow standard VC++ / CommandLineToArgvW backslash/quote rules.
-    while i < n {
+    while i < n && args.len() < MAX_CMDLINE_ARGV_COUNT {
         while i < n && (chars[i] == ' ' || chars[i] == '\t') {
             i += 1;
         }
@@ -733,7 +737,7 @@ win64_abi_fn!(hle_sh_get_known_folder_path(
     _h_token: *mut c_void,
     ppsz_path: *mut *mut u16,
 ) -> i32 {
-    if ppsz_path.is_null() || (ppsz_path as usize) < 0x10000 {
+    if !is_canonical_user_ptr(ppsz_path as usize) {
         return E_INVALIDARG;
     }
     unsafe { *ppsz_path = std::ptr::null_mut() };
@@ -760,7 +764,7 @@ win64_abi_fn!(hle_sh_get_folder_path_w(
     _dw_flags: u32,
     psz_path: *mut u16,
 ) -> i32 {
-    if psz_path.is_null() || (psz_path as usize) < 0x10000 {
+    if !is_canonical_user_ptr(psz_path as usize) {
         return E_INVALIDARG;
     }
     let ctx = default_os_ext();
@@ -786,7 +790,7 @@ win64_abi_fn!(hle_command_line_to_argv_w(
     lp_cmd_line: *const u16,
     p_num_args: *mut i32,
 ) -> *mut *mut u16 {
-    if p_num_args.is_null() || (p_num_args as usize) < 0x10000 {
+    if !is_canonical_user_ptr(p_num_args as usize) {
         return std::ptr::null_mut();
     }
     let cmd = unsafe { read_wstr_bounded(lp_cmd_line, 32768) }.unwrap_or_default();
@@ -805,7 +809,7 @@ win64_abi_fn!(hle_path_file_exists_w(psz_path: *const u16) -> i32 {
 });
 
 win64_abi_fn!(hle_path_remove_file_spec_w(psz_path: *mut u16) -> i32 {
-    if psz_path.is_null() || (psz_path as usize) < 0x10000 {
+    if !is_canonical_user_ptr(psz_path as usize) {
         return 0;
     }
     let ctx = default_os_ext();
@@ -837,7 +841,7 @@ win64_abi_fn!(hle_path_remove_file_spec_w(psz_path: *mut u16) -> i32 {
 });
 
 win64_abi_fn!(hle_path_find_extension_w(psz_path: *const u16) -> *const u16 {
-    if psz_path.is_null() || (psz_path as usize) < 0x10000 {
+    if !is_canonical_user_ptr(psz_path as usize) {
         return std::ptr::null();
     }
     let ctx = default_os_ext();
@@ -867,7 +871,7 @@ win64_abi_fn!(hle_sh_get_folder_path_a(
     _dw_flags: u32,
     psz_path: *mut u8,
 ) -> i32 {
-    if psz_path.is_null() || (psz_path as usize) < 0x10000 {
+    if !is_canonical_user_ptr(psz_path as usize) {
         return E_INVALIDARG;
     }
     let ctx = default_os_ext();
@@ -896,7 +900,7 @@ win64_abi_fn!(hle_sh_get_special_folder_path_a(
     csidl: i32,
     _f_create: i32,
 ) -> i32 {
-    if psz_path.is_null() || (psz_path as usize) < 0x10000 {
+    if !is_canonical_user_ptr(psz_path as usize) {
         return 0;
     }
     let ctx = default_os_ext();
@@ -929,7 +933,7 @@ win64_abi_fn!(hle_sh_get_special_folder_path_w(
     csidl: i32,
     _f_create: i32,
 ) -> i32 {
-    if psz_path.is_null() || (psz_path as usize) < 0x10000 {
+    if !is_canonical_user_ptr(psz_path as usize) {
         return 0;
     }
     let ctx = default_os_ext();
@@ -965,7 +969,7 @@ win64_abi_fn!(hle_drag_query_file_a(
     if let Some(rec) = ctx.recorder() {
         rec.record_hle_call(SHELL32_DLL, "DragQueryFileA", HleCallDisposition::Handled);
     }
-    if i_file != u32::MAX && !lpsz_file.is_null() && (lpsz_file as usize) >= 0x10000 && cch > 0 {
+    if i_file != u32::MAX && is_canonical_user_ptr(lpsz_file as usize) && cch > 0 {
         unsafe { *lpsz_file = 0 };
     }
     0
@@ -984,12 +988,12 @@ win64_abi_fn!(hle_extract_icon_ex_w(
     }
     if n_icon_index != -1 {
         let count = n_icons.min(256) as usize;
-        if !phicon_large.is_null() && (phicon_large as usize) >= 0x10000 {
+        if is_canonical_user_ptr(phicon_large as usize) {
             for i in 0..count {
                 unsafe { *phicon_large.add(i) = std::ptr::null_mut() };
             }
         }
-        if !phicon_small.is_null() && (phicon_small as usize) >= 0x10000 {
+        if is_canonical_user_ptr(phicon_small as usize) {
             for i in 0..count {
                 unsafe { *phicon_small.add(i) = std::ptr::null_mut() };
             }
@@ -1009,8 +1013,7 @@ win64_abi_fn!(hle_sh_get_file_info_w(
     if let Some(rec) = ctx.recorder() {
         rec.record_hle_call(SHELL32_DLL, "SHGetFileInfoW", HleCallDisposition::Handled);
     }
-    if psfi.is_null()
-        || (psfi as usize) < 0x10000
+    if !is_canonical_user_ptr(psfi as usize)
         || (cb_file_info as usize) < std::mem::size_of::<ShFileInfoW>()
     {
         return 0;
@@ -1063,7 +1066,7 @@ win64_abi_fn!(hle_shell_execute_ex_w(p_exec_info: *mut ShellExecuteInfoW) -> i32
     if let Some(rec) = ctx.recorder() {
         rec.record_hle_call(SHELL32_DLL, "ShellExecuteExW", HleCallDisposition::Handled);
     }
-    if p_exec_info.is_null() || (p_exec_info as usize) < 0x10000 {
+    if !is_canonical_user_ptr(p_exec_info as usize) {
         return 0;
     }
     let mut info = unsafe { std::ptr::read_unaligned(p_exec_info) };
