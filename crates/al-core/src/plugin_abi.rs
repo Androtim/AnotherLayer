@@ -63,6 +63,21 @@ pub const AL_LOG_DEBUG: u32 = 4;
 /// Host-provided logging callback invoked by plugins through [`AlHostServices`].
 pub type AlHostLogFn = unsafe extern "C" fn(level: u32, message_utf8: *const c_char);
 
+/// Host-provided built-in HLE export lookup callback invoked by plugins through [`AlHostServices`].
+///
+/// Resolves the underlying built-in HLE (or standard host) export pointer for `(dll, sym)` while
+/// strictly bypassing plugin `IMPORT_OVERRIDE` and `IMPORT_PROVIDER` hooks, so proxy/wrapper
+/// plugins can chain to built-in implementations without recursing.
+///
+/// Returns `null()` when any pointer is null, lengths are zero or out of range, inputs are not
+/// valid UTF-8, or no built-in export matches.
+pub type AlHostResolveBuiltinImportFn = unsafe extern "C" fn(
+    dll_utf8: *const u8,
+    dll_len: usize,
+    sym_utf8: *const u8,
+    sym_len: usize,
+) -> *const c_void;
+
 /// Plugin initialization callback invoked after descriptor and manifest validation succeed.
 ///
 /// Must return `0` on success; any non-zero status rejects loading and skips `shutdown`.
@@ -353,7 +368,8 @@ pub struct AlHostServices {
     pub struct_size: u32,
     pub host_version: *const c_char,
     pub log_fn: Option<AlHostLogFn>,
-    pub reserved: [usize; 4],
+    pub resolve_builtin_import: Option<AlHostResolveBuiltinImportFn>,
+    pub reserved: [usize; 3],
 }
 
 impl AlHostServices {
@@ -365,7 +381,8 @@ impl AlHostServices {
             struct_size: size_of::<Self>() as u32,
             host_version: host_version.as_ptr(),
             log_fn,
-            reserved: [0; 4],
+            resolve_builtin_import: None,
+            reserved: [0; 3],
         }
     }
 
@@ -377,7 +394,8 @@ impl AlHostServices {
             struct_size: size_of::<Self>() as u32,
             host_version: host_version.as_ptr(),
             log_fn,
-            reserved: [0; 4],
+            resolve_builtin_import: None,
+            reserved: [0; 3],
         }
     }
 
@@ -385,6 +403,16 @@ impl AlHostServices {
     #[must_use]
     pub const fn with_abi_version(mut self, abi_version: u32) -> Self {
         self.abi_version = abi_version;
+        self
+    }
+
+    /// Returns a copy of this host services table with `resolve_builtin_import` set.
+    #[must_use]
+    pub const fn with_resolve_builtin_import(
+        mut self,
+        resolve_builtin_import: Option<AlHostResolveBuiltinImportFn>,
+    ) -> Self {
+        self.resolve_builtin_import = resolve_builtin_import;
         self
     }
 }
@@ -523,7 +551,9 @@ const _: () = assert!(offset_of!(AlHostServices, abi_version) == 0);
 const _: () = assert!(offset_of!(AlHostServices, struct_size) == 4);
 const _: () = assert!(offset_of!(AlHostServices, host_version) == 8);
 const _: () = assert!(offset_of!(AlHostServices, log_fn) == 8 + size_of::<usize>());
-const _: () = assert!(offset_of!(AlHostServices, reserved) == 8 + 2 * size_of::<usize>());
+const _: () =
+    assert!(offset_of!(AlHostServices, resolve_builtin_import) == 8 + 2 * size_of::<usize>());
+const _: () = assert!(offset_of!(AlHostServices, reserved) == 8 + 3 * size_of::<usize>());
 
 const _: () = assert!(size_of::<AlPluginInfo>() <= u32::MAX as usize);
 const _: () = assert!(size_of::<AlPluginInfo>() == 16 + 4 * size_of::<usize>());
@@ -566,6 +596,8 @@ const _: () =
 const _: () = {
     assert!(size_of::<AlHostServices>() == 56);
     assert!(align_of::<AlHostServices>() == 8);
+    assert!(offset_of!(AlHostServices, resolve_builtin_import) == 24);
+    assert!(offset_of!(AlHostServices, reserved) == 32);
     assert!(size_of::<AlPluginInfo>() == 48);
     assert!(align_of::<AlPluginInfo>() == 8);
     assert!(size_of::<AlPluginVtable>() == 40);
@@ -1823,5 +1855,30 @@ mod tests {
             unsafe { validate_plugin_info_and_vtable_v2(&info_v2, &base_vtable_v2) }
                 .expect("base v2 struct_size must remain valid");
         assert_eq!(validated_base.abi_version, AL_PLUGIN_ABI_V2);
+    }
+
+    #[test]
+    fn host_services_resolve_builtin_import_preserves_abi_layout() {
+        unsafe extern "C" fn dummy_resolver(
+            _dll_utf8: *const u8,
+            _dll_len: usize,
+            _sym_utf8: *const u8,
+            _sym_len: usize,
+        ) -> *const c_void {
+            std::ptr::null()
+        }
+
+        let host = AlHostServices::new_v2(c"0.1.0", Some(noop_host_log))
+            .with_resolve_builtin_import(Some(dummy_resolver));
+        assert_eq!(host.abi_version, AL_PLUGIN_ABI_V2);
+        assert_eq!(host.struct_size as usize, size_of::<AlHostServices>());
+        assert!(host.resolve_builtin_import.is_some());
+        assert_eq!(host.reserved, [0; 3]);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(size_of::<AlHostServices>(), 56);
+            assert_eq!(offset_of!(AlHostServices, resolve_builtin_import), 24);
+            assert_eq!(offset_of!(AlHostServices, reserved), 32);
+        }
     }
 }

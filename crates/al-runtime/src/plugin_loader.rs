@@ -19,12 +19,77 @@ use std::fmt::{self, Write as _};
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Default directory inspected when `--enable-plugins` is passed without `--plugins-dir`.
 pub const DEFAULT_PLUGINS_DIR: &str = "./plugins";
 
 /// Maximum UTF-8 byte length accepted from a `VFS_OVERLAY` plugin redirect callback.
 const MAX_VFS_OVERLAY_PATH_BYTES: usize = 32_768;
+
+/// Maximum UTF-8 byte length accepted for the DLL name in `AlHostServices::resolve_builtin_import`.
+const MAX_BUILTIN_IMPORT_DLL_BYTES: usize = 256;
+
+/// Maximum UTF-8 byte length accepted for the symbol name in `AlHostServices::resolve_builtin_import`.
+const MAX_BUILTIN_IMPORT_SYM_BYTES: usize = 512;
+
+/// Active `PluginRegistry` reference count gating [`host_resolve_builtin_import`].
+///
+/// Incremented before any plugin's `init` runs and decremented only after all plugins owned by a
+/// registry have been shut down and unloaded, so unloaded plugins never hit stale runtime state.
+static ACTIVE_BUILTIN_RESOLVER_REGISTRIES: AtomicUsize = AtomicUsize::new(0);
+
+/// Default C-ABI `AlHostServices::resolve_builtin_import` callback backed by AnotherLayer's
+/// built-in HLE export table (strictly bypassing plugin `IMPORT_OVERRIDE` / `IMPORT_PROVIDER`).
+///
+/// # Safety
+///
+/// When non-null and non-zero length, `(dll_utf8, dll_len)` and `(sym_utf8, sym_len)` must
+/// reference readable memory for the duration of the call. Null pointers, invalid UTF-8, or
+/// oversized lengths (`dll_len > 256 || sym_len > 512`) safely return `null()` without panicking.
+pub unsafe extern "C" fn host_resolve_builtin_import(
+    dll_utf8: *const u8,
+    dll_len: usize,
+    sym_utf8: *const u8,
+    sym_len: usize,
+) -> *const std::ffi::c_void {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ACTIVE_BUILTIN_RESOLVER_REGISTRIES.load(Ordering::Acquire) == 0 {
+            return std::ptr::null();
+        }
+        if dll_utf8.is_null()
+            || sym_utf8.is_null()
+            || dll_len == 0
+            || sym_len == 0
+            || dll_len > MAX_BUILTIN_IMPORT_DLL_BYTES
+            || sym_len > MAX_BUILTIN_IMPORT_SYM_BYTES
+        {
+            return std::ptr::null();
+        }
+        // SAFETY: Caller guarantees valid readable slices for non-null pointers and lengths.
+        let dll_bytes = unsafe { std::slice::from_raw_parts(dll_utf8, dll_len) };
+        // SAFETY: Same precondition as `dll_bytes`.
+        let sym_bytes = unsafe { std::slice::from_raw_parts(sym_utf8, sym_len) };
+        let Ok(dll_name) = std::str::from_utf8(dll_bytes) else {
+            return std::ptr::null();
+        };
+        let Ok(sym_name) = std::str::from_utf8(sym_bytes) else {
+            return std::ptr::null();
+        };
+        if dll_name.contains('\0')
+            || sym_name.contains('\0')
+            || dll_name.trim().is_empty()
+            || sym_name.trim().is_empty()
+        {
+            return std::ptr::null();
+        }
+        match crate::external_exec::resolve_builtin_import_addr(dll_name, sym_name) {
+            Some(addr) if addr != 0 => addr as usize as *const std::ffi::c_void,
+            _ => std::ptr::null(),
+        }
+    }))
+    .unwrap_or(std::ptr::null())
+}
 
 /// Configuration governing opt-in dynamic plugin discovery and loading.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -630,6 +695,7 @@ fn inspect_plugin_subdir(
 pub struct PluginRegistry {
     host_services: AlHostServices,
     allow_import_override: bool,
+    builtin_resolver_registered: bool,
     plugins: Vec<LoadedPlugin>,
 }
 
@@ -656,20 +722,37 @@ impl PluginRegistry {
     /// Creates an empty registry with default host services.
     #[must_use]
     pub fn empty() -> Self {
+        Self::with_host_services(AlHostServices::default())
+    }
+
+    /// Creates an empty registry with explicit host services.
+    ///
+    /// When `host_services.resolve_builtin_import` is `None`, automatically wires it to
+    /// [`host_resolve_builtin_import`] so ABI v2 plugins can resolve built-in HLE exports.
+    #[must_use]
+    pub const fn with_host_services(mut host_services: AlHostServices) -> Self {
+        if host_services.resolve_builtin_import.is_none() {
+            host_services.resolve_builtin_import = Some(host_resolve_builtin_import);
+        }
         Self {
-            host_services: AlHostServices::default(),
+            host_services,
             allow_import_override: false,
+            builtin_resolver_registered: false,
             plugins: Vec::new(),
         }
     }
 
-    /// Creates an empty registry with explicit host services.
-    #[must_use]
-    pub const fn with_host_services(host_services: AlHostServices) -> Self {
-        Self {
-            host_services,
-            allow_import_override: false,
-            plugins: Vec::new(),
+    fn ensure_builtin_resolver_registered(&mut self) {
+        if !self.builtin_resolver_registered {
+            ACTIVE_BUILTIN_RESOLVER_REGISTRIES.fetch_add(1, Ordering::AcqRel);
+            self.builtin_resolver_registered = true;
+        }
+    }
+
+    fn release_builtin_resolver_registration(&mut self) {
+        if self.builtin_resolver_registered {
+            self.builtin_resolver_registered = false;
+            ACTIVE_BUILTIN_RESOLVER_REGISTRIES.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -945,12 +1028,17 @@ impl PluginRegistry {
             ));
         }
 
+        self.ensure_builtin_resolver_registered();
+
         if let Some(init_fn) = raw_vtable.init {
             let plugin_host_services = self.host_services.with_abi_version(abi_info.abi_version);
             // SAFETY: `plugin_host_services` is an initialized `#[repr(C)]` host services struct
             // matching the plugin's validated ABI version, and `library` remains mapped throughout.
             let status = unsafe { init_fn(&plugin_host_services) };
             if status != 0 {
+                if self.plugins.is_empty() {
+                    self.release_builtin_resolver_registration();
+                }
                 return Err(ManifestRejectionReason::InitFailed(status));
             }
         }
@@ -1391,6 +1479,9 @@ impl PluginRegistry {
         };
         let mut plugin = self.plugins.remove(pos);
         plugin.shutdown_and_unload();
+        if self.plugins.is_empty() {
+            self.release_builtin_resolver_registration();
+        }
         true
     }
 
@@ -1399,6 +1490,7 @@ impl PluginRegistry {
         while let Some(mut plugin) = self.plugins.pop() {
             plugin.shutdown_and_unload();
         }
+        self.release_builtin_resolver_registration();
     }
 }
 

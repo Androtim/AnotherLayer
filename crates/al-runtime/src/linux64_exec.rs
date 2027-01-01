@@ -12719,11 +12719,7 @@ unsafe extern "win64" fn hle_nt_write_file(
     STATUS_SUCCESS
 }
 
-fn resolve_linux_hle_target(
-    env: &LinuxExecEnv,
-    canonical_dll: &str,
-    symbol_name: &str,
-) -> Option<u64> {
+fn resolve_linux_hle_target_static(canonical_dll: &str, symbol_name: &str) -> Option<u64> {
     if canonical_dll == "ntdll.dll" && symbol_name == "NtSetInformationFile" {
         return Some(hle_nt_set_information_file as *const () as usize as u64);
     }
@@ -12747,7 +12743,62 @@ fn resolve_linux_hle_target(
             _ => {}
         }
     }
-    hle_target_addr_for(env, canonical_dll, symbol_name)
+    symbol_table::hle_target_addr_for_symbol(canonical_dll, symbol_name)
+}
+
+pub(super) fn resolve_builtin_import_addr(dll_name: &str, sym_name: &str) -> Option<u64> {
+    if dll_name.is_empty()
+        || sym_name.is_empty()
+        || dll_name.contains('\0')
+        || sym_name.contains('\0')
+    {
+        return None;
+    }
+
+    let mut current_dll = canonical_module_name(dll_name);
+    let mut current_sym = sym_name.to_owned();
+    let mut visited = BTreeSet::new();
+    let forwarders = synthetic_hle_forwarders();
+
+    for _hop in 0..=al_loader::debug_exports::MAX_EXPORT_FORWARD_DEPTH {
+        if !visited.insert((current_dll.clone(), current_sym.clone())) {
+            return None;
+        }
+        if let Some(addr) = resolve_linux_hle_target_static(&current_dll, &current_sym) {
+            return Some(addr);
+        }
+        if is_known_crt_data_export(&current_dll, &current_sym) {
+            if let Some(env) = LinuxExecEnv::get_env() {
+                if let Some(data_addr) = hle_crt_data_addr_for(&env, &current_sym) {
+                    return Some(data_addr);
+                }
+            }
+        }
+        let fwd_dir = forwarders.get(&current_dll)?;
+        let query = ForwardedSymbol::Name(current_sym.clone());
+        let entry = fwd_dir.find_symbol(&query)?;
+        match &entry.target {
+            al_loader::ExportTarget::Forwarded { dll, symbol } => {
+                current_dll = canonical_module_name(dll);
+                current_sym = match symbol {
+                    ForwardedSymbol::Name(name) => name.clone(),
+                    ForwardedSymbol::Ordinal(ord) => {
+                        resolve_ordinal_symbol(&current_dll, *ord)?.to_owned()
+                    }
+                };
+            }
+            al_loader::ExportTarget::LocalRva(_) => return None,
+        }
+    }
+    None
+}
+
+fn resolve_linux_hle_target(
+    _env: &LinuxExecEnv,
+    canonical_dll: &str,
+    symbol_name: &str,
+) -> Option<u64> {
+    resolve_linux_hle_target_static(canonical_dll, symbol_name)
 }
 
 unsafe extern "win64" fn hle_nt_set_information_file(

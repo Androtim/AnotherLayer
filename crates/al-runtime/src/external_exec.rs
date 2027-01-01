@@ -2460,6 +2460,31 @@ mod x64_shared {
     }
 }
 
+/// Resolves a built-in HLE (or standard host) export pointer for `(dll_name, sym_name)` while
+/// strictly bypassing any loaded plugin `IMPORT_OVERRIDE` or `IMPORT_PROVIDER` hooks.
+///
+/// Backed by the active platform's built-in HLE export table (and standard host system DLLs on
+/// Windows) so `IMPORT_OVERRIDE` proxy/wrapper plugins can chain cleanly without recursing.
+#[must_use]
+pub fn resolve_builtin_import_addr(dll_name: &str, sym_name: &str) -> Option<u64> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        win64_exec::resolve_builtin_import_addr(dll_name, sym_name)
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        linux64_exec::resolve_builtin_import_addr(dll_name, sym_name)
+    }
+    #[cfg(not(any(
+        all(windows, target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    {
+        let _ = (dll_name, sym_name);
+        None
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "linux64_exec.rs"]
 mod linux64_exec;
@@ -5846,6 +5871,69 @@ mod win64_exec {
             WIN_LOOPBACK_HOSTENT.with(|cell| (*cell.get()).as_hostent_ptr())
         } else {
             ptr::null_mut()
+        }
+    }
+
+    pub(super) fn resolve_builtin_import_addr(dll_name: &str, sym_name: &str) -> Option<u64> {
+        if dll_name.is_empty()
+            || sym_name.is_empty()
+            || dll_name.contains('\0')
+            || sym_name.contains('\0')
+        {
+            return None;
+        }
+        let canonical = canonical_module_name(dll_name);
+        if matches!(canonical.as_str(), "d3d12.dll" | "d3d12core.dll")
+            && sym_name == "D3D12SDKVersion"
+        {
+            if let Some(data_addr) = lookup_d3d12_agility_export("D3D12SDKVersion") {
+                return Some(data_addr);
+            }
+        }
+        if let Some(hle_addr) = hle_target_addr_for(&canonical, sym_name, false) {
+            return Some(hle_addr);
+        }
+
+        // Fall back to standard host system DLL exports (matching static IAT resolution on
+        // Windows) without loading arbitrary paths from the working directory.
+        if dll_name.contains('\\')
+            || dll_name.contains('/')
+            || dll_name.contains("..")
+            || canonical.contains('\\')
+            || canonical.contains('/')
+            || canonical.contains("..")
+        {
+            return None;
+        }
+
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+        let w_raw = to_wide_z(dll_name);
+        let mut hmod = unsafe { GetModuleHandleW(w_raw.as_ptr()) };
+        if hmod.is_null() && !canonical.eq_ignore_ascii_case(dll_name) {
+            let w_canon = to_wide_z(&canonical);
+            hmod = unsafe { GetModuleHandleW(w_canon.as_ptr()) };
+        }
+        if hmod.is_null() {
+            let w_canon = to_wide_z(&canonical);
+            hmod = unsafe {
+                LoadLibraryExW(
+                    w_canon.as_ptr(),
+                    ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
+        }
+        if hmod.is_null() {
+            return None;
+        }
+        let mut sym_c = Vec::with_capacity(sym_name.len() + 1);
+        sym_c.extend_from_slice(sym_name.as_bytes());
+        sym_c.push(0);
+        let ptr = unsafe { GetProcAddress(hmod, sym_c.as_ptr()) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(ptr as usize as u64)
         }
     }
 
