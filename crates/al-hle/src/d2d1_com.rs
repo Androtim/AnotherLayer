@@ -3105,18 +3105,44 @@ fn vtable_for(payload: &D2d1Payload) -> *const *const c_void {
     }
 }
 
+fn live_d2d1_objects() -> &'static Mutex<std::collections::HashSet<usize>> {
+    static REGISTRY: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Returns the number of live `D2d1ComObject` allocations currently tracked.
+#[must_use]
+pub fn live_d2d1_com_object_count() -> usize {
+    live_d2d1_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len()
+}
+
 fn alloc_d2d1_com(payload: D2d1Payload) -> *mut D2d1ComObject {
     let lp_vtbl = vtable_for(&payload);
-    Box::into_raw(Box::new(D2d1ComObject {
+    let ptr = Box::into_raw(Box::new(D2d1ComObject {
         lp_vtbl,
         magic: D2D1_COM_MAGIC,
         ref_count: AtomicU32::new(1),
         payload,
-    }))
+    }));
+    live_d2d1_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(ptr as usize);
+    ptr
 }
 
 unsafe fn valid_d2d1_obj<'a>(ptr: *mut c_void) -> Option<&'a D2d1ComObject> {
     if !is_valid_mut_ptr(ptr) || (ptr as usize) % std::mem::align_of::<D2d1ComObject>() != 0 {
+        return None;
+    }
+    let is_live = live_d2d1_objects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&(ptr as usize));
+    if !is_live {
         return None;
     }
     let obj = unsafe { &*ptr.cast::<D2d1ComObject>() };
@@ -3288,19 +3314,39 @@ unsafe fn unk_add_ref_impl(this: *mut c_void) -> u32 {
 }
 
 unsafe fn unk_release_impl(this: *mut c_void) -> u32 {
-    let Some(obj) = (unsafe { valid_d2d1_obj(this) }) else {
-        return 0;
+    let next = {
+        let Some(obj) = (unsafe { valid_d2d1_obj(this) }) else {
+            return 0;
+        };
+        let mut cur = obj.ref_count.load(Ordering::Acquire);
+        loop {
+            if cur == 0 {
+                return 0;
+            }
+            let next = cur - 1;
+            match obj.ref_count.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break next,
+                Err(observed) => cur = observed,
+            }
+        }
     };
-    let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
-    if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        let mut boxed = unsafe { Box::from_raw(this.cast::<D2d1ComObject>()) };
-        boxed.magic = 0;
-        drop(boxed);
-        0
-    } else {
-        prev.saturating_sub(1)
+    if next == 0 {
+        let removed = live_d2d1_objects()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(this as usize));
+        if removed {
+            let mut boxed = unsafe { Box::from_raw(this.cast::<D2d1ComObject>()) };
+            boxed.magic = 0;
+            drop(boxed);
+        }
     }
+    next
 }
 
 unsafe fn res_get_factory_impl(this: *mut c_void, pp_factory: *mut *mut c_void) {

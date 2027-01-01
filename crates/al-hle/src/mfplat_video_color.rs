@@ -635,12 +635,17 @@ where
     (u0 + (u1 - u0) * fy, v0 + (v1 - v0) * fy)
 }
 
+/// Maximum single-axis dimension accepted by the pure-Rust color converter (16K).
+pub const MAX_VIDEO_COLOR_DIM: u32 = 16_384;
+/// Maximum output buffer allocation size accepted by the pure-Rust color converter (512 MiB).
+pub const MAX_VIDEO_COLOR_OUT_BYTES: usize = 512 * 1024 * 1024;
+
 fn validate_output_params(
     width: u32,
     height: u32,
     dst_fmt: VideoPixelFormat,
 ) -> Result<(usize, usize, usize), VideoColorError> {
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || width > MAX_VIDEO_COLOR_DIM || height > MAX_VIDEO_COLOR_DIM {
         return Err(VideoColorError::InvalidDimensions);
     }
     if !dst_fmt.is_rgb_output() {
@@ -657,6 +662,9 @@ fn validate_output_params(
         .checked_mul(h)
         .and_then(|px| px.checked_mul(bpp))
         .ok_or(VideoColorError::InvalidDimensions)?;
+    if len > MAX_VIDEO_COLOR_OUT_BYTES {
+        return Err(VideoColorError::InvalidDimensions);
+    }
     Ok((w, h, len))
 }
 

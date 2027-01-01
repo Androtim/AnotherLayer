@@ -849,11 +849,29 @@ impl D3d12VkExecutor {
         const SSBO_ALIGN_MASK: u64 = 255;
         const MAX_WORDS_PER_DISPATCH: u64 = 65_535 * 64;
 
+        let Some(src_end) = src_offset.checked_add(copy_sz) else {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                "predicated CopyBufferRegion src range overflow",
+            ));
+        };
+        let Some(dst_end) = dst_offset.checked_add(copy_sz) else {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                "predicated CopyBufferRegion dst range overflow",
+            ));
+        };
+        if src_end > src_size || dst_end > dst_size {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                "predicated CopyBufferRegion range exceeds buffer bounds",
+            ));
+        }
+
         let (set_layout, pipe_layout, pipeline) = self.ensure_predicated_copy_buffer_pipe()?;
         let first_word = dst_offset >> 2;
-        let last_word = (dst_offset + copy_sz - 1) >> 2;
+        let last_word = (dst_end - 1) >> 2;
         let total_words = last_word - first_word + 1;
-        let dst_end = dst_offset + copy_sz;
 
         unsafe {
             (self.vk_dev.device_fns().cmd_bind_pipeline)(
@@ -1516,24 +1534,28 @@ impl D3d12VkExecutor {
         dest_offset_words: u32,
         src_words: &[u32],
     ) {
-        let needed_len = (dest_offset_words as usize).saturating_add(src_words.len());
+        const MAX_INDIRECT_ROOT_CONSTANT_WORDS: usize = 4_096;
+        let start = dest_offset_words as usize;
+        let Some(needed_len) = start.checked_add(src_words.len()) else {
+            return;
+        };
+        if needed_len > MAX_INDIRECT_ROOT_CONSTANT_WORDS {
+            return;
+        }
         if let Some(slot) = slots.iter_mut().find(|s| s.spirv_binding == spirv_binding) {
             if let D3d12ExecResolvedBinding::InlineConstants { words } = &mut slot.payload {
                 if words.len() < needed_len {
                     words.resize(needed_len, 0);
                 }
-                let start = dest_offset_words as usize;
                 words[start..start + src_words.len()].copy_from_slice(src_words);
             } else {
                 let mut words = vec![0u32; needed_len];
-                let start = dest_offset_words as usize;
                 words[start..start + src_words.len()].copy_from_slice(src_words);
                 slot.kind = 0;
                 slot.payload = D3d12ExecResolvedBinding::InlineConstants { words };
             }
         } else {
             let mut words = vec![0u32; needed_len];
-            let start = dest_offset_words as usize;
             words[start..start + src_words.len()].copy_from_slice(src_words);
             slots.push(D3d12ExecBoundSlot {
                 spirv_binding,

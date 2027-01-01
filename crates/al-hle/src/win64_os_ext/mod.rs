@@ -2449,10 +2449,21 @@ pub(crate) unsafe fn read_wstr_bounded(ptr: *const u16, max_units: usize) -> Opt
 }
 
 pub(crate) unsafe fn read_guid_unaligned(ptr: *const Guid) -> Option<Guid> {
-    if ptr.is_null() || (ptr as usize) < 0x10000 {
+    let addr = ptr as usize;
+    #[cfg(target_pointer_width = "64")]
+    const MAX_USER_ADDR: usize = 0x0000_8000_0000_0000;
+    #[cfg(not(target_pointer_width = "64"))]
+    const MAX_USER_ADDR: usize = usize::MAX;
+    if !(0x10000..MAX_USER_ADDR).contains(&addr) {
         return None;
     }
-    // SAFETY: Caller provides a readable 16-byte `Guid`.
+    if !addr
+        .checked_add(std::mem::size_of::<Guid>())
+        .is_some_and(|end| end <= MAX_USER_ADDR)
+    {
+        return None;
+    }
+    // SAFETY: Caller provides a readable 16-byte `Guid` in user-space range.
     Some(unsafe { std::ptr::read_unaligned(ptr) })
 }
 

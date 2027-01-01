@@ -2828,33 +2828,39 @@ unsafe fn add_ref_impl(this: *mut D3d11ComObject) -> u32 {
 }
 
 unsafe fn release_impl(this: *mut D3d11ComObject) -> u32 {
-    let Some(obj) = valid_obj(this) else {
-        return 0;
-    };
-    let mut cur = obj.ref_count.load(Ordering::Acquire);
-    loop {
-        if cur == 0 {
+    let next = {
+        let Some(obj) = valid_obj(this) else {
             return 0;
-        }
-        let next = cur - 1;
-        match obj
-            .ref_count
-            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => {
-                if next == 0 {
-                    live_d3d11_objects()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&(this as usize));
-                    ptr::write_unaligned(ptr::addr_of_mut!((*this).magic), 0);
-                    drop(Box::from_raw(this));
-                }
-                return next;
+        };
+        let mut cur = obj.ref_count.load(Ordering::Acquire);
+        loop {
+            if cur == 0 {
+                return 0;
             }
-            Err(observed) => cur = observed,
+            let next = cur - 1;
+            match obj.ref_count.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break next,
+                Err(observed) => cur = observed,
+            }
+        }
+    };
+    if next == 0 {
+        let removed = live_d3d11_objects()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(this as usize));
+        if removed {
+            let mut boxed = Box::from_raw(this);
+            boxed.magic = 0;
+            drop(boxed);
         }
     }
+    next
 }
 
 unsafe fn child_get_device_impl(this: *mut D3d11ComObject, pp_device: *mut *mut c_void) {
@@ -7232,7 +7238,10 @@ unsafe fn ctx_update_subresource_impl(
                 }
             }
             D3d11ResourceMeta::Texture3D { desc } => {
-                let mip = dst_subresource.min(desc.mip_levels.max(1).saturating_sub(1));
+                if dst_subresource >= desc.mip_levels.max(1) {
+                    return;
+                }
+                let mip = dst_subresource;
                 let mw = mip_dim(desc.width, mip);
                 let mh = mip_dim(desc.height, mip);
                 let md = mip_dim(desc.depth, mip);
@@ -7338,6 +7347,13 @@ unsafe fn ctx_update_subresource_impl(
                     });
             }
             D3d11ResourceMeta::Texture2D { desc } => {
+                let total_subs = desc
+                    .mip_levels
+                    .max(1)
+                    .saturating_mul(desc.array_size.max(1));
+                if dst_subresource >= total_subs {
+                    return;
+                }
                 let (mip, slice, mw, mh) = resolve_subresource_dims(
                     desc.width,
                     desc.height,
@@ -7346,14 +7362,19 @@ unsafe fn ctx_update_subresource_impl(
                     dst_subresource,
                 );
                 let (bx, by, bw, bh) = match box_opt {
-                    Some(b) => (
-                        b.left.min(mw),
-                        b.top.min(mh),
-                        b.right
-                            .saturating_sub(b.left)
-                            .min(mw.saturating_sub(b.left)),
-                        b.bottom.saturating_sub(b.top).min(mh.saturating_sub(b.top)),
-                    ),
+                    Some(b) => {
+                        if b.right <= b.left || b.bottom <= b.top || b.back <= b.front {
+                            return;
+                        }
+                        (
+                            b.left.min(mw),
+                            b.top.min(mh),
+                            b.right
+                                .saturating_sub(b.left)
+                                .min(mw.saturating_sub(b.left)),
+                            b.bottom.saturating_sub(b.top).min(mh.saturating_sub(b.top)),
+                        )
+                    }
                     None => (0, 0, mw, mh),
                 };
                 if bw == 0 || bh == 0 {

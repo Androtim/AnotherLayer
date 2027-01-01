@@ -35,6 +35,12 @@ pub const PREWARM_MANIFEST_VERSION: u32 = 1;
 const MANIFEST_HEADER_BYTES: usize = 4 + 4 + 4 + 4 + 8; // 24 bytes
 const MANIFEST_ENTRY_BYTES: usize = 16 + 8 + 8; // 32 bytes
 const MANIFEST_TRAILER_BYTES: usize = 4 + 32; // CRC-32 (4 B) + SHA-256 (32 B)
+/// Maximum entries accepted in a single `ALPW` warm-up manifest (262,144 entries = 8 MiB payload).
+pub const MAX_WARMUP_MANIFEST_ENTRIES: usize = 262_144;
+/// Maximum byte length accepted for a serialized `ALPW` warm-up manifest.
+pub const MAX_WARMUP_MANIFEST_BYTES: usize = MANIFEST_HEADER_BYTES
+    + MAX_WARMUP_MANIFEST_ENTRIES * MANIFEST_ENTRY_BYTES
+    + MANIFEST_TRAILER_BYTES;
 
 static MANIFEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -428,6 +434,15 @@ impl WarmupManifest {
                 ),
             ));
         }
+        if bytes.len() > MAX_WARMUP_MANIFEST_BYTES {
+            return Err(AlError::parse(
+                "rhi::pso_prewarm",
+                format!(
+                    "ALPW manifest oversized ({} > {MAX_WARMUP_MANIFEST_BYTES} bytes)",
+                    bytes.len()
+                ),
+            ));
+        }
 
         let sha_start = bytes.len() - 32;
         let crc_start = sha_start - 4;
@@ -472,6 +487,14 @@ impl WarmupManifest {
             ));
         }
         let entry_count = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        if entry_count > MAX_WARMUP_MANIFEST_ENTRIES {
+            return Err(AlError::parse(
+                "rhi::pso_prewarm",
+                format!(
+                    "ALPW manifest entry count {entry_count} exceeds max {MAX_WARMUP_MANIFEST_ENTRIES}"
+                ),
+            ));
+        }
         let snapshot_frame = u64::from_le_bytes([
             bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
         ]);
@@ -549,6 +572,23 @@ impl WarmupManifest {
 
     /// Reads and validates an `ALPW` manifest from disk.
     pub fn load_from_file(path: &Path) -> Result<Self, AlError> {
+        let meta = fs::metadata(path).map_err(|err| {
+            AlError::new(
+                ErrorKind::Io,
+                "rhi::pso_prewarm",
+                format!("failed stating ALPW manifest {}: {err}", path.display()),
+            )
+        })?;
+        if meta.len() > MAX_WARMUP_MANIFEST_BYTES as u64 {
+            return Err(AlError::parse(
+                "rhi::pso_prewarm",
+                format!(
+                    "ALPW manifest file {} oversized ({} > {MAX_WARMUP_MANIFEST_BYTES} bytes)",
+                    path.display(),
+                    meta.len()
+                ),
+            ));
+        }
         let bytes = fs::read(path).map_err(|err| {
             AlError::new(
                 ErrorKind::Io,

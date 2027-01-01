@@ -25,7 +25,7 @@ use std::thread::ThreadId;
 pub(crate) mod mfplat_opus;
 
 #[path = "mfplat_video_color.rs"]
-pub(crate) mod mfplat_video_color;
+pub mod mfplat_video_color;
 
 const MF_COM_MAGIC: u64 = 0x414C_4D46_434F_4D01;
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
@@ -2067,13 +2067,17 @@ impl MfComTracker {
             match action {
                 PopAction::Yield => std::thread::yield_now(),
                 PopAction::DropPtr(addr) => {
-                    live_mf_objects()
+                    let removed = live_mf_objects()
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(&addr);
-                    // SAFETY: All nested `ComUnknownRef` edges were cleared in Pass 1 and
-                    // `addr` has not been dropped yet.
-                    unsafe { drop(Box::from_raw(addr as *mut MfComObject)) };
+                    if removed {
+                        // SAFETY: All nested `ComUnknownRef` edges were cleared in Pass 1 and
+                        // `addr` was still live in `live_mf_objects` until removed above.
+                        let mut boxed = unsafe { Box::from_raw(addr as *mut MfComObject) };
+                        boxed.magic = 0;
+                        drop(boxed);
+                    }
                 }
             }
         }
@@ -5831,33 +5835,40 @@ unsafe fn mf_add_ref_impl(this: *mut MfComObject) -> u32 {
 }
 
 pub(crate) unsafe fn mf_release_impl(this: *mut MfComObject) -> u32 {
-    let Some(obj) = (unsafe { valid_mf_obj(this) }) else {
-        return 0;
-    };
-    let mut cur = obj.ref_count.load(Ordering::Acquire);
-    loop {
-        if cur == 0 {
+    let next = {
+        let Some(obj) = (unsafe { valid_mf_obj(this) }) else {
             return 0;
-        }
-        let next = cur - 1;
-        match obj
-            .ref_count
-            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => {
-                if next == 0 {
-                    live_mf_objects()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&(this as usize));
-                    // SAFETY: Refcount hit zero; `this` was allocated via `Box::into_raw`.
-                    unsafe { drop(Box::from_raw(this)) };
-                }
-                return next;
+        };
+        let mut cur = obj.ref_count.load(Ordering::Acquire);
+        loop {
+            if cur == 0 {
+                return 0;
             }
-            Err(observed) => cur = observed,
+            let next = cur - 1;
+            match obj.ref_count.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break next,
+                Err(observed) => cur = observed,
+            }
+        }
+    };
+    if next == 0 {
+        let removed = live_mf_objects()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(this as usize));
+        if removed {
+            // SAFETY: Refcount hit zero and this thread won removal from `live_mf_objects`.
+            let mut boxed = unsafe { Box::from_raw(this) };
+            boxed.magic = 0;
+            drop(boxed);
         }
     }
+    next
 }
 
 // ---- `IMFAttributes` Method Implementations (Slots 3..=32) ----

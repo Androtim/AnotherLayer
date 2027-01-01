@@ -2523,6 +2523,36 @@ enum PendingSplitBarrier {
     },
 }
 
+/// Maximum open split-barrier `Begin` entries retained before auto-flushing.
+pub const MAX_PENDING_SPLIT_BARRIERS: usize = 4_096;
+/// Maximum barrier entries accepted in a single raw `D3D12_BARRIER_GROUP`.
+pub const MAX_BARRIERS_PER_GROUP: usize = 65_536;
+
+fn is_valid_barrier_slice_ptr<T>(ptr: *const T, count: usize) -> bool {
+    if count == 0 || count > MAX_BARRIERS_PER_GROUP {
+        return false;
+    }
+    let addr = ptr as usize;
+    #[cfg(target_pointer_width = "64")]
+    const MAX_USER_ADDR: usize = 0x0000_8000_0000_0000;
+    #[cfg(not(target_pointer_width = "64"))]
+    const MAX_USER_ADDR: usize = usize::MAX;
+    if !(0x10000..MAX_USER_ADDR).contains(&addr) {
+        return false;
+    }
+    if addr % std::mem::align_of::<T>() != 0 {
+        return false;
+    }
+    let Some(bytes) = count.checked_mul(size_of::<T>()) else {
+        return false;
+    };
+    if bytes > isize::MAX as usize {
+        return false;
+    }
+    addr.checked_add(bytes)
+        .is_some_and(|end| end <= MAX_USER_ADDR)
+}
+
 /// Stateful D3D12 Enhanced Barriers translator that pairs split barriers
 /// (`D3D12_BARRIER_SYNC_SPLIT`) and translates barrier groups into Vulkan `VkDependencyInfo` batches.
 #[derive(Debug, Clone)]
@@ -2589,12 +2619,18 @@ impl EnhancedBarrierTranslator {
             let count = group.num_barriers as usize;
             match D3d12BarrierType::try_from_raw(group.barrier_type) {
                 Some(D3d12BarrierType::Global) => {
+                    if !is_valid_barrier_slice_ptr(group.barriers.p_global_barriers, count) {
+                        continue;
+                    }
                     let slice = std::slice::from_raw_parts(group.barriers.p_global_barriers, count);
                     for gb in slice {
                         self.push_desc(EnhancedBarrierDesc::Global(*gb), &mut batch);
                     }
                 }
                 Some(D3d12BarrierType::Texture) => {
+                    if !is_valid_barrier_slice_ptr(group.barriers.p_texture_barriers, count) {
+                        continue;
+                    }
                     let slice =
                         std::slice::from_raw_parts(group.barriers.p_texture_barriers, count);
                     for tb in slice {
@@ -2615,6 +2651,9 @@ impl EnhancedBarrierTranslator {
                     }
                 }
                 Some(D3d12BarrierType::Buffer) => {
+                    if !is_valid_barrier_slice_ptr(group.barriers.p_buffer_barriers, count) {
+                        continue;
+                    }
                     let slice = std::slice::from_raw_parts(group.barriers.p_buffer_barriers, count);
                     for bb in slice {
                         self.push_desc(
@@ -2677,6 +2716,7 @@ impl EnhancedBarrierTranslator {
                                 self.diagnostics.split_conflicts_flushed.saturating_add(1);
                             self.emit_pending_split(prev, batch);
                         }
+                        self.flush_pending_splits_if_full(batch);
                         self.pending_splits.insert(
                             key,
                             PendingSplitBarrier::Buffer {
@@ -2790,6 +2830,7 @@ impl EnhancedBarrierTranslator {
                                 self.diagnostics.split_conflicts_flushed.saturating_add(1);
                             self.emit_pending_split(prev, batch);
                         }
+                        self.flush_pending_splits_if_full(batch);
                         self.pending_splits.insert(
                             key,
                             PendingSplitBarrier::Texture {
@@ -2914,6 +2955,18 @@ impl EnhancedBarrierTranslator {
                     }
                 }
             }
+        }
+    }
+
+    fn flush_pending_splits_if_full(&mut self, batch: &mut TranslatedBarrierBatch) {
+        if self.pending_splits.len() < MAX_PENDING_SPLIT_BARRIERS {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_splits);
+        for (_, item) in pending {
+            self.diagnostics.unpaired_split_flushes =
+                self.diagnostics.unpaired_split_flushes.saturating_add(1);
+            self.emit_pending_split(item, batch);
         }
     }
 
