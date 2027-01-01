@@ -1503,17 +1503,14 @@ impl D3d12VkExecutor {
         }
         let dfns = self.vk_dev.device_fns();
         let dev = self.vk_dev.vk_device();
-        let mut mapped: *mut c_void = ptr::null_mut();
-        let res = unsafe {
-            (dfns.map_memory)(
-                dev,
-                b.memory,
-                b.memory_offset + offset,
-                len as u64,
-                0,
-                &mut mapped,
+        let map_off = b.memory_offset.checked_add(offset).ok_or_else(|| {
+            AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                "ExecuteIndirect buffer memory offset overflow",
             )
-        };
+        })?;
+        let mut mapped: *mut c_void = ptr::null_mut();
+        let res = unsafe { (dfns.map_memory)(dev, b.memory, map_off, len as u64, 0, &mut mapped) };
         if res != VK_SUCCESS {
             return Err(AlError::new(
                 ErrorKind::BackendFailure,
@@ -1602,7 +1599,9 @@ impl D3d12VkExecutor {
         }
         let min_stride = args
             .iter()
-            .try_fold(0u32, |acc, a| acc.checked_add(a.byte_size()))
+            .try_fold(0u32, |acc, a| {
+                a.checked_byte_size().and_then(|sz| acc.checked_add(sz))
+            })
             .ok_or_else(|| {
                 AlError::invalid_input(
                     "rhi::d3d12_vk_exec",
@@ -1628,8 +1627,13 @@ impl D3d12VkExecutor {
                 )
             })?;
 
-        let arg_bytes =
-            self.read_host_visible_buffer_bytes(arg_buf_id, arg_offset, needed_bytes as usize)?;
+        let needed_len = usize::try_from(needed_bytes).map_err(|_| {
+            AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                "ExecuteIndirect argument buffer size exceeds usize",
+            )
+        })?;
+        let arg_bytes = self.read_host_visible_buffer_bytes(arg_buf_id, arg_offset, needed_len)?;
 
         let effective_count = if let Some(cid) = count_buf_id.filter(|&id| id != 0) {
             if (count_offset & 3) != 0 {
@@ -1804,7 +1808,9 @@ impl D3d12VkExecutor {
         }
         let min_stride = args
             .iter()
-            .try_fold(0u32, |acc, a| acc.checked_add(a.byte_size()))
+            .try_fold(0u32, |acc, a| {
+                a.checked_byte_size().and_then(|sz| acc.checked_add(sz))
+            })
             .ok_or_else(|| {
                 AlError::invalid_input(
                     "rhi::d3d12_vk_exec",
@@ -1830,8 +1836,13 @@ impl D3d12VkExecutor {
                 )
             })?;
 
-        let arg_bytes =
-            self.read_host_visible_buffer_bytes(arg_buf_id, arg_offset, needed_bytes as usize)?;
+        let needed_len = usize::try_from(needed_bytes).map_err(|_| {
+            AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                "ExecuteIndirect argument buffer size exceeds usize",
+            )
+        })?;
+        let arg_bytes = self.read_host_visible_buffer_bytes(arg_buf_id, arg_offset, needed_len)?;
 
         let effective_count = if let Some(cid) = count_buf_id.filter(|&id| id != 0) {
             if (count_offset & 3) != 0 {

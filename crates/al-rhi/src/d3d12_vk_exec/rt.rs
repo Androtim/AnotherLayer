@@ -1188,29 +1188,55 @@ impl D3d12VkExecutor {
         match spec {
             D3d12ExecRtGeomSpec::Triangles(t) => {
                 let (v_bda, idx_ty, idx_bda, prims) = if resolve_bda {
-                    let vbuf = self
-                        .buffers
-                        .get(&t.vertex_res_id)
-                        .map(|b| b.buffer)
+                    let vbuf = self.buffers.get(&t.vertex_res_id).ok_or_else(|| {
+                        AlError::invalid_input(
+                            "rhi::d3d12_vk_exec",
+                            format!("missing BLAS vertex buffer {}", t.vertex_res_id),
+                        )
+                    })?;
+                    if t.vertex_offset > vbuf.size_bytes {
+                        return Err(AlError::invalid_input(
+                            "rhi::d3d12_vk_exec",
+                            format!(
+                                "BLAS vertex_offset {} exceeds buffer {} size {}",
+                                t.vertex_offset, t.vertex_res_id, vbuf.size_bytes
+                            ),
+                        ));
+                    }
+                    let v_bda = self
+                        .buffer_device_address(vbuf.buffer)?
+                        .checked_add(t.vertex_offset)
                         .ok_or_else(|| {
                             AlError::invalid_input(
                                 "rhi::d3d12_vk_exec",
-                                format!("missing BLAS vertex buffer {}", t.vertex_res_id),
+                                "BLAS vertex device address overflow",
                             )
                         })?;
-                    let v_bda = self
-                        .buffer_device_address(vbuf)?
-                        .wrapping_add(t.vertex_offset);
                     if let Some(ib_id) = t.index_res_id {
-                        let ibuf = self.buffers.get(&ib_id).map(|b| b.buffer).ok_or_else(|| {
+                        let ibuf = self.buffers.get(&ib_id).ok_or_else(|| {
                             AlError::invalid_input(
                                 "rhi::d3d12_vk_exec",
                                 format!("missing BLAS index buffer {ib_id}"),
                             )
                         })?;
+                        if t.index_offset > ibuf.size_bytes {
+                            return Err(AlError::invalid_input(
+                                "rhi::d3d12_vk_exec",
+                                format!(
+                                    "BLAS index_offset {} exceeds buffer {ib_id} size {}",
+                                    t.index_offset, ibuf.size_bytes
+                                ),
+                            ));
+                        }
                         let ibda = self
-                            .buffer_device_address(ibuf)?
-                            .wrapping_add(t.index_offset);
+                            .buffer_device_address(ibuf.buffer)?
+                            .checked_add(t.index_offset)
+                            .ok_or_else(|| {
+                                AlError::invalid_input(
+                                    "rhi::d3d12_vk_exec",
+                                    "BLAS index device address overflow",
+                                )
+                            })?;
                         (
                             v_bda,
                             dxgi_to_vk_rt_index_type(t.index_format),
@@ -1273,18 +1299,29 @@ impl D3d12VkExecutor {
             }
             D3d12ExecRtGeomSpec::Aabbs(a) => {
                 let a_bda = if resolve_bda {
-                    let abuf = self
-                        .buffers
-                        .get(&a.aabb_res_id)
-                        .map(|b| b.buffer)
+                    let abuf = self.buffers.get(&a.aabb_res_id).ok_or_else(|| {
+                        AlError::invalid_input(
+                            "rhi::d3d12_vk_exec",
+                            format!("missing BLAS AABB buffer {}", a.aabb_res_id),
+                        )
+                    })?;
+                    if a.aabb_offset > abuf.size_bytes {
+                        return Err(AlError::invalid_input(
+                            "rhi::d3d12_vk_exec",
+                            format!(
+                                "BLAS aabb_offset {} exceeds buffer {} size {}",
+                                a.aabb_offset, a.aabb_res_id, abuf.size_bytes
+                            ),
+                        ));
+                    }
+                    self.buffer_device_address(abuf.buffer)?
+                        .checked_add(a.aabb_offset)
                         .ok_or_else(|| {
                             AlError::invalid_input(
                                 "rhi::d3d12_vk_exec",
-                                format!("missing BLAS AABB buffer {}", a.aabb_res_id),
+                                "BLAS AABB device address overflow",
                             )
-                        })?;
-                    self.buffer_device_address(abuf)?
-                        .wrapping_add(a.aabb_offset)
+                        })?
                 } else {
                     0
                 };

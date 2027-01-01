@@ -1155,7 +1155,9 @@ where
                     continue;
                 }
                 if desc.mem_type_bits != 0
-                    && (desc.mem_type_bits & (1u32 << heap_mem_type_idx)) == 0
+                    && 1u32
+                        .checked_shl(heap_mem_type_idx)
+                        .map_or(true, |bit| (desc.mem_type_bits & bit) == 0)
                 {
                     plan.rejected_count += 1;
                     continue;
@@ -1217,10 +1219,10 @@ where
                 } else {
                     (sub_idx % mips, sub_idx / mips)
                 };
-                let mw = (desc.width.max(1) >> mip).max(1);
-                let mh = (desc.height.max(1) >> mip).max(1);
+                let mw = desc.width.max(1).checked_shr(mip).unwrap_or(0).max(1);
+                let mh = desc.height.max(1).checked_shr(mip).unwrap_or(0).max(1);
                 let md = if desc.is_3d {
-                    (desc.depth.max(1) >> mip).max(1)
+                    desc.depth.max(1).checked_shr(mip).unwrap_or(0).max(1)
                 } else {
                     1
                 };
@@ -4306,17 +4308,12 @@ impl D3d12VkExecutor {
         }
         let dfns = self.vk_dev.device_fns();
         let dev = self.vk_dev.vk_device();
+        let map_off = buf.memory_offset.checked_add(offset).ok_or_else(|| {
+            AlError::invalid_input("rhi::d3d12_vk_exec", "upload buffer memory offset overflow")
+        })?;
         let mut mapped: *mut c_void = ptr::null_mut();
-        if unsafe {
-            (dfns.map_memory)(
-                dev,
-                buf.memory,
-                buf.memory_offset + offset,
-                copy_len as u64,
-                0,
-                &mut mapped,
-            )
-        } != VK_SUCCESS
+        if unsafe { (dfns.map_memory)(dev, buf.memory, map_off, copy_len as u64, 0, &mut mapped) }
+            != VK_SUCCESS
         {
             return Err(AlError::new(
                 ErrorKind::BackendFailure,
@@ -4369,7 +4366,13 @@ impl D3d12VkExecutor {
                 }
                 return Ok(out);
             }
-            return self.map_and_read_memory(buf.memory, buf.memory_offset + off, read_len);
+            let map_off = buf.memory_offset.checked_add(off).ok_or_else(|| {
+                AlError::invalid_input(
+                    "rhi::d3d12_vk_exec",
+                    "readback buffer memory offset overflow",
+                )
+            })?;
+            return self.map_and_read_memory(buf.memory, map_off, read_len);
         }
         let src_buf = buf.buffer;
         let req_props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -4475,7 +4478,13 @@ impl D3d12VkExecutor {
             }
             return Ok(out);
         }
-        self.map_and_read_memory(buf.memory, buf.memory_offset + off, read_len)
+        let map_off = buf.memory_offset.checked_add(off).ok_or_else(|| {
+            AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                "readback buffer memory offset overflow",
+            )
+        })?;
+        self.map_and_read_memory(buf.memory, map_off, read_len)
     }
 
     fn alloc_transient_host_buffer(
@@ -5910,5 +5919,77 @@ mod tests {
             64 * mib,
             None
         ));
+    }
+
+    #[test]
+    fn entry945_sparse_bind_plan_rejects_oob_mem_type_index_and_high_mip() {
+        let tiling = compute_resource_tiling_for_dim(256, 256, 1, 1, 1, 28, None, None, None);
+        let desc = SparseBindTargetDesc {
+            is_buffer: false,
+            is_3d: false,
+            mip_levels: 1,
+            tiling: &tiling,
+            buffer_size: 0,
+            width: 256,
+            height: 256,
+            depth: 1,
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            mem_type_bits: 0x0000_0001,
+            mem_alignment: 65536,
+            mip_tail_offset: 0,
+            mip_tail_size: 0,
+        };
+        // heap_mem_type_idx = 32 previously panicked with shift-left overflow on `1u32 << 32`.
+        let plan = build_sparse_bind_plan(desc, &[(0, Some((1, 0)))], |_| {
+            Some((0x1234, 32, 65536 * 4))
+        });
+        assert_eq!(plan.rejected_count, 1);
+        assert!(plan.accepted_updates.is_empty());
+
+        // Synthetic 3D tiling with subresource index >= 32 previously panicked on `>> mip`.
+        let high_mip_tiling = D3d12ExecResourceTiling {
+            num_tiles_for_entire_resource: 1,
+            packed_mip_info: D3d12PackedMipInfo::default(),
+            tile_shape: D3d12ExecTileShape {
+                width_in_texels: 1,
+                height_in_texels: 1,
+                depth_in_texels: 1,
+            },
+            subresource_tilings: vec![
+                D3d12ExecSubresourceTiling {
+                    width_in_tiles: 0,
+                    height_in_tiles: 0,
+                    depth_in_tiles: 0,
+                    start_tile_index_in_overall_resource: 0,
+                };
+                35
+            ],
+        };
+        let mut high_tiling = high_mip_tiling;
+        high_tiling.subresource_tilings[34] = D3d12ExecSubresourceTiling {
+            width_in_tiles: 1,
+            height_in_tiles: 1,
+            depth_in_tiles: 1,
+            start_tile_index_in_overall_resource: 0,
+        };
+        let desc_3d = SparseBindTargetDesc {
+            is_buffer: false,
+            is_3d: true,
+            mip_levels: 35,
+            tiling: &high_tiling,
+            buffer_size: 0,
+            width: 256,
+            height: 256,
+            depth: 64,
+            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+            mem_type_bits: 0x0000_0001,
+            mem_alignment: 65536,
+            mip_tail_offset: 0,
+            mip_tail_size: 0,
+        };
+        let plan_3d = build_sparse_bind_plan(desc_3d, &[(0, Some((1, 0)))], |_| {
+            Some((0x1234, 0, 65536 * 4))
+        });
+        assert_eq!(plan_3d.accepted_updates.len(), 1);
     }
 }

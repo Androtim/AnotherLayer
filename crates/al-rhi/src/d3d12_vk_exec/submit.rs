@@ -2825,7 +2825,12 @@ impl D3d12VkExecutor {
                     }
                     D3d12ExecCommand::SetVertexBuffers { start_slot, views } => {
                         for (i, &(res_id, off, stride)) in views.iter().enumerate() {
-                            cur_vbs.insert(*start_slot + i as u32, (res_id, off, stride));
+                            if let Some(slot) = u32::try_from(i)
+                                .ok()
+                                .and_then(|o| start_slot.checked_add(o))
+                            {
+                                cur_vbs.insert(slot, (res_id, off, stride));
+                            }
                         }
                     }
                     D3d12ExecCommand::SetIndexBuffer(ib) => {
@@ -4004,7 +4009,10 @@ impl D3d12VkExecutor {
                                 if let Some(block_bytes) = super::ffi::bc_block_bytes(dxgi) {
                                     let blocks_x = cw.div_ceil(4);
                                     let blocks_y = ch.div_ceil(4);
-                                    let row_blocks = if *row_pitch >= blocks_x * block_bytes
+                                    let min_row_bytes =
+                                        u64::from(blocks_x).saturating_mul(u64::from(block_bytes));
+                                    let row_blocks = if block_bytes > 0
+                                        && u64::from(*row_pitch) >= min_row_bytes
                                         && (*row_pitch % block_bytes) == 0
                                     {
                                         *row_pitch / block_bytes
@@ -4027,16 +4035,24 @@ impl D3d12VkExecutor {
                                     let min_b = u64::from(cd.saturating_sub(1))
                                         .saturating_mul(slice_bytes)
                                         .saturating_add(single_min_b);
-                                    (row_blocks * 4, blocks_y * 4, min_b)
+                                    (
+                                        row_blocks.saturating_mul(4),
+                                        blocks_y.saturating_mul(4),
+                                        min_b,
+                                    )
                                 } else {
                                     let bpp =
-                                        super::ffi::copy_aspect_texel_bytes(dxgi, is_d, vk_fmt);
-                                    let row_len =
-                                        if *row_pitch >= cw * bpp && (*row_pitch % bpp) == 0 {
-                                            *row_pitch / bpp
-                                        } else {
-                                            cw
-                                        };
+                                        super::ffi::copy_aspect_texel_bytes(dxgi, is_d, vk_fmt)
+                                            .max(1);
+                                    let min_row_bytes =
+                                        u64::from(cw).saturating_mul(u64::from(bpp));
+                                    let row_len = if u64::from(*row_pitch) >= min_row_bytes
+                                        && (*row_pitch % bpp) == 0
+                                    {
+                                        *row_pitch / bpp
+                                    } else {
+                                        cw
+                                    };
                                     let row_stride_bytes = u64::from(row_len) * u64::from(bpp);
                                     let slice_bytes =
                                         u64::from(ch).saturating_mul(row_stride_bytes);
@@ -4196,13 +4212,13 @@ impl D3d12VkExecutor {
                                 &mut vk_barriers,
                             );
                             let mip = (*src_mip).min(imips.saturating_sub(1));
-                            let mw = (iw >> mip).max(1);
-                            let mh = (ih >> mip).max(1);
+                            let mw = iw.checked_shr(mip).unwrap_or(0).max(1);
+                            let mh = ih.checked_shr(mip).unwrap_or(0).max(1);
                             let cw = (*width).max(1).min(mw);
                             let ch = (*height).max(1).min(mh);
                             let is_3d = img_type == VK_IMAGE_TYPE_3D;
                             let (base_layer, src_z) = if is_3d {
-                                let md = (idepth >> mip).max(1);
+                                let md = idepth.checked_shr(mip).unwrap_or(0).max(1);
                                 (0, (*src_array_slice).min(md.saturating_sub(1)) as i32)
                             } else {
                                 ((*src_array_slice).min(ilayers.saturating_sub(1)), 0)
@@ -4211,7 +4227,10 @@ impl D3d12VkExecutor {
                                 if let Some(block_bytes) = super::ffi::bc_block_bytes(dxgi) {
                                     let blocks_x = cw.div_ceil(4);
                                     let blocks_y = ch.div_ceil(4);
-                                    let row_blocks = if *row_pitch >= blocks_x * block_bytes
+                                    let min_row_bytes =
+                                        u64::from(blocks_x).saturating_mul(u64::from(block_bytes));
+                                    let row_blocks = if block_bytes > 0
+                                        && u64::from(*row_pitch) >= min_row_bytes
                                         && (*row_pitch % block_bytes) == 0
                                     {
                                         *row_pitch / block_bytes
@@ -4229,16 +4248,24 @@ impl D3d12VkExecutor {
                                                 u64::from(blocks_x) * u64::from(block_bytes),
                                             )
                                     };
-                                    (row_blocks * 4, blocks_y * 4, min_b)
+                                    (
+                                        row_blocks.saturating_mul(4),
+                                        blocks_y.saturating_mul(4),
+                                        min_b,
+                                    )
                                 } else {
                                     let bpp =
-                                        super::ffi::copy_aspect_texel_bytes(dxgi, is_d, vk_fmt);
-                                    let row_len =
-                                        if *row_pitch >= cw * bpp && (*row_pitch % bpp) == 0 {
-                                            *row_pitch / bpp
-                                        } else {
-                                            cw
-                                        };
+                                        super::ffi::copy_aspect_texel_bytes(dxgi, is_d, vk_fmt)
+                                            .max(1);
+                                    let min_row_bytes =
+                                        u64::from(cw).saturating_mul(u64::from(bpp));
+                                    let row_len = if u64::from(*row_pitch) >= min_row_bytes
+                                        && (*row_pitch % bpp) == 0
+                                    {
+                                        *row_pitch / bpp
+                                    } else {
+                                        cw
+                                    };
                                     let row_stride_bytes = u64::from(row_len) * u64::from(bpp);
                                     let min_b = if ch == 0 {
                                         0
@@ -8126,7 +8153,12 @@ impl D3d12VkExecutor {
                     D3d12ExecCommand::SetTopology(t) => *cur_topology = *t,
                     D3d12ExecCommand::SetVertexBuffers { start_slot, views } => {
                         for (i, &(res_id, off, stride)) in views.iter().enumerate() {
-                            cur_vbs.insert(*start_slot + i as u32, (res_id, off, stride));
+                            if let Some(slot) = u32::try_from(i)
+                                .ok()
+                                .and_then(|o| start_slot.checked_add(o))
+                            {
+                                cur_vbs.insert(slot, (res_id, off, stride));
+                            }
                         }
                     }
                     D3d12ExecCommand::SetIndexBuffer(ib) => *cur_ib = *ib,

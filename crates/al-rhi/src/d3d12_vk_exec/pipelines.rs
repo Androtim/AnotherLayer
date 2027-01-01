@@ -1633,7 +1633,7 @@ pub(super) fn build_vertex_input_descs_with_divisors(
             elem.aligned_byte_offset
         };
         let fmt_bytes = dxgi_format_byte_size(elem.dxgi_format).max(4);
-        running_offsets.insert(elem.input_slot, offset + fmt_bytes);
+        running_offsets.insert(elem.input_slot, offset.saturating_add(fmt_bytes));
         used_slots.insert(elem.input_slot);
         if elem.input_slot_class == 1 {
             slot_per_instance.insert(elem.input_slot, true);
@@ -2679,5 +2679,41 @@ mod instance_id_patch_tests {
             matches!(second, Cow::Borrowed(_)),
             "expected second patch pass to be a no-op"
         );
+    }
+
+    #[test]
+    fn entry945_vertex_input_offset_near_u32_max_does_not_overflow() {
+        use super::{build_vertex_input_descs_with_divisors, D3d12ExecInputElement};
+        use std::collections::BTreeMap;
+        let elems = vec![
+            D3d12ExecInputElement {
+                semantic_name: "POSITION".to_owned(),
+                semantic_index: 0,
+                dxgi_format: 6, // R32G32B32_FLOAT (12 bytes)
+                input_slot: 0,
+                aligned_byte_offset: u32::MAX - 2,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+            D3d12ExecInputElement {
+                semantic_name: "TEXCOORD".to_owned(),
+                semantic_index: 0,
+                dxgi_format: 16, // R32G32_FLOAT (8 bytes)
+                input_slot: 0,
+                aligned_byte_offset: u32::MAX, // D3D12_APPEND_ALIGNED_ELEMENT
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+        ];
+        let vs_inputs = vec![("POSITION".to_owned(), 0, 0), ("TEXCOORD".to_owned(), 0, 1)];
+        let vb_strides = BTreeMap::new();
+        let (bindings, attrs, divisors) =
+            build_vertex_input_descs_with_divisors(&elems, &vs_inputs, &vb_strides, false);
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].stride, u32::MAX);
+        assert_eq!(attrs.len(), 2);
+        assert_eq!(attrs[0].offset, u32::MAX - 2);
+        assert_eq!(attrs[1].offset, u32::MAX);
+        assert!(divisors.is_empty());
     }
 }

@@ -1029,9 +1029,7 @@ impl D3d12VkExecutor {
         let pwa2 = img.pending_write_access2;
 
         img.for_each_layout_run(0, mips, 0, layers, |bm, mc, bl, lc, old_layout| {
-            let need_qfot = qfot_from.is_some() && old_layout != VK_IMAGE_LAYOUT_UNDEFINED;
-            if need_qfot {
-                let prev_qf = qfot_from.unwrap();
+            if let Some(prev_qf) = qfot_from.filter(|_| old_layout != VK_IMAGE_LAYOUT_UNDEFINED) {
                 pending_qfots.push(PendingImageQfot {
                     prev_qf,
                     image: img_handle,

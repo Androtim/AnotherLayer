@@ -1110,29 +1110,37 @@ impl ThreadingRuntime {
         parameter: u64,
         recorder: &FlightRecorder,
     ) -> u64 {
-        let fiber_id = self.next_fiber_id.fetch_add(16, Ordering::Relaxed);
-        self.fibers
+        const MAX_FIBERS: usize = 4_096;
+        let mut fibers = self
+            .fibers
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                fiber_id,
-                FiberRecord {
-                    fiber_id,
-                    stack_commit,
-                    stack_reserve: stack_reserve.max(stack_commit),
-                    flags,
-                    start_address,
-                    parameter,
-                    owner_os_tid: None,
-                    is_thread_fiber: false,
-                    switch_count: 0,
-                },
-            );
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let sym = if flags != 0 || stack_commit != stack_reserve {
             "CreateFiberEx"
         } else {
             "CreateFiber"
         };
+        if fibers.len() >= MAX_FIBERS {
+            drop(fibers);
+            recorder.record_hle_call("KERNEL32.dll", sym, HleCallDisposition::Handled);
+            return 0;
+        }
+        let fiber_id = self.next_fiber_id.fetch_add(16, Ordering::Relaxed);
+        fibers.insert(
+            fiber_id,
+            FiberRecord {
+                fiber_id,
+                stack_commit,
+                stack_reserve: stack_reserve.max(stack_commit),
+                flags,
+                start_address,
+                parameter,
+                owner_os_tid: None,
+                is_thread_fiber: false,
+                switch_count: 0,
+            },
+        );
+        drop(fibers);
         recorder.record_hle_call("KERNEL32.dll", sym, HleCallDisposition::Handled);
         fiber_id
     }

@@ -1010,8 +1010,10 @@ impl D3d12VkExecutor {
         if end > qh.count as usize {
             return;
         }
-        let all_written = qh.written[start_index as usize..end].iter().all(|&w| w);
-        if !all_written {
+        let Some(written_slice) = qh.written.get(start_index as usize..end) else {
+            return;
+        };
+        if !written_slice.iter().all(|&w| w) {
             return;
         }
         let stride = if is_pipeline_statistics_heap_type(qh.heap_type) {
@@ -1019,6 +1021,20 @@ impl D3d12VkExecutor {
         } else {
             std::mem::size_of::<u64>() as u64
         };
+        // Spec: VUID-vkCmdCopyQueryPoolResults-dstOffset-00819 requires 8-byte alignment
+        // for 64-bit results and the destination range must fit within the target buffer.
+        if (aligned_dst_offset & 7) != 0 {
+            return;
+        }
+        let Some(dst_end) = u64::from(num_queries)
+            .checked_mul(stride)
+            .and_then(|bytes| aligned_dst_offset.checked_add(bytes))
+        else {
+            return;
+        };
+        if dst_end > dst_buf.size_bytes {
+            return;
+        }
         unsafe {
             (self.fns.cmd_copy_query_pool_results)(
                 vk_cmd,
@@ -1374,8 +1390,15 @@ impl D3d12VkExecutor {
             let count = req.num_queries as usize;
             let mut timestamps = vec![0u64; count];
             if req.query_type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS && count > 0 {
-                let mut bytes =
-                    Vec::with_capacity(count * D3D12_PIPELINE_STATISTICS_STRIDE_BYTES as usize);
+                let total_stats_bytes = count
+                    .checked_mul(D3D12_PIPELINE_STATISTICS_STRIDE_BYTES as usize)
+                    .ok_or_else(|| {
+                        AlError::invalid_input(
+                            "rhi::d3d12_vk_exec",
+                            "pipeline statistics resolve byte count overflow",
+                        )
+                    })?;
+                let mut bytes = Vec::with_capacity(total_stats_bytes);
                 if let Some(qh) = self.query_heaps.get(&req.query_heap_id) {
                     let mask = qh.pipeline_stats_mask;
                     let raw_per_query = mask.count_ones() as usize;
@@ -1406,7 +1429,7 @@ impl D3d12VkExecutor {
                         }
                     }
                 } else {
-                    bytes.resize(count * D3D12_PIPELINE_STATISTICS_STRIDE_BYTES as usize, 0);
+                    bytes.resize(total_stats_bytes, 0);
                 }
                 if !bytes.is_empty() {
                     self.write_bytes_to_buffer(req.dst_res_id, req.aligned_dst_offset, &bytes)?;
@@ -1443,7 +1466,12 @@ impl D3d12VkExecutor {
                                 }
                             }
                             let run_len = offset - run_start_off;
-                            let first_query = req.start_index + run_start_off as u32;
+                            let Some(first_query) = u32::try_from(run_start_off)
+                                .ok()
+                                .and_then(|o| req.start_index.checked_add(o))
+                            else {
+                                break;
+                            };
                             let dst_slice = &mut timestamps[run_start_off..offset];
                             let res = unsafe {
                                 (self.fns.get_query_pool_results)(

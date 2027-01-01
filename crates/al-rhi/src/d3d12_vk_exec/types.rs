@@ -1349,6 +1349,18 @@ impl D3d12ExecIndirectArg {
             Self::Dispatch => 12,
         }
     }
+
+    /// Checked byte size for this indirect argument, returning `None` on `u32` overflow.
+    #[must_use]
+    pub const fn checked_byte_size(self) -> Option<u32> {
+        match self {
+            Self::SetRootConstants {
+                num_32bit_values, ..
+            } => num_32bit_values.checked_mul(4),
+            Self::DrawIndexedInstanced => Some(20),
+            Self::Dispatch => Some(12),
+        }
+    }
 }
 
 /// Lowered GPU command emitted by `D3D12ComBridge::execute_recorded_lists` into [`super::D3d12VkExecutor`].
