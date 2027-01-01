@@ -28,7 +28,9 @@ use std::sync::{Arc, Mutex, RwLock};
 const WINTRUST_DLL: &str = "wintrust.dll";
 const IMAGEHLP_DLL: &str = "imagehlp.dll";
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
+const MAX_GUEST_USER_ADDR: usize = 0x0000_7FFF_FFFF_FFFF;
 const HCATADMIN_HANDLE_BASE: usize = 0x5754_0001;
+const MAX_CAT_ADMIN_HANDLES: usize = 4096;
 
 const IMAGE_DOS_SIGNATURE: u16 = 0x5A4D;
 const IMAGE_NT_SIGNATURE: u32 = 0x0000_4550;
@@ -76,6 +78,9 @@ impl Default for CatAdminHandleTable {
 
 impl CatAdminHandleTable {
     fn allocate(&mut self) -> Option<usize> {
+        if self.handles.len() >= MAX_CAT_ADMIN_HANDLES {
+            return None;
+        }
         let handle = self.next_handle;
         self.next_handle = self.next_handle.checked_add(1)?;
         self.handles.insert(handle);
@@ -588,7 +593,13 @@ impl WinTrustState {
             || file_length == 0
             || (base_address as usize)
                 .checked_add(file_length as usize)
-                .is_none()
+                .map_or(true, |end| end > MAX_GUEST_USER_ADDR)
+            || (header_sum as usize)
+                .checked_add(4)
+                .map_or(true, |end| end > MAX_GUEST_USER_ADDR)
+            || (check_sum as usize)
+                .checked_add(4)
+                .map_or(true, |end| end > MAX_GUEST_USER_ADDR)
         {
             self.set_last_error(ERROR_INVALID_PARAMETER);
             self.record_call(
@@ -667,7 +678,10 @@ impl WinTrustState {
 
         let base_u8 = base.cast::<u8>();
         let base_addr = base as usize;
-        if base_addr.checked_add(DOS_HEADER_SIZE).is_none() {
+        if base_addr
+            .checked_add(DOS_HEADER_SIZE)
+            .map_or(true, |end| end > MAX_GUEST_USER_ADDR)
+        {
             self.set_last_error(ERROR_BAD_FORMAT);
             return ptr::null_mut();
         }
@@ -703,7 +717,7 @@ impl WinTrustState {
         let nt_off = e_lfanew as usize;
         if base_addr
             .checked_add(nt_off.saturating_add(NT_OPTIONAL_HEADER_OFFSET))
-            .is_none()
+            .map_or(true, |end| end > MAX_GUEST_USER_ADDR)
         {
             self.set_last_error(ERROR_BAD_FORMAT);
             return ptr::null_mut();
@@ -778,7 +792,12 @@ pub struct PeChecksumResult {
 
 #[inline]
 fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
-    !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
+    let addr = ptr as usize;
+    let size = std::mem::size_of::<T>().max(1);
+    addr >= MIN_VALID_GUEST_PTR
+        && addr
+            .checked_add(size)
+            .is_some_and(|end| end <= MAX_GUEST_USER_ADDR)
 }
 
 #[inline]

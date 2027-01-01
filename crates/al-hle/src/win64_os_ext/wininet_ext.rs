@@ -29,7 +29,11 @@ use std::time::Duration;
 
 const WININET_DLL: &str = "wininet.dll";
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
+const MAX_GUEST_USER_ADDR: usize = 0x0000_7FFF_FFFF_FFFF;
 const HINTERNET_HANDLE_BASE: usize = 0x5749_0001;
+const MAX_HINTERNET_HANDLES: usize = 4096;
+const MAX_REQUEST_HEADERS: usize = 512;
+const MAX_HANDLE_OPTIONS: usize = 256;
 const MAX_STRING_UNITS: usize = 16 * 1024;
 const MAX_URL_UNITS: usize = 64 * 1024;
 const MAX_ACCEPT_TYPES: usize = 64;
@@ -300,6 +304,9 @@ impl Default for HandleTable {
 
 impl HandleTable {
     fn allocate(&mut self, entry: HandleEntry) -> Option<usize> {
+        if self.entries.len() >= MAX_HINTERNET_HANDLES {
+            return None;
+        }
         let handle = self.next_handle;
         self.next_handle = self.next_handle.checked_add(1)?;
         self.entries.insert(handle, entry);
@@ -1360,6 +1367,14 @@ impl WinInetState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match table.entries.get_mut(&h_request) {
             Some(HandleEntry::Request(req)) => {
+                if req.headers.len() >= MAX_REQUEST_HEADERS {
+                    return self.fail_with(
+                        symbol,
+                        ERROR_INVALID_PARAMETER,
+                        format!("{symbol}(0x{h_request:x}) header count limit reached"),
+                        0,
+                    );
+                }
                 req.headers.push((dw_modifiers, header_str));
             }
             Some(_) => {
@@ -1470,7 +1485,12 @@ impl WinInetState {
             // SAFETY: `lpsz_headers` passed `is_valid_guest_ptr`.
             Some(unsafe { read_len_or_nul_str(lpsz_headers, dw_headers_length) })
         };
-        if dw_optional_length > 0 && !is_valid_guest_ptr(lp_optional) {
+        if dw_optional_length > 0
+            && !is_valid_guest_range(
+                lp_optional.cast::<u8>(),
+                (dw_optional_length as usize).min(16 * 1024 * 1024),
+            )
+        {
             return self.fail_with(
                 symbol,
                 ERROR_INVALID_PARAMETER,
@@ -2014,7 +2034,9 @@ impl WinInetState {
                 0,
             );
         }
-        if dw_number_of_bytes_to_read > 0 && !is_valid_guest_ptr(lp_buffer) {
+        if dw_number_of_bytes_to_read > 0
+            && !is_valid_guest_range(lp_buffer.cast::<u8>(), dw_number_of_bytes_to_read as usize)
+        {
             return self.fail_with(
                 "InternetReadFile",
                 ERROR_INVALID_PARAMETER,
@@ -2159,7 +2181,9 @@ impl WinInetState {
                 0,
             );
         }
-        if dw_buffer_length > 0 && !is_valid_guest_ptr(lp_buffer) {
+        if dw_buffer_length > 0
+            && !is_valid_guest_range(lp_buffer.cast::<u8>(), dw_buffer_length as usize)
+        {
             return self.fail_with(
                 symbol,
                 ERROR_INVALID_PARAMETER,
@@ -2200,7 +2224,16 @@ impl WinInetState {
                 0,
             );
         };
-        entry.options_mut().insert(dw_option, bytes);
+        let opts = entry.options_mut();
+        if !opts.contains_key(&dw_option) && opts.len() >= MAX_HANDLE_OPTIONS {
+            return self.fail_with(
+                symbol,
+                ERROR_INVALID_PARAMETER,
+                format!("{symbol}(0x{h_internet:x}) option limit reached"),
+                0,
+            );
+        }
+        opts.insert(dw_option, bytes);
         drop(table);
 
         self.succeed_with(
@@ -2717,7 +2750,24 @@ pub struct ParsedUrlRanges {
 }
 
 fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
-    !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
+    let addr = ptr as usize;
+    let size = size_of::<T>().max(1);
+    addr >= MIN_VALID_GUEST_PTR
+        && addr
+            .checked_add(size)
+            .is_some_and(|end| end <= MAX_GUEST_USER_ADDR)
+}
+
+fn is_valid_guest_range<T>(ptr: *const T, count: usize) -> bool {
+    if !is_valid_guest_ptr(ptr) {
+        return false;
+    }
+    let Some(byte_len) = count.checked_mul(size_of::<T>()) else {
+        return false;
+    };
+    (ptr as usize)
+        .checked_add(byte_len)
+        .is_some_and(|end| end <= MAX_GUEST_USER_ADDR)
 }
 
 unsafe fn read_optional_str<T: CharUnit>(
@@ -2825,7 +2875,9 @@ unsafe fn read_url_units<T: CharUnit>(
         }
         return Err(ERROR_INTERNET_INVALID_URL);
     }
-    if (dw_url_length as usize) > MAX_URL_UNITS {
+    if (dw_url_length as usize) > MAX_URL_UNITS
+        || !is_valid_guest_range(lpsz_url, dw_url_length as usize)
+    {
         return Err(ERROR_INTERNET_INVALID_URL);
     }
     units.reserve(dw_url_length as usize);

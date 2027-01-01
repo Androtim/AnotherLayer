@@ -1711,7 +1711,10 @@ impl SpvModule {
             let head = words[idx];
             let wc = (head >> 16) as usize;
             let op = (head & 0xFFFF) as u16;
-            if wc == 0 || idx + wc > words.len() {
+            if wc == 0
+                || idx.checked_add(wc).map_or(true, |end| end > words.len())
+                || matches!(op, OP_INTERNAL_SLOT_LOAD | OP_INTERNAL_SLOT_STORE)
+            {
                 return None;
             }
             let ops = words[idx + 1..idx + wc].to_vec();
@@ -2091,7 +2094,7 @@ impl ModuleTables {
                         },
                     );
                 }
-                OP_TYPE_VECTOR if inst.ops.len() >= 3 => {
+                OP_TYPE_VECTOR if inst.ops.len() >= 3 && (2..=16).contains(&inst.ops[2]) => {
                     let id = inst.ops[0];
                     types.insert(
                         id,
@@ -2487,9 +2490,9 @@ impl CfgInfo {
             b1
         };
 
-        let mut changed = true;
-        while changed {
-            changed = false;
+        let max_dom_iters = n.saturating_mul(2).max(16);
+        for _ in 0..max_dom_iters {
+            let mut changed = false;
             for &b in rpo_order.iter().skip(1) {
                 let mut new_idom = usize::MAX;
                 for &p in &preds[b] {
@@ -2506,6 +2509,9 @@ impl CfgInfo {
                     changed = true;
                 }
             }
+            if !changed {
+                break;
+            }
         }
 
         let mut dom_children = vec![Vec::new(); n];
@@ -2520,7 +2526,8 @@ impl CfgInfo {
             if preds[b].len() >= 2 {
                 for &p in &preds[b] {
                     let mut runner = p;
-                    while runner != usize::MAX && runner != idom[b] {
+                    let mut steps = 0usize;
+                    while runner != usize::MAX && runner != idom[b] && steps < n {
                         if !dom_frontier[runner].contains(&b) {
                             dom_frontier[runner].push(b);
                         }
@@ -2528,6 +2535,7 @@ impl CfgInfo {
                             break;
                         }
                         runner = idom[runner];
+                        steps += 1;
                     }
                 }
             }

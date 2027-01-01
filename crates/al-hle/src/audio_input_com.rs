@@ -50,12 +50,17 @@ fn is_valid_guest_addr(addr: usize) -> bool {
 
 #[inline]
 fn is_valid_ptr<T>(ptr: *const T) -> bool {
-    is_valid_guest_addr(ptr as usize)
+    let addr = ptr as usize;
+    let size = std::mem::size_of::<T>().max(1);
+    addr >= 0x10000
+        && addr
+            .checked_add(size)
+            .is_some_and(|end| end <= MAX_GUEST_USER_ADDR)
 }
 
 #[inline]
 fn is_valid_mut_ptr<T>(ptr: *mut T) -> bool {
-    is_valid_guest_addr(ptr as usize)
+    is_valid_ptr(ptr as *const T)
 }
 
 #[inline]

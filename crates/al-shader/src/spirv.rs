@@ -13635,7 +13635,7 @@ pub fn transform_spirv_bindings(spirv: &mut [u32], mut map_binding: impl FnMut(u
         let word0 = spirv[idx];
         let wc = (word0 >> 16) as usize;
         let op = (word0 & 0xFFFF) as u16;
-        if wc == 0 || idx + wc > spirv.len() {
+        if wc == 0 || idx.checked_add(wc).map_or(true, |end| end > spirv.len()) {
             break;
         }
         if op == OP_DECORATE && wc >= 4 && spirv[idx + 2] == DEC_BINDING {

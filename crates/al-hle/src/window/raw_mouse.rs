@@ -285,8 +285,10 @@ impl WindowQueues {
                 self.raw.legacy &= !mask;
                 return false;
             }
-            let reserved = reserved - usize::from(press.is_some()) + usize::from(down);
-            while self.raw.pending.len() >= MAX_PENDING - reserved {
+            let reserved = reserved
+                .saturating_sub(usize::from(press.is_some()))
+                .saturating_add(usize::from(down));
+            while self.raw.pending.len() >= MAX_PENDING.saturating_sub(reserved) {
                 if !self.make_button_room(target) {
                     if down && press.is_none() {
                         self.raw.legacy |= mask;
@@ -302,7 +304,7 @@ impl WindowQueues {
         } else {
             // Preserve the last 64 entries for edges without using a slot
             // already reserved by any admitted press in this guest.
-            if self.raw.pending.len() >= MAX_PENDING - reserved.max(64) {
+            if self.raw.pending.len() >= MAX_PENDING.saturating_sub(reserved.max(64)) {
                 return false;
             }
             PacketKind::MouseMotion
@@ -368,7 +370,9 @@ impl WindowQueues {
         if let Some(press) = self.raw.keys.get(&identity) {
             if matches!(key.action, KeyAction::Down | KeyAction::Repeat) {
                 let (target, no_legacy) = (press.target, press.no_legacy);
-                if self.raw.pending.len() < MAX_PENDING - self.raw.reserved_releases().max(64) {
+                if self.raw.pending.len()
+                    < MAX_PENDING.saturating_sub(self.raw.reserved_releases().max(64))
+                {
                     self.enqueue(
                         target,
                         time_ms,
@@ -380,7 +384,13 @@ impl WindowQueues {
             return false;
         }
         if key.action != KeyAction::Down
-            || self.raw.pending.len() + self.raw.reserved_releases() + 2 > MAX_PENDING
+            || self
+                .raw
+                .pending
+                .len()
+                .saturating_add(self.raw.reserved_releases())
+                .saturating_add(2)
+                > MAX_PENDING
         {
             return false;
         }
@@ -397,7 +407,7 @@ impl WindowQueues {
                 no_legacy,
                 // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/about-keyboard-input
                 // WM_KEYDOWN and WM_SYSKEYDOWN precede their matching up IDs.
-                break_message: message + 1,
+                break_message: message.saturating_add(1),
             },
         );
         no_legacy
