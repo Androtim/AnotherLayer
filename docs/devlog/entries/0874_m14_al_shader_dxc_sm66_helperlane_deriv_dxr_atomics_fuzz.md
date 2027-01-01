@@ -1,0 +1,34 @@
+# Entry #874: M14 `al-shader` DXC SM6.6 Conformance Audit (HelperLane, `EvaluateAttribute*` & Fine/Coarse Derivatives, Compute Quad Derivatives & `WaveMatch`/`WaveMultiPrefix*`, DXR 1.1 `AnyHit`/`Intersection`/`ClosestHit`/`Miss`, 64-bit MinMax/Bitwise Atomics & Bitfield Ops, `snorm`/`unorm` Typed Buffers + `Texture1DArray`/`Texture3D` `SampleGrad` Clamp & 1,000-Case 1 MiB Stack Fuzzer)
+
+**Date:** 2027-01-01
+**Branch:** `entry874-m14-al-shader-dxc-sm66-helperlane-deriv-dxr-atomics-fuzz`
+**Milestone:** M14 (12 new real Microsoft DXC SM6.6 fixtures validated pre-opt and post-opt with Khronos `spirv-val --target-env vulkan1.2` + internal `validate_spirv`, `spv_opt` fixed-point idempotence, determinism, `LocalShaderCache` Wave32/Wave64 key separation, RDNA2/RDNA4 Wave64/Wave32 subgroup lowering audit, and a 1,000-case deterministic fuzzer on a tight 1 MiB thread stack)
+
+## Summary
+
+1. **12 New Real Microsoft DXC SM6.6 Fixtures Compiled and Audited (`crates/al-shader/tests/fixtures/entry874/*.dxil`):**
+   - Compiled 12 compact HLSL SM6.6 shaders (4.7 KB to 11.1 KB each) with official Microsoft `dxc.exe` (Windows SDK `10.0.22000.0`), distinct from Entries #846, #852, #860, and #866:
+     - `ps_6_6_helperlane_eval_attr_derivs.dxil` and `ps_6_6_helperlane_discard_fine_coarse_mrt.dxil`: Pixel shaders combining `IsHelperLane()` (`OpIsHelperInvocationEXT`), `EvaluateAttributeAtSample` (`InterpolateAtSample`), `EvaluateAttributeSnapped` (`InterpolateAtOffset` with 1/16 pixel scaling), `EvaluateAttributeCentroid` (`InterpolateAtCentroid`), `ddx_fine`/`ddy_fine`/`ddx_coarse`/`ddy_coarse` (`DerivativeControl`, `OpDPdxFine`, `OpDPdyFine`, `OpDPdxCoarse`, `OpDPdyCoarse`), `SampleRateShading` + `InterpolationFunction`, and demote-to-helper `discard` (`OpDemoteToHelperInvocation`) with helper-guarded UAV atomics and 2-MRT output.
+     - `cs_6_6_quad_derivs_wavematch_multiprefix_w32.dxil`, `cs_6_6_quad_derivs_wavematch_multiprefix_w64.dxil`, and `cs_6_6_wavematch_multiprefix_u64_f32_allequal.dxil`: Compute-shader SM6.6 2x2 quad derivatives (`SPV_KHR_compute_shader_derivatives`, `ComputeDerivativeGroupQuadsKHR`, `ExecutionMode DerivativeGroupQuadsKHR`, `OpDPdxFine`/`OpDPdyFine`/`OpDPdxCoarse`/`OpDPdyCoarse`) combined with `WaveMatch`, `WaveMultiPrefixSum`, `WaveMultiPrefixBitOr`/`BitAnd`/`BitXor`/`CountBits` (`GroupNonUniformBallot`, `GroupNonUniformShuffle`, `OpGroupNonUniformShuffle`), and `WaveActiveAllEqual` (`OpGroupNonUniformAllEqual`), plus `[WaveSize(32)]` vs `[WaveSize(64)]` reflection, Wave64-on-Wave32 lowering, `LocalShaderCache` key separation, and RDNA2/RDNA4 IR `lower_wave64_to_wave32` audit.
+     - `lib_6_6_dxr11_anyhit_intersect_chit_miss.dxil` and `lib_6_6_dxr11_anyhit_shadow_accept_ignore.dxil`: Two DXR 1.1 libraries (`lib_6_6`, 9 shader exports total) with `RayGen` (`OpTraceRayKHR`), procedural `Intersection` (`OpReportIntersectionKHR`), `AnyHit` calling both `IgnoreHit()` (`OpIgnoreIntersectionKHR`) and `AcceptHitAndEndSearch()` (`OpTerminateRayKHR`), `ClosestHit` reading `RayTCurrent()` (`RayTmaxKHR`), `ObjectToWorld3x4()` / `ObjectToWorld4x3()` (`ObjectToWorldKHR`), `WorldToObject4x3()` / `WorldToObject3x4()` (`WorldToObjectKHR`), and inline `RayQuery` `CommittedInstanceContributionToHitGroupIndex()` (`OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR`), plus `Miss`.
+     - `cs_6_6_atomic64_minmax_bitwise_bab_tex2d.dxil` and `cs_6_6_bitfield_bfe_bfi_firstbit_rev_cnt.dxil`: 64-bit `InterlockedMin`/`InterlockedMax`/`InterlockedAnd`/`InterlockedOr`/`InterlockedXor` across `RWByteAddressBuffer` (`InterlockedMin64`/`Max64`/`And64`/`Or64`/`Xor64`) and `RWTexture2D<uint64_t>` / `RWTexture2D<int64_t>` (`Int64`, `Int64Atomics`, `Int64ImageEXT`, `OpImageTexelPointer`, `OpAtomicUMin`, `OpAtomicUMax`, `OpAtomicSMin`, `OpAtomicSMax`, `OpAtomicAnd`, `OpAtomicOr`, `OpAtomicXor`), alongside `firstbithigh` (unsigned `FindUMsb` and signed `FindSMsb`), `firstbitlow` (`FindILsb`), `reversebits` (`OpBitReverse`), `countbits` (`OpBitCount`), and bitfield extract/insert helpers.
+     - `ps_6_6_snorm_unorm_buf_tex1darr_tex3d_grad_clamp.dxil`, `cs_6_6_snorm_unorm_buf_tex3d_samplegrad_clamp.dxil`, and `ps_6_6_tex1darr_tex3d_samplegrad_eval_helper.dxil`: `Buffer<snorm float4>` and `Buffer<unorm float4>` typed buffers paired with `Texture1DArray` (`Sampled1D`) and `Texture3D` `SampleGrad` using explicit `ddx`/`ddy` gradients and LOD clamp (`MinLod`, `OpImageSampleExplicitLod` with `Grad | MinLod`) across both pixel and compute stages.
+
+2. **Conformance, Optimizer Fixed-Point, RDNA2/RDNA4 Wave Audit & 1,000-Case 1 MiB Stack Fuzzer (`crates/al-shader/tests/entry874_dxc_sm66_helperlane_deriv_dxr_atomics_fuzz.rs`):**
+   - Verified deterministic PSV0 and binding/workgroup reflection, bit-identical SPIR-V emission, `spv_opt` fixed-point idempotence, `LocalShaderCache` Wave32/Wave64 key separation and cache round-trip, internal `validate_spirv`, and external Khronos `spirv-val --target-env vulkan1.2` on all 12 fixtures (including all 9 DXR library exports and Wave64-on-Wave32 lowering, pre-opt and post-opt) plus RDNA2/RDNA4 IR `lower_wave64_to_wave32` + `structurize_cfg` + `emit_spirv`.
+   - Added `entry874_fuzz_1000_dxil_spv_opt_validator_1mib_stack` executing 750 deterministic DXIL mutations across all 12 fixtures (including DXR library entry compilation) and 250 direct SPIR-V mutations inside an explicit 1 MiB worker thread stack without `RUST_MIN_STACK`, completing with zero panics in ~3.5s (`dxbc_ok=523, lower_ok=396, opt_ok=396, spv_mut_ok=250`).
+
+## Verification
+
+- **Khronos `spirv-val.exe` (`--target-env vulkan1.2`):** PASS on all 12 DXIL fixtures (including 9 DXR 1.1 library exports and Wave64-on-Wave32 compute quad derivatives, pre-opt and post-opt, 40 shader validations) plus 2 RDNA2/RDNA4 IR wave-lowered modules.
+- **Windows (`1.98.1-x86_64-pc-windows-gnu`, `C:\AnotherLayer-cache\target-slot1`, `-j 3`):**
+  - `rustfmt --edition 2021 --check crates\al-shader\tests\entry874_dxc_sm66_helperlane_deriv_dxr_atomics_fuzz.rs`: PASS.
+  - `cargo clippy -p al-shader --all-targets -j 3 -- -D warnings`: PASS.
+  - `cargo test -p al-shader --lib --test entry874_dxc_sm66_helperlane_deriv_dxr_atomics_fuzz -j 3`: PASS (295 unit + 6 Entry #874 tests in 3.67s).
+- **WSL Linux (`/home/androtim/al-cache/target-slot1-wsl`, `-j 3`, `unset RUST_MIN_STACK`):**
+  - `cargo fmt --all -- --check`: PASS.
+  - `cargo clippy -p al-shader --all-targets -j 3 -- -D warnings`: PASS.
+  - `cargo test -p al-shader --lib --test entry874_dxc_sm66_helperlane_deriv_dxr_atomics_fuzz -j 3`: PASS (295 unit + 6 Entry #874 tests in 3.27s).
+- **Repository policy & devlog checks:**
+  - `C:\AnotherLayer\target\debug\xtask.exe policy --root C:\AnotherLayer-wt-874`: PASS.
+  - `C:\AnotherLayer\target\debug\xtask.exe devlog-check --root C:\AnotherLayer-wt-874`: PASS.
