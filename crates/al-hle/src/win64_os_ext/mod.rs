@@ -141,6 +141,7 @@ pub mod human_cpp_batch53;
 pub mod human_cpp_batch54;
 pub mod human_cpp_batch55;
 pub mod human_cpp_batch56;
+pub mod human_cpp_batch57;
 pub mod human_cpp_batch6;
 pub mod human_cpp_batch7;
 pub mod human_cpp_batch8;
@@ -1826,6 +1827,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             .or_else(|| human_cpp_batch54::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch55::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch56::classify_export(&canonical, name))
+            .or_else(|| human_cpp_batch57::classify_export(&canonical, name))
             .or_else(|| gdiplus_vec::classify_export(&canonical, name))
             .or_else(|| wezterm_ext::classify_export(&canonical, name))
             .or_else(|| uv_ext::classify_export(&canonical, name)),
@@ -1883,6 +1885,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| human_cpp_batch47::lookup_export(&canonical, sym_name))
             .or_else(|| human_cpp_batch48::lookup_export(&canonical, sym_name))
             .or_else(|| human_cpp_batch49::lookup_export(&canonical, sym_name))
+            .or_else(|| human_cpp_batch57::lookup_export(&canonical, sym_name))
             .or_else(|| wezterm_ext::lookup_export(&canonical, sym_name)),
         "bcrypt.dll" => bcrypt::lookup_export(sym_name)
             .or_else(|| human_cpp_batch33::lookup_export(&canonical, sym_name)),
@@ -2031,6 +2034,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| human_cpp_batch51::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch54::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch55::lookup_export(&canonical, sym_name))
+                .or_else(|| human_cpp_batch57::lookup_export(&canonical, sym_name))
                 .or_else(|| wezterm_ext::lookup_export(&canonical, sym_name))
         }
         "ws2_32.dll" | "wsock32.dll" => godot_batch4::lookup_export(&canonical, sym_name)
@@ -2213,6 +2217,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| human_cpp_batch48::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch49::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch53::lookup_export(&canonical, sym_name))
+                .or_else(|| human_cpp_batch57::lookup_export(&canonical, sym_name))
                 .or_else(|| wezterm_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| uv_ext::lookup_export(&canonical, sym_name))
         }
@@ -2373,6 +2378,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| human_cpp_batch52::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch55::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch56::lookup_export(&canonical, sym_name))
+                .or_else(|| human_cpp_batch57::lookup_export(&canonical, sym_name))
         }
         "msvcp140.dll" => cli_batch7_ext::lookup_export(&canonical, sym_name)
             .or_else(|| cli_batch24_ext::lookup_export(&canonical, sym_name))

@@ -25146,6 +25146,7 @@ fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, Stri
         "powrprof.dll",
         "psapi.dll",
         "ncrypt.dll",
+        "mswsock.dll",
     ] {
         let h = next_syn;
         next_syn += 0x10000;
