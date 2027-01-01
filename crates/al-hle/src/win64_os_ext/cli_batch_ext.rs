@@ -384,6 +384,13 @@ impl CliBatchState {
             .map(|b| (b.size, b.cursor_pos, b.window, b.attributes))
     }
 
+    pub(crate) fn has_rm_session(&self, handle: u32) -> bool {
+        self.rm_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&handle)
+    }
+
     fn clear_fallback_allocs(&self) {
         let mut allocs = self
             .fallback_allocs

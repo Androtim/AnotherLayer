@@ -134,6 +134,7 @@ pub mod human_cpp_batch47;
 pub mod human_cpp_batch48;
 pub mod human_cpp_batch49;
 pub mod human_cpp_batch5;
+pub mod human_cpp_batch50;
 pub mod human_cpp_batch6;
 pub mod human_cpp_batch7;
 pub mod human_cpp_batch8;
@@ -1812,6 +1813,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             .or_else(|| human_cpp_batch47::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch48::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch49::classify_export(&canonical, name))
+            .or_else(|| human_cpp_batch50::classify_export(&canonical, name))
             .or_else(|| gdiplus_vec::classify_export(&canonical, name))
             .or_else(|| wezterm_ext::classify_export(&canonical, name))
             .or_else(|| uv_ext::classify_export(&canonical, name)),
@@ -2057,7 +2059,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| human_cpp_batch22::lookup_export(&canonical, sym_name))
             .or_else(|| human_cpp_batch33::lookup_export(&canonical, sym_name))
             .or_else(|| human_cpp_batch38::lookup_export(&canonical, sym_name))
-            .or_else(|| human_cpp_batch44::lookup_export(&canonical, sym_name)),
+            .or_else(|| human_cpp_batch44::lookup_export(&canonical, sym_name))
+            .or_else(|| human_cpp_batch50::lookup_export(&canonical, sym_name)),
         "mfplat.dll" => mfplat::lookup_export(sym_name)
             .or_else(|| gui_apps_batch9::lookup_export(&canonical, sym_name))
             .or_else(|| human_cpp_batch12::lookup_export(&canonical, sym_name)),
@@ -2219,7 +2222,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| human_cpp_batch34::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch39::lookup_export(&canonical, sym_name))
         }
-        "rstrtmgr.dll" => cli_batch_ext::lookup_export(&canonical, sym_name),
+        "rstrtmgr.dll" => cli_batch_ext::lookup_export(&canonical, sym_name)
+            .or_else(|| human_cpp_batch50::lookup_export(&canonical, sym_name)),
         "cfgmgr32.dll" => sdl3_raylib_wgpu::lookup_export(&canonical, sym_name)
             .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch4::lookup_export(&canonical, sym_name))
