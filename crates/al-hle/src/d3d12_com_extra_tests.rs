@@ -1203,12 +1203,32 @@ mod entry719_d3d12_dxgi_hardening_fuzz_tests {
                 E_INVALIDARG
             );
 
-            // Valid 0x0 swapchain falls back cleanly, ResizeBuffers rejects extreme dims/format.
-            let zero_desc = DxgiSwapChainDesc1 {
+            // Excessive buffer_count (u32::MAX > DXGI_MAX_SWAP_CHAIN_BUFFERS=16) is rejected,
+            // while a valid 0x0 swapchain falls back cleanly and ResizeBuffers rejects extreme dims/format.
+            let bad_count_desc = DxgiSwapChainDesc1 {
                 width: 0,
                 height: 0,
                 format: 0,
                 buffer_count: u32::MAX,
+                ..Default::default()
+            };
+            assert_eq!(
+                dxgi_factory_create_swapchain_for_hwnd_impl(
+                    factory,
+                    dev,
+                    0,
+                    &bad_count_desc,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    &mut sc,
+                ),
+                E_INVALIDARG
+            );
+            let zero_desc = DxgiSwapChainDesc1 {
+                width: 0,
+                height: 0,
+                format: 0,
+                buffer_count: 0,
                 ..Default::default()
             };
             assert_eq!(
