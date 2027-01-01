@@ -407,7 +407,7 @@ impl Map {
         };
         let row = |a: u8, b: u8| u32::from((a - b'0') * 10 + (b - b'0'));
         let ev = match name {
-            [b'A', r @ (b'E' | b'D' | b'C' | b'B'), a @ b'0'..=b'1', b @ b'0'..=b'9'] => {
+            [b'A', r @ b'B'..=b'E', a @ b'0'..=b'1', b @ b'0'..=b'9'] => {
                 let i = row(*a, *b);
                 match (*r, i) {
                     (b'E', 1..=12) => 1 + i,

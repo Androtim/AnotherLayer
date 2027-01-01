@@ -14190,11 +14190,11 @@ unsafe fn d3d12_dev5_create_state_object_impl(
                                     group_type: hit_group_type,
                                     closest_hit_export: closest_hit_export
                                         .as_deref()
-                                        .map(&rename_ref),
-                                    any_hit_export: any_hit_export.as_deref().map(&rename_ref),
+                                        .map(rename_ref),
+                                    any_hit_export: any_hit_export.as_deref().map(rename_ref),
                                     intersection_export: intersection_export
                                         .as_deref()
-                                        .map(&rename_ref),
+                                        .map(rename_ref),
                                 });
                             }
                             DxilRdatSubobjectKind::RaytracingPipelineConfig {

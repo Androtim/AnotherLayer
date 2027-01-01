@@ -2723,7 +2723,7 @@ fn format_ucrt_printf_impl<S: PrintfArgSource>(
                 let v = f64::from_bits(arg);
                 let mut s = String::new();
                 if v.is_nan() {
-                    s.push_str(if matches!(spec, b'F' | b'E' | b'G') {
+                    s.push_str(if matches!(spec, b'E'..=b'G') {
                         "NAN"
                     } else {
                         "nan"
@@ -2736,7 +2736,7 @@ fn format_ucrt_printf_impl<S: PrintfArgSource>(
                     } else if space_sign {
                         s.push(' ');
                     }
-                    s.push_str(if matches!(spec, b'F' | b'E' | b'G') {
+                    s.push_str(if matches!(spec, b'E'..=b'G') {
                         "INF"
                     } else {
                         "inf"

@@ -3565,7 +3565,7 @@ pub unsafe extern "win64" fn hle_x3daudio_calculate(
     let norm_dist = distance / scaler;
     let eff_norm = effective_dist / scaler;
     let mut attenuation = eval_distance_curve(emitter.p_volume_curve, norm_dist)
-        .unwrap_or_else(|| 1.0 / (1.0 + eff_norm * eff_norm))
+        .unwrap_or(1.0 / (1.0 + eff_norm * eff_norm))
         .clamp(0.0, 4.0);
     let lfe_attenuation = eval_distance_curve(emitter.p_lfe_curve, norm_dist)
         .unwrap_or(attenuation)
