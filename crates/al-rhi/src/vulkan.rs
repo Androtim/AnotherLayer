@@ -2950,6 +2950,7 @@ pub struct VulkanDevice {
     caps: RhiCapabilities,
     dynamic_rendering_enabled: bool,
     independent_blend_enabled: bool,
+    texture_compression_bc_enabled: bool,
     geometry_shader_enabled: bool,
     dual_src_blend_enabled: bool,
     multi_viewport_enabled: bool,
@@ -3046,7 +3047,9 @@ fn initialize_adapter<T>(
         .collect();
     if ranked.is_empty() {
         let reason = match target {
-            AdapterTarget::M2 => "M2 requires a physical Vulkan GPU with baseline capabilities, dynamic rendering and VK_EXT_memory_budget",
+            AdapterTarget::M2 => {
+                "M2 requires a physical Vulkan GPU with baseline capabilities, dynamic rendering and VK_EXT_memory_budget"
+            }
             _ => "no compatible Vulkan graphics device found",
         };
         return Err(AlError::new(ErrorKind::Unsupported, "rhi::vulkan", reason));
@@ -3086,6 +3089,7 @@ struct InitializedDevice {
     compute_command_pool: VkCommandPool,
     swapchain_extension_enabled: bool,
     independent_blend_enabled: bool,
+    texture_compression_bc_enabled: bool,
     geometry_shader_enabled: bool,
     dual_src_blend_enabled: bool,
     multi_viewport_enabled: bool,
@@ -3288,6 +3292,7 @@ impl VulkanDevice {
             compute_command_pool,
             swapchain_extension_enabled,
             independent_blend_enabled,
+            texture_compression_bc_enabled,
             geometry_shader_enabled,
             dual_src_blend_enabled,
             multi_viewport_enabled,
@@ -3411,6 +3416,7 @@ impl VulkanDevice {
             caps,
             dynamic_rendering_enabled: dynamic_rendering,
             independent_blend_enabled,
+            texture_compression_bc_enabled,
             geometry_shader_enabled,
             dual_src_blend_enabled,
             multi_viewport_enabled,
@@ -3956,6 +3962,7 @@ impl VulkanDevice {
             feats2_enable.features.features[idx] = feats2_avail.features.features[idx];
         }
         let independent_blend_enabled = feats2_enable.features.features[3] != 0;
+        let texture_compression_bc_enabled = feats2_enable.features.features[22] != 0;
         let geometry_shader_enabled = feats2_enable.features.features[4] != 0;
         let dual_src_blend_enabled = feats2_enable.features.features[7] != 0;
         let multi_viewport_enabled = feats2_enable.features.features[18] != 0;
@@ -4123,6 +4130,7 @@ impl VulkanDevice {
             compute_command_pool,
             swapchain_extension_enabled,
             independent_blend_enabled,
+            texture_compression_bc_enabled,
             geometry_shader_enabled,
             dual_src_blend_enabled,
             multi_viewport_enabled,
@@ -4525,6 +4533,11 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_independent_blend(&self) -> bool {
         self.independent_blend_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_texture_compression_bc(&self) -> bool {
+        self.texture_compression_bc_enabled
     }
 
     #[must_use]
