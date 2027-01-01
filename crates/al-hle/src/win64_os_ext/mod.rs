@@ -136,6 +136,7 @@ pub mod human_cpp_batch49;
 pub mod human_cpp_batch5;
 pub mod human_cpp_batch50;
 pub mod human_cpp_batch51;
+pub mod human_cpp_batch52;
 pub mod human_cpp_batch6;
 pub mod human_cpp_batch7;
 pub mod human_cpp_batch8;
@@ -1816,6 +1817,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             .or_else(|| human_cpp_batch49::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch50::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch51::classify_export(&canonical, name))
+            .or_else(|| human_cpp_batch52::classify_export(&canonical, name))
             .or_else(|| gdiplus_vec::classify_export(&canonical, name))
             .or_else(|| wezterm_ext::classify_export(&canonical, name))
             .or_else(|| uv_ext::classify_export(&canonical, name)),
@@ -2355,6 +2357,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| gui_apps_batch14::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch8::lookup_export(&canonical, sym_name))
                 .or_else(|| human_cpp_batch34::lookup_export(&canonical, sym_name))
+                .or_else(|| human_cpp_batch52::lookup_export(&canonical, sym_name))
         }
         "msvcp140.dll" => cli_batch7_ext::lookup_export(&canonical, sym_name)
             .or_else(|| cli_batch24_ext::lookup_export(&canonical, sym_name))
@@ -2442,7 +2445,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "vcomp140.dll" | "urlmon.dll" => human_cpp_batch6::lookup_export(&canonical, sym_name)
             .or_else(|| human_cpp_batch10::lookup_export(&canonical, sym_name))
             .or_else(|| human_cpp_batch24::lookup_export(&canonical, sym_name))
-            .or_else(|| human_cpp_batch34::lookup_export(&canonical, sym_name)),
+            .or_else(|| human_cpp_batch34::lookup_export(&canonical, sym_name))
+            .or_else(|| human_cpp_batch52::lookup_export(&canonical, sym_name)),
         "directml.dll" => human_cpp_batch34::lookup_export(&canonical, sym_name),
         "concrt140.dll" | "d3d12.dll" => human_cpp_batch12::lookup_export(&canonical, sym_name),
         "aclui.dll" => human_cpp_batch46::lookup_export(&canonical, sym_name),

@@ -1551,13 +1551,22 @@ msvcp_abi_fn!(pub hle_ostream_ctor(
     this: *mut c_void,
     sb: *mut c_void,
     _is_std: u8,
+    init_vbtable: i32,
 ) -> *mut c_void {
     let st = &default_os_ext().msvcp140_ext;
     st.record_call(
         "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
         HleCallDisposition::Handled,
     );
-    unsafe { init_msvc_stream_vbase(this, sb) };
+    unsafe {
+        if init_vbtable != 0 && is_valid_guest_mut_ptr(this) {
+            // Microsoft x64 ABI virtual-base constructor: when `r9d != 0` (most-derived
+            // `std::basic_ostream<char>`), initialize the vbtable slot (`+0x00`) before
+            // initializing the virtual `basic_ios<char>` base at `vbtable[1]`.
+            ptr::write_unaligned(this.cast::<*const i32>(), OSTREAM_VBTABLE.as_ptr());
+        }
+        init_msvc_stream_vbase(this, sb);
+    }
     this
 });
 
@@ -3502,7 +3511,7 @@ mod tests {
             ptr::write_unaligned(osb.as_mut_ptr().add(0x4C).cast::<i32>(), obuf.len() as i32);
             let mut ostream = [0u8; 0x80];
             ptr::write_unaligned(ostream.as_mut_ptr().cast::<*const i32>(), vbtable.as_ptr());
-            hle_ostream_ctor(ostream.as_mut_ptr().cast(), osb.as_mut_ptr().cast(), 0);
+            hle_ostream_ctor(ostream.as_mut_ptr().cast(), osb.as_mut_ptr().cast(), 0, 0);
             hle_ostream_ins_u32(ostream.as_mut_ptr().cast(), 29);
             ostream_insert_bytes(ostream.as_mut_ptr().cast(), b":");
             ostream_insert_i64(ostream.as_mut_ptr().cast(), -7);
@@ -3511,6 +3520,22 @@ mod tests {
             let written =
                 obuf.len() - ptr::read_unaligned(osb.as_ptr().add(0x4C).cast::<i32>()) as usize;
             assert_eq!(&obuf[..written], b"29:-7:2.5");
+
+            // Most-derived construction (`init_vbtable = 1`) must populate the vbtable pointer.
+            let mut standalone = [0u8; 0x80];
+            hle_ostream_ctor(
+                standalone.as_mut_ptr().cast(),
+                osb.as_mut_ptr().cast(),
+                0,
+                1,
+            );
+            let installed = ptr::read_unaligned(standalone.as_ptr().cast::<*const i32>());
+            assert_eq!(installed, OSTREAM_VBTABLE.as_ptr());
+            assert_eq!(ptr::read_unaligned(installed.add(1)), 0x10);
+            assert_eq!(
+                ptr::read_unaligned(standalone.as_ptr().add(0x10 + 0x48).cast::<*mut c_void>()),
+                osb.as_mut_ptr().cast::<c_void>()
+            );
         }
     }
 }
