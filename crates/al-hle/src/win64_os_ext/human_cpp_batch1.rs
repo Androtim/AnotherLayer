@@ -3413,6 +3413,7 @@ mod tests {
 
     #[test]
     fn accelerator_decode_and_translate_dispatch_wm_command() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         use super::super::kernel32_rsrc::{ResourceDirectory, ResourceDirectoryItem};
         use al_loader::resources::{LANG_NEUTRAL, RT_ACCELERATOR};
         use std::sync::atomic::AtomicU16;

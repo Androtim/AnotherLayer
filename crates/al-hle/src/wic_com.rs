@@ -6702,7 +6702,7 @@ mod tests {
             assert_eq!(rel_fac(factory), 0);
         }
 
-        default_os_ext().detach_runtime_hooks();
+        default_os_ext().wic.detach_runtime_hooks();
         assert_eq!(default_os_ext().wic.active_object_count(), 0);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

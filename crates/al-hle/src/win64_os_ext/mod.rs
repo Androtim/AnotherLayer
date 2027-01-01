@@ -639,7 +639,9 @@ impl Win64OsExtContext {
         self.msvcp140_ext.detach_runtime_hooks();
         self.gui_apps_ext.detach_runtime_hooks();
         self.uv_ext.detach_runtime_hooks();
-        human_cpp_batch1::set_accelerator_hooks(None);
+        if std::ptr::eq(self, default_os_ext()) {
+            human_cpp_batch1::set_accelerator_hooks(None);
+        }
         *self
             .recorder
             .write()
