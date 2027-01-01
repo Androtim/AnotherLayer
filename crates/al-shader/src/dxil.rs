@@ -1024,18 +1024,32 @@ impl<'a> DxilSpirvCtx<'a> {
     }
 
     fn materialize_spv_type(&mut self, llvm_ty: usize) -> u32 {
+        let mut visiting = std::collections::BTreeSet::new();
+        self.materialize_spv_type_depth(llvm_ty, 0, &mut visiting)
+    }
+
+    fn materialize_spv_type_depth(
+        &mut self,
+        llvm_ty: usize,
+        depth: usize,
+        visiting: &mut std::collections::BTreeSet<usize>,
+    ) -> u32 {
+        const MAX_LLVM_TYPE_DEPTH: usize = 64;
         if let Some(&cached) = self.llvm_spv_types.get(&llvm_ty) {
             return cached;
         }
+        if depth >= MAX_LLVM_TYPE_DEPTH || !visiting.insert(llvm_ty) {
+            return self.t_f32;
+        }
         let spv_ty = match self.module.types.get(llvm_ty).cloned() {
             Some(LlvmType::Array { len, elem }) => {
-                let elem_spv = self.materialize_spv_type(elem);
+                let elem_spv = self.materialize_spv_type_depth(elem, depth + 1, visiting);
                 self.array_type(elem_spv, (len as u32).max(1))
             }
             Some(LlvmType::Struct { fields, .. }) => {
                 let f_spv: Vec<u32> = fields
                     .iter()
-                    .map(|&f| self.materialize_spv_type(f))
+                    .map(|&f| self.materialize_spv_type_depth(f, depth + 1, visiting))
                     .collect();
                 let id = self.spv.alloc();
                 let mut ops = vec![id];
@@ -1045,6 +1059,7 @@ impl<'a> DxilSpirvCtx<'a> {
             }
             _ => self.ensure_llvm_ty_to_spv(llvm_ty),
         };
+        visiting.remove(&llvm_ty);
         self.llvm_spv_types.insert(llvm_ty, spv_ty);
         spv_ty
     }
@@ -1055,6 +1070,19 @@ impl<'a> DxilSpirvCtx<'a> {
         expected_llvm_ty: Option<usize>,
         values: &[LlvmValue],
     ) -> u32 {
+        let mut visiting = std::collections::BTreeSet::new();
+        self.materialize_spv_const_depth(val_id, expected_llvm_ty, values, 0, &mut visiting)
+    }
+
+    fn materialize_spv_const_depth(
+        &mut self,
+        val_id: usize,
+        expected_llvm_ty: Option<usize>,
+        values: &[LlvmValue],
+        depth: usize,
+        visiting: &mut std::collections::BTreeSet<usize>,
+    ) -> u32 {
+        const MAX_LLVM_CONST_DEPTH: usize = 64;
         let Some(v) = values.get(val_id) else {
             let spv_ty = expected_llvm_ty.map_or(self.t_f32, |t| self.materialize_spv_type(t));
             let id = self.spv.alloc();
@@ -1063,7 +1091,12 @@ impl<'a> DxilSpirvCtx<'a> {
         };
         let eff_ty = expected_llvm_ty.unwrap_or(v.ty);
         let spv_ty = self.materialize_spv_type(eff_ty);
-        match &v.kind {
+        if depth >= MAX_LLVM_CONST_DEPTH || !visiting.insert(val_id) {
+            let id = self.spv.alloc();
+            SpvEmitter::inst(&mut self.spv.types_globals, OP_CONSTANT_NULL, &[spv_ty, id]);
+            return id;
+        }
+        let result_id = match &v.kind {
             LlvmValueKind::Constant { val, .. } => match val {
                 LlvmConstant::Null => {
                     let id = self.spv.alloc();
@@ -1162,7 +1195,7 @@ impl<'a> DxilSpirvCtx<'a> {
                             } else {
                                 None
                             };
-                            self.materialize_spv_const(eid, ft, values)
+                            self.materialize_spv_const_depth(eid, ft, values, depth + 1, visiting)
                         })
                         .collect();
                     let id = self.spv.alloc();
@@ -1182,7 +1215,9 @@ impl<'a> DxilSpirvCtx<'a> {
                 SpvEmitter::inst(&mut self.spv.types_globals, OP_CONSTANT_NULL, &[spv_ty, id]);
                 id
             }
-        }
+        };
+        visiting.remove(&val_id);
+        result_id
     }
 
     fn gs_input_vertex_count(&self) -> u32 {
@@ -1273,29 +1308,34 @@ impl<'a> DxilSpirvCtx<'a> {
 
     fn resolve_ptr_val(
         &mut self,
-        ptr_val: usize,
+        mut ptr_val: usize,
         func_values: &[LlvmValue],
     ) -> Option<(u32, u32, u32)> {
-        if let Some(DxilLoweredVal::Ptr {
-            var_id,
-            elem_spv_ty,
-            storage_class,
-        }) = self.lookup_val(ptr_val, func_values)
-        {
-            return Some((var_id, elem_spv_ty, storage_class));
-        }
-        if let Some(v) = func_values.get(ptr_val).cloned() {
-            if let LlvmValueKind::Constant { val, .. } = v.kind {
-                match val {
-                    LlvmConstant::ConstExprGep { base, indices } => {
-                        return self.lower_gep_chain(base, &indices, func_values);
+        const MAX_PTR_CAST_CHAIN: usize = 64;
+        for _ in 0..MAX_PTR_CAST_CHAIN {
+            if let Some(DxilLoweredVal::Ptr {
+                var_id,
+                elem_spv_ty,
+                storage_class,
+            }) = self.lookup_val(ptr_val, func_values)
+            {
+                return Some((var_id, elem_spv_ty, storage_class));
+            }
+            if let Some(v) = func_values.get(ptr_val).cloned() {
+                if let LlvmValueKind::Constant { val, .. } = v.kind {
+                    match val {
+                        LlvmConstant::ConstExprGep { base, indices } => {
+                            return self.lower_gep_chain(base, &indices, func_values);
+                        }
+                        LlvmConstant::ConstExprCast { val } => {
+                            ptr_val = val;
+                            continue;
+                        }
+                        _ => {}
                     }
-                    LlvmConstant::ConstExprCast { val } => {
-                        return self.resolve_ptr_val(val, func_values);
-                    }
-                    _ => {}
                 }
             }
+            return None;
         }
         None
     }

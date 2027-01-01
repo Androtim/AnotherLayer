@@ -3142,13 +3142,13 @@ fn promote_function_vars_mem2reg(m: &mut SpvModule, tbl: &mut ModuleTables, f_id
         rename_remap,
     };
 
-    fn rename_dfs(
+    fn rename_block(
         bi: usize,
         m: &mut SpvModule,
         tbl: &mut ModuleTables,
         f_idx: usize,
         rctx: &mut RenameCtx<'_>,
-    ) {
+    ) -> Vec<usize> {
         let mut pushed_slots = Vec::new();
         for &(slot, phi_id) in &rctx.phi_slots[bi] {
             rctx.stacks[slot].push(phi_id);
@@ -3191,16 +3191,31 @@ fn promote_function_vars_mem2reg(m: &mut SpvModule, tbl: &mut ModuleTables, f_id
             }
         }
 
-        for &child in &rctx.cfg.dom_children[bi] {
-            rename_dfs(child, m, tbl, f_idx, rctx);
-        }
-
-        for slot in pushed_slots.into_iter().rev() {
-            rctx.stacks[slot].pop();
-        }
+        pushed_slots
     }
 
-    rename_dfs(0, m, tbl, f_idx, &mut rctx);
+    enum RenameStep {
+        Enter(usize),
+        Exit(Vec<usize>),
+    }
+
+    let mut worklist = vec![RenameStep::Enter(0)];
+    while let Some(step) = worklist.pop() {
+        match step {
+            RenameStep::Enter(bi) => {
+                let pushed_slots = rename_block(bi, m, tbl, f_idx, &mut rctx);
+                worklist.push(RenameStep::Exit(pushed_slots));
+                for &child in rctx.cfg.dom_children[bi].iter().rev() {
+                    worklist.push(RenameStep::Enter(child));
+                }
+            }
+            RenameStep::Exit(pushed_slots) => {
+                for slot in pushed_slots.into_iter().rev() {
+                    rctx.stacks[slot].pop();
+                }
+            }
+        }
+    }
     let phi_incoming = rctx.phi_incoming;
     let rename_remap = rctx.rename_remap;
 
@@ -3921,12 +3936,11 @@ fn peephole_and_gvn_pass(
     let mut gvn_map: HashMap<GvnKey, u32> = HashMap::new();
 
     #[allow(clippy::too_many_arguments)]
-    fn visit_dom(
+    fn visit_dom_block(
         bi: usize,
         m: &mut SpvModule,
         tbl: &mut ModuleTables,
         f_idx: usize,
-        cfg: &CfgInfo,
         uses: &HashMap<u32, usize>,
         defs: &mut HashMap<u32, DefPattern>,
         ptr_sc: &HashMap<u32, u32>,
@@ -3934,7 +3948,7 @@ fn peephole_and_gvn_pass(
         gvn_map: &mut HashMap<GvnKey, u32>,
         changed: &mut bool,
         stats: &mut SpvOptStats,
-    ) {
+    ) -> Vec<GvnKey> {
         let mut gvn_undo: Vec<GvnKey> = Vec::new();
         let resolve = |id: u32, remap: &HashMap<u32, u32>| -> u32 { resolve_id_chain(remap, id) };
 
@@ -5534,31 +5548,43 @@ fn peephole_and_gvn_pass(
             }
         }
 
-        for &child in &cfg.dom_children[bi] {
-            visit_dom(
-                child, m, tbl, f_idx, cfg, uses, defs, ptr_sc, remap, gvn_map, changed, stats,
-            );
-        }
-
-        for k in gvn_undo {
-            gvn_map.remove(&k);
-        }
+        gvn_undo
     }
 
-    visit_dom(
-        0,
-        m,
-        tbl,
-        f_idx,
-        &cfg,
-        &uses,
-        &mut defs,
-        &ptr_sc,
-        &mut remap,
-        &mut gvn_map,
-        &mut changed,
-        stats,
-    );
+    enum DomStep {
+        Enter(usize),
+        Exit(Vec<GvnKey>),
+    }
+
+    let mut worklist = vec![DomStep::Enter(0)];
+    while let Some(step) = worklist.pop() {
+        match step {
+            DomStep::Enter(bi) => {
+                let gvn_undo = visit_dom_block(
+                    bi,
+                    m,
+                    tbl,
+                    f_idx,
+                    &uses,
+                    &mut defs,
+                    &ptr_sc,
+                    &mut remap,
+                    &mut gvn_map,
+                    &mut changed,
+                    stats,
+                );
+                worklist.push(DomStep::Exit(gvn_undo));
+                for &child in cfg.dom_children[bi].iter().rev() {
+                    worklist.push(DomStep::Enter(child));
+                }
+            }
+            DomStep::Exit(gvn_undo) => {
+                for k in gvn_undo {
+                    gvn_map.remove(&k);
+                }
+            }
+        }
+    }
     replace_ids_in_function(&mut m.functions[f_idx], &remap);
     changed
 }
