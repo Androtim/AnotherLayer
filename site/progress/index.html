@@ -22,7 +22,7 @@
       }
     })();
   </script>
-  <link rel="stylesheet" href="./tracker.css?v=639" />
+  <link rel="stylesheet" href="./tracker.css?v=952" />
 </head>
 <body>
   <header class="topbar">
@@ -72,9 +72,9 @@
         <div class="summary-banner">
           <div class="summary-top">
             <div>
-              <div class="eyebrow" id="hero-eyebrow">Public Alpha &middot; Build 4</div>
+              <div class="eyebrow" id="hero-eyebrow">Public Alpha &middot; Build 4 Live &middot; Jan 2027</div>
               <h1 class="hero-title" id="hero-title">AnotherLayer - Public Alpha</h1>
-              <p class="hero-subtitle">Core graphics and loading are complete. Build 4 brings faster 4K graphics and real unmodified Windows apps running on Linux ahead of Public Beta.</p>
+              <p class="hero-subtitle">Build 4 is live today. Since Dec 23 we added 57+ Windows-on-Linux app batches, real DXC SM6.6 checks, zero-leak dual-adapter GPU testing, and 1 MiB stack fuzzing on the road to Build 5 / Public Beta 1.</p>
             </div>
             <div class="hero-actions-wrap">
               <div class="hero-actions">
@@ -141,22 +141,22 @@
           </div>
           <ul class="status-box-list">
             <li><strong>Fast 4K DirectX 12 graphics:</strong> Leads native DX12 at 4K across all five LayerBench presets (106.1% to 180.0%, Entry #595).</li>
-            <li><strong>Real 3D engines &amp; samples:</strong> Runs Microsoft DX12 samples, Godot 4.8, bgfx demos, SDL3, and wgpu-native without Wine or Proton.</li>
-            <li><strong>Real Windows software on Linux:</strong> Runs unmodified FFmpeg, ImageMagick, CPython 3.13, Zig, Typst, 7-Zip, Pandoc, SQLite, DuckDB, and more without Wine or Proton.</li>
-            <li><strong>All three GPU vendors:</strong> Verified by community testers on NVIDIA, AMD, and Intel Arc across Windows and Linux.</li>
+            <li><strong>Real Windows software on Linux:</strong> 57+ compatibility batches of unmodified C, C++, Go, Zig, Rust, and Haskell apps with zero Wine or Proton.</li>
+            <li><strong>Verified shaders &amp; zero-leak GPU tests:</strong> Real DXC SM6.6 shaders pass Khronos <code>spirv-val</code>, with zero leaks across 13+ recent RTX 4060 Ti and Lavapipe rounds.</li>
+            <li><strong>All three GPU vendors:</strong> Verified by community testers on 18+ GPUs across NVIDIA, AMD, and Intel Arc.</li>
           </ul>
         </article>
 
         <article class="card status-box status-box-gaps">
           <div class="status-box-head">
             <h2 class="status-box-title">Still in progress</h2>
-            <span class="pill pill-amber">Early Alpha</span>
+            <span class="pill pill-amber">To Beta 1</span>
           </div>
           <ul class="status-box-list">
-            <li><strong>Everyday desktop apps:</strong> Most large Windows apps still hit missing system or media features and may crash.</li>
+            <li><strong>Everyday desktop apps:</strong> Large Windows GUI apps can still hit missing system, .NET, or media features.</li>
             <li><strong>CPU-bound low-res scenes:</strong> Low-resolution streaming improved +17.4% in Entry #600, with further tuning ongoing.</li>
             <li><strong>Linux GPU variety:</strong> More testing across AMD and Intel Linux drivers is still ahead.</li>
-            <li><strong>Video &amp; DirectX 11 edges:</strong> Rare video color formats and older DirectX 11 paths are not finished yet.</li>
+            <li><strong>Next release (Build 5 / Beta 1):</strong> Rare video color formats, older DirectX 11 edges, and broader compatibility polish remain.</li>
           </ul>
         </article>
       </section>
@@ -176,10 +176,37 @@
         </div>
       </details>
 
+      <article class="card engine-gallery-card" aria-label="Jan 1, 2027 engineering progress toward Build 5 and Public Beta 1">
+        <div class="status-box-head">
+          <h2 class="status-box-title">Latest update: Jan 1, 2027 (Toward Build 5 / Public Beta 1)</h2>
+          <span class="pill pill-pass">Build 4 Live &middot; 11+ Green CI</span>
+        </div>
+
+        <div class="engine-capture-copy">
+          <p class="engine-capture-desc">
+            Since Build 4 launched on Dec 23, engineering focused on real-world compatibility and reliability: 57+ batches of unmodified Windows apps on Linux (adding Z3, Pulumi, Podman, govc, Zellij, Cobalt, and Lean elan), 13+ recent rounds of dual-adapter RTX 4060 Ti + Lavapipe AAA GPU pipeline checks with zero teardown leaks, real DXC Shader Model 6.6 conformance checked by Khronos <code>spirv-val</code>, and deep 1 MiB stack fuzzing across D3D12 execution, SEH, audio, UI, and networking.
+          </p>
+          <details class="tech-disclosure gallery-tech-disclosure">
+            <summary>
+              <span>Technical details for developers</span>
+              <span class="disclosure-meta mono">Dec 23 to Jan 1 &middot; Rev 4.1</span>
+            </summary>
+            <div class="disclosure-body">
+              <ul class="plain-list">
+                <li><strong>Windows-on-Linux Batch 57 (Entry #947):</strong> Added 8 documented Win64 OS/CRT/PSAPI/Advapi32 exports plus <code>mswsock.dll</code> synthetic module resolution. Live-verified <code>Z3 4.14.1/4.12.1</code>, <code>Pulumi v3.284.0</code>, <code>Podman v6.2.1</code>, <code>govc v0.56.2</code>, <code>aws-iam-authenticator v0.7.25</code>, <code>Zellij v0.46.2</code>, <code>Cobalt v0.20.4</code>, and <code>Lean elan v4.5.0</code>, and resolved 100% of imports for <code>OpenBLAS</code>, <code>OSQP</code>, <code>hostfxr.dll</code>, and HotSpot <code>jvm.dll</code>.</li>
+                <li><strong>Real DXC SM6.6 Conformance (Entry #949 &amp; prior rounds):</strong> 16 new DXC SM6.6 shader fixtures (FP16/INT16 neural post-FX, 64-bit integer atomics, sparse virtual texturing, <code>SV_Barycentrics</code>, <code>SV_InnerCoverage</code>, Wave/Quad ops, bindless heaps, mesh/amplification culling, ocean tessellation, 4-layer instanced CSM GS, DXR 1.1 procedural + callable library, compute <code>RayQuery</code> volumetric fog, dual-source blending) pass 82 Khronos <code>spirv-val --target-env vulkan1.2</code> checks across Wave64 and Wave32.</li>
+                <li><strong>Dual-Adapter AAA GPU Tests (Entry #948 &amp; 13+ recent rounds):</strong> Fixed signed 32-bit <code>RWByteAddressBuffer.InterlockedMin/Max</code> codegen, and verified signed atomics, NPOT HDR <code>RGBA16F</code> mip chains, <code>AppendStructuredBuffer</code> -&gt; <code>ExecuteIndirect</code>, and Carmack's Reverse stencil shadow volumes on both RTX 4060 Ti and Mesa Lavapipe with zero leaks on teardown.</li>
+                <li><strong>Deep 1 MiB Stack Fuzzing &amp; Hardening (Entries #901-#949):</strong> Fixed real integer-overflow, shift-overflow, out-of-bounds GPU write, and fiber-table cap bugs across <code>al-rhi</code>, <code>al-hle</code>, <code>al-shader</code>, <code>al-loader</code>, and <code>al-runtime</code> with zero panics on explicit 1 MiB stacks and <code>0</code> external crates in <code>Cargo.lock</code>.</li>
+              </ul>
+            </div>
+          </details>
+        </div>
+      </article>
+
       <article class="card engine-gallery-card" aria-label="Build 4 Public Alpha highlights">
         <div class="status-box-head">
-          <h2 class="status-box-title">Latest highlights: Build 4 Public Alpha</h2>
-          <span class="pill pill-pass">Build 4 &middot; Preview</span>
+          <h2 class="status-box-title">Published Release: Build 4 Public Alpha (Dec 23)</h2>
+          <span class="pill pill-pass">Build 4 &middot; Live</span>
         </div>
 
         <div class="engine-capture-copy">
@@ -942,6 +969,6 @@
     </div>
   </div>
 
-  <script src="./tracker.js?v=639" defer></script>
+  <script src="./tracker.js?v=952" defer></script>
 </body>
 </html>

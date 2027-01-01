@@ -3024,9 +3024,9 @@
       status: "in_progress",
       badgeText: "In Progress",
       bullets: [
-        "Hundreds of Windows apps run natively on Linux Wayland",
-        "Includes terminals, editors, and image viewers",
-        "Broader desktop app support is actively growing",
+        "57+ batches of unmodified Win64 apps run on Linux",
+        "Spans C, C++, Go, Zig, Rust, and Haskell releases",
+        "Broader desktop GUI and .NET support keeps growing",
       ],
     },
     {
@@ -3037,7 +3037,7 @@
       bullets: [
         "Built-in video playback including 10-bit and HDR",
         "Audio, encryption, 2D drawing, and system fonts",
-        "Rare video formats and older DX11 paths remain",
+        "Hardening network, audio, and UI bridges ongoing",
       ],
     },
     {
@@ -3047,19 +3047,19 @@
       badgeText: "Done",
       bullets: [
         "Faster than native DirectX 12 at 4K in all presets",
-        "Adapts smoothly under tight GPU memory pressure",
-        "Zero memory leaks in 30-minute stress tests",
+        "Real DXC SM6.6 shaders pass Khronos spirv-val",
+        "Zero memory leaks in 13+ dual-GPU & 30-min tests",
       ],
     },
     {
       id: "M15",
-      title: "Stability & Public Beta",
+      title: "Stability & Public Beta 1",
       status: "in_progress",
       badgeText: "In Progress",
       bullets: [
-        "Heavy automated stress testing with zero crashes",
-        "One-click Launcher updates and simple bug reports",
-        "Tested on NVIDIA, AMD, and Intel Arc hardware",
+        "Deep 1 MiB stack fuzzing & overflow fixes passing",
+        "11+ consecutive green cross-platform CI runs",
+        "18+ GPUs verified across NVIDIA, AMD & Intel Arc",
       ],
     },
   ];
