@@ -440,7 +440,7 @@ pub(crate) fn parse_swizzle_str(s: &str) -> Option<Vec<u8>> {
         return None;
     }
     let bytes = s.as_bytes();
-    let is_xyzw = bytes.iter().all(|b| matches!(b, b'x' | b'y' | b'z' | b'w'));
+    let is_xyzw = bytes.iter().all(|b| matches!(b, b'w'..=b'z'));
     let is_rgba = bytes.iter().all(|b| matches!(b, b'r' | b'g' | b'b' | b'a'));
     if !is_xyzw && !is_rgba {
         return None;
