@@ -3033,7 +3033,9 @@ impl HevcPicture {
             if poc_p != poc_q || lt_p != lt_q {
                 return 1;
             }
-            if (mv_p.x - mv_q.x).abs() >= 4 || (mv_p.y - mv_q.y).abs() >= 4 {
+            if mv_p.x.saturating_sub(mv_q.x).unsigned_abs() >= 4
+                || mv_p.y.saturating_sub(mv_q.y).unsigned_abs() >= 4
+            {
                 return 1;
             }
             0
@@ -3050,14 +3052,14 @@ impl HevcPicture {
             if !same_straight && !same_swapped {
                 return 1;
             }
-            let diff_straight = (p.mv_l0.x - q.mv_l0.x).abs() >= 4
-                || (p.mv_l0.y - q.mv_l0.y).abs() >= 4
-                || (p.mv_l1.x - q.mv_l1.x).abs() >= 4
-                || (p.mv_l1.y - q.mv_l1.y).abs() >= 4;
-            let diff_swapped = (p.mv_l0.x - q.mv_l1.x).abs() >= 4
-                || (p.mv_l0.y - q.mv_l1.y).abs() >= 4
-                || (p.mv_l1.x - q.mv_l0.x).abs() >= 4
-                || (p.mv_l1.y - q.mv_l0.y).abs() >= 4;
+            let diff_straight = p.mv_l0.x.saturating_sub(q.mv_l0.x).unsigned_abs() >= 4
+                || p.mv_l0.y.saturating_sub(q.mv_l0.y).unsigned_abs() >= 4
+                || p.mv_l1.x.saturating_sub(q.mv_l1.x).unsigned_abs() >= 4
+                || p.mv_l1.y.saturating_sub(q.mv_l1.y).unsigned_abs() >= 4;
+            let diff_swapped = p.mv_l0.x.saturating_sub(q.mv_l1.x).unsigned_abs() >= 4
+                || p.mv_l0.y.saturating_sub(q.mv_l1.y).unsigned_abs() >= 4
+                || p.mv_l1.x.saturating_sub(q.mv_l0.x).unsigned_abs() >= 4
+                || p.mv_l1.y.saturating_sub(q.mv_l0.y).unsigned_abs() >= 4;
             if same_straight && same_swapped {
                 if diff_straight && diff_swapped {
                     1
@@ -4143,13 +4145,14 @@ fn dequant_itransform_add(
                     break;
                 }
                 let p = i32::from(plane[py * pw + px]);
-                plane[py * pw + px] = (p + coeffs[y * n + x]).clamp(0, max_val) as u16;
+                plane[py * pw + px] = p.saturating_add(coeffs[y * n + x]).clamp(0, max_val) as u16;
             }
         }
         return;
     }
 
     // Dequantize (ITU-T H.265 Section 8.6.3, 8/10-bit).
+    let qp = qp.clamp(-12, 87);
     let size_id = usize::from(log2_n - 2);
     let matrix_id = c_idx + if is_inter { 3 } else { 0 }; // 0..2 Intra, 3..5 Inter.
     let bd_shift = u32::from(bit_depth) + u32::from(log2_n) - 5;
@@ -5967,8 +5970,8 @@ impl HevcDecoder {
                         mi.pred_flag_l0 = true;
                         mi.ref_idx_l0 = ref_idx as i8;
                         mi.mv_l0 = Mv {
-                            x: ((mvp.x + mvd_x) as i16) as i32,
-                            y: ((mvp.y + mvd_y) as i16) as i32,
+                            x: (mvp.x.wrapping_add(mvd_x) as i16) as i32,
+                            y: (mvp.y.wrapping_add(mvd_y) as i16) as i32,
                         };
                         if let Some(r0) = ref_lists.l0.get(ref_idx) {
                             mi.ref_poc_l0 = r0.pic.poc;
@@ -5989,8 +5992,8 @@ impl HevcDecoder {
                         mi.pred_flag_l1 = true;
                         mi.ref_idx_l1 = ref_idx as i8;
                         mi.mv_l1 = Mv {
-                            x: ((mvp.x + mvd_x) as i16) as i32,
-                            y: ((mvp.y + mvd_y) as i16) as i32,
+                            x: (mvp.x.wrapping_add(mvd_x) as i16) as i32,
+                            y: (mvp.y.wrapping_add(mvd_y) as i16) as i32,
                         };
                         if let Some(r1) = ref_lists.l1.get(ref_idx) {
                             mi.ref_poc_l1 = r1.pic.poc;
@@ -6623,7 +6626,7 @@ impl HevcDecoder {
                 };
                 let abs_level = if need_rem {
                     let rem = cabac.decode_coeff_abs_level_remaining(c_rice_param);
-                    let lvl = base_level + rem;
+                    let lvl = base_level.saturating_add(rem);
                     if lvl > (3 * (1 << c_rice_param)) {
                         c_rice_param = (c_rice_param + 1).min(4);
                     }
@@ -6631,7 +6634,7 @@ impl HevcDecoder {
                 } else {
                     base_level
                 };
-                sum_abs += abs_level;
+                sum_abs = sum_abs.saturating_add(abs_level);
                 let (xp, yp) = coeff_scan[pos];
                 let x_c = (x_s << 2) + xp;
                 let y_c = (y_s << 2) + yp;

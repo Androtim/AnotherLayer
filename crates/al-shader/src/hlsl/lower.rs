@@ -282,7 +282,10 @@ pub(crate) struct Lowerer<'a> {
     pub gs_stream_var: Option<(String, Ty)>,
     inline_stack: Vec<InlineFnCtx>,
     loop_continue_stack: Vec<LoopContinueAction>,
+    eval_depth: usize,
 }
+
+const MAX_LOWER_DEPTH: usize = 24;
 
 pub(crate) fn is_64bit_scalar(s: ScalarTy) -> bool {
     matches!(s, ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64)
@@ -1243,6 +1246,7 @@ impl<'a> Lowerer<'a> {
             gs_stream_var: None,
             inline_stack: Vec::new(),
             loop_continue_stack: Vec::new(),
+            eval_depth: 0,
         })
     }
 
@@ -3755,6 +3759,20 @@ impl<'a> Lowerer<'a> {
     }
 
     pub fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), HlslCompileError> {
+        if self.eval_depth >= MAX_LOWER_DEPTH {
+            return Err(self.err(
+                Span::new(1, 1),
+                "X3000",
+                format!("HLSL lowering nesting depth exceeds maximum limit ({MAX_LOWER_DEPTH})"),
+            ));
+        }
+        self.eval_depth += 1;
+        let res = self.lower_stmt_inner(stmt);
+        self.eval_depth -= 1;
+        res
+    }
+
+    fn lower_stmt_inner(&mut self, stmt: &Stmt) -> Result<(), HlslCompileError> {
         match stmt {
             Stmt::Empty => Ok(()),
             Stmt::Block(stmts) => {
@@ -4646,6 +4664,20 @@ impl<'a> Lowerer<'a> {
     }
 
     pub fn eval_expr(&mut self, expr: &Expr) -> Result<Val, HlslCompileError> {
+        if self.eval_depth >= MAX_LOWER_DEPTH {
+            return Err(self.err(
+                expr.span,
+                "X3000",
+                format!("HLSL lowering nesting depth exceeds maximum limit ({MAX_LOWER_DEPTH})"),
+            ));
+        }
+        self.eval_depth += 1;
+        let res = self.eval_expr_inner(expr);
+        self.eval_depth -= 1;
+        res
+    }
+
+    fn eval_expr_inner(&mut self, expr: &Expr) -> Result<Val, HlslCompileError> {
         match &expr.kind {
             ExprKind::BoolLit(b) => {
                 let r = self.alloc_temp();
@@ -9679,6 +9711,13 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         span: Span,
     ) -> Result<Val, HlslCompileError> {
+        if self.inline_stack.len() >= 8 {
+            return Err(self.err(
+                span,
+                "X3020",
+                format!("inline call depth exceeded while calling `{}`", func.name),
+            ));
+        }
         if args.len() != func.params.len() {
             return Err(self.err(
                 span,
@@ -9852,7 +9891,7 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         span: Span,
     ) -> Result<Val, HlslCompileError> {
-        if self.inline_stack.len() >= 32 {
+        if self.inline_stack.len() >= 8 {
             return Err(self.err(
                 span,
                 "X3020",

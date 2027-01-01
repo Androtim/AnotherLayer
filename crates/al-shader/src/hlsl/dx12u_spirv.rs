@@ -1380,6 +1380,7 @@ struct Compiler<'a> {
     cur_sel_merge_lbl: u32,
     inline_ret_slot: Option<InlineRetCtx>,
     inline_depth: usize,
+    eval_depth: usize,
     rt_sample_count_spec_id: Option<u32>,
     uses_compute_derivs: bool,
 }
@@ -2169,6 +2170,7 @@ pub(crate) fn compile_dx12u_hlsl_to_spirv(
         cur_sel_merge_lbl: 0,
         inline_ret_slot: None,
         inline_depth: 0,
+        eval_depth: 0,
         rt_sample_count_spec_id: None,
         uses_compute_derivs: false,
     };
@@ -5663,6 +5665,21 @@ impl<'a> Compiler<'a> {
         if self.terminated {
             return Ok(());
         }
+        if self.eval_depth >= 24 {
+            return Err(err(
+                self.source_name,
+                Span::new(1, 1),
+                "X3000",
+                "HLSL SPIR-V lowering nesting depth exceeds maximum limit (24)",
+            ));
+        }
+        self.eval_depth += 1;
+        let res = self.emit_stmt_inner(s);
+        self.eval_depth -= 1;
+        res
+    }
+
+    fn emit_stmt_inner(&mut self, s: &Stmt) -> Result<(), HlslCompileError> {
         match s {
             Stmt::Empty => Ok(()),
             Stmt::Discard(span) => Err(err(
@@ -8137,6 +8154,21 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit_expr(&mut self, e: &Expr) -> Result<Val, HlslCompileError> {
+        if self.eval_depth >= 24 {
+            return Err(err(
+                self.source_name,
+                e.span,
+                "X3000",
+                "HLSL SPIR-V lowering nesting depth exceeds maximum limit (24)",
+            ));
+        }
+        self.eval_depth += 1;
+        let res = self.emit_expr_inner(e);
+        self.eval_depth -= 1;
+        res
+    }
+
+    fn emit_expr_inner(&mut self, e: &Expr) -> Result<Val, HlslCompileError> {
         match &e.kind {
             ExprKind::BoolLit(b) => Ok(Val {
                 id: self.spv.const_bool(*b),
@@ -12396,7 +12428,7 @@ impl<'a> Compiler<'a> {
             _ => {
                 // User-defined helper function inlining.
                 if let Some(fdecl) = self.functions.get(name).cloned() {
-                    if self.inline_depth >= 16 {
+                    if self.inline_depth >= 8 {
                         return Err(err(
                             self.source_name,
                             span,

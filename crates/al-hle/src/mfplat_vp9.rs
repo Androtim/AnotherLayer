@@ -162,8 +162,10 @@ pub fn parse_superframe(data: &[u8]) -> Vec<&[u8]> {
 fn round2(x: i64, n: u32) -> i64 {
     if n == 0 {
         x
+    } else if n >= 63 {
+        0
     } else {
-        (x + (1i64 << (n - 1))) >> n
+        x.saturating_add(1i64 << (n - 1)) >> n
     }
 }
 
@@ -171,8 +173,10 @@ fn round2(x: i64, n: u32) -> i64 {
 fn round2_i32(x: i32, n: u32) -> i32 {
     if n == 0 {
         x
+    } else if n >= 31 {
+        0
     } else {
-        (x + (1i32 << (n - 1))) >> n
+        x.saturating_add(1i32 << (n - 1)) >> n
     }
 }
 
@@ -1475,11 +1479,11 @@ impl Vp9Decoder {
 
     fn read_tile_info(&mut self, br: &mut BitReader<'_>) -> Result<(), i32> {
         let mut min_log2 = 0usize;
-        while (MAX_TILE_WIDTH_B64 << min_log2) < self.sb64_cols {
+        while min_log2 < 16 && (MAX_TILE_WIDTH_B64 << min_log2) < self.sb64_cols {
             min_log2 += 1;
         }
         let mut max_log2 = 1usize;
-        while (self.sb64_cols >> max_log2) >= MIN_TILE_WIDTH_B64 {
+        while max_log2 < 16 && (self.sb64_cols >> max_log2) >= MIN_TILE_WIDTH_B64 {
             max_log2 += 1;
         }
         max_log2 = max_log2.saturating_sub(1);
@@ -2637,8 +2641,8 @@ impl Vp9Decoder {
 
     #[inline]
     fn use_mv_hp(delta: [i32; 2]) -> bool {
-        (delta[0].abs() >> 3) < COMPANDED_MVREF_THRESH
-            && (delta[1].abs() >> 3) < COMPANDED_MVREF_THRESH
+        (delta[0].unsigned_abs() >> 3) < COMPANDED_MVREF_THRESH as u32
+            && (delta[1].unsigned_abs() >> 3) < COMPANDED_MVREF_THRESH as u32
     }
 
     fn find_mv_refs(&mut self, ref_frame: usize, block: i32) {
