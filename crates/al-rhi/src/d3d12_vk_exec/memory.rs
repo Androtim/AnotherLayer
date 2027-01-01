@@ -1346,8 +1346,16 @@ pub fn enumerate_region_tile_indices(
     let Some(sub) = tiling.subresource_tilings.get(coord.subresource as usize) else {
         return Vec::new();
     };
-    let sw = sub.width_in_tiles.max(1);
-    let sh = u32::from(sub.height_in_tiles.max(1));
+    if sub.width_in_tiles == 0
+        || sub.height_in_tiles == 0
+        || sub.depth_in_tiles == 0
+        || sub.start_tile_index_in_overall_resource == super::types::D3D12_PACKED_TILE_INDEX
+        || sub.start_tile_index_in_overall_resource >= total
+    {
+        return Vec::new();
+    }
+    let sw = sub.width_in_tiles;
+    let sh = u32::from(sub.height_in_tiles);
     let Some(slice_tiles) = sw.checked_mul(sh) else {
         return Vec::new();
     };
@@ -1363,21 +1371,35 @@ pub fn enumerate_region_tile_indices(
         let mut out = Vec::with_capacity(cap);
         'outer: for dz in 0..rd {
             let Some(tz) = coord.z.checked_add(dz) else {
-                continue;
+                break 'outer;
             };
             let Some(z_off) = tz.checked_mul(slice_tiles) else {
-                continue;
+                break 'outer;
             };
+            if sub
+                .start_tile_index_in_overall_resource
+                .checked_add(z_off)
+                .map_or(true, |base| base >= total)
+            {
+                break 'outer;
+            }
             for dy in 0..rh {
                 let Some(ty) = coord.y.checked_add(dy) else {
-                    continue;
+                    break;
                 };
                 let Some(y_off) = ty.checked_mul(sw) else {
-                    continue;
+                    break;
                 };
                 let Some(zy_off) = z_off.checked_add(y_off) else {
-                    continue;
+                    break;
                 };
+                if sub
+                    .start_tile_index_in_overall_resource
+                    .checked_add(zy_off)
+                    .map_or(true, |base| base >= total)
+                {
+                    break;
+                }
                 for dx in 0..rw {
                     if out.len() >= MAX_ENUMERATED_TILES {
                         break 'outer;
@@ -1392,6 +1414,8 @@ pub fn enumerate_region_tile_indices(
                     };
                     if idx < total {
                         out.push(idx);
+                    } else {
+                        break;
                     }
                 }
             }

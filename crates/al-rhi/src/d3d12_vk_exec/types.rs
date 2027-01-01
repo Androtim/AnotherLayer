@@ -307,7 +307,8 @@ pub fn compute_resource_tiling_for_dim(
     let w0 = width.max(1);
     let h0 = height.max(1);
     let d0 = depth.max(1);
-    let layers = array_layers.max(1);
+    // Spec: D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION = 2048.
+    let layers = array_layers.clamp(1, 2048);
     let mips = mip_levels.clamp(1, u32::BITS);
 
     let bytes_per_pixel = match dxgi_format {

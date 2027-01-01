@@ -1068,6 +1068,18 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                     let entry = indexable_temps.entry(slot).or_insert((0, 0));
                     entry.0 = entry.0.max(num_regs);
                     entry.1 = entry.1.max(num_comps.clamp(1, 4));
+                    let total_x_regs: u64 = indexable_temps
+                        .values()
+                        .map(|&(regs, _)| u64::from(regs))
+                        .sum();
+                    if total_x_regs > 16_384 {
+                        return Err(AlError::parse(
+                            "shader::dxbc",
+                            format!(
+                                "SM5 cumulative dcl_indexableTemp registers ({total_x_regs}) exceeds 16384 safety limit"
+                            ),
+                        ));
+                    }
                 }
             }
             Sm5Opcode::CustomData => {

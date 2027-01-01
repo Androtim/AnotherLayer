@@ -466,6 +466,10 @@ fn split_semantic(raw: &str) -> Semantic {
 type FieldBinding = (Option<Semantic>, Option<(u32, u8)>);
 
 const MAX_PARSE_DEPTH: usize = 64;
+const MAX_HLSL_ARRAY_LEN: usize = 65_536;
+const MAX_HLSL_ARRAY_DIMS: usize = 8;
+const MAX_CHAIN_DEPTH: usize = 256;
+const MAX_CONST_EVAL_DEPTH: usize = 128;
 
 struct Parser<'a> {
     source_name: &'a str,
@@ -682,48 +686,62 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_ray_query_flags_primary(&mut self) -> Result<u32, HlslCompileError> {
-        if self.eat(&TokKind::Tilde) {
-            return Ok(!self.parse_ray_query_flags_primary()?);
-        }
-        if self.eat(&TokKind::LParen) {
-            let v = self.parse_ray_query_flags_or()?;
-            self.expect(&TokKind::RParen, "`)`")?;
-            return Ok(v);
-        }
         let span = self.cur().span;
-        match self.cur().kind.clone() {
-            TokKind::UintLit(u) | TokKind::Uint64Lit(u) => {
-                self.pos += 1;
-                Ok(u as u32)
+        self.enter_depth(span)?;
+        let res = (|| {
+            if self.eat(&TokKind::Tilde) {
+                return Ok(!self.parse_ray_query_flags_primary()?);
             }
-            TokKind::IntLit(i) | TokKind::Int64Lit(i) => {
-                self.pos += 1;
-                Ok(i as u32)
+            if self.eat(&TokKind::LParen) {
+                let v = self.parse_ray_query_flags_or()?;
+                self.expect(&TokKind::RParen, "`)`")?;
+                return Ok(v);
             }
-            TokKind::Ident(ref name) => {
-                if let Some(v) = dxr_builtin_const_u32(name) {
+            let span = self.cur().span;
+            match self.cur().kind.clone() {
+                TokKind::UintLit(u) | TokKind::Uint64Lit(u) => {
                     self.pos += 1;
-                    Ok(v)
-                } else if let Some(&v) = self.const_ints.get(name) {
-                    self.pos += 1;
-                    Ok(v as u32)
-                } else {
-                    Err(self.err(
-                        span,
-                        "X3004",
-                        format!("unknown RayQuery flag constant `{name}`"),
-                    ))
+                    Ok(u as u32)
                 }
+                TokKind::IntLit(i) | TokKind::Int64Lit(i) => {
+                    self.pos += 1;
+                    Ok(i as u32)
+                }
+                TokKind::Ident(ref name) => {
+                    if let Some(v) = dxr_builtin_const_u32(name) {
+                        self.pos += 1;
+                        Ok(v)
+                    } else if let Some(&v) = self.const_ints.get(name) {
+                        self.pos += 1;
+                        Ok(v as u32)
+                    } else {
+                        Err(self.err(
+                            span,
+                            "X3004",
+                            format!("unknown RayQuery flag constant `{name}`"),
+                        ))
+                    }
+                }
+                other => Err(self.err(
+                    span,
+                    "X3000",
+                    format!("expected constant RayQuery flag expression, got {other:?}"),
+                )),
             }
-            other => Err(self.err(
-                span,
-                "X3000",
-                format!("expected constant RayQuery flag expression, got {other:?}"),
-            )),
-        }
+        })();
+        self.leave_depth();
+        res
     }
 
     fn parse_type_with_norm(&mut self) -> Result<(Ty, NormKind), HlslCompileError> {
+        let span = self.cur().span;
+        self.enter_depth(span)?;
+        let res = self.parse_type_with_norm_inner();
+        self.leave_depth();
+        res
+    }
+
+    fn parse_type_with_norm_inner(&mut self) -> Result<(Ty, NormKind), HlslCompileError> {
         let mut row_major = self.default_row_major;
         let mut norm = NormKind::None;
         loop {
@@ -1052,13 +1070,48 @@ impl<'a> Parser<'a> {
         if len <= 0 {
             return Err(self.err(e.span, "X3000", "array length must be positive"));
         }
+        if len as u64 > MAX_HLSL_ARRAY_LEN as u64 {
+            return Err(self.err(
+                e.span,
+                "X3000",
+                format!("array length {len} exceeds maximum limit ({MAX_HLSL_ARRAY_LEN})"),
+            ));
+        }
         self.expect(&TokKind::RBracket, "`]`")?;
         Ok(Some(len as usize))
+    }
+
+    fn validate_array_dims(&self, dims: &[usize], span: Span) -> Result<(), HlslCompileError> {
+        if dims.len() > MAX_HLSL_ARRAY_DIMS {
+            return Err(self.err(
+                span,
+                "X3000",
+                format!(
+                    "array dimension count {} exceeds maximum limit ({MAX_HLSL_ARRAY_DIMS})",
+                    dims.len()
+                ),
+            ));
+        }
+        let mut total = 1usize;
+        for &d in dims {
+            total = total.saturating_mul(d);
+            if total > MAX_HLSL_ARRAY_LEN {
+                return Err(self.err(
+                    span,
+                    "X3000",
+                    format!(
+                        "total array element count exceeds maximum limit ({MAX_HLSL_ARRAY_LEN})"
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn parse_optional_array_dims_for_var(
         &mut self,
     ) -> Result<(Vec<usize>, bool), HlslCompileError> {
+        let span = self.cur().span;
         let mut dims = Vec::new();
         let mut unsized_first = false;
         if self.eat(&TokKind::LBracket) {
@@ -1072,13 +1125,22 @@ impl<'a> Parser<'a> {
                 if len <= 0 {
                     return Err(self.err(e.span, "X3000", "array length must be positive"));
                 }
+                if len as u64 > MAX_HLSL_ARRAY_LEN as u64 {
+                    return Err(self.err(
+                        e.span,
+                        "X3000",
+                        format!("array length {len} exceeds maximum limit ({MAX_HLSL_ARRAY_LEN})"),
+                    ));
+                }
                 self.expect(&TokKind::RBracket, "`]`")?;
                 dims.push(len as usize);
             }
         }
         while let Some(len) = self.parse_optional_array_dim()? {
             dims.push(len);
+            self.validate_array_dims(&dims, span)?;
         }
+        self.validate_array_dims(&dims, span)?;
         Ok((dims, unsized_first))
     }
 
@@ -1130,9 +1192,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_optional_array_dims(&mut self) -> Result<Vec<usize>, HlslCompileError> {
+        let span = self.cur().span;
         let mut dims = Vec::new();
         while let Some(len) = self.parse_optional_array_dim()? {
             dims.push(len);
+            self.validate_array_dims(&dims, span)?;
         }
         Ok(dims)
     }
@@ -1326,6 +1390,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        validate_no_cyclic_structs(&decls, self.source_name)?;
         Ok(TranslationUnit { decls })
     }
 
@@ -2122,65 +2187,86 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_assign(&mut self) -> Result<Expr, HlslCompileError> {
-        let lhs = self.parse_ternary()?;
-        let op = match self.cur().kind {
-            TokKind::Eq => Some(AssignOp::Set),
-            TokKind::PlusEq => Some(AssignOp::Add),
-            TokKind::MinusEq => Some(AssignOp::Sub),
-            TokKind::StarEq => Some(AssignOp::Mul),
-            TokKind::SlashEq => Some(AssignOp::Div),
-            TokKind::PercentEq => Some(AssignOp::Rem),
-            TokKind::AmpEq => Some(AssignOp::And),
-            TokKind::PipeEq => Some(AssignOp::Or),
-            TokKind::CaretEq => Some(AssignOp::Xor),
-            TokKind::ShlEq => Some(AssignOp::Shl),
-            TokKind::ShrEq => Some(AssignOp::Shr),
-            _ => None,
-        };
-        if let Some(op) = op {
-            let span = lhs.span;
-            self.pos += 1;
-            let rhs = if matches!(self.cur().kind, TokKind::LBrace) {
-                self.parse_init_list()?
-            } else {
-                self.parse_assign()?
+        let span = self.cur().span;
+        self.enter_depth(span)?;
+        let res = (|| {
+            let lhs = self.parse_ternary()?;
+            let op = match self.cur().kind {
+                TokKind::Eq => Some(AssignOp::Set),
+                TokKind::PlusEq => Some(AssignOp::Add),
+                TokKind::MinusEq => Some(AssignOp::Sub),
+                TokKind::StarEq => Some(AssignOp::Mul),
+                TokKind::SlashEq => Some(AssignOp::Div),
+                TokKind::PercentEq => Some(AssignOp::Rem),
+                TokKind::AmpEq => Some(AssignOp::And),
+                TokKind::PipeEq => Some(AssignOp::Or),
+                TokKind::CaretEq => Some(AssignOp::Xor),
+                TokKind::ShlEq => Some(AssignOp::Shl),
+                TokKind::ShrEq => Some(AssignOp::Shr),
+                _ => None,
             };
-            Ok(Expr::new(
-                ExprKind::Assign(op, Box::new(lhs), Box::new(rhs)),
-                span,
-            ))
-        } else {
-            Ok(lhs)
-        }
+            if let Some(op) = op {
+                let span = lhs.span;
+                self.pos += 1;
+                let rhs = if matches!(self.cur().kind, TokKind::LBrace) {
+                    self.parse_init_list()?
+                } else {
+                    self.parse_assign()?
+                };
+                Ok(Expr::new(
+                    ExprKind::Assign(op, Box::new(lhs), Box::new(rhs)),
+                    span,
+                ))
+            } else {
+                Ok(lhs)
+            }
+        })();
+        self.leave_depth();
+        res
     }
 
     fn parse_ternary(&mut self) -> Result<Expr, HlslCompileError> {
-        let cond = self.parse_log_or()?;
-        if self.eat(&TokKind::Question) {
-            let span = cond.span;
-            let t = if matches!(self.cur().kind, TokKind::LBrace) {
-                self.parse_init_list()?
+        let span = self.cur().span;
+        self.enter_depth(span)?;
+        let res = (|| {
+            let cond = self.parse_log_or()?;
+            if self.eat(&TokKind::Question) {
+                let span = cond.span;
+                let t = if matches!(self.cur().kind, TokKind::LBrace) {
+                    self.parse_init_list()?
+                } else {
+                    self.parse_expr()?
+                };
+                self.expect(&TokKind::Colon, "`:`")?;
+                let f = if matches!(self.cur().kind, TokKind::LBrace) {
+                    self.parse_init_list()?
+                } else {
+                    self.parse_ternary()?
+                };
+                Ok(Expr::new(
+                    ExprKind::Ternary(Box::new(cond), Box::new(t), Box::new(f)),
+                    span,
+                ))
             } else {
-                self.parse_expr()?
-            };
-            self.expect(&TokKind::Colon, "`:`")?;
-            let f = if matches!(self.cur().kind, TokKind::LBrace) {
-                self.parse_init_list()?
-            } else {
-                self.parse_ternary()?
-            };
-            Ok(Expr::new(
-                ExprKind::Ternary(Box::new(cond), Box::new(t), Box::new(f)),
-                span,
-            ))
-        } else {
-            Ok(cond)
-        }
+                Ok(cond)
+            }
+        })();
+        self.leave_depth();
+        res
     }
 
     fn parse_log_or(&mut self) -> Result<Expr, HlslCompileError> {
         let mut lhs = self.parse_log_and()?;
+        let mut chain = 0usize;
         while self.eat(&TokKind::OrOr) {
+            chain += 1;
+            if chain > MAX_CHAIN_DEPTH {
+                return Err(self.err(
+                    lhs.span,
+                    "X3000",
+                    format!("HLSL expression chain exceeds maximum length ({MAX_CHAIN_DEPTH})"),
+                ));
+            }
             let span = lhs.span;
             let rhs = self.parse_log_and()?;
             lhs = Expr::new(
@@ -2193,7 +2279,16 @@ impl<'a> Parser<'a> {
 
     fn parse_log_and(&mut self) -> Result<Expr, HlslCompileError> {
         let mut lhs = self.parse_bit_or()?;
+        let mut chain = 0usize;
         while self.eat(&TokKind::AndAnd) {
+            chain += 1;
+            if chain > MAX_CHAIN_DEPTH {
+                return Err(self.err(
+                    lhs.span,
+                    "X3000",
+                    format!("HLSL expression chain exceeds maximum length ({MAX_CHAIN_DEPTH})"),
+                ));
+            }
             let span = lhs.span;
             let rhs = self.parse_bit_or()?;
             lhs = Expr::new(
@@ -2206,7 +2301,16 @@ impl<'a> Parser<'a> {
 
     fn parse_bit_or(&mut self) -> Result<Expr, HlslCompileError> {
         let mut lhs = self.parse_bit_xor()?;
+        let mut chain = 0usize;
         while self.eat(&TokKind::Pipe) {
+            chain += 1;
+            if chain > MAX_CHAIN_DEPTH {
+                return Err(self.err(
+                    lhs.span,
+                    "X3000",
+                    format!("HLSL expression chain exceeds maximum length ({MAX_CHAIN_DEPTH})"),
+                ));
+            }
             let span = lhs.span;
             let rhs = self.parse_bit_xor()?;
             lhs = Expr::new(
@@ -2219,7 +2323,16 @@ impl<'a> Parser<'a> {
 
     fn parse_bit_xor(&mut self) -> Result<Expr, HlslCompileError> {
         let mut lhs = self.parse_bit_and()?;
+        let mut chain = 0usize;
         while self.eat(&TokKind::Caret) {
+            chain += 1;
+            if chain > MAX_CHAIN_DEPTH {
+                return Err(self.err(
+                    lhs.span,
+                    "X3000",
+                    format!("HLSL expression chain exceeds maximum length ({MAX_CHAIN_DEPTH})"),
+                ));
+            }
             let span = lhs.span;
             let rhs = self.parse_bit_and()?;
             lhs = Expr::new(
@@ -2232,7 +2345,16 @@ impl<'a> Parser<'a> {
 
     fn parse_bit_and(&mut self) -> Result<Expr, HlslCompileError> {
         let mut lhs = self.parse_eq()?;
+        let mut chain = 0usize;
         while self.eat(&TokKind::Amp) {
+            chain += 1;
+            if chain > MAX_CHAIN_DEPTH {
+                return Err(self.err(
+                    lhs.span,
+                    "X3000",
+                    format!("HLSL expression chain exceeds maximum length ({MAX_CHAIN_DEPTH})"),
+                ));
+            }
             let span = lhs.span;
             let rhs = self.parse_eq()?;
             lhs = Expr::new(
@@ -2245,12 +2367,21 @@ impl<'a> Parser<'a> {
 
     fn parse_eq(&mut self) -> Result<Expr, HlslCompileError> {
         let mut lhs = self.parse_rel()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.cur().kind {
                 TokKind::EqEq => BinaryOp::Eq,
                 TokKind::Ne => BinaryOp::Ne,
                 _ => break,
             };
+            chain += 1;
+            if chain > MAX_CHAIN_DEPTH {
+                return Err(self.err(
+                    lhs.span,
+                    "X3000",
+                    format!("HLSL expression chain exceeds maximum length ({MAX_CHAIN_DEPTH})"),
+                ));
+            }
             let span = lhs.span;
             self.pos += 1;
             let rhs = self.parse_rel()?;
@@ -2261,6 +2392,7 @@ impl<'a> Parser<'a> {
 
     fn parse_rel(&mut self) -> Result<Expr, HlslCompileError> {
         let mut lhs = self.parse_shift()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.cur().kind {
                 TokKind::Lt => BinaryOp::Lt,
@@ -2269,6 +2401,14 @@ impl<'a> Parser<'a> {
                 TokKind::Ge => BinaryOp::Ge,
                 _ => break,
             };
+            chain += 1;
+            if chain > MAX_CHAIN_DEPTH {
+                return Err(self.err(
+                    lhs.span,
+                    "X3000",
+                    format!("HLSL expression chain exceeds maximum length ({MAX_CHAIN_DEPTH})"),
+                ));
+            }
             let span = lhs.span;
             self.pos += 1;
             let rhs = self.parse_shift()?;
@@ -2279,12 +2419,21 @@ impl<'a> Parser<'a> {
 
     fn parse_shift(&mut self) -> Result<Expr, HlslCompileError> {
         let mut lhs = self.parse_add()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.cur().kind {
                 TokKind::Shl => BinaryOp::Shl,
                 TokKind::Shr => BinaryOp::Shr,
                 _ => break,
             };
+            chain += 1;
+            if chain > MAX_CHAIN_DEPTH {
+                return Err(self.err(
+                    lhs.span,
+                    "X3000",
+                    format!("HLSL expression chain exceeds maximum length ({MAX_CHAIN_DEPTH})"),
+                ));
+            }
             let span = lhs.span;
             self.pos += 1;
             let rhs = self.parse_add()?;
@@ -2295,12 +2444,21 @@ impl<'a> Parser<'a> {
 
     fn parse_add(&mut self) -> Result<Expr, HlslCompileError> {
         let mut lhs = self.parse_mul()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.cur().kind {
                 TokKind::Plus => BinaryOp::Add,
                 TokKind::Minus => BinaryOp::Sub,
                 _ => break,
             };
+            chain += 1;
+            if chain > MAX_CHAIN_DEPTH {
+                return Err(self.err(
+                    lhs.span,
+                    "X3000",
+                    format!("HLSL expression chain exceeds maximum length ({MAX_CHAIN_DEPTH})"),
+                ));
+            }
             let span = lhs.span;
             self.pos += 1;
             let rhs = self.parse_mul()?;
@@ -2311,6 +2469,7 @@ impl<'a> Parser<'a> {
 
     fn parse_mul(&mut self) -> Result<Expr, HlslCompileError> {
         let mut lhs = self.parse_unary()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.cur().kind {
                 TokKind::Star => BinaryOp::Mul,
@@ -2318,6 +2477,14 @@ impl<'a> Parser<'a> {
                 TokKind::Percent => BinaryOp::Rem,
                 _ => break,
             };
+            chain += 1;
+            if chain > MAX_CHAIN_DEPTH {
+                return Err(self.err(
+                    lhs.span,
+                    "X3000",
+                    format!("HLSL expression chain exceeds maximum length ({MAX_CHAIN_DEPTH})"),
+                ));
+            }
             let span = lhs.span;
             self.pos += 1;
             let rhs = self.parse_unary()?;
@@ -2332,45 +2499,50 @@ impl<'a> Parser<'a> {
         }
         let saved = self.pos;
         let span = self.cur().span;
-        self.pos += 1;
-        let mut is_type = false;
-        if let TokKind::Ident(s) = &self.cur().kind {
-            if matches!(s.as_str(), "row_major" | "column_major" | "const")
-                || self.is_type_keyword(s)
-                || (matches!(s.as_str(), "vector" | "matrix")
-                    && matches!(self.peek_at(1).kind, TokKind::Lt))
-            {
-                is_type = true;
+        self.enter_depth(span)?;
+        let res = (|| {
+            self.pos += 1;
+            let mut is_type = false;
+            if let TokKind::Ident(s) = &self.cur().kind {
+                if matches!(s.as_str(), "row_major" | "column_major" | "const")
+                    || self.is_type_keyword(s)
+                    || (matches!(s.as_str(), "vector" | "matrix")
+                        && matches!(self.peek_at(1).kind, TokKind::Lt))
+                {
+                    is_type = true;
+                }
             }
-        }
-        if !is_type {
+            if !is_type {
+                self.pos = saved;
+                return Ok(None);
+            }
+            if let Ok(base_ty) = self.parse_type() {
+                let mut dims = Vec::new();
+                let mut dims_ok = true;
+                while matches!(self.cur().kind, TokKind::LBracket) {
+                    if let Ok(Some(len)) = self.parse_optional_array_dim() {
+                        dims.push(len);
+                    } else {
+                        dims_ok = false;
+                        break;
+                    }
+                }
+                if dims_ok && self.eat(&TokKind::RParen) {
+                    let ty = Self::wrap_array_dims(base_ty, &dims);
+                    if matches!(self.cur().kind, TokKind::LBrace) {
+                        let expr = self.parse_init_list()?;
+                        let cast = Expr::new(ExprKind::Cast(ty, Box::new(expr)), span);
+                        return self.parse_postfix_from(cast).map(Some);
+                    }
+                    let expr = self.parse_unary()?;
+                    return Ok(Some(Expr::new(ExprKind::Cast(ty, Box::new(expr)), span)));
+                }
+            }
             self.pos = saved;
-            return Ok(None);
-        }
-        if let Ok(base_ty) = self.parse_type() {
-            let mut dims = Vec::new();
-            let mut dims_ok = true;
-            while matches!(self.cur().kind, TokKind::LBracket) {
-                if let Ok(Some(len)) = self.parse_optional_array_dim() {
-                    dims.push(len);
-                } else {
-                    dims_ok = false;
-                    break;
-                }
-            }
-            if dims_ok && self.eat(&TokKind::RParen) {
-                let ty = Self::wrap_array_dims(base_ty, &dims);
-                if matches!(self.cur().kind, TokKind::LBrace) {
-                    let expr = self.parse_init_list()?;
-                    let cast = Expr::new(ExprKind::Cast(ty, Box::new(expr)), span);
-                    return self.parse_postfix_from(cast).map(Some);
-                }
-                let expr = self.parse_unary()?;
-                return Ok(Some(Expr::new(ExprKind::Cast(ty, Box::new(expr)), span)));
-            }
-        }
-        self.pos = saved;
-        Ok(None)
+            Ok(None)
+        })();
+        self.leave_depth();
+        res
     }
 
     fn parse_unary(&mut self) -> Result<Expr, HlslCompileError> {
@@ -2399,18 +2571,24 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_arg_list(&mut self) -> Result<Vec<Expr>, HlslCompileError> {
-        self.expect(&TokKind::LParen, "`(`")?;
-        let mut args = Vec::new();
-        if !matches!(self.cur().kind, TokKind::RParen) {
-            loop {
-                args.push(self.parse_var_init_expr()?);
-                if !self.eat(&TokKind::Comma) {
-                    break;
+        let span = self.cur().span;
+        self.enter_depth(span)?;
+        let res = (|| {
+            self.expect(&TokKind::LParen, "`(`")?;
+            let mut args = Vec::new();
+            if !matches!(self.cur().kind, TokKind::RParen) {
+                loop {
+                    args.push(self.parse_var_init_expr()?);
+                    if !self.eat(&TokKind::Comma) {
+                        break;
+                    }
                 }
             }
-        }
-        self.expect(&TokKind::RParen, "`)`")?;
-        Ok(args)
+            self.expect(&TokKind::RParen, "`)`")?;
+            Ok(args)
+        })();
+        self.leave_depth();
+        res
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, HlslCompileError> {
@@ -2419,9 +2597,18 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_postfix_from(&mut self, mut expr: Expr) -> Result<Expr, HlslCompileError> {
+        let mut chain = 0usize;
         loop {
             let span = self.cur().span;
             if self.eat(&TokKind::Dot) {
+                chain += 1;
+                if chain > MAX_CHAIN_DEPTH {
+                    return Err(self.err(
+                        span,
+                        "X3000",
+                        format!("HLSL postfix chain exceeds maximum length ({MAX_CHAIN_DEPTH})"),
+                    ));
+                }
                 let (member, _) = self.expect_ident("member or method name")?;
                 if matches!(self.cur().kind, TokKind::LParen) {
                     let args = self.parse_arg_list()?;
@@ -2446,12 +2633,36 @@ impl<'a> Parser<'a> {
                     expr = Expr::new(ExprKind::Member(Box::new(expr), member), span);
                 }
             } else if self.eat(&TokKind::LBracket) {
+                chain += 1;
+                if chain > MAX_CHAIN_DEPTH {
+                    return Err(self.err(
+                        span,
+                        "X3000",
+                        format!("HLSL postfix chain exceeds maximum length ({MAX_CHAIN_DEPTH})"),
+                    ));
+                }
                 let idx = self.parse_expr()?;
                 self.expect(&TokKind::RBracket, "`]`")?;
                 expr = Expr::new(ExprKind::Index(Box::new(expr), Box::new(idx)), span);
             } else if self.eat(&TokKind::PlusPlus) {
+                chain += 1;
+                if chain > MAX_CHAIN_DEPTH {
+                    return Err(self.err(
+                        span,
+                        "X3000",
+                        format!("HLSL postfix chain exceeds maximum length ({MAX_CHAIN_DEPTH})"),
+                    ));
+                }
                 expr = Expr::new(ExprKind::Unary(UnaryOp::PostInc, Box::new(expr)), span);
             } else if self.eat(&TokKind::MinusMinus) {
+                chain += 1;
+                if chain > MAX_CHAIN_DEPTH {
+                    return Err(self.err(
+                        span,
+                        "X3000",
+                        format!("HLSL postfix chain exceeds maximum length ({MAX_CHAIN_DEPTH})"),
+                    ));
+                }
                 expr = Expr::new(ExprKind::Unary(UnaryOp::PostDec, Box::new(expr)), span);
             } else {
                 break;
@@ -2542,21 +2753,36 @@ pub(crate) fn eval_const_i64(expr: &Expr) -> Option<i64> {
 }
 
 pub(crate) fn eval_const_i64_with(expr: &Expr, const_ints: &BTreeMap<String, i64>) -> Option<i64> {
+    eval_const_i64_depth(expr, const_ints, 0)
+}
+
+fn eval_const_i64_depth(
+    expr: &Expr,
+    const_ints: &BTreeMap<String, i64>,
+    depth: usize,
+) -> Option<i64> {
+    if depth >= MAX_CONST_EVAL_DEPTH {
+        return None;
+    }
     match &expr.kind {
         ExprKind::IntLit(v) | ExprKind::Int64Lit(v) => Some(*v),
         ExprKind::UintLit(v) | ExprKind::Uint64Lit(v) => Some(*v as i64),
         ExprKind::BoolLit(b) => Some(i64::from(*b)),
         ExprKind::Ident(name) => const_ints.get(name).copied(),
-        ExprKind::Cast(_, inner) => eval_const_i64_with(inner, const_ints),
+        ExprKind::Cast(_, inner) => eval_const_i64_depth(inner, const_ints, depth + 1),
         ExprKind::Comma(exprs) => exprs
             .last()
-            .and_then(|e| eval_const_i64_with(e, const_ints)),
-        ExprKind::Unary(UnaryOp::Neg, a) => eval_const_i64_with(a, const_ints)?.checked_neg(),
-        ExprKind::Unary(UnaryOp::Pos, a) => eval_const_i64_with(a, const_ints),
-        ExprKind::Unary(UnaryOp::BitNot, a) => Some(!eval_const_i64_with(a, const_ints)?),
+            .and_then(|e| eval_const_i64_depth(e, const_ints, depth + 1)),
+        ExprKind::Unary(UnaryOp::Neg, a) => {
+            eval_const_i64_depth(a, const_ints, depth + 1)?.checked_neg()
+        }
+        ExprKind::Unary(UnaryOp::Pos, a) => eval_const_i64_depth(a, const_ints, depth + 1),
+        ExprKind::Unary(UnaryOp::BitNot, a) => {
+            Some(!eval_const_i64_depth(a, const_ints, depth + 1)?)
+        }
         ExprKind::Binary(op, a, b) => {
-            let l = eval_const_i64_with(a, const_ints)?;
-            let r = eval_const_i64_with(b, const_ints)?;
+            let l = eval_const_i64_depth(a, const_ints, depth + 1)?;
+            let r = eval_const_i64_depth(b, const_ints, depth + 1)?;
             match op {
                 BinaryOp::Add => Some(l.wrapping_add(r)),
                 BinaryOp::Sub => Some(l.wrapping_sub(r)),
@@ -2573,6 +2799,82 @@ pub(crate) fn eval_const_i64_with(expr: &Expr, const_ints: &BTreeMap<String, i64
         }
         _ => None,
     }
+}
+
+fn collect_struct_refs_from_ty<'a>(ty: &'a Ty, out: &mut Vec<&'a str>) {
+    let mut stack = vec![ty];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Ty::Struct(name) => out.push(name.as_str()),
+            Ty::Array(inner, _)
+            | Ty::PointStream(inner)
+            | Ty::LineStream(inner)
+            | Ty::TriangleStream(inner)
+            | Ty::InputPatch(inner, _)
+            | Ty::OutputPatch(inner, _) => stack.push(inner.as_ref()),
+            _ => {}
+        }
+    }
+}
+
+fn validate_no_cyclic_structs(
+    decls: &[TopDecl],
+    source_name: &str,
+) -> Result<(), HlslCompileError> {
+    let mut struct_map: BTreeMap<&str, (&StructDecl, Vec<&str>)> = BTreeMap::new();
+    for d in decls {
+        if let TopDecl::Struct(sd) = d {
+            let mut deps = Vec::new();
+            if let Some(ref parent) = sd.parent {
+                deps.push(parent.as_str());
+            }
+            for f in &sd.fields {
+                collect_struct_refs_from_ty(&f.ty, &mut deps);
+            }
+            struct_map.insert(sd.name.as_str(), (sd, deps));
+        }
+    }
+    // 0 = unvisited, 1 = visiting (on active stack), 2 = done
+    let mut color: BTreeMap<&str, u8> = BTreeMap::new();
+    for (&start, &(sd, _)) in &struct_map {
+        if color.get(start).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        let mut stack: Vec<(&str, usize)> = vec![(start, 0)];
+        color.insert(start, 1);
+        while let Some((node, edge_idx)) = stack.last_mut() {
+            let node_name = *node;
+            let next_edge = struct_map
+                .get(node_name)
+                .and_then(|(_, deps)| deps.get(*edge_idx).copied());
+            if let Some(dep) = next_edge {
+                *edge_idx += 1;
+                if !struct_map.contains_key(dep) {
+                    continue;
+                }
+                match color.get(dep).copied().unwrap_or(0) {
+                    1 => {
+                        return Err(HlslCompileError::new(
+                            source_name,
+                            sd.span.line,
+                            sd.span.col,
+                            "X3000",
+                            format!("cyclic struct definition involving `{dep}`"),
+                        ));
+                    }
+                    0 => {
+                        color.insert(dep, 1);
+                        stack.push((dep, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                color.insert(node_name, 2);
+                stack.pop();
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn parse_hlsl(

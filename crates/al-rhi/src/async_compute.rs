@@ -240,7 +240,12 @@ impl TimelineDependencyTracker {
                 ),
             ));
         }
-        let val = frame_index + 1;
+        let val = frame_index.checked_add(1).ok_or_else(|| {
+            AlError::invalid_input(
+                "rhi::async_compute",
+                "timeline semaphore frame_index overflowed u64::MAX",
+            )
+        })?;
         if val <= self.compute_timeline_value || val <= self.graphics_timeline_value {
             return Err(AlError::invalid_input(
                 "rhi::async_compute",

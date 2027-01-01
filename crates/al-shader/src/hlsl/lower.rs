@@ -598,21 +598,27 @@ impl<'a> Lowerer<'a> {
     }
 
     pub fn reg_count_for(&self, ty: &Ty) -> usize {
+        self.reg_count_for_depth(ty, 0)
+    }
+
+    fn reg_count_for_depth(&self, ty: &Ty, depth: usize) -> usize {
+        if depth >= 64 {
+            return 0;
+        }
         match ty {
             Ty::Scalar(ScalarTy::Void) => 0,
             Ty::Vec(s, n) if is_64bit_scalar(*s) && *n > 2 => 2,
             Ty::Scalar(_) | Ty::Vec(_, _) | Ty::SamplerState { .. } => 1,
             Ty::Mat { rows, .. } => usize::from(*rows),
             Ty::Struct(name) => self.structs.get(name).map_or(1, |st| {
-                st.fields
-                    .iter()
-                    .map(|f| {
-                        let base = self.reg_count_for(&f.ty);
-                        base * f.array_len.unwrap_or(1)
-                    })
-                    .sum()
+                st.fields.iter().fold(0usize, |acc, f| {
+                    let base = self.reg_count_for_depth(&f.ty, depth + 1);
+                    acc.saturating_add(base.saturating_mul(f.array_len.unwrap_or(1)))
+                })
             }),
-            Ty::Array(elem, len) => self.reg_count_for(elem) * (*len),
+            Ty::Array(elem, len) => self
+                .reg_count_for_depth(elem, depth + 1)
+                .saturating_mul(*len),
             other if other.is_handle_resource() => 1,
             _ => 0,
         }
@@ -631,9 +637,9 @@ impl<'a> Lowerer<'a> {
             Ty::Struct(name) => self.struct_layouts.get(name).map_or(4, |l| l.stride_bytes),
             Ty::Array(elem, len) => {
                 let es = self.byte_size_for(elem);
-                let ea = compute_scalar_align(elem, &self.struct_layouts);
-                let stride = (es + (ea - 1)) & !(ea - 1);
-                stride * (*len as u32)
+                let ea = compute_scalar_align(elem, &self.struct_layouts).max(1);
+                let stride = es.saturating_add(ea - 1) & !(ea - 1);
+                stride.saturating_mul(u32::try_from(*len).unwrap_or(u32::MAX))
             }
             _ => 4,
         }
