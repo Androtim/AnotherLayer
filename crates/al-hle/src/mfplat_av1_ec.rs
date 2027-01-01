@@ -26,13 +26,16 @@ pub(crate) fn floor_log2(x: u32) -> u32 {
 /// Computes `inverse_recenter(r, v)` (AV1 Spec Section 5.9.24).
 #[inline]
 pub(crate) fn inverse_recenter(r: i32, v: i32) -> i32 {
-    if v > 2 * r {
-        v
-    } else if (v & 1) != 0 {
-        r - ((v + 1) >> 1)
+    let r64 = i64::from(r);
+    let v64 = i64::from(v);
+    let out = if v64 > 2 * r64 {
+        v64
+    } else if (v64 & 1) != 0 {
+        r64 - ((v64 + 1) >> 1)
     } else {
-        r + (v >> 1)
-    }
+        r64 + (v64 >> 1)
+    };
+    out.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 /// MSB-first raw bitstream reader for OBU headers, Sequence Headers,
@@ -115,8 +118,14 @@ impl<'a> Av1BitReader<'a> {
     /// Reads `f(n)` as `u64` (for `leb128` or >32-bit fields).
     #[inline]
     pub(crate) fn read_bits_u64(&mut self, n: u32) -> Result<u64, i32> {
+        if n > 64 {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         if n <= 32 {
             return Ok(u64::from(self.read_bits(n)?));
+        }
+        if self.bits_remaining() < n as usize {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
         let hi = n - 32;
         let a = u64::from(self.read_bits(hi)?);
@@ -131,9 +140,12 @@ impl<'a> Av1BitReader<'a> {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
         let value = self.read_bits(n)? as i32;
+        if n == 32 {
+            return Ok(value);
+        }
         let sign_mask = 1i32 << (n - 1);
         if (value & sign_mask) != 0 {
-            Ok(value - (sign_mask << 1))
+            Ok(value.wrapping_sub(sign_mask.wrapping_shl(1)))
         } else {
             Ok(value)
         }
@@ -153,11 +165,14 @@ impl<'a> Av1BitReader<'a> {
             }
         }
         let value = self.read_bits(leading_zeros)?;
-        Ok(value + (1u32 << leading_zeros) - 1)
+        Ok(value.wrapping_add((1u32 << leading_zeros) - 1))
     }
 
     /// Reads unsigned little-endian byte-aligned integer `le(n)` (`n` in bytes).
     pub(crate) fn read_le(&mut self, n_bytes: usize) -> Result<u32, i32> {
+        if n_bytes > 4 {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         let mut t = 0u32;
         for i in 0..n_bytes {
             let b = self.read_bits(8)?;
@@ -172,13 +187,13 @@ impl<'a> Av1BitReader<'a> {
             return Ok(0);
         }
         let w = floor_log2(n) + 1;
-        let m = (1u32 << w) - n;
+        let m = ((1u64 << w) - u64::from(n)) as u32;
         let v = self.read_bits(w - 1)?;
         if v < m {
             return Ok(v);
         }
         let extra = self.read_bit()?;
-        Ok((v << 1) - m + extra)
+        Ok(((u64::from(v) << 1) - u64::from(m) + u64::from(extra)) as u32)
     }
 
     /// Reads `leb128()` unsigned integer from the current byte position (Section 4.10.5).
@@ -228,40 +243,55 @@ impl<'a> Av1BitReader<'a> {
         if pos > self.data.len() {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
-        self.bit_pos = pos * 8;
+        self.bit_pos = pos.checked_mul(8).ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         Ok(())
     }
 
     /// Decodes `decode_subexp(num_syms)` (AV1 Spec Section 5.9.24).
     pub(crate) fn decode_subexp(&mut self, num_syms: i32) -> Result<i32, i32> {
-        let mut i = 0i32;
-        let mut mk = 0i32;
-        let k = 3i32;
+        if num_syms <= 0 {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
+        let num_syms64 = i64::from(num_syms);
+        let mut i = 0u32;
+        let mut mk = 0i64;
+        let k = 3u32;
         loop {
             let b2 = if i != 0 { k + i - 1 } else { k };
-            let a = 1i32 << b2;
-            if num_syms <= mk + 3 * a {
-                let sub = self.read_ns((num_syms - mk) as u32)? as i32;
-                return Ok(sub + mk);
+            if b2 > 30 {
+                return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+            }
+            let a = 1i64 << b2;
+            if num_syms64 <= mk + 3 * a {
+                let rem = (num_syms64 - mk).max(1) as u32;
+                let sub = i64::from(self.read_ns(rem)?);
+                return Ok((sub + mk).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
             }
             let more = self.read_bit()?;
             if more != 0 {
                 i += 1;
                 mk += a;
             } else {
-                let sub = self.read_bits(b2 as u32)? as i32;
-                return Ok(sub + mk);
+                let sub = i64::from(self.read_bits(b2)?);
+                return Ok((sub + mk).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
             }
         }
     }
 
     /// Decodes `decode_unsigned_subexp_with_ref(mx, r)` (Section 5.9.24).
     pub(crate) fn decode_unsigned_subexp_with_ref(&mut self, mx: i32, r: i32) -> Result<i32, i32> {
+        if mx <= 0 {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         let v = self.decode_subexp(mx)?;
-        if (r << 1) <= mx {
+        let mx64 = i64::from(mx);
+        let r64 = i64::from(r);
+        if (r64 << 1) <= mx64 {
             Ok(inverse_recenter(r, v))
         } else {
-            Ok(mx - 1 - inverse_recenter(mx - 1 - r, v))
+            let ref_inv = (mx64 - 1 - r64).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let rec = i64::from(inverse_recenter(ref_inv, v));
+            Ok((mx64 - 1 - rec).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
         }
     }
 
@@ -272,8 +302,15 @@ impl<'a> Av1BitReader<'a> {
         high: i32,
         r: i32,
     ) -> Result<i32, i32> {
-        let x = self.decode_unsigned_subexp_with_ref(high - low, r - low)?;
-        Ok(x + low)
+        if high <= low {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
+        let mx = high
+            .checked_sub(low)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+        let rel_r = r.saturating_sub(low);
+        let x = self.decode_unsigned_subexp_with_ref(mx, rel_r)?;
+        Ok(x.saturating_add(low))
     }
 }
 
@@ -345,6 +382,10 @@ impl<'a> Av1SymbolDecoder<'a> {
     /// Renormalizes `symbol_range` and `symbol_value` after decoding a symbol.
     #[inline]
     fn renorm(&mut self) {
+        if self.symbol_range == 0 {
+            self.symbol_range = 1u32 << 15;
+            return;
+        }
         let bits = 15 - floor_log2(self.symbol_range);
         if bits == 0 {
             return;
@@ -354,16 +395,19 @@ impl<'a> Av1SymbolDecoder<'a> {
         let num_bits = bits.min(avail);
         let new_data = Self::read_raw_bits(self.data, &mut self.bit_pos, num_bits);
         let padded_data = new_data << (bits - num_bits);
-        self.symbol_value = padded_data ^ (((self.symbol_value + 1) << bits) - 1);
-        self.symbol_max_bits -= bits as i32;
+        self.symbol_value =
+            padded_data ^ ((self.symbol_value.wrapping_add(1).wrapping_shl(bits)).wrapping_sub(1));
+        self.symbol_max_bits = self.symbol_max_bits.saturating_sub(bits as i32);
     }
 
     /// Decodes a symbol using `cdf` of length `N + 1` (Section 8.2.5) and adapts
     /// `cdf` in place unless `disable_cdf_update` is true.
     #[inline]
     pub(crate) fn read_symbol(&mut self, cdf: &mut [u16]) -> usize {
+        if cdf.len() < 3 {
+            return 0;
+        }
         let n = cdf.len() - 1;
-        debug_assert!(n > 1);
         let symbol = self.read_symbol_core(cdf, n);
         if !self.disable_cdf_update {
             Self::update_cdf(cdf, n, symbol);
@@ -374,8 +418,10 @@ impl<'a> Av1SymbolDecoder<'a> {
     /// Decodes a symbol without updating `cdf` (used for uniform/fixed CDFs).
     #[inline]
     pub(crate) fn read_symbol_no_update(&mut self, cdf: &[u16]) -> usize {
+        if cdf.len() < 3 {
+            return 0;
+        }
         let n = cdf.len() - 1;
-        debug_assert!(n > 1);
         self.read_symbol_core(cdf, n)
     }
 
@@ -389,9 +435,9 @@ impl<'a> Av1SymbolDecoder<'a> {
         let mut symbol = 0usize;
         loop {
             prev = cur;
-            let f = (1u32 << 15) - u32::from(cdf[symbol]);
+            let f = (1u32 << 15).saturating_sub(u32::from(cdf[symbol]));
             cur = (sr8 * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT);
-            cur += EC_MIN_PROB * ((n - symbol - 1) as u32);
+            cur = cur.saturating_add(EC_MIN_PROB * ((n - symbol - 1) as u32));
             if sv >= cur {
                 break;
             }
@@ -405,8 +451,8 @@ impl<'a> Av1SymbolDecoder<'a> {
         // Fallback when loop ended at symbol == n-1 with cur computed normally:
         // Actually check exact spec condition: for symbol == n-1, cdf[n-1] == 32768,
         // so f == 0, cur == 0, and sv >= 0 always terminates above.
-        self.symbol_range = prev - cur;
-        self.symbol_value = sv - cur;
+        self.symbol_range = prev.saturating_sub(cur).max(1);
+        self.symbol_value = sv.saturating_sub(cur);
         self.renorm();
         symbol
     }
@@ -444,7 +490,7 @@ impl<'a> Av1SymbolDecoder<'a> {
     #[inline]
     pub(crate) fn read_literal(&mut self, n: u32) -> u32 {
         let mut x = 0u32;
-        for _ in 0..n {
+        for _ in 0..n.min(32) {
             x = (x << 1) | self.read_bool();
         }
         x
@@ -457,41 +503,59 @@ impl<'a> Av1SymbolDecoder<'a> {
             return 0;
         }
         let w = floor_log2(n) + 1;
-        let m = (1u32 << w) - n;
+        let m = ((1u64 << w) - u64::from(n)) as u32;
         let v = self.read_literal(w - 1);
         if v < m {
             return v;
         }
         let extra = self.read_bool();
-        (v << 1) - m + extra
+        ((u64::from(v) << 1) - u64::from(m) + u64::from(extra)) as u32
     }
 
     /// Decodes `decode_subexp_bool(num_syms, k)` (Section 5.11.49).
     pub(crate) fn decode_subexp_bool(&mut self, num_syms: i32, k: i32) -> i32 {
-        let mut i = 0i32;
-        let mut mk = 0i32;
+        if num_syms <= 0 {
+            return 0;
+        }
+        let num_syms64 = i64::from(num_syms);
+        let k_clamped = k.clamp(0, 28) as u32;
+        let mut i = 0u32;
+        let mut mk = 0i64;
         loop {
-            let b2 = if i != 0 { k + i - 1 } else { k };
-            let a = 1i32 << b2;
-            if num_syms <= mk + 3 * a {
-                return self.read_ns((num_syms - mk) as u32) as i32 + mk;
+            let b2 = if i != 0 { k_clamped + i - 1 } else { k_clamped };
+            if b2 > 30 {
+                return mk.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            }
+            let a = 1i64 << b2;
+            if num_syms64 <= mk + 3 * a {
+                let rem = (num_syms64 - mk).max(1) as u32;
+                let sub = i64::from(self.read_ns(rem));
+                return (sub + mk).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             }
             if self.read_bool() != 0 {
                 i += 1;
                 mk += a;
             } else {
-                return self.read_literal(b2 as u32) as i32 + mk;
+                let sub = i64::from(self.read_literal(b2));
+                return (sub + mk).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             }
         }
     }
 
     /// Decodes `decode_unsigned_subexp_with_ref_bool(mx, k, r)` (Section 5.11.49).
     pub(crate) fn decode_unsigned_subexp_with_ref_bool(&mut self, mx: i32, k: i32, r: i32) -> i32 {
+        if mx <= 0 {
+            return 0;
+        }
         let v = self.decode_subexp_bool(mx, k);
-        if (r << 1) <= mx {
+        let mx64 = i64::from(mx);
+        let r64 = i64::from(r);
+        if (r64 << 1) <= mx64 {
             inverse_recenter(r, v)
         } else {
-            mx - 1 - inverse_recenter(mx - 1 - r, v)
+            let ref_inv = (mx64 - 1 - r64).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let rec = i64::from(inverse_recenter(ref_inv, v));
+            (mx64 - 1 - rec).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
         }
     }
 
@@ -503,8 +567,13 @@ impl<'a> Av1SymbolDecoder<'a> {
         k: i32,
         r: i32,
     ) -> i32 {
-        let x = self.decode_unsigned_subexp_with_ref_bool(high - low, k, r - low);
-        x + low
+        if high <= low {
+            return low;
+        }
+        let mx = high.saturating_sub(low);
+        let rel_r = r.saturating_sub(low);
+        let x = self.decode_unsigned_subexp_with_ref_bool(mx, k, rel_r);
+        x.saturating_add(low)
     }
 
     /// Finalizes tile decoding and verifies basic termination bounds (Section 8.2.4).
@@ -514,5 +583,50 @@ impl<'a> Av1SymbolDecoder<'a> {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn entry848_av1_ec_bitreader_and_symbol_decoder_hardening() {
+        // inverse_recenter with extreme values must not overflow.
+        let _ = inverse_recenter(i32::MAX, i32::MAX);
+        let _ = inverse_recenter(i32::MIN, i32::MIN);
+        let _ = inverse_recenter(i32::MAX, i32::MIN);
+
+        let bytes = [0xAAu8; 32];
+        let mut br = Av1BitReader::new(&bytes);
+        // su(32) must not shift-overflow.
+        assert!(br.read_su(32).is_ok());
+        assert!(br.read_su(0).is_err());
+        assert!(br.read_su(33).is_err());
+        // read_le(>4) must return Err, not shift-overflow.
+        assert!(br.read_le(5).is_err());
+        assert!(br.read_bits_u64(65).is_err());
+        // read_ns(u32::MAX) must not shift-overflow 1u32 << 32.
+        let mut br_ns = Av1BitReader::new(&bytes);
+        assert!(br_ns.read_ns(u32::MAX).is_ok());
+        // Invalid subexp bounds must return Err, not panic.
+        assert!(br_ns.decode_subexp(0).is_err());
+        assert!(br_ns.decode_subexp(-5).is_err());
+        assert!(br_ns.decode_signed_subexp_with_ref(10, 10, 10).is_err());
+        assert!(br_ns
+            .decode_signed_subexp_with_ref(i32::MIN, i32::MAX, 0)
+            .is_err());
+
+        // Symbol decoder hardening: tiny/corrupt CDFs, huge literal count, huge ns(u32::MAX), extreme subexp.
+        let mut sd = Av1SymbolDecoder::new(&bytes, false);
+        assert_eq!(sd.read_symbol(&mut []), 0);
+        assert_eq!(sd.read_symbol(&mut [0u16; 2]), 0);
+        let mut corrupt_cdf = [u16::MAX, 1000, 0];
+        let _ = sd.read_symbol(&mut corrupt_cdf);
+        let _ = sd.read_literal(u32::MAX);
+        let _ = sd.read_ns(u32::MAX);
+        let _ = sd.decode_subexp_bool(0, -10);
+        let _ = sd.decode_subexp_bool(i32::MAX, 99);
+        let _ = sd.decode_signed_subexp_with_ref_bool(i32::MIN, i32::MAX, 3, i32::MAX);
     }
 }

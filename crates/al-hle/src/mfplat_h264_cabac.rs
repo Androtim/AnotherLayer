@@ -497,7 +497,10 @@ impl<'a> CabacDecoder<'a> {
         slice_qp_y: i32,
     ) -> Result<Self, i32> {
         let total_bits = data.len().saturating_mul(8);
-        let aligned_bit = (start_bit_pos + 7) & !7;
+        let aligned_bit = start_bit_pos
+            .checked_add(7)
+            .map(|v| v & !7)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         if aligned_bit >= total_bits {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
@@ -562,11 +565,11 @@ impl<'a> CabacDecoder<'a> {
         if self.bit_pos < self.total_bits {
             let byte = self.data[self.bit_pos >> 3];
             let shift = 7 - (self.bit_pos & 7);
-            self.bit_pos += 1;
+            self.bit_pos = self.bit_pos.saturating_add(1);
             Ok(u32::from((byte >> shift) & 1))
-        } else if self.bit_pos < self.total_bits + 24 {
+        } else if self.bit_pos < self.total_bits.saturating_add(24) {
             // Allow bounded zero-padding for the 9-bit lookahead at slice end.
-            self.bit_pos += 1;
+            self.bit_pos = self.bit_pos.saturating_add(1);
             Ok(0)
         } else {
             Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)
@@ -575,6 +578,9 @@ impl<'a> CabacDecoder<'a> {
 
     #[inline]
     fn renorm_d(&mut self) -> Result<(), i32> {
+        if self.cod_i_range == 0 {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         while self.cod_i_range < 256 {
             self.cod_i_range <<= 1;
             self.cod_i_offset = (self.cod_i_offset << 1) | self.read_bit()?;
@@ -585,27 +591,38 @@ impl<'a> CabacDecoder<'a> {
     /// Reads one context-modeled regular bin (`DecodeDecision`, ITU-T H.264 9.3.3.2.1).
     #[inline]
     pub fn decode_decision(&mut self, ctx_idx: usize) -> Result<u8, i32> {
+        if self.cod_i_range < 2 {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         let q_range_idx = ((self.cod_i_range >> 6) & 3) as usize;
         let ctx = if ctx_idx >= CTX_8X8_BASE {
-            &mut self.ctxs_8x8[ctx_idx - CTX_8X8_BASE]
+            self.ctxs_8x8
+                .get_mut(ctx_idx - CTX_8X8_BASE)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?
         } else {
-            &mut self.ctxs[ctx_idx]
+            self.ctxs
+                .get_mut(ctx_idx)
+                .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?
         };
         let state = (ctx.state & 63) as usize;
+        let mps = ctx.mps & 1;
         let range_lps = u32::from(RANGE_TAB_LPS[state][q_range_idx]);
-        self.cod_i_range = self.cod_i_range.saturating_sub(range_lps);
+        if self.cod_i_range < range_lps {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
+        self.cod_i_range -= range_lps;
 
         let bin = if self.cod_i_offset >= self.cod_i_range {
-            let b = 1 - ctx.mps;
+            let b = 1 - mps;
             self.cod_i_offset -= self.cod_i_range;
             self.cod_i_range = range_lps;
             if state == 0 {
-                ctx.mps = 1 - ctx.mps;
+                ctx.mps = 1 - mps;
             }
             ctx.state = TRANS_IDX_LPS[state];
             b
         } else {
-            let b = ctx.mps;
+            let b = mps;
             ctx.state = TRANS_IDX_MPS[state];
             b
         };
@@ -616,6 +633,9 @@ impl<'a> CabacDecoder<'a> {
     /// Reads one equiprobable bypass bin (`DecodeBypass`, ITU-T H.264 9.3.3.2.3).
     #[inline]
     pub fn decode_bypass(&mut self) -> Result<u8, i32> {
+        if self.cod_i_range == 0 {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         self.cod_i_offset = (self.cod_i_offset << 1) | self.read_bit()?;
         if self.cod_i_offset >= self.cod_i_range {
             self.cod_i_offset -= self.cod_i_range;
@@ -628,7 +648,10 @@ impl<'a> CabacDecoder<'a> {
     /// Reads one terminating bin (`DecodeTerminate`, ITU-T H.264 9.3.3.2.4).
     #[inline]
     pub fn decode_terminate(&mut self) -> Result<u8, i32> {
-        self.cod_i_range = self.cod_i_range.saturating_sub(2);
+        if self.cod_i_range < 2 {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
+        self.cod_i_range -= 2;
         if self.cod_i_offset >= self.cod_i_range {
             Ok(1)
         } else {
@@ -642,13 +665,22 @@ impl<'a> CabacDecoder<'a> {
     pub fn read_ipcm_and_reinit(&mut self, out: &mut [u8]) -> Result<(), i32> {
         // The arithmetic decoder has consumed 9 lookahead bits into codIOffset;
         // aligning the cursor to the next byte boundary lands on the first raw sample.
-        let mut byte_pos = (self.bit_pos + 7) >> 3;
-        if byte_pos + out.len() > self.data.len() {
+        let mut byte_pos = self
+            .bit_pos
+            .checked_add(7)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?
+            >> 3;
+        let end_byte = byte_pos
+            .checked_add(out.len())
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
+        if end_byte > self.data.len() {
             return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         }
-        out.copy_from_slice(&self.data[byte_pos..byte_pos + out.len()]);
-        byte_pos += out.len();
-        self.bit_pos = byte_pos * 8;
+        out.copy_from_slice(&self.data[byte_pos..end_byte]);
+        byte_pos = end_byte;
+        self.bit_pos = byte_pos
+            .checked_mul(8)
+            .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
         self.load_initial_offset()?;
         Ok(())
     }
@@ -1088,6 +1120,20 @@ impl<'a> CabacDecoder<'a> {
         start_idx: usize,
         max_num_coeff: usize,
     ) -> Result<(u8, bool), i32> {
+        let cat_max = match cat {
+            CabacBlockCat::ChromaDc => 4,
+            CabacBlockCat::LumaAc16x16 | CabacBlockCat::ChromaAc => 15,
+            CabacBlockCat::LumaDc16x16 | CabacBlockCat::Luma4x4 => 16,
+        };
+        if max_num_coeff == 0
+            || max_num_coeff > cat_max
+            || (cat != CabacBlockCat::ChromaDc
+                && !start_idx
+                    .checked_add(max_num_coeff)
+                    .is_some_and(|end| end <= 16))
+        {
+            return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        }
         let ci = cat as usize;
         let cbf_ctx = 85 + ci * 4 + usize::from(cond_a) + 2 * usize::from(cond_b);
         if self.decode_decision(cbf_ctx)? == 0 {
@@ -1181,7 +1227,9 @@ impl<'a> CabacDecoder<'a> {
                     coeffs[scan_pos] = level;
                 }
             } else {
-                let z_idx = start_idx + scan_pos;
+                let z_idx = start_idx
+                    .checked_add(scan_pos)
+                    .ok_or(MF_E_UNSUPPORTED_BYTESTREAM_TYPE)?;
                 if z_idx >= 16 {
                     return Err(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
                 }
@@ -1190,5 +1238,57 @@ impl<'a> CabacDecoder<'a> {
         }
 
         Ok((sig_count as u8, true))
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn entry848_h264_cabac_bounds_overflow_and_terminate_hardening() {
+        let data = [0xFFu8; 32];
+        assert!(CabacDecoder::new(&data, usize::MAX, true, 0, 26).is_err());
+
+        let mut dec = CabacDecoder::new(&data, 0, true, 0, 26).expect("init");
+        // Out-of-range ctx_idx in the gap [276..399) and >= 436 must return Err, never panic.
+        assert!(dec.decode_decision(276).is_err());
+        assert!(dec.decode_decision(398).is_err());
+        assert!(dec.decode_decision(436).is_err());
+        assert!(dec.decode_decision(usize::MAX).is_err());
+
+        // Invalid max_num_coeff and start_idx overflow must return Err, never panic.
+        let mut coeffs = [0i32; 16];
+        assert!(dec
+            .decode_residual_block(CabacBlockCat::Luma4x4, false, false, &mut coeffs, 0, 0)
+            .is_err());
+        assert!(dec
+            .decode_residual_block(CabacBlockCat::ChromaDc, false, false, &mut coeffs, 0, 5)
+            .is_err());
+        assert!(dec
+            .decode_residual_block(CabacBlockCat::Luma4x4, false, false, &mut coeffs, 0, 17)
+            .is_err());
+        assert!(dec
+            .decode_residual_block(
+                CabacBlockCat::Luma4x4,
+                false,
+                false,
+                &mut coeffs,
+                usize::MAX,
+                16,
+            )
+            .is_err());
+
+        // Repeated decode_terminate draining cod_i_range to < 2 must error cleanly without hanging.
+        let mut term_dec = CabacDecoder::new(&[0xFFu8; 64], 0, true, 0, 26).expect("init");
+        let mut saw_err = false;
+        for _ in 0..300 {
+            if term_dec.decode_terminate().is_err() {
+                saw_err = true;
+                break;
+            }
+        }
+        assert!(saw_err);
+        assert!(term_dec.decode_decision(0).is_err());
     }
 }

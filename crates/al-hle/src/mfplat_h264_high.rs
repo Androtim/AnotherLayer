@@ -98,20 +98,27 @@ impl ResolvedScalingMatrices {
                         3 => DEFAULT_4X4_INTER,
                         _ => sps_4x4[i - 1],
                     },
-                    RawScalingList::Custom8x8(_) => unreachable!(),
+                    RawScalingList::Custom8x8(_) => {
+                        if i < 3 {
+                            DEFAULT_4X4_INTRA
+                        } else {
+                            DEFAULT_4X4_INTER
+                        }
+                    }
                 };
             }
             for i in 0..2usize {
                 sps_8x8[i] = match &seq_lists[6 + i] {
                     RawScalingList::Custom8x8(arr) => *arr,
-                    RawScalingList::UseDefault | RawScalingList::Absent => {
+                    RawScalingList::UseDefault
+                    | RawScalingList::Absent
+                    | RawScalingList::Custom4x4(_) => {
                         if i == 0 {
                             DEFAULT_8X8_INTRA
                         } else {
                             DEFAULT_8X8_INTER
                         }
                     }
-                    RawScalingList::Custom4x4(_) => unreachable!(),
                 };
             }
         }
@@ -148,13 +155,19 @@ impl ResolvedScalingMatrices {
                         }
                         _ => eff_4x4[i - 1],
                     },
-                    RawScalingList::Custom8x8(_) => unreachable!(),
+                    RawScalingList::Custom8x8(_) => {
+                        if i < 3 {
+                            DEFAULT_4X4_INTRA
+                        } else {
+                            DEFAULT_4X4_INTER
+                        }
+                    }
                 };
             }
             for i in 0..2usize {
                 eff_8x8[i] = match &pic_lists[6 + i] {
                     RawScalingList::Custom8x8(arr) => *arr,
-                    RawScalingList::UseDefault => {
+                    RawScalingList::UseDefault | RawScalingList::Custom4x4(_) => {
                         if i == 0 {
                             DEFAULT_8X8_INTRA
                         } else {
@@ -170,7 +183,6 @@ impl ResolvedScalingMatrices {
                             DEFAULT_8X8_INTER
                         }
                     }
-                    RawScalingList::Custom4x4(_) => unreachable!(),
                 };
             }
         }
@@ -254,23 +266,36 @@ pub fn dequant_idct8x8_add(
     px: usize,
     py: usize,
 ) {
-    let qp_div6 = qp / 6;
-    let mut d = [0i32; 64];
+    let valid_dst = stride > 0
+        && py
+            .checked_add(7)
+            .and_then(|last_row| last_row.checked_mul(stride))
+            .and_then(|row_off| row_off.checked_add(px))
+            .and_then(|end| end.checked_add(8))
+            .is_some_and(|end| end <= plane.len());
+    if !valid_dst {
+        return;
+    }
+
+    let qp_clamped = qp.clamp(0, 51);
+    let qp_div6 = qp_clamped / 6;
+    let mut d = [0i64; 64];
     for idx in 0..64usize {
-        let val = coeffs[idx];
+        let val = i64::from(coeffs[idx]);
         if val == 0 {
             continue;
         }
-        let ls = level_scale[idx];
-        d[idx] = if qp >= 36 {
-            (val * ls) << (qp_div6 - 6)
+        let ls = i64::from(level_scale[idx]);
+        let prod = val.wrapping_mul(ls);
+        d[idx] = if qp_clamped >= 36 {
+            prod.wrapping_shl((qp_div6 - 6) as u32)
         } else {
-            (val * ls + (1 << (5 - qp_div6))) >> (6 - qp_div6)
+            prod.wrapping_add(1i64 << (5 - qp_div6)) >> (6 - qp_div6)
         };
     }
 
     // Horizontal 1D inverse transform (eq. 8-364..8-387).
-    let mut g = [0i32; 64];
+    let mut g = [0i64; 64];
     for i in 0..8usize {
         let base = i * 8;
         let d0 = d[base];
@@ -282,32 +307,32 @@ pub fn dequant_idct8x8_add(
         let d6 = d[base + 6];
         let d7 = d[base + 7];
 
-        let e0 = d0 + d4;
-        let e1 = -d3 + d5 - d7 - (d7 >> 1);
-        let e2 = d0 - d4;
-        let e3 = d1 + d7 - d3 - (d3 >> 1);
-        let e4 = (d2 >> 1) - d6;
-        let e5 = -d1 + d7 + d5 + (d5 >> 1);
-        let e6 = d2 + (d6 >> 1);
-        let e7 = d3 + d5 + d1 + (d1 >> 1);
+        let e0 = d0.wrapping_add(d4);
+        let e1 = d5.wrapping_sub(d3).wrapping_sub(d7).wrapping_sub(d7 >> 1);
+        let e2 = d0.wrapping_sub(d4);
+        let e3 = d1.wrapping_add(d7).wrapping_sub(d3).wrapping_sub(d3 >> 1);
+        let e4 = (d2 >> 1).wrapping_sub(d6);
+        let e5 = d7.wrapping_sub(d1).wrapping_add(d5).wrapping_add(d5 >> 1);
+        let e6 = d2.wrapping_add(d6 >> 1);
+        let e7 = d3.wrapping_add(d5).wrapping_add(d1).wrapping_add(d1 >> 1);
 
-        let f0 = e0 + e6;
-        let f1 = e1 + (e7 >> 2);
-        let f2 = e2 + e4;
-        let f3 = e3 + (e5 >> 2);
-        let f4 = e2 - e4;
-        let f5 = (e3 >> 2) - e5;
-        let f6 = e0 - e6;
-        let f7 = e7 - (e1 >> 2);
+        let f0 = e0.wrapping_add(e6);
+        let f1 = e1.wrapping_add(e7 >> 2);
+        let f2 = e2.wrapping_add(e4);
+        let f3 = e3.wrapping_add(e5 >> 2);
+        let f4 = e2.wrapping_sub(e4);
+        let f5 = (e3 >> 2).wrapping_sub(e5);
+        let f6 = e0.wrapping_sub(e6);
+        let f7 = e7.wrapping_sub(e1 >> 2);
 
-        g[base] = f0 + f7;
-        g[base + 1] = f2 + f5;
-        g[base + 2] = f4 + f3;
-        g[base + 3] = f6 + f1;
-        g[base + 4] = f6 - f1;
-        g[base + 5] = f4 - f3;
-        g[base + 6] = f2 - f5;
-        g[base + 7] = f0 - f7;
+        g[base] = f0.wrapping_add(f7);
+        g[base + 1] = f2.wrapping_add(f5);
+        g[base + 2] = f4.wrapping_add(f3);
+        g[base + 3] = f6.wrapping_add(f1);
+        g[base + 4] = f6.wrapping_sub(f1);
+        g[base + 5] = f4.wrapping_sub(f3);
+        g[base + 6] = f2.wrapping_sub(f5);
+        g[base + 7] = f0.wrapping_sub(f7);
     }
 
     // Vertical 1D inverse transform + round + add to prediction (eq. 8-388..8-412).
@@ -321,38 +346,38 @@ pub fn dequant_idct8x8_add(
         let g6 = g[48 + j];
         let g7 = g[56 + j];
 
-        let h0 = g0 + g4;
-        let h1 = -g3 + g5 - g7 - (g7 >> 1);
-        let h2 = g0 - g4;
-        let h3 = g1 + g7 - g3 - (g3 >> 1);
-        let h4 = (g2 >> 1) - g6;
-        let h5 = -g1 + g7 + g5 + (g5 >> 1);
-        let h6 = g2 + (g6 >> 1);
-        let h7 = g3 + g5 + g1 + (g1 >> 1);
+        let h0 = g0.wrapping_add(g4);
+        let h1 = g5.wrapping_sub(g3).wrapping_sub(g7).wrapping_sub(g7 >> 1);
+        let h2 = g0.wrapping_sub(g4);
+        let h3 = g1.wrapping_add(g7).wrapping_sub(g3).wrapping_sub(g3 >> 1);
+        let h4 = (g2 >> 1).wrapping_sub(g6);
+        let h5 = g7.wrapping_sub(g1).wrapping_add(g5).wrapping_add(g5 >> 1);
+        let h6 = g2.wrapping_add(g6 >> 1);
+        let h7 = g3.wrapping_add(g5).wrapping_add(g1).wrapping_add(g1 >> 1);
 
-        let k0 = h0 + h6;
-        let k1 = h1 + (h7 >> 2);
-        let k2 = h2 + h4;
-        let k3 = h3 + (h5 >> 2);
-        let k4 = h2 - h4;
-        let k5 = (h3 >> 2) - h5;
-        let k6 = h0 - h6;
-        let k7 = h7 - (h1 >> 2);
+        let k0 = h0.wrapping_add(h6);
+        let k1 = h1.wrapping_add(h7 >> 2);
+        let k2 = h2.wrapping_add(h4);
+        let k3 = h3.wrapping_add(h5 >> 2);
+        let k4 = h2.wrapping_sub(h4);
+        let k5 = (h3 >> 2).wrapping_sub(h5);
+        let k6 = h0.wrapping_sub(h6);
+        let k7 = h7.wrapping_sub(h1 >> 2);
 
         let m = [
-            k0 + k7,
-            k2 + k5,
-            k4 + k3,
-            k6 + k1,
-            k6 - k1,
-            k4 - k3,
-            k2 - k5,
-            k0 - k7,
+            k0.wrapping_add(k7),
+            k2.wrapping_add(k5),
+            k4.wrapping_add(k3),
+            k6.wrapping_add(k1),
+            k6.wrapping_sub(k1),
+            k4.wrapping_sub(k3),
+            k2.wrapping_sub(k5),
+            k0.wrapping_sub(k7),
         ];
         for (i, &mi) in m.iter().enumerate() {
-            let res = (mi + 32) >> 6;
+            let res = mi.wrapping_add(32) >> 6;
             let off = (py + i) * stride + (px + j);
-            plane[off] = (i32::from(plane[off]) + res).clamp(0, 255) as u8;
+            plane[off] = i64::from(plane[off]).saturating_add(res).clamp(0, 255) as u8;
         }
     }
 }
@@ -371,20 +396,48 @@ pub fn predict_intra_8x8(
     avail_tl: bool,
     avail_tr: bool,
 ) {
+    let valid_dst = stride > 0
+        && py
+            .checked_add(7)
+            .and_then(|last_row| last_row.checked_mul(stride))
+            .and_then(|row_off| row_off.checked_add(px))
+            .and_then(|end| end.checked_add(8))
+            .is_some_and(|end| end <= plane.len());
+    if !valid_dst {
+        return;
+    }
+
+    let avail_left = avail_left && px > 0;
+    let avail_top = avail_top && py > 0;
+    let avail_tl = avail_tl && px > 0 && py > 0;
+
     let mut raw_t = [128i32; 16];
     let mut raw_l = [128i32; 8];
     let raw_tl = if avail_tl {
-        i32::from(plane[(py - 1) * stride + (px - 1)])
+        plane
+            .get((py - 1) * stride + (px - 1))
+            .copied()
+            .map(i32::from)
+            .unwrap_or(128)
     } else {
         128
     };
     if avail_top {
+        let top_row = (py - 1) * stride;
         for x in 0..8usize {
-            raw_t[x] = i32::from(plane[(py - 1) * stride + px + x]);
+            raw_t[x] = plane
+                .get(top_row + px + x)
+                .copied()
+                .map(i32::from)
+                .unwrap_or(128);
         }
         if avail_tr {
             for x in 8..16usize {
-                raw_t[x] = i32::from(plane[(py - 1) * stride + px + x]);
+                raw_t[x] = plane
+                    .get(top_row + px + x)
+                    .copied()
+                    .map(i32::from)
+                    .unwrap_or(raw_t[7]);
             }
         } else {
             for x in 8..16usize {
@@ -394,7 +447,11 @@ pub fn predict_intra_8x8(
     }
     if avail_left {
         for y in 0..8usize {
-            raw_l[y] = i32::from(plane[(py + y) * stride + (px - 1)]);
+            raw_l[y] = plane
+                .get((py + y) * stride + (px - 1))
+                .copied()
+                .map(i32::from)
+                .unwrap_or(128);
         }
     }
 
@@ -600,5 +657,48 @@ pub fn predict_intra_8x8(
     for y in 0..8usize {
         let row_off = (py + y) * stride + px;
         plane[row_off..row_off + 8].copy_from_slice(&pred[y]);
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn entry848_h264_high_scaling_idct_and_intra8x8_hardening() {
+        // Mismatched scaling list variants must fall back cleanly instead of unreachable!().
+        let mismatched = [
+            RawScalingList::Custom8x8([16; 64]),
+            RawScalingList::Custom8x8([16; 64]),
+            RawScalingList::Custom8x8([16; 64]),
+            RawScalingList::Custom8x8([16; 64]),
+            RawScalingList::Custom8x8([16; 64]),
+            RawScalingList::Custom8x8([16; 64]),
+            RawScalingList::Custom4x4([16; 16]),
+            RawScalingList::Custom4x4([16; 16]),
+        ];
+        let resolved = ResolvedScalingMatrices::resolve(true, &mismatched, true, &mismatched);
+        assert!(resolved.level_scale_4x4[0][0][0] > 0);
+        assert!(resolved.level_scale_8x8[0][0][0] > 0);
+
+        // Extreme qp, extreme coefficients, and out-of-bounds plane coords must never panic.
+        let mut plane = vec![128u8; 64];
+        let extreme_coeffs = [i32::MIN; 64];
+        let max_coeffs = [i32::MAX; 64];
+        let scale = [i32::MAX; 64];
+        for qp in [i32::MIN, -100, 0, 35, 36, 51, 200, i32::MAX] {
+            dequant_idct8x8_add(&extreme_coeffs, qp, &scale, &mut plane, 8, 0, 0);
+            dequant_idct8x8_add(&max_coeffs, qp, &scale, &mut plane, 8, 0, 0);
+        }
+        dequant_idct8x8_add(&max_coeffs, 26, &scale, &mut plane, 0, 0, 0);
+        dequant_idct8x8_add(&max_coeffs, 26, &scale, &mut plane, 8, usize::MAX, 0);
+        dequant_idct8x8_add(&max_coeffs, 26, &scale, &mut plane, 8, 0, usize::MAX);
+
+        // predict_intra_8x8 with bogus availability flags at (0, 0) and OOB coords.
+        for mode in 0..=9u8 {
+            predict_intra_8x8(&mut plane, 8, 0, 0, mode, true, true, true, true);
+            predict_intra_8x8(&mut plane, 0, 0, 0, mode, true, true, true, true);
+            predict_intra_8x8(&mut plane, 8, 100, 100, mode, true, true, true, true);
+        }
     }
 }

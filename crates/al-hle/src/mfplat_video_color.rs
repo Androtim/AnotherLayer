@@ -264,7 +264,9 @@ impl VideoPixelFormat {
     /// Tightly packed default positive row stride in bytes for `width` pixels.
     #[must_use]
     pub fn default_stride(self, width: u32) -> u32 {
-        self.min_row_bytes(width).unwrap_or(0) as u32
+        self.min_row_bytes(width)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0)
     }
 
     /// Minimum buffer byte size for `width x height` given a signed primary row stride.
@@ -450,11 +452,15 @@ pub fn ycbcr_norm_to_rgb_norm(y: f64, cb: f64, cr: f64, matrix: YuvMatrix) -> (f
             y + 1.8814 * cb,
         ),
     };
-    (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0))
+    let clamp_unit = |v: f64| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+    (clamp_unit(r), clamp_unit(g), clamp_unit(b))
 }
 
 #[inline]
 fn srgb_to_linear_f64(c: f64) -> f64 {
+    if c.is_nan() {
+        return 0.0;
+    }
     let x = c.clamp(0.0, 1.0);
     if x <= 0.04045 {
         x / 12.92
@@ -1849,5 +1855,32 @@ mod tests {
             let fval = f32::from_bits(next_u64() as u32);
             let _ = f32_to_f16_bits(fval);
         }
+    }
+
+    #[test]
+    fn entry848_video_color_nan_inf_and_default_stride_overflow_hardening() {
+        // default_stride must return 0 on u32 overflow instead of silently truncating.
+        assert_eq!(VideoPixelFormat::Rgba16F.default_stride(0x4000_0001), 0);
+        assert_eq!(VideoPixelFormat::Abgr32.default_stride(u32::MAX), 0);
+        assert_eq!(VideoPixelFormat::P010.default_stride(0x8000_0001), 0);
+
+        // ycbcr_norm_to_rgb_norm and srgb_to_linear_f64 must never output NaN or Inf.
+        for matrix in [YuvMatrix::Bt601, YuvMatrix::Bt709, YuvMatrix::Bt2020] {
+            for (y, cb, cr) in [
+                (f64::NAN, 0.0, 0.0),
+                (0.5, f64::NAN, 0.0),
+                (0.5, 0.0, f64::NAN),
+                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY),
+                (f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY),
+            ] {
+                let (r, g, b) = ycbcr_norm_to_rgb_norm(y, cb, cr, matrix);
+                assert!(r.is_finite() && (0.0..=1.0).contains(&r));
+                assert!(g.is_finite() && (0.0..=1.0).contains(&g));
+                assert!(b.is_finite() && (0.0..=1.0).contains(&b));
+            }
+        }
+        assert_eq!(srgb_to_linear_f64(f64::NAN), 0.0);
+        assert_eq!(srgb_to_linear_f64(f64::INFINITY), 1.0);
+        assert_eq!(srgb_to_linear_f64(f64::NEG_INFINITY), 0.0);
     }
 }

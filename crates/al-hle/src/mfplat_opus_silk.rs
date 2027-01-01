@@ -174,6 +174,9 @@ impl SilkDecoder {
         out_pcm: &mut [f32],
     ) {
         let fs_khz = (bw.silk_sample_rate() / 1000) as usize;
+        if fs_khz == 0 || frame_samples_48k == 0 || frame_samples_48k > 2880 {
+            return;
+        }
         let is_wb = fs_khz == 16;
         let n_frames_20ms = if frame_samples_48k <= 960 {
             1
@@ -362,8 +365,18 @@ impl SilkDecoder {
                     // RFC 6716 Section 4.2.8: low-pass [0.25, 0.5, 0.25] + unfiltered delayed mid/side.
                     let m_lp = (m_prev + 2.0 * m_cur + m_next) * 0.25;
                     let s = s_cur + w0 * m_lp;
-                    pcm_internal[0][dst_base + i] = ((1.0 + w1) * m_cur + s).clamp(-1.0, 1.0);
-                    pcm_internal[1][dst_base + i] = ((1.0 - w1) * m_cur - s).clamp(-1.0, 1.0);
+                    let l_val = (1.0 + w1) * m_cur + s;
+                    let r_val = (1.0 - w1) * m_cur - s;
+                    pcm_internal[0][dst_base + i] = if l_val.is_finite() {
+                        l_val.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    pcm_internal[1][dst_base + i] = if r_val.is_finite() {
+                        r_val.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
                 }
                 if silk_frame_len >= 2 {
                     self.stereo_s_prev = [mid_pcm[silk_frame_len - 2], mid_pcm[silk_frame_len - 1]];
@@ -406,11 +419,13 @@ impl SilkDecoder {
             );
         }
 
-        // 6. Interleave output
-        for i in 0..frame_samples_48k {
+        // 6. Interleave output (bounded to out_pcm capacity)
+        let write_samples = frame_samples_48k.min(out_pcm.len() / out_ch);
+        for i in 0..write_samples {
             for c in 0..out_ch {
                 let src_c = c.min(enc_ch - 1);
-                out_pcm[i * out_ch + c] = up_ch[src_c][i];
+                let sample = up_ch[src_c][i];
+                out_pcm[i * out_ch + c] = if sample.is_finite() { sample } else { 0.0 };
             }
         }
     }
@@ -477,7 +492,7 @@ fn decode_indices(
 
     // Normalized LSF decoding (RFC 6716 Section 4.2.7.5, Tables 14-25)
     let cb1_idx = if is_wb { 2 } else { 0 } + usize::from(out.signal_type == TYPE_VOICED);
-    let i1 = ec.dec_icdf(SILK_NLSF_CB1_ICDF[cb1_idx], 8);
+    let i1 = ec.dec_icdf(SILK_NLSF_CB1_ICDF[cb1_idx], 8).min(31);
     let mut res_q8 = [0i32; MAX_LPC_ORDER];
     for c in 0..lpc_order {
         let tbl_idx = if is_wb {
@@ -515,13 +530,13 @@ fn decode_indices(
             } else {
                 i32::from(SILK_NLSF_PRED_B_NB_MB[c])
             };
-            (res_q10[c + 1] * w_q8) >> 8
+            ((i64::from(res_q10[c + 1]) * i64::from(w_q8)) >> 8) as i32
         } else {
             0
         };
         let i2 = res_q8[c];
         let step = ((((i2 << 10) - i2.signum() * 102) as i64) * qstep) >> 16;
-        res_q10[c] = pred + step as i32;
+        res_q10[c] = pred.saturating_add(step as i32);
     }
 
     let mut nlsf_q15 = [0i16; MAX_LPC_ORDER];
@@ -754,7 +769,11 @@ fn nlsf2a(nlsf_q15: &[i16], order: usize) -> [f32; MAX_LPC_ORDER] {
         }
     }
     for v in &mut a[..order] {
-        *v = v.clamp(-7.999, 7.999);
+        *v = if v.is_finite() {
+            v.clamp(-7.999, 7.999)
+        } else {
+            0.0
+        };
     }
     a
 }
@@ -939,7 +958,12 @@ fn reconstruct_channel(
                         pred += state.lpc_hist[i - k - 1] * a[k];
                     }
                 }
-                res[i] = inv_gain * (state.lpc_hist[i] - pred);
+                let rv = inv_gain * (state.lpc_hist[i] - pred);
+                res[i] = if rv.is_finite() {
+                    rv.clamp(-1e6, 1e6)
+                } else {
+                    0.0
+                };
             }
         }
 
@@ -947,10 +971,13 @@ fn reconstruct_channel(
             let cur = j + i;
             let e_raw = idx.pulses[sf_start + i];
             // Exact RFC 6716 Section 4.2.7.8.6 excitation reconstruction
-            let mut e_q23 = (e_raw << 8) - e_raw.signum() * 20 + offset_q23;
+            let mut e_q23 = e_raw
+                .wrapping_shl(8)
+                .saturating_sub(e_raw.signum() * 20)
+                .saturating_add(offset_q23);
             seed = seed.wrapping_mul(196_314_165).wrapping_add(907_633_515);
             if (seed & 0x8000_0000) != 0 {
-                e_q23 = -e_q23;
+                e_q23 = e_q23.wrapping_neg();
             }
             seed = seed.wrapping_add(e_raw as u32);
             let exc_raw = (e_q23 as f32) * (1.0 / 8_388_608.0);
@@ -964,7 +991,11 @@ fn reconstruct_channel(
                     }
                 }
             }
-            res[cur] = r;
+            res[cur] = if r.is_finite() {
+                r.clamp(-1e6, 1e6)
+            } else {
+                0.0
+            };
 
             // LPC all-pole synthesis filter (RFC 6716 Section 4.2.7.9.2)
             let mut lpc_pred = 0.0f32;
@@ -1006,6 +1037,7 @@ fn bessel_i0(x: f64) -> f64 {
 /// (NB: 0.538 ms = 25.824 samp, MB: 0.692 ms = 33.216 samp, WB: 0.706 ms = 33.888 samp @ 48 kHz)
 /// with seamless frame-to-frame history and unit DC gain per phase.
 fn resample_to_48k(input: &[f32], factor: usize, hist: &mut Vec<f32>, output: &mut [f32]) {
+    let factor = factor.clamp(1, 6);
     let taps_per_phase = RESAMPLER_HALF_TAPS * 2;
     let target_delay_48k = match factor {
         6 => 0.538 * 48.0 - 1.0, // RFC 6716 Table 54 NB aligned to 0-sample lag @ 48 kHz
@@ -1075,10 +1107,50 @@ fn resample_to_48k(input: &[f32], factor: usize, hist: &mut Vec<f32>, output: &m
                     acc += f64::from(work[n + t]) * c;
                 }
             }
-            output[out_idx] = acc as f32;
+            output[out_idx] = if acc.is_finite() { acc as f32 } else { 0.0 };
         }
     }
 
     let keep_start = work.len() - taps_per_phase;
     hist[..taps_per_phase].copy_from_slice(&work[keep_start..]);
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn entry848_opus_silk_bounds_resampler_and_finiteness_hardening() {
+        let mut dec = SilkDecoder::new(2);
+        let payload = [0xFFu8; 64];
+        // Oversized or zero frame_samples_48k and undersized out_pcm must never panic or OOM.
+        let mut tiny = [0.0f32; 4];
+        let mut ec = EcDec::new(&payload);
+        dec.decode_frame(&mut ec, OpusBandwidth::Wideband, 0, 2, 2, &mut tiny);
+        let mut ec = EcDec::new(&payload);
+        dec.decode_frame(
+            &mut ec,
+            OpusBandwidth::Wideband,
+            usize::MAX,
+            2,
+            2,
+            &mut tiny,
+        );
+        let mut ec = EcDec::new(&payload);
+        dec.decode_frame(&mut ec, OpusBandwidth::Wideband, 960, 2, 2, &mut tiny);
+        assert!(tiny.iter().all(|s| s.is_finite()));
+
+        // resample_to_48k with factor == 0 or factor > 6 must not divide by zero or OOB panic.
+        let mut hist = Vec::new();
+        let mut out = [0.0f32; 32];
+        resample_to_48k(
+            &[0.5, f32::NAN, f32::INFINITY, -0.5],
+            0,
+            &mut hist,
+            &mut out,
+        );
+        assert!(out.iter().all(|s| s.is_finite()));
+        resample_to_48k(&[0.5, -0.5, 0.25, -0.25], 99, &mut hist, &mut out);
+        assert!(out.iter().all(|s| s.is_finite()));
+    }
 }

@@ -186,7 +186,7 @@ impl<'a> HevcCabacDecoder<'a> {
         if self.bit_pos == 0 {
             self.byte_pos
         } else {
-            self.byte_pos + 1
+            self.byte_pos.saturating_add(1)
         }
     }
 
@@ -206,6 +206,10 @@ impl<'a> HevcCabacDecoder<'a> {
 
     #[inline]
     fn renorm_d(&mut self) {
+        if self.ivl_curr_range == 0 {
+            self.ivl_curr_range = 256;
+            return;
+        }
         while self.ivl_curr_range < 256 {
             self.ivl_curr_range <<= 1;
             self.ivl_offset = (self.ivl_offset << 1) | u32::from(self.read_bit());
@@ -222,23 +226,30 @@ impl<'a> HevcCabacDecoder<'a> {
         byte_pos: &mut usize,
         bit_pos: &mut u8,
     ) -> u8 {
+        let p_state = (state.p_state_idx & 63) as usize;
+        let mps = state.val_mps & 1;
+        *bit_pos &= 7;
         let q_range_idx = ((*range >> 6) & 3) as usize;
-        let ivl_lps_range = u32::from(RANGE_TAB_LPS[state.p_state_idx as usize][q_range_idx]);
-        *range -= ivl_lps_range;
+        let ivl_lps_range = u32::from(RANGE_TAB_LPS[p_state][q_range_idx]);
+        *range = (*range).saturating_sub(ivl_lps_range);
         let bin_val;
         if *offset >= *range {
-            bin_val = 1 - state.val_mps;
+            bin_val = 1 - mps;
             *offset -= *range;
             *range = ivl_lps_range;
-            if state.p_state_idx == 0 {
-                state.val_mps = 1 - state.val_mps;
+            if p_state == 0 {
+                state.val_mps = 1 - mps;
             }
-            state.p_state_idx = TRANS_IDX_LPS[state.p_state_idx as usize];
+            state.p_state_idx = TRANS_IDX_LPS[p_state];
         } else {
-            bin_val = state.val_mps;
-            state.p_state_idx = TRANS_IDX_MPS[state.p_state_idx as usize];
+            bin_val = mps;
+            state.p_state_idx = TRANS_IDX_MPS[p_state];
         }
         while *range < 256 {
+            if *range == 0 {
+                *range = 256;
+                break;
+            }
             *range <<= 1;
             let bit = if *byte_pos < data.len() {
                 let b = (data[*byte_pos] >> (7 - *bit_pos)) & 1;
@@ -290,7 +301,7 @@ impl<'a> HevcCabacDecoder<'a> {
     #[inline]
     pub fn decode_bypass_bins(&mut self, n: u32) -> u32 {
         let mut val = 0u32;
-        for _ in 0..n {
+        for _ in 0..n.min(32) {
             val = (val << 1) | u32::from(self.decode_bypass());
         }
         val
@@ -299,6 +310,9 @@ impl<'a> HevcCabacDecoder<'a> {
     /// Decodes a terminate bin (`DecodeTerminate`, Section 9.3.4.3.5).
     #[inline]
     pub fn decode_terminate(&mut self) -> u8 {
+        if self.ivl_curr_range <= 2 {
+            return 1;
+        }
         self.ivl_curr_range -= 2;
         if self.ivl_offset >= self.ivl_curr_range {
             1
@@ -393,12 +407,13 @@ impl<'a> HevcCabacDecoder<'a> {
         log2_trafo_size: u8,
         c_idx: usize,
     ) -> u32 {
-        let c_max = (u32::from(log2_trafo_size) << 1) - 1;
+        let log2_s = log2_trafo_size.clamp(2, 5);
+        let c_max = (u32::from(log2_s) << 1) - 1;
         let (ctx_offset, ctx_shift) = if c_idx == 0 {
-            let l = usize::from(log2_trafo_size);
+            let l = usize::from(log2_s);
             (3 * (l - 2) + ((l - 1) >> 2), (l + 1) >> 2)
         } else {
-            (15, usize::from(log2_trafo_size) - 2)
+            (15, usize::from(log2_s) - 2)
         };
         let mut bin_idx = 0u32;
         while bin_idx < c_max {
@@ -421,9 +436,9 @@ impl<'a> HevcCabacDecoder<'a> {
         if prefix <= 3 {
             prefix
         } else {
-            let count = (prefix >> 1) - 1;
+            let count = ((prefix >> 1) - 1).min(29);
             let suffix = self.decode_bypass_bins(count);
-            ((2 + (prefix & 1)) << count) + suffix
+            ((2 + (prefix & 1)).wrapping_shl(count)).wrapping_add(suffix)
         }
     }
 
@@ -433,7 +448,7 @@ impl<'a> HevcCabacDecoder<'a> {
         if max_num_merge_cand <= 1 {
             return 0;
         }
-        let c_max = max_num_merge_cand - 1;
+        let c_max = max_num_merge_cand.min(64) - 1;
         if self.decode_bin(|c| &mut c.merge_idx[0]) == 0 {
             return 0;
         }
@@ -453,7 +468,7 @@ impl<'a> HevcCabacDecoder<'a> {
         if num_ref_active <= 1 {
             return 0;
         }
-        let c_max = num_ref_active - 1;
+        let c_max = num_ref_active.min(64) - 1;
         let mut idx = 0usize;
         while idx < c_max {
             let b = if idx == 0 {
@@ -522,13 +537,14 @@ impl<'a> HevcCabacDecoder<'a> {
 
     /// Decodes `coeff_abs_level_remaining` using truncated Rice + EG(k) (Section 9.3.3.11).
     pub fn decode_coeff_abs_level_remaining(&mut self, c_rice_param: u32) -> i32 {
+        let c_rice_param = c_rice_param.min(4);
         let mut prefix = 0u32;
         while prefix < 32 && self.decode_bypass() == 1 {
             prefix += 1;
         }
         if prefix < 4 {
             let rem = self.decode_bypass_bins(c_rice_param);
-            ((prefix << c_rice_param) + rem) as i32
+            ((prefix << c_rice_param).wrapping_add(rem)) as i32
         } else {
             let eg_m = prefix - 4;
             let eg_k = c_rice_param + 1;
@@ -554,7 +570,7 @@ pub fn sig_coeff_ctx_idx(
         return if c_idx == 0 { 0 } else { 27 };
     }
     if log2_trafo_size == 2 {
-        let base = usize::from(CTX_IDX_MAP_4X4[(y_c << 2) + x_c]);
+        let base = usize::from(CTX_IDX_MAP_4X4[((y_c & 3) << 2) + (x_c & 3)]);
         return if c_idx == 0 { base } else { 27 + base };
     }
     let x_s = x_c >> 2;
@@ -608,5 +624,57 @@ pub fn sig_coeff_ctx_idx(
             sig_ctx += 12;
         }
         27 + sig_ctx
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn entry848_hevc_cabac_bounds_shift_and_terminate_hardening() {
+        let data = [0xFFu8; 64];
+        let mut dec = HevcCabacDecoder::new(&data, 0, 99, 999);
+        // Repeated decode_terminate must never underflow ivl_curr_range or hang.
+        for _ in 0..300 {
+            let _ = dec.decode_terminate();
+        }
+        // Extreme parameters to syntax helpers must never panic or hang.
+        let _ = dec.decode_bypass_bins(u32::MAX);
+        for log2_s in [0u8, 1, 2, 5, 6, 255] {
+            let _ = dec.decode_last_sig_coeff_prefix(true, log2_s, 0);
+            let _ = dec.decode_last_sig_coeff_prefix(false, log2_s, 1);
+        }
+        for pfx in [0u32, 3, 4, 9, 62, 66, u32::MAX] {
+            let _ = dec.decode_last_sig_coeff_suffix(pfx);
+        }
+        for rice in [0u32, 4, 31, 32, u32::MAX] {
+            let _ = dec.decode_coeff_abs_level_remaining(rice);
+        }
+        let _ = dec.decode_merge_idx(usize::MAX);
+        let _ = dec.decode_ref_idx(usize::MAX);
+
+        // Corrupt CabacState & zero range in decode_decision must not panic or hang.
+        let mut bad_state = CabacState {
+            p_state_idx: 255,
+            val_mps: 255,
+        };
+        let mut range = 0u32;
+        let mut offset = 0u32;
+        let mut bpos = 0usize;
+        let mut bitp = 255u8;
+        let _ = HevcCabacDecoder::decode_decision(
+            &mut bad_state,
+            &mut range,
+            &mut offset,
+            &data,
+            &mut bpos,
+            &mut bitp,
+        );
+        assert!(range >= 256);
+
+        // OOB coordinates for 4x4 sig_coeff_ctx_idx must not panic.
+        assert!(sig_coeff_ctx_idx(99, 99, 2, 0, 0, 0) < 42);
+        assert!(sig_coeff_ctx_idx(99, 99, 2, 1, 0, 0) < 42);
     }
 }

@@ -63,6 +63,9 @@ fn is_valid_slice_range<T>(ptr: *const T, count: usize) -> bool {
     let Some(bytes) = count.checked_mul(std::mem::size_of::<T>()) else {
         return false;
     };
+    if bytes > isize::MAX as usize {
+        return false;
+    }
     addr.checked_add(bytes)
         .is_some_and(|end| end <= D3D11_D2D_MAX_USER_ADDR)
 }
@@ -70,6 +73,9 @@ fn is_valid_slice_range<T>(ptr: *const T, count: usize) -> bool {
 fn add_ref_saturating(rc: &AtomicU32) -> u32 {
     let mut cur = rc.load(Ordering::Acquire);
     loop {
+        if cur == 0 {
+            return 0;
+        }
         let next = cur.saturating_add(1);
         match rc.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => return next,
@@ -450,7 +456,7 @@ unsafe fn d11_qi_impl(
             E_INVALIDARG
         };
     }
-    *ppv = ptr::null_mut();
+    ptr::write_unaligned(ppv, ptr::null_mut());
     let Some(obj) = valid_d11_obj(this) else {
         return E_INVALIDARG;
     };
@@ -459,8 +465,10 @@ unsafe fn d11_qi_impl(
     }
     let iid = ptr::read_unaligned(riid);
     if supports_d11_iid(&obj.payload, &iid) {
-        add_ref_saturating(&obj.ref_count);
-        *ppv = this.cast();
+        if add_ref_saturating(&obj.ref_count) == 0 {
+            return E_INVALIDARG;
+        }
+        ptr::write_unaligned(ppv, this.cast());
         return S_OK;
     }
 
@@ -499,7 +507,7 @@ unsafe fn d11_qi_impl(
     };
 
     if let Some(payload) = tear_off {
-        *ppv = alloc_d11_com(payload).cast();
+        ptr::write_unaligned(ppv, alloc_d11_com(payload).cast());
         return S_OK;
     }
     E_NOINTERFACE
@@ -513,33 +521,39 @@ unsafe fn d11_add_ref_impl(this: *mut D3d11D2dComObject) -> u32 {
 }
 
 unsafe fn d11_release_impl(this: *mut D3d11D2dComObject) -> u32 {
-    let Some(obj) = valid_d11_obj(this) else {
-        return 0;
-    };
-    let mut cur = obj.ref_count.load(Ordering::Acquire);
-    loop {
-        if cur == 0 {
+    let next = {
+        let Some(obj) = valid_d11_obj(this) else {
             return 0;
-        }
-        let next = cur - 1;
-        match obj
-            .ref_count
-            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => {
-                if next == 0 {
-                    live_d11_d2d_objects()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&(this as usize));
-                    ptr::write_unaligned(ptr::addr_of_mut!((*this).magic), 0);
-                    drop(Box::from_raw(this));
-                }
-                return next;
+        };
+        let mut cur = obj.ref_count.load(Ordering::Acquire);
+        loop {
+            if cur == 0 {
+                return 0;
             }
-            Err(observed) => cur = observed,
+            let next = cur - 1;
+            match obj.ref_count.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break next,
+                Err(observed) => cur = observed,
+            }
+        }
+    };
+    if next == 0 {
+        let removed = live_d11_d2d_objects()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(this as usize));
+        if removed {
+            let mut boxed = Box::from_raw(this);
+            boxed.magic = 0;
+            drop(boxed);
         }
     }
+    next
 }
 
 unsafe fn d11_stub_hr_impl(_this: *mut D3d11D2dComObject) -> i32 {
@@ -579,7 +593,7 @@ unsafe fn d3d11on12_create_wrapped_resource_impl(
             E_INVALIDARG
         };
     }
-    *pp_resource11 = ptr::null_mut();
+    ptr::write_unaligned(pp_resource11, ptr::null_mut());
     let Some(obj) = valid_d11_obj(this) else {
         return E_INVALIDARG;
     };
@@ -610,7 +624,7 @@ unsafe fn d3d11on12_create_wrapped_resource_impl(
         } else {
             return E_NOINTERFACE;
         };
-    *pp_resource11 = out_obj;
+    ptr::write_unaligned(pp_resource11, out_obj);
     shared
         .bridge
         .recorder_record_d11("ID3D11On12Device::CreateWrappedResource");
@@ -632,15 +646,15 @@ unsafe fn d3d11on12_release_wrapped_resources_impl(
     if count == 0 || !is_valid_slice_range(pp_resources, count) {
         return;
     }
-    let slice = std::slice::from_raw_parts(pp_resources, count);
     let mut pending = shared
         .pending
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for &res_ptr in slice {
+    for i in 0..count {
         if pending.transitions.len() >= MAX_PENDING_D2D_TRANSITIONS {
             break;
         }
+        let res_ptr = ptr::read_unaligned(pp_resources.add(i));
         if let Some(w_obj) = valid_d11_obj(res_ptr) {
             if let D3d11D2dPayload::D3d11WrappedResource(w) | D3d11D2dPayload::DxgiSurface(w) =
                 &w_obj.payload
@@ -704,7 +718,7 @@ unsafe fn d2d_factory_create_device_impl(
             E_INVALIDARG
         };
     }
-    *pp_d2d_device = ptr::null_mut();
+    ptr::write_unaligned(pp_d2d_device, ptr::null_mut());
     let Some(fac_obj) = valid_d11_obj(this) else {
         return E_INVALIDARG;
     };
@@ -720,7 +734,10 @@ unsafe fn d2d_factory_create_device_impl(
         | D3d11D2dPayload::D3d11Device(s) => Arc::clone(s),
         _ => return E_INVALIDARG,
     };
-    *pp_d2d_device = alloc_d11_com(D3d11D2dPayload::D2dDevice2(shared));
+    ptr::write_unaligned(
+        pp_d2d_device,
+        alloc_d11_com(D3d11D2dPayload::D2dDevice2(shared)),
+    );
     S_OK
 }
 
@@ -736,7 +753,7 @@ unsafe fn d2d_device_create_context_impl(
             E_INVALIDARG
         };
     }
-    *pp_context = ptr::null_mut();
+    ptr::write_unaligned(pp_context, ptr::null_mut());
     let Some(dev_obj) = valid_d11_obj(this) else {
         return E_INVALIDARG;
     };
@@ -748,7 +765,10 @@ unsafe fn d2d_device_create_context_impl(
         target_res_id: None,
         text_aa_mode: 2,
     }));
-    *pp_context = alloc_d11_com(D3d11D2dPayload::D2dDeviceContext2(state));
+    ptr::write_unaligned(
+        pp_context,
+        alloc_d11_com(D3d11D2dPayload::D2dDeviceContext2(state)),
+    );
     S_OK
 }
 
@@ -765,7 +785,7 @@ unsafe fn d2d_dc_create_solid_color_brush_impl(
             E_INVALIDARG
         };
     }
-    *pp_brush = ptr::null_mut();
+    ptr::write_unaligned(pp_brush, ptr::null_mut());
     let Some(dc_obj) = valid_d11_obj(this) else {
         return E_INVALIDARG;
     };
@@ -779,9 +799,12 @@ unsafe fn d2d_dc_create_solid_color_brush_impl(
     } else {
         return E_INVALIDARG;
     };
-    *pp_brush = alloc_d11_com(D3d11D2dPayload::D2dSolidColorBrush(Arc::new(Mutex::new(
-        col,
-    ))));
+    ptr::write_unaligned(
+        pp_brush,
+        alloc_d11_com(D3d11D2dPayload::D2dSolidColorBrush(Arc::new(Mutex::new(
+            col,
+        )))),
+    );
     S_OK
 }
 
@@ -798,7 +821,7 @@ unsafe fn d2d_dc_create_bitmap_from_dxgi_surface_impl(
             E_INVALIDARG
         };
     }
-    *pp_bitmap = ptr::null_mut();
+    ptr::write_unaligned(pp_bitmap, ptr::null_mut());
     let Some(dc_obj) = valid_d11_obj(this) else {
         return E_INVALIDARG;
     };
@@ -812,9 +835,12 @@ unsafe fn d2d_dc_create_bitmap_from_dxgi_surface_impl(
         D3d11D2dPayload::DxgiSurface(w) | D3d11D2dPayload::D3d11WrappedResource(w) => w.res_id,
         _ => return E_INVALIDARG,
     };
-    *pp_bitmap = alloc_d11_com(D3d11D2dPayload::D2dBitmap1(Arc::new(D2dBitmapState {
-        res_id,
-    })));
+    ptr::write_unaligned(
+        pp_bitmap,
+        alloc_d11_com(D3d11D2dPayload::D2dBitmap1(Arc::new(D2dBitmapState {
+            res_id,
+        }))),
+    );
     S_OK
 }
 
@@ -910,8 +936,11 @@ unsafe fn d2d_dc_draw_text_impl(
     let (Some(shared), Some(res_id)) = (shared, target_id) else {
         return;
     };
-    let u16_slice = std::slice::from_raw_parts(string_ptr, clamped_len);
-    let text = String::from_utf16_lossy(u16_slice);
+    let mut u16_buf = Vec::with_capacity(clamped_len);
+    for i in 0..clamped_len {
+        u16_buf.push(ptr::read_unaligned(string_ptr.add(i)));
+    }
+    let text = String::from_utf16_lossy(&u16_buf);
     let rect = ptr::read_unaligned(layout_rect);
     let brush_color = valid_d11_obj(default_fill_brush)
         .and_then(|b| match &b.payload {
@@ -950,7 +979,10 @@ unsafe fn d2d_dc_end_draw_impl(
     tag1: *mut u64,
     tag2: *mut u64,
 ) -> i32 {
-    if valid_d11_obj(this).is_none() {
+    let Some(dc_obj) = valid_d11_obj(this) else {
+        return E_INVALIDARG;
+    };
+    if !matches!(dc_obj.payload, D3d11D2dPayload::D2dDeviceContext2(_)) {
         return E_INVALIDARG;
     }
     if !tag1.is_null() {
@@ -987,24 +1019,27 @@ unsafe fn dwrite_create_text_format_impl(
             E_INVALIDARG
         };
     }
-    *pp_text_format = ptr::null_mut();
+    ptr::write_unaligned(pp_text_format, ptr::null_mut());
     let Some(fac_obj) = valid_d11_obj(this) else {
         return E_INVALIDARG;
     };
     if !matches!(fac_obj.payload, D3d11D2dPayload::DWriteFactory) {
         return E_INVALIDARG;
     }
-    *pp_text_format = alloc_d11_com(D3d11D2dPayload::DWriteTextFormat(Arc::new(Mutex::new(
-        TextFormatState {
-            font_size: if font_size.is_finite() && font_size > 1.0 {
-                font_size.min(512.0)
-            } else {
-                16.0
+    ptr::write_unaligned(
+        pp_text_format,
+        alloc_d11_com(D3d11D2dPayload::DWriteTextFormat(Arc::new(Mutex::new(
+            TextFormatState {
+                font_size: if font_size.is_finite() && font_size > 1.0 {
+                    font_size.min(512.0)
+                } else {
+                    16.0
+                },
+                text_align: 0,
+                para_align: 0,
             },
-            text_align: 0,
-            para_align: 0,
-        },
-    ))));
+        )))),
+    );
     S_OK
 }
 
@@ -1115,13 +1150,13 @@ unsafe fn d3d11on12_create_device_core(
         if !is_valid_mut_ptr(pp_device) {
             return E_POINTER;
         }
-        *pp_device = ptr::null_mut();
+        ptr::write_unaligned(pp_device, ptr::null_mut());
     }
     if !pp_immediate_context.is_null() {
         if !is_valid_mut_ptr(pp_immediate_context) {
             return E_POINTER;
         }
-        *pp_immediate_context = ptr::null_mut();
+        ptr::write_unaligned(pp_immediate_context, ptr::null_mut());
     }
     if !p_chosen_feature_level.is_null() && !is_valid_mut_ptr(p_chosen_feature_level) {
         return E_POINTER;
@@ -1140,11 +1175,16 @@ unsafe fn d3d11on12_create_device_core(
         pending: Mutex::new(PendingD2dOps::default()),
     });
     if !pp_device.is_null() {
-        *pp_device = alloc_d11_com(D3d11D2dPayload::D3d11Device(Arc::clone(&shared)));
+        ptr::write_unaligned(
+            pp_device,
+            alloc_d11_com(D3d11D2dPayload::D3d11Device(Arc::clone(&shared))),
+        );
     }
     if !pp_immediate_context.is_null() {
-        *pp_immediate_context =
-            alloc_d11_com(D3d11D2dPayload::D3d11DeviceContext(Arc::clone(&shared)));
+        ptr::write_unaligned(
+            pp_immediate_context,
+            alloc_d11_com(D3d11D2dPayload::D3d11DeviceContext(Arc::clone(&shared))),
+        );
     }
     if !p_chosen_feature_level.is_null() {
         ptr::write_unaligned(p_chosen_feature_level, D3D_FEATURE_LEVEL_11_1);
@@ -1168,7 +1208,7 @@ unsafe fn d2d1_create_factory_core(
             E_INVALIDARG
         };
     }
-    *pp_factory = ptr::null_mut();
+    ptr::write_unaligned(pp_factory, ptr::null_mut());
     if !riid.is_null() {
         if !is_valid_ptr(riid) {
             return E_INVALIDARG;
@@ -1178,7 +1218,7 @@ unsafe fn d2d1_create_factory_core(
             return E_NOINTERFACE;
         }
     }
-    *pp_factory = alloc_d11_com(D3d11D2dPayload::D2dFactory3);
+    ptr::write_unaligned(pp_factory, alloc_d11_com(D3d11D2dPayload::D2dFactory3));
     S_OK
 }
 
@@ -1223,7 +1263,7 @@ unsafe fn dwrite_create_factory_core(
             E_INVALIDARG
         };
     }
-    *pp_factory = ptr::null_mut();
+    ptr::write_unaligned(pp_factory, ptr::null_mut());
     if !riid.is_null() {
         if !is_valid_ptr(riid) {
             return E_INVALIDARG;
@@ -1233,7 +1273,7 @@ unsafe fn dwrite_create_factory_core(
             return E_NOINTERFACE;
         }
     }
-    *pp_factory = alloc_d11_com(D3d11D2dPayload::DWriteFactory);
+    ptr::write_unaligned(pp_factory, alloc_d11_com(D3d11D2dPayload::DWriteFactory));
     S_OK
 }
 
@@ -1636,7 +1676,7 @@ unsafe fn dxgi_on12_get_parent_impl(
             E_INVALIDARG
         };
     }
-    *pp_parent = ptr::null_mut();
+    ptr::write_unaligned(pp_parent, ptr::null_mut());
     let Some(obj) = valid_d11_obj(this) else {
         return E_INVALIDARG;
     };
@@ -1655,7 +1695,7 @@ unsafe fn dxgi_on12_get_parent_impl(
         || iid == crate::d3d12_com::IID_IDXGI_ADAPTER3
         || iid == crate::d3d12_com::IID_IDXGI_ADAPTER4
     {
-        *pp_parent = shared.bridge.alloc_dxgi_adapter(1).cast();
+        ptr::write_unaligned(pp_parent, shared.bridge.alloc_dxgi_adapter(1).cast());
         return S_OK;
     }
     E_NOINTERFACE
@@ -1672,14 +1712,14 @@ unsafe fn dxgi_on12_get_adapter_impl(
             E_INVALIDARG
         };
     }
-    *pp_adapter = ptr::null_mut();
+    ptr::write_unaligned(pp_adapter, ptr::null_mut());
     let Some(obj) = valid_d11_obj(this) else {
         return E_INVALIDARG;
     };
     let D3d11D2dPayload::DxgiDevice(ref shared) = obj.payload else {
         return E_INVALIDARG;
     };
-    *pp_adapter = shared.bridge.alloc_dxgi_adapter(1).cast();
+    ptr::write_unaligned(pp_adapter, shared.bridge.alloc_dxgi_adapter(1).cast());
     S_OK
 }
 
