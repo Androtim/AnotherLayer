@@ -278,6 +278,8 @@ pub fn probe_display_capabilities(vk_dev: Option<&VulkanDevice>) -> DisplayProbe
 
 /// Maximum ST.2084 HDR10 luminance supported by SMPTE ST 2084 / `VK_EXT_hdr_metadata` (nits).
 pub const HDR10_MAX_LUMINANCE_NITS: f32 = 10_000.0;
+/// Maximum backbuffer count allowed for `SwapchainBridge` (matches DXGI `DXGI_MAX_SWAP_CHAIN_BUFFERS`).
+pub const MAX_SWAPCHAIN_IMAGE_COUNT: u32 = 16;
 /// Fallback peak HDR luminance used when a caller supplies NaN, Inf, or non-positive values.
 pub const DEFAULT_HDR10_MAX_LUMINANCE_NITS: f32 = 1_000.0;
 /// Standard SDR reference luminance in nits.
@@ -597,11 +599,11 @@ impl SwapchainBridge {
         capabilities: SwapchainCapabilities,
         recorder: Option<&FlightRecorder>,
     ) -> Result<Self, AlError> {
-        if config.image_count < 2 {
+        if !(2..=MAX_SWAPCHAIN_IMAGE_COUNT).contains(&config.image_count) {
             return Err(AlError::invalid_input(
                 "rhi::swapchain",
                 format!(
-                    "swapchain image_count must be >= 2, got {}",
+                    "swapchain image_count must be in 2..={MAX_SWAPCHAIN_IMAGE_COUNT}, got {}",
                     config.image_count
                 ),
             ));
@@ -689,7 +691,7 @@ impl SwapchainBridge {
         debug_assert!(self.backbuffers.is_empty());
         for idx in 0..self.config.image_count {
             let handle_id = self.next_handle_id;
-            self.next_handle_id += 1;
+            self.next_handle_id = self.next_handle_id.saturating_add(1);
             self.backbuffers.push(SwapchainBackbufferView {
                 index: idx,
                 handle_id,
@@ -856,7 +858,7 @@ impl SwapchainBridge {
 
         self.config.width = new_width;
         self.config.height = new_height;
-        self.generation += 1;
+        self.generation = self.generation.saturating_add(1);
         self.resize_count = self.resize_count.saturating_add(1);
 
         // Step 3: Handle 0x0 minimized windows cleanly or recreate backbuffers.

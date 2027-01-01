@@ -8523,6 +8523,10 @@ pub(crate) const MK_SHIFT: u32 = 0x4;
 pub(crate) const MK_CONTROL: u32 = 0x8;
 pub(crate) const MK_MBUTTON: u32 = 0x10;
 
+/// Upper bound on queued Win32 mouse messages retained by [`MouseState`] when
+/// a guest window stops polling, preventing unbounded heap growth under pointer floods.
+pub const MAX_PENDING_MOUSE_EVENTS: usize = 4096;
+
 /// Turns Wayland and X11/XCB pointer events into Win32 mouse messages `(message, wParam, x, y)`.
 #[derive(Debug, Default)]
 pub struct MouseState {
@@ -8540,6 +8544,18 @@ pub struct MouseState {
 
 impl MouseState {
     fn push(&mut self, message: u32, wparam: u32) {
+        if self.pending.len() >= MAX_PENDING_MOUSE_EVENTS {
+            // Coalesce consecutive WM_MOUSEMOVE events at the tail; otherwise drop oldest.
+            if message == 0x0200 {
+                if let Some(last) = self.pending.last_mut() {
+                    if last.0 == 0x0200 {
+                        *last = (message, wparam, self.x, self.y);
+                        return;
+                    }
+                }
+            }
+            self.pending.remove(0);
+        }
         self.pending.push((message, wparam, self.x, self.y));
     }
 
@@ -8592,8 +8608,7 @@ impl MouseState {
     /// `x` / `y` are `wl_fixed_t` (24.8) surface coordinates.
     #[cfg(any(target_os = "linux", test))]
     fn motion(&mut self, x: i32, y: i32) {
-        self.x = x >> 8;
-        self.y = y >> 8;
+        self.set_position_px(x >> 8, y >> 8);
         self.push(0x0200, self.buttons); // WM_MOUSEMOVE
     }
 

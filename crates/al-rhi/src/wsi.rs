@@ -369,9 +369,19 @@ impl WsiSurfaceController {
     #[must_use]
     pub const fn physical_pixel_extent(&self) -> (u32, u32) {
         if matches!(self.platform, WsiPlatform::LinuxWayland) {
-            let pw = ((self.committed_width as u64 * self.scale_milli as u64) + 500) / 1000;
-            let ph = ((self.committed_height as u64 * self.scale_milli as u64) + 500) / 1000;
-            (pw as u32, ph as u32)
+            let pw = ((self.committed_width as u128 * self.scale_milli as u128) + 500) / 1000;
+            let ph = ((self.committed_height as u128 * self.scale_milli as u128) + 500) / 1000;
+            let pw_clamped = if pw > u32::MAX as u128 {
+                u32::MAX
+            } else {
+                pw as u32
+            };
+            let ph_clamped = if ph > u32::MAX as u128 {
+                u32::MAX
+            } else {
+                ph as u32
+            };
+            (pw_clamped, ph_clamped)
         } else {
             (self.committed_width, self.committed_height)
         }
@@ -385,10 +395,16 @@ impl WsiSurfaceController {
     /// Queues a window-system configure/resize event (Wayland `xdg_surface.configure` or
     /// X11 `ConfigureNotify`), coalescing intermediate drag sizes before frame commit.
     pub fn queue_resize(&mut self, width: u32, height: u32, scale_milli: u32) -> WsiResizeAction {
+        let prev_scale = self.scale_milli;
         if scale_milli > 0 {
             self.scale_milli = scale_milli;
         }
-        if width == self.committed_width && height == self.committed_height {
+        let scale_changed_on_wayland =
+            matches!(self.platform, WsiPlatform::LinuxWayland) && self.scale_milli != prev_scale;
+        if width == self.committed_width
+            && height == self.committed_height
+            && !scale_changed_on_wayland
+        {
             self.pending_width = None;
             self.pending_height = None;
             return WsiResizeAction::NoChange;

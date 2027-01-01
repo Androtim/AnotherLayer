@@ -460,8 +460,7 @@ impl D2d1Matrix3x2F {
 
     #[must_use]
     pub fn is_invertible(&self) -> bool {
-        let det = self.determinant();
-        det.is_finite() && det.abs() > 1e-12
+        self.invert().is_some()
     }
 
     #[must_use]
@@ -695,15 +694,21 @@ const MAX_VALID_GUEST_PTR: usize = 0x0000_7FFF_FFFF_FFFF;
 const MAX_VALID_GUEST_PTR: usize = usize::MAX;
 
 #[inline]
-fn is_valid_ptr<T>(ptr: *const T) -> bool {
-    let addr = ptr as usize;
+fn is_valid_guest_range(addr: usize, len: usize) -> bool {
     (MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr)
+        && addr
+            .checked_add(len)
+            .is_some_and(|end| end <= MAX_VALID_GUEST_PTR)
+}
+
+#[inline]
+fn is_valid_ptr<T>(ptr: *const T) -> bool {
+    is_valid_guest_range(ptr as usize, std::mem::size_of::<T>())
 }
 
 #[inline]
 fn is_valid_mut_ptr<T>(ptr: *mut T) -> bool {
-    let addr = ptr as usize;
-    (MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr)
+    is_valid_guest_range(ptr as usize, std::mem::size_of::<T>())
 }
 
 fn resolve_pixel_format(
@@ -751,6 +756,9 @@ fn checked_surface_len(width: u32, height: u32) -> Option<usize> {
 
 #[inline]
 fn f32_to_u8(v: f32) -> u8 {
+    if !v.is_finite() {
+        return 0;
+    }
     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
@@ -914,6 +922,9 @@ impl PixelSurface {
     }
 
     fn blend_pixel_premul(&mut self, x: u32, y: u32, spr: f32, spg: f32, spb: f32, sa: f32) {
+        if !sa.is_finite() || !spr.is_finite() || !spg.is_finite() || !spb.is_finite() {
+            return;
+        }
         let sa = sa.clamp(0.0, 1.0);
         if sa <= 0.0 {
             return;
@@ -932,6 +943,9 @@ impl PixelSurface {
 
     #[inline]
     fn blend_pixel_premul_cov(&mut self, x: u32, y: u32, premul: [f32; 4], cov: f32) {
+        if !cov.is_finite() {
+            return;
+        }
         let c = cov.clamp(0.0, 1.0);
         if c <= 0.0 {
             return;
@@ -1074,7 +1088,13 @@ impl PixelSurface {
         }
         let dst_stride = self.stride();
         let rows = (rect.bottom - rect.top) as usize;
-        if rows.checked_mul(pitch as usize).is_none() {
+        let Some(total_span) = (rows - 1)
+            .checked_mul(pitch as usize)
+            .and_then(|v| v.checked_add(row_bytes))
+        else {
+            return E_INVALIDARG;
+        };
+        if !is_valid_guest_range(src_data as usize, total_span) {
             return E_INVALIDARG;
         }
         for row in 0..rows {

@@ -26,6 +26,10 @@ pub(crate) mod keystrokes;
 
 const XINPUT_DLL: &str = "xinput1_4.dll";
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
+#[cfg(target_arch = "x86_64")]
+const MAX_VALID_GUEST_PTR: usize = 0x0000_7FFF_FFFF_FFFF;
+#[cfg(not(target_arch = "x86_64"))]
+const MAX_VALID_GUEST_PTR: usize = usize::MAX;
 const MAX_QUEUED_KEYSTROKES_PER_SLOT: usize = 64;
 
 /// Maximum virtual controller slots supported by XInput (`0..4`).
@@ -239,13 +243,21 @@ const _: () = assert!(std::mem::size_of::<XINPUT_BATTERY_INFORMATION>() == 2);
 const _: () = assert!(std::mem::size_of::<XINPUT_KEYSTROKE>() == 8);
 
 #[inline]
+fn is_valid_guest_range(addr: usize, len: usize) -> bool {
+    (MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr)
+        && addr
+            .checked_add(len)
+            .is_some_and(|end| end <= MAX_VALID_GUEST_PTR)
+}
+
+#[inline]
 fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
-    !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
+    is_valid_guest_range(ptr as usize, std::mem::size_of::<T>())
 }
 
 #[inline]
 fn is_valid_guest_mut_ptr<T>(ptr: *mut T) -> bool {
-    !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
+    is_valid_guest_range(ptr as usize, std::mem::size_of::<T>())
 }
 
 #[inline]
@@ -1350,6 +1362,13 @@ unsafe fn write_audio_id_out(p_id: *mut u16, p_count: *mut u32, configured: Opti
         return true;
     }
     if avail < needed {
+        return false;
+    }
+    let byte_len = match units.len().checked_mul(std::mem::size_of::<u16>()) {
+        Some(n) => n,
+        None => return false,
+    };
+    if !is_valid_guest_range(p_id as usize, byte_len) {
         return false;
     }
     for (i, &unit) in units.iter().enumerate() {

@@ -1308,8 +1308,9 @@ pub fn parse_flac(bytes: &[u8]) -> Result<ParsedFlac, i32> {
     } else {
         running_samples
     };
-    let duration_100ns =
-        ((u128::from(total_samples) * 10_000_000u128) / u128::from(info.sample_rate)) as u64;
+    let duration_100ns = ((u128::from(total_samples) * 10_000_000u128)
+        / u128::from(info.sample_rate))
+    .min(u128::from(u64::MAX)) as u64;
 
     Ok(ParsedFlac {
         info,
@@ -1433,8 +1434,9 @@ fn parse_ogg_flac_stream(
     } else {
         running_samples
     };
-    let duration_100ns =
-        ((u128::from(total_samples) * 10_000_000u128) / u128::from(info.sample_rate)) as u64;
+    let duration_100ns = ((u128::from(total_samples) * 10_000_000u128)
+        / u128::from(info.sample_rate))
+    .min(u128::from(u64::MAX)) as u64;
 
     Ok(OggStreamInfo::FlacAudio {
         serial_number,
@@ -1632,7 +1634,8 @@ pub fn parse_ogg(bytes: &[u8]) -> Result<ParsedOgg, i32> {
                 running_48k = end_48k;
             }
             let effective_48k = running_48k.saturating_sub(u64::from(pre_skip));
-            let duration_100ns = ((u128::from(effective_48k) * 10_000_000u128) / 48_000u128) as u64;
+            let duration_100ns = ((u128::from(effective_48k) * 10_000_000u128) / 48_000u128)
+                .min(u128::from(u64::MAX)) as u64;
             max_duration_100ns = max_duration_100ns.max(duration_100ns);
             streams.push(OggStreamInfo::CompressedAudio {
                 serial_number: accum.serial_number,

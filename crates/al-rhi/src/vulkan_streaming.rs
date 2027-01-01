@@ -201,12 +201,16 @@ impl SmallTexDeviceSlab {
                 continue;
             }
             let rem = run_start % align_blocks;
-            let aligned_start = if rem == 0 {
-                run_start
+            let Some(aligned_start) = (if rem == 0 {
+                Some(run_start)
             } else {
-                run_start + (align_blocks - rem)
+                run_start.checked_add(align_blocks - rem)
+            }) else {
+                continue;
             };
-            if aligned_start + blocks_needed <= run_end
+            if aligned_start
+                .checked_add(blocks_needed)
+                .is_some_and(|end| end <= run_end)
                 && best.map_or(true, |(_, best_len)| run_len < best_len)
             {
                 best = Some((aligned_start, run_len));
@@ -235,6 +239,9 @@ impl SmallTexDeviceSlab {
 
     fn free_range(&mut self, offset: u64, aligned_bytes: u64) {
         let start = (offset / SMALL_TEX_BLOCK_BYTES) as usize;
+        if start >= self.occupied.len() {
+            return;
+        }
         let count = (aligned_bytes / SMALL_TEX_BLOCK_BYTES).max(1) as usize;
         let end = start.saturating_add(count).min(self.occupied.len());
         for slot in &mut self.occupied[start..end] {
@@ -710,23 +717,16 @@ impl<'dev> VulkanStreamingEngine<'dev> {
         budget: &MemoryBudgetSnapshot,
         recorder: Option<&FlightRecorder>,
     ) -> Result<u64, AlError> {
-        if !budget.is_valid() {
+        let Some(new_cap) = compute_adaptive_reuse_cap_bytes(
+            self.config.reuse_pool_base_cap_bytes,
+            actuators,
+            budget,
+        ) else {
             // Spurious zero-budget snapshot: leave current reuse cap untouched.
             return Ok(0);
-        }
-        let combined = if budget.is_oversubscribed() {
-            0.0
-        } else {
-            let headroom_ratio = f64::from(budget.headroom_ratio());
-            let headroom_scale = smoothstep(0.05, 0.25, headroom_ratio);
-            let pressure_scale =
-                (1.0 - f64::from(actuators.throttle_factor) * 0.85).clamp(0.10, 1.0);
-            let clamp_scale = f64::from(actuators.reported_budget_clamp_ratio).clamp(0.10, 1.0);
-            (headroom_scale * pressure_scale * clamp_scale).clamp(0.0, 1.0)
         };
 
-        self.effective_reuse_cap_bytes =
-            ((self.config.reuse_pool_base_cap_bytes as f64) * combined).round() as u64;
+        self.effective_reuse_cap_bytes = new_cap;
 
         self.trim_reuse_pool(recorder)
     }
@@ -2203,7 +2203,55 @@ const fn align_up(value: u64, align: u64) -> u64 {
     }
 }
 
+/// Computes the bounded effective reuse-pool cap in bytes from `AdaptiveVramController`
+/// actuators and a live `MemoryBudgetSnapshot`, returning `None` for invalid/zero budgets.
+///
+/// Guards against `NaN`/`Inf` actuator or headroom inputs so a single bad telemetry sample
+/// cannot collapse the reuse pool to zero.
+#[must_use]
+pub fn compute_adaptive_reuse_cap_bytes(
+    base_cap_bytes: u64,
+    actuators: &BudgetActuators,
+    budget: &MemoryBudgetSnapshot,
+) -> Option<u64> {
+    if !budget.is_valid() {
+        return None;
+    }
+    let combined = if budget.is_oversubscribed() {
+        0.0
+    } else {
+        let headroom_ratio = f64::from(budget.headroom_ratio());
+        let headroom_scale = smoothstep(0.05, 0.25, headroom_ratio);
+        let throttle = if actuators.throttle_factor.is_finite() {
+            f64::from(actuators.throttle_factor).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let clamp_ratio = if actuators.reported_budget_clamp_ratio.is_finite() {
+            f64::from(actuators.reported_budget_clamp_ratio).clamp(0.10, 1.0)
+        } else {
+            1.0
+        };
+        let pressure_scale = (1.0 - throttle * 0.85).clamp(0.10, 1.0);
+        let product = headroom_scale * pressure_scale * clamp_ratio;
+        if product.is_finite() {
+            product.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let scaled = ((base_cap_bytes as f64) * combined).round();
+    if scaled.is_finite() && scaled >= 0.0 {
+        Some((scaled as u64).min(base_cap_bytes))
+    } else {
+        Some(0)
+    }
+}
+
 fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    if !x.is_finite() || !edge0.is_finite() || !edge1.is_finite() {
+        return 0.0;
+    }
     let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
@@ -2239,6 +2287,15 @@ mod tests {
         slab.free_range(off1, 4096);
         slab.free_range(off2, 8192);
         slab.free_range(off3, 16384);
+        assert!(slab.is_empty());
+
+        // Regression (Entry #889): out-of-bounds offset and extreme alignment must never panic.
+        slab.free_range(u64::MAX, 4096);
+        slab.free_range(4 * 1024 * 1024, 4096);
+        let pin = slab.try_alloc_aligned(4096, 4096).unwrap();
+        assert!(slab.try_alloc_aligned(4096, u64::MAX).is_none());
+        assert!(slab.try_alloc_aligned(u64::MAX, 4096).is_none());
+        slab.free_range(pin, 4096);
         assert!(slab.is_empty());
     }
 
