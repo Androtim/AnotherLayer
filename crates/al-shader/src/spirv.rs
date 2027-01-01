@@ -811,6 +811,9 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                     uses_image_sampling = true;
                     const_u32s.insert((*component).min(3));
                 }
+                IrOp::FetchTexture2d { .. } => {
+                    uses_image_sampling = true;
+                }
                 IrOp::BfeU32 { .. } | IrOp::BfeI32 { .. } => {
                     const_u32s.insert(0x1F);
                 }
@@ -956,6 +959,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
     let t_f32 = w.alloc_id();
     let t_u64 = if uses_u64 { Some(w.alloc_id()) } else { None };
     let t_v2f32 = w.alloc_id();
+    let t_v2i32 = w.alloc_id();
     let t_v3f32 = w.alloc_id();
     let t_v4f32 = w.alloc_id();
     let t_v3u32 = w.alloc_id();
@@ -1474,6 +1478,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
         w.emit(OP_TYPE_INT, &[u64_id, 64, 0]);
     }
     w.emit(OP_TYPE_VECTOR, &[t_v2f32, t_f32, 2]);
+    w.emit(OP_TYPE_VECTOR, &[t_v2i32, t_i32, 2]);
     w.emit(OP_TYPE_VECTOR, &[t_v3f32, t_f32, 3]);
     w.emit(OP_TYPE_VECTOR, &[t_v4f32, t_f32, 4]);
     w.emit(OP_TYPE_VECTOR, &[t_v3u32, t_u32, 3]);
@@ -1834,6 +1839,34 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                     );
                     val_map.insert(inst.result.unwrap(), id);
                 }
+                IrOp::NegF32(a) => {
+                    let id = w.alloc_id();
+                    w.emit(OP_F_NEGATE, &[res_ty, id, lookup(*a)?]);
+                    val_map.insert(inst.result.unwrap(), id);
+                }
+                IrOp::AbsF32(a)
+                | IrOp::Exp2F32(a)
+                | IrOp::Log2F32(a)
+                | IrOp::FloorF32(a)
+                | IrOp::CeilF32(a)
+                | IrOp::TruncF32(a)
+                | IrOp::FractF32(a)
+                | IrOp::RoundEvenF32(a) => {
+                    let inst_no = match &inst.op {
+                        IrOp::AbsF32(_) => GLSL_STD_450_FABS,
+                        IrOp::Exp2F32(_) => GLSL_STD_450_EXP2,
+                        IrOp::Log2F32(_) => GLSL_STD_450_LOG2,
+                        IrOp::FloorF32(_) => GLSL_STD_450_FLOOR,
+                        IrOp::CeilF32(_) => GLSL_STD_450_CEIL,
+                        IrOp::TruncF32(_) => GLSL_STD_450_TRUNC,
+                        IrOp::FractF32(_) => GLSL_STD_450_FRACT,
+                        IrOp::RoundEvenF32(_) => GLSL_STD_450_ROUND_EVEN,
+                        _ => unreachable!(),
+                    };
+                    let id = w.alloc_id();
+                    w.emit(OP_EXT_INST, &[res_ty, id, glsl_ext, inst_no, lookup(*a)?]);
+                    val_map.insert(inst.result.unwrap(), id);
+                }
                 IrOp::RcpF32(a) => {
                     let one = *f32_map
                         .get(&1.0f32.to_bits())
@@ -1954,6 +1987,43 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                     );
                     val_map.insert(inst.result.unwrap(), id);
                 }
+                IrOp::AshrI32(a, b) => {
+                    let sa = w.alloc_id();
+                    w.emit(OP_BITCAST, &[t_i32, sa, lookup(*a)?]);
+                    let sh = w.alloc_id();
+                    w.emit(OP_SHIFT_RIGHT_ARITHMETIC, &[t_i32, sh, sa, lookup(*b)?]);
+                    let id = w.alloc_id();
+                    w.emit(OP_BITCAST, &[t_u32, id, sh]);
+                    val_map.insert(inst.result.unwrap(), id);
+                }
+                IrOp::PackHalf2x16(v) => {
+                    let id = w.alloc_id();
+                    w.emit(
+                        OP_EXT_INST,
+                        &[
+                            t_u32,
+                            id,
+                            glsl_ext,
+                            GLSL_STD_450_PACK_HALF_2X16,
+                            lookup(*v)?,
+                        ],
+                    );
+                    val_map.insert(inst.result.unwrap(), id);
+                }
+                IrOp::UnpackHalf2x16(u) => {
+                    let id = w.alloc_id();
+                    w.emit(
+                        OP_EXT_INST,
+                        &[
+                            t_v2f32,
+                            id,
+                            glsl_ext,
+                            GLSL_STD_450_UNPACK_HALF_2X16,
+                            lookup(*u)?,
+                        ],
+                    );
+                    val_map.insert(inst.result.unwrap(), id);
+                }
                 IrOp::BfeU32 {
                     base,
                     offset,
@@ -2047,6 +2117,20 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                     w.emit(OP_CONVERT_F_TO_U, &[res_ty, id, lookup(*a)?]);
                     val_map.insert(inst.result.unwrap(), id);
                 }
+                IrOp::CvtI32ToF32(a) => {
+                    let sa = w.alloc_id();
+                    w.emit(OP_BITCAST, &[t_i32, sa, lookup(*a)?]);
+                    let id = w.alloc_id();
+                    w.emit(OP_CONVERT_S_TO_F, &[res_ty, id, sa]);
+                    val_map.insert(inst.result.unwrap(), id);
+                }
+                IrOp::CvtF32ToI32(a) => {
+                    let si = w.alloc_id();
+                    w.emit(OP_CONVERT_F_TO_S, &[t_i32, si, lookup(*a)?]);
+                    let id = w.alloc_id();
+                    w.emit(OP_BITCAST, &[t_u32, id, si]);
+                    val_map.insert(inst.result.unwrap(), id);
+                }
                 IrOp::BitcastU32ToF32(a) | IrOp::BitcastF32ToU32(a) => {
                     let id = w.alloc_id();
                     w.emit(OP_BITCAST, &[res_ty, id, lookup(*a)?]);
@@ -2084,6 +2168,14 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                 IrOp::CmpEqF32(a, b) => {
                     let id = w.alloc_id();
                     w.emit(OP_F_ORD_EQUAL, &[t_bool, id, lookup(*a)?, lookup(*b)?]);
+                    val_map.insert(inst.result.unwrap(), id);
+                }
+                IrOp::CmpNeF32(a, b) => {
+                    let id = w.alloc_id();
+                    w.emit(
+                        OP_F_UNORD_NOT_EQUAL,
+                        &[t_bool, id, lookup(*a)?, lookup(*b)?],
+                    );
                     val_map.insert(inst.result.unwrap(), id);
                 }
                 IrOp::CmpLtU32(a, b) => {
@@ -2513,6 +2605,39 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                         &[t_v4f32, gather_id, si_val, lookup(*uv)?, comp_id],
                     );
                     val_map.insert(inst.result.unwrap(), gather_id);
+                }
+                IrOp::FetchTexture2d {
+                    image_binding,
+                    x,
+                    y,
+                } => {
+                    let img_bi = binding_infos
+                        .iter()
+                        .find(|b| {
+                            b.binding == *image_binding
+                                && matches!(b.kind, BindingKind::SampledImage2d)
+                        })
+                        .ok_or_else(|| {
+                            AlError::invalid_input(
+                                "shader::spirv",
+                                format!("missing SampledImage2d binding {image_binding}"),
+                            )
+                        })?;
+                    let img_ty = t_img_2d.unwrap();
+                    let img_val = w.alloc_id();
+                    let xi = w.alloc_id();
+                    let yi = w.alloc_id();
+                    let coord = w.alloc_id();
+                    let texel_id = w.alloc_id();
+                    w.emit(OP_LOAD, &[img_ty, img_val, img_bi.var_id]);
+                    w.emit(OP_BITCAST, &[t_i32, xi, lookup(*x)?]);
+                    w.emit(OP_BITCAST, &[t_i32, yi, lookup(*y)?]);
+                    w.emit(OP_COMPOSITE_CONSTRUCT, &[t_v2i32, coord, xi, yi]);
+                    w.emit(
+                        OP_IMAGE_FETCH,
+                        &[t_v4f32, texel_id, img_val, coord, 0x2, c_i32_0],
+                    );
+                    val_map.insert(inst.result.unwrap(), texel_id);
                 }
                 IrOp::SampleTexture2dArray {
                     image_array_binding,

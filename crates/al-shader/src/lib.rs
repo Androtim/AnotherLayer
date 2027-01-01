@@ -73,9 +73,9 @@ pub use passes::{
     structurize_cfg, RayQueryLoweringReport, WaveLoweringReport, WaveTarget,
 };
 pub use rdna2::{
-    BvhIntersectRayDesc, ImageSampleDesc, MemOp, Rdna2Decoder, Rdna2Encoder, Rdna2Format,
-    Rdna2InsnKind, Rdna2Instruction, Rdna2Operand, ScalarAluOp, ScalarCmpOp, ScalarCtrlOp,
-    VectorAluOp, VectorCmpOp,
+    BvhIntersectRayDesc, ImageLoadStoreDesc, ImageSampleDesc, MemOp, MtbufDesc, MtbufOp,
+    Rdna2Decoder, Rdna2Encoder, Rdna2Format, Rdna2InsnKind, Rdna2Instruction, Rdna2Operand,
+    ScalarAluOp, ScalarCmpOp, ScalarCtrlOp, VectorAluOp, VectorCmpOp, VintrpOp, Vop3pDesc, Vop3pOp,
 };
 pub use spirv::{
     build_expanded_test_texture_rgba8, build_rdna2_3d_fragment_program,
@@ -1073,5 +1073,296 @@ mod tests {
             .ops
             .iter()
             .any(|i| matches!(i.op, IrOp::AtomicAddStorageU32 { .. })));
+    }
+
+    #[test]
+    fn compiles_gfx103_ps_with_vnop_vintrp_vop3p_and_extended_valu_to_valid_spirv_1_5() {
+        let mut enc = Rdna2Encoder::new();
+        // Leading VOP3 V_NOP with src2 == 255 marker bits (must not consume a literal word)
+        enc.v_nop_e64(0x0001, (255u32 << 18) | 0x1234);
+        // Interpolate attr0.x/y/z via P1+P2 and attr1.w via MOV
+        enc.v_interp_p1_f32(2, 0, 0, 0);
+        enc.v_interp_p2_f32(2, 1, 0, 0);
+        enc.v_interp_p1_f32(3, 0, 0, 1);
+        enc.v_interp_p2_f32(3, 1, 0, 1);
+        enc.v_interp_p1_f32(4, 0, 0, 2);
+        enc.v_interp_p2_f32(4, 1, 0, 2);
+        enc.v_interp_mov_f32(5, 2, 1, 3);
+        // VOP2 extended ops (subrev, madak, fmamk, fmaak, fmaak_f16)
+        enc.v_subrev_f32(6, Rdna2Operand::Vgpr(2), 3);
+        enc.v_madak_f32(7, Rdna2Operand::Vgpr(6), 4, 0.25);
+        enc.v_fmamk_f32(8, Rdna2Operand::Vgpr(7), 5, 1.5);
+        enc.v_fmaak_f32(9, Rdna2Operand::Vgpr(8), 2, 0.125);
+        // VOP1 exp/log
+        enc.v_exp_f32(10, Rdna2Operand::Vgpr(9));
+        enc.v_log_f32(11, Rdna2Operand::Vgpr(10));
+        // VOP3P packed f16 + dot2 + fma_mix_f32
+        enc.v_cvt_pkrtz_f16_f32(12, Rdna2Operand::Vgpr(2), 3);
+        enc.v_cvt_pkrtz_f16_f32(13, Rdna2Operand::Vgpr(4), 5);
+        enc.vop3p(
+            0x0F,
+            14,
+            Rdna2Operand::Vgpr(12),
+            Rdna2Operand::Vgpr(13),
+            None,
+            0,
+            0b011,
+            0,
+            0,
+            false,
+        ); // v_pk_add_f16
+        enc.vop3p(
+            0x10,
+            15,
+            Rdna2Operand::Vgpr(14),
+            Rdna2Operand::Vgpr(12),
+            None,
+            0,
+            0b011,
+            0,
+            0,
+            false,
+        ); // v_pk_mul_f16
+        enc.vop3p(
+            0x0E,
+            16,
+            Rdna2Operand::Vgpr(15),
+            Rdna2Operand::Vgpr(13),
+            Some(Rdna2Operand::Vgpr(12)),
+            0,
+            0b111,
+            0,
+            0,
+            true,
+        ); // v_pk_fma_f16 clamp
+        enc.v_fmaak_f16(17, Rdna2Operand::Vgpr(16), 12, 0x3C00);
+        enc.vop3p(
+            0x13,
+            18,
+            Rdna2Operand::Vgpr(16),
+            Rdna2Operand::Vgpr(17),
+            Some(Rdna2Operand::Vgpr(11)),
+            0,
+            0b111,
+            0,
+            0,
+            false,
+        ); // v_dot2_f32_f16
+        enc.vop3p(
+            0x20,
+            19,
+            Rdna2Operand::Vgpr(18),
+            Rdna2Operand::Vgpr(16),
+            Some(Rdna2Operand::Vgpr(5)),
+            0,
+            0b010,
+            0,
+            0,
+            true,
+        ); // v_fma_mix_f32
+           // Internal VOP3 V_NOP + MRT0 export
+        enc.v_nop_e64(0, 0);
+        enc.exp(0, 0xF, false, true, [19, 18, 11, 5]);
+        enc.s_endpgm();
+
+        let compiled = compile_rdna2_to_spirv(
+            "gfx103_ps_vintrp_vop3p",
+            ShaderStage::Fragment,
+            [1, 1, 1],
+            Vec::new(),
+            &enc.finish(),
+            WaveTarget::Wave32,
+            None,
+        )
+        .expect("GFX10.3 PS with VINTRP + VOP3P + VOP3 V_NOP compiles to valid SPIR-V 1.5");
+        assert_eq!(compiled.spirv.words[0], SPIRV_MAGIC);
+        assert_eq!(compiled.spirv.words[1], SPIRV_VERSION_1_5);
+        assert_eq!(
+            compiled.spirv.validation.execution_model,
+            EXEC_MODEL_FRAGMENT
+        );
+        let ops: Vec<&IrOp> = compiled
+            .ir_module
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter())
+            .map(|i| &i.op)
+            .collect();
+        assert!(ops
+            .iter()
+            .any(|o| matches!(o, IrOp::LoadInput { location: 1 })));
+        assert!(ops.iter().any(|o| matches!(o, IrOp::PackHalf2x16(_))));
+        assert!(ops.iter().any(|o| matches!(o, IrOp::UnpackHalf2x16(_))));
+        assert!(ops.iter().any(|o| matches!(o, IrOp::Exp2F32(_))));
+        assert!(ops.iter().any(|o| matches!(o, IrOp::Log2F32(_))));
+    }
+
+    #[test]
+    fn compiles_gfx103_vs_with_mtbuf_smem_x16_vop3_lshl_add_and_vopc_neq_to_valid_spirv_1_5() {
+        let mut enc = Rdna2Encoder::new();
+        enc.v_nop_e64(0, 255u32 << 18);
+        // SMEM 0x0C: s_buffer_load_dwordx16 s[16:31], s[0:3], 0
+        enc.s_buffer_load_dwordx16(16, 0, 0);
+        // MTBUF tbuffer_load_format_xyzw (op=3) from storage buffer binding 1 (srsrc=s[4:7])
+        enc.mtbuf(0x3, 0x2B, 4, 0, 4, 128, 0, false, true);
+        // MTBUF tbuffer_load_format_xyz (op=2) from unbound vertex buffer (srsrc=s[8:11] -> Location 2)
+        enc.mtbuf(0x2, 0x2A, 8, 0, 8, 128, 0, false, true);
+        // VOP3 0x346 v_lshl_add_u32 + VOP2 0x29 v_sub_co_ci_u32 + VOP3 VOPC 0x00D v_cmp_neq_f32
+        enc.v_lshl_add_u32(
+            12,
+            Rdna2Operand::Vgpr(0),
+            Rdna2Operand::InlineInt(2),
+            Rdna2Operand::InlineInt(1),
+        );
+        enc.v_sub_co_ci_u32(13, Rdna2Operand::Vgpr(12), 0);
+        enc.v_cmp_e64(0x0D, 32, Rdna2Operand::Vgpr(4), Rdna2Operand::Sgpr(16));
+        enc.v_cndmask_b32(14, Rdna2Operand::Vgpr(4), 8);
+        // Export POS0 (target=12) and PARAM0 (target=32)
+        enc.exp(12, 0xF, false, false, [14, 5, 6, 7]);
+        enc.exp(32, 0xF, false, true, [8, 9, 10, 7]);
+        enc.s_endpgm();
+
+        let bindings = vec![
+            BindingDesc {
+                set: 0,
+                binding: 0,
+                kind: BindingKind::UniformBuffer { vec4_count: 8 },
+                name: "cb0".to_owned(),
+            },
+            BindingDesc {
+                set: 0,
+                binding: 1,
+                kind: BindingKind::StorageBufferF32 { readonly: true },
+                name: "vb0".to_owned(),
+            },
+        ];
+        let compiled = compile_rdna2_to_spirv(
+            "gfx103_vs_mtbuf",
+            ShaderStage::Vertex,
+            [1, 1, 1],
+            bindings,
+            &enc.finish(),
+            WaveTarget::Wave32,
+            None,
+        )
+        .expect("GFX10.3 VS with MTBUF + SMEM x16 + VOP3 lshl_add compiles to valid SPIR-V 1.5");
+        assert_eq!(compiled.spirv.words[0], SPIRV_MAGIC);
+        assert_eq!(compiled.spirv.words[1], SPIRV_VERSION_1_5);
+        assert_eq!(compiled.spirv.validation.execution_model, EXEC_MODEL_VERTEX);
+        let ops: Vec<&IrOp> = compiled
+            .ir_module
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter())
+            .map(|i| &i.op)
+            .collect();
+        assert!(ops
+            .iter()
+            .any(|o| matches!(o, IrOp::UniformLoadVec4 { vec4_index: 3, .. })));
+        assert!(ops
+            .iter()
+            .any(|o| matches!(o, IrOp::LoadStorageF32 { binding: 1, .. })));
+        assert!(ops
+            .iter()
+            .any(|o| matches!(o, IrOp::LoadInput { location: 2 })));
+        assert!(ops.iter().any(|o| matches!(o, IrOp::CmpNeF32(..))));
+    }
+
+    #[test]
+    fn compiles_gfx103_cs_with_mimg_load_store_and_vop3p_int_dot_to_valid_spirv_1_5() {
+        let mut enc = Rdna2Encoder::new();
+        enc.image_load(4, 0, 0, 0xF);
+        enc.vop3p(
+            0x0A,
+            8,
+            Rdna2Operand::Vgpr(0),
+            Rdna2Operand::InlineInt(0x0001_0001),
+            None,
+            0,
+            0b011,
+            0,
+            0,
+            false,
+        ); // v_pk_add_u16
+        enc.vop3p(
+            0x16,
+            9,
+            Rdna2Operand::Vgpr(8),
+            Rdna2Operand::InlineInt(1),
+            Some(Rdna2Operand::InlineInt(0)),
+            0,
+            0b111,
+            0,
+            0,
+            false,
+        ); // v_dot4_i32_i8
+        enc.vop3p(
+            0x21,
+            10,
+            Rdna2Operand::Vgpr(4),
+            Rdna2Operand::Vgpr(5),
+            Some(Rdna2Operand::Vgpr(6)),
+            0,
+            0,
+            0,
+            0,
+            false,
+        ); // v_fma_mixlo_f16
+        enc.vop3p(
+            0x22,
+            10,
+            Rdna2Operand::Vgpr(5),
+            Rdna2Operand::Vgpr(6),
+            Some(Rdna2Operand::Vgpr(7)),
+            0,
+            0,
+            0,
+            0,
+            false,
+        ); // v_fma_mixhi_f16
+        enc.image_store(4, 0, 4, 0xF);
+        enc.s_endpgm();
+
+        let bindings = vec![
+            BindingDesc {
+                set: 0,
+                binding: 0,
+                kind: BindingKind::SampledImage2d,
+                name: "tex0".to_owned(),
+            },
+            BindingDesc {
+                set: 0,
+                binding: 1,
+                kind: BindingKind::StorageBufferF32 { readonly: false },
+                name: "out_buf".to_owned(),
+            },
+        ];
+        let compiled = compile_rdna2_to_spirv(
+            "gfx103_cs_mimg_vop3p",
+            ShaderStage::Compute,
+            [8, 8, 1],
+            bindings,
+            &enc.finish(),
+            WaveTarget::Wave64,
+            None,
+        )
+        .expect("GFX10.3 CS with MIMG load/store + VOP3P int/dot compiles to valid SPIR-V 1.5");
+        assert_eq!(compiled.spirv.words[0], SPIRV_MAGIC);
+        assert_eq!(compiled.spirv.words[1], SPIRV_VERSION_1_5);
+        assert_eq!(
+            compiled.spirv.validation.execution_model,
+            EXEC_MODEL_GL_COMPUTE
+        );
+        let ops: Vec<&IrOp> = compiled
+            .ir_module
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter())
+            .map(|i| &i.op)
+            .collect();
+        assert!(ops.iter().any(|o| matches!(o, IrOp::FetchTexture2d { .. })));
+        assert!(ops
+            .iter()
+            .any(|o| matches!(o, IrOp::StoreStorageF32 { binding: 1, .. })));
     }
 }
