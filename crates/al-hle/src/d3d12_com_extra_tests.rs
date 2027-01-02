@@ -600,6 +600,7 @@ mod entry511_async_query_readback_tests {
             vs_is_alr2: false,
             any_is_alr2: false,
             alr2_dt_fallbacks: BTreeMap::new(),
+            alr2_vs_vb0_binding: None,
             vs_alr2_source: None,
             desc_hash: 0,
             root_signature_id: 0,

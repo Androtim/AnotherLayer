@@ -671,10 +671,16 @@ fn update_binding_for_access(kind: &mut BindingKind, needs_write: bool, min_ubo_
     }
 }
 
+/// Dedicated readonly `StorageBuffer` binding name emitted for vertex-shader
+/// vertex-buffer fetches (`is_vs_vertex_fetch`) so they never collide with
+/// root-signature `alr2_s*` bindings (such as `binding 0` CBVs/SRVs).
+pub const ALR2_VS_VB0_BINDING_NAME: &str = "alr2_vs_vb0";
+
 struct SrsrcBindingCtx {
     initial_bindings_empty: bool,
     disambig_bindings: BTreeMap<(u8, SrsrcAccessClass), u32>,
     dt_fallback_bindings: BTreeMap<(u8, u32, SrsrcAccessClass), u32>,
+    vs_vb0_binding: Option<u32>,
     used_as_buffer: std::collections::BTreeSet<u32>,
     used_as_image: std::collections::BTreeSet<u32>,
 }
@@ -685,6 +691,7 @@ impl SrsrcBindingCtx {
             initial_bindings_empty,
             disambig_bindings: BTreeMap::new(),
             dt_fallback_bindings: BTreeMap::new(),
+            vs_vb0_binding: None,
             used_as_buffer: std::collections::BTreeSet::new(),
             used_as_image: std::collections::BTreeSet::new(),
         }
@@ -709,6 +716,38 @@ impl SrsrcBindingCtx {
 
 fn is_root_sig_binding(b: &BindingDesc) -> bool {
     b.name.starts_with("alr2_s")
+}
+
+fn has_alr2_bindings(module: &ShaderModule) -> bool {
+    module.bindings.iter().any(|b| b.name.starts_with("alr2_"))
+}
+
+/// Allocates (once per module) and reuses a dedicated readonly `StorageBuffer`
+/// binding named `ALR2_VS_VB0_BINDING_NAME` (`"alr2_vs_vb0"`), appended after all
+/// declared/root-signature bindings so VS vertex-buffer fetches never collide with
+/// root-signature `alr2_s*` bindings (such as `binding 0` transform-matrix CBVs/SRVs).
+fn resolve_vs_vb0_binding(module: &mut ShaderModule, ctx: &mut SrsrcBindingCtx) -> u32 {
+    if let Some(binding) = ctx.vs_vb0_binding {
+        return binding;
+    }
+    let mut next_binding = module
+        .bindings
+        .iter()
+        .map(|b| b.binding)
+        .max()
+        .map_or(0, |m| m.saturating_add(1));
+    while module.bindings.iter().any(|b| b.binding == next_binding) {
+        next_binding = next_binding.saturating_add(1);
+    }
+    module.bindings.push(BindingDesc {
+        set: 0,
+        binding: next_binding,
+        kind: BindingKind::StorageBufferF32 { readonly: true },
+        name: ALR2_VS_VB0_BINDING_NAME.to_owned(),
+    });
+    ctx.vs_vb0_binding = Some(next_binding);
+    ctx.record_use(next_binding, SrsrcAccessClass::StorageBuffer);
+    next_binding
 }
 
 fn can_refine_root_binding(
@@ -2577,15 +2616,34 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
                         | MemOp::GlobalStoreDwordx4 => (SrsrcAccessClass::StorageBuffer, true, 0),
                         _ => (SrsrcAccessClass::StorageBuffer, false, 0),
                     };
-                    let binding = resolve_srsrc_binding(
-                        &mut module,
-                        &mut srsrc_ctx,
-                        &state.sgpr_desc_table,
-                        *sbase_or_srsrc,
-                        access_class,
-                        needs_write,
-                        min_ubo_vec4s,
-                    );
+                    let is_vs_vertex_fetch_mem = module.stage == ShaderStage::Vertex
+                        && matches!(
+                            op,
+                            MemOp::BufferLoadDword
+                                | MemOp::BufferLoadDwordx2
+                                | MemOp::BufferLoadDwordx3
+                                | MemOp::BufferLoadDwordx4
+                                | MemOp::GlobalLoadDword
+                                | MemOp::GlobalLoadDwordx4
+                        )
+                        && vs_vertex_index_val.is_some()
+                        && state
+                            .vgpr_val
+                            .get(addr_reg)
+                            .is_some_and(|&(v, _)| vs_vertex_index_val == Some(v));
+                    let binding = if is_vs_vertex_fetch_mem && has_alr2_bindings(&module) {
+                        resolve_vs_vb0_binding(&mut module, &mut srsrc_ctx)
+                    } else {
+                        resolve_srsrc_binding(
+                            &mut module,
+                            &mut srsrc_ctx,
+                            &state.sgpr_desc_table,
+                            *sbase_or_srsrc,
+                            access_class,
+                            needs_write,
+                            min_ubo_vec4s,
+                        )
+                    };
                     if matches!(op, MemOp::SLoadDwordx4 | MemOp::SLoadDwordx8) {
                         let desc_idx = ((*offset).max(0) as u32) / 32;
                         state
@@ -5730,30 +5788,6 @@ fn lift_mtbuf(
     vgpr_val: &mut BTreeMap<u8, (ValueId, IrType)>,
     sgpr_val: &BTreeMap<u8, (ValueId, IrType)>,
 ) {
-    let is_undeclared_vs_fetch = module.stage == ShaderStage::Vertex
-        && !desc.op.is_store()
-        && !sgpr_desc_table.contains_key(&desc.srsrc)
-        && usize::from(desc.srsrc / 4) >= module.bindings.len();
-    let binding = if is_undeclared_vs_fetch {
-        module.binding_for_srsrc(desc.srsrc)
-    } else {
-        resolve_srsrc_binding(
-            module,
-            srsrc_ctx,
-            sgpr_desc_table,
-            desc.srsrc,
-            SrsrcAccessClass::StorageBuffer,
-            desc.op.is_store(),
-            0,
-        )
-    };
-    let comp_count = u32::from(desc.op.component_count());
-    let binding_kind = module
-        .bindings
-        .iter()
-        .find(|b| b.binding == binding)
-        .map(|b| b.kind);
-
     let offset_bytes = u32::from(desc.offset);
     let offset_dwords = offset_bytes / 4;
     let sub_byte_offset = offset_bytes % 4;
@@ -5776,6 +5810,32 @@ fn lift_mtbuf(
         && raw_addr_opt.is_some()
         && vs_vertex_index_val == raw_addr_opt;
     let is_dyn_unaligned_stride = is_vs_vertex_fetch && (vs_vertex_stride_bytes % 4 != 0);
+
+    let is_undeclared_vs_fetch = module.stage == ShaderStage::Vertex
+        && !desc.op.is_store()
+        && !sgpr_desc_table.contains_key(&desc.srsrc)
+        && usize::from(desc.srsrc / 4) >= module.bindings.len();
+    let binding = if is_undeclared_vs_fetch {
+        module.binding_for_srsrc(desc.srsrc)
+    } else if is_vs_vertex_fetch && has_alr2_bindings(module) {
+        resolve_vs_vb0_binding(module, srsrc_ctx)
+    } else {
+        resolve_srsrc_binding(
+            module,
+            srsrc_ctx,
+            sgpr_desc_table,
+            desc.srsrc,
+            SrsrcAccessClass::StorageBuffer,
+            desc.op.is_store(),
+            0,
+        )
+    };
+    let comp_count = u32::from(desc.op.component_count());
+    let binding_kind = module
+        .bindings
+        .iter()
+        .find(|b| b.binding == binding)
+        .map(|b| b.kind);
 
     let base_idx = if let Some(raw_addr) = raw_addr_opt {
         let addr = if is_vs_vertex_fetch && !is_dyn_unaligned_stride && vs_stride_dwords > 1 {

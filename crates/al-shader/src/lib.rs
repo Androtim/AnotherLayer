@@ -2233,4 +2233,96 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn rdna2_vs_vertex_fetch_uses_dedicated_alr2_vs_vb0_without_colliding_with_binding_0() {
+        // VS loads BOTH a 4x4 transform matrix via S_BUFFER_LOAD_DWORDX16 (desc_idx=0 -> binding 0)
+        // AND vertex attributes via MUBUF + MTBUF indexed by v0 (VertexIndex).
+        let mut enc = Rdna2Encoder::new();
+        // Load descriptor for 4x4 matrix from table base s[4:5] + 0x0 -> s[8:11]
+        enc.s_load_dwordx4(8, 4, 0);
+        // Load 4x4 matrix (16 dwords) into s[16:31]
+        enc.s_buffer_load_dwordx16(16, 8, 0);
+        // Load descriptor for VB from table base s[6:7] + 0x0 -> s[12:15]
+        enc.s_load_dwordx4(12, 6, 0);
+        // Fetch position (3 floats) via MUBUF indexed by v0
+        enc.buffer_load_dwordx3(1, 0, 12, 0);
+        // Fetch packed RGBA8_UNORM color via MTBUF indexed by v0 (idxen=true)
+        enc.mtbuf(0x3, 0x38, 4, 0, 12, 128, 12, false, true);
+        // Multiply pos.x by matrix[0][0] (s16) so the uniform load is live
+        enc.v_mul_f32(1, Rdna2Operand::Sgpr(16), 1);
+        enc.v_mov_b32(8, Rdna2Operand::InlineFloatBits(0x3F80_0000));
+        enc.exp(12, 0xF, false, false, [1, 2, 3, 8]);
+        enc.exp(32, 0xF, false, true, [4, 5, 6, 7]);
+        enc.s_endpgm();
+        let words = enc.finish();
+
+        // Root-signature bindings: binding 0 is SRV StorageBuffer, binding 1 is CBV UniformBuffer.
+        let bindings = vec![
+            BindingDesc {
+                set: 0,
+                binding: 0,
+                kind: BindingKind::StorageBufferF32 { readonly: true },
+                name: "alr2_s0_r0_b0".to_owned(),
+            },
+            BindingDesc {
+                set: 0,
+                binding: 1,
+                kind: BindingKind::UniformBuffer { vec4_count: 16 },
+                name: "alr2_s0_r0_b1".to_owned(),
+            },
+        ];
+
+        let compiled = compile_rdna2_to_spirv(
+            "vs_matrix_and_vb0_no_collision",
+            ShaderStage::Vertex,
+            [1, 1, 1],
+            bindings,
+            &words,
+            WaveTarget::Wave32,
+            None,
+        )
+        .expect("VS with both matrix S_BUFFER_LOAD_DWORDX16 and VB0 fetch must compile");
+
+        let vb0_desc = compiled
+            .ir_module
+            .bindings
+            .iter()
+            .find(|b| b.name == "alr2_vs_vb0")
+            .expect("VS vertex fetch must emit dedicated alr2_vs_vb0 binding");
+        assert_ne!(
+            vb0_desc.binding, 0,
+            "alr2_vs_vb0 must never collide with root-signature binding 0"
+        );
+        assert_eq!(vb0_desc.binding, 2);
+        assert!(matches!(
+            vb0_desc.kind,
+            BindingKind::StorageBufferF32 { readonly: true }
+        ));
+
+        let mut uniform_bindings = Vec::new();
+        let mut storage_bindings = Vec::new();
+        for blk in &compiled.ir_module.blocks {
+            for inst in &blk.ops {
+                match inst.op {
+                    IrOp::UniformLoadVec4 { binding, .. }
+                    | IrOp::UniformLoadScalar { binding, .. } => uniform_bindings.push(binding),
+                    IrOp::LoadStorageF32 { binding, .. } | IrOp::LoadStorageU32 { binding, .. } => {
+                        storage_bindings.push(binding)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            !uniform_bindings.is_empty() && uniform_bindings.iter().all(|&b| b == 0),
+            "S_BUFFER_LOAD_DWORDX16 must read from binding 0, got {uniform_bindings:?}"
+        );
+        assert!(
+            !storage_bindings.is_empty()
+                && storage_bindings.iter().all(|&b| b == vb0_desc.binding),
+            "MUBUF/MTBUF vertex fetches must read from dedicated alr2_vs_vb0 ({}), got {storage_bindings:?}",
+            vb0_desc.binding
+        );
+    }
 }

@@ -526,6 +526,7 @@ struct DecodedShaderInfo {
     inputs: Vec<(String, u32, u32)>,
     is_alr2: bool,
     alr2_dt_fallbacks: BTreeMap<u32, (u8, u32)>,
+    alr2_vs_vb0_binding: Option<u32>,
     alr2_vs_source: Option<Alr2VsSource>,
 }
 
@@ -834,6 +835,7 @@ struct PipelineStateEntry {
     vs_is_alr2: bool,
     any_is_alr2: bool,
     alr2_dt_fallbacks: BTreeMap<u32, (u8, u32)>,
+    alr2_vs_vb0_binding: Option<u32>,
     vs_alr2_source: Option<Alr2VsSource>,
     desc_hash: u64,
     root_signature_id: u64,
@@ -4458,6 +4460,7 @@ impl D3D12ComBridge {
                                     false,
                                     false,
                                     &empty_dt_fallbacks,
+                                    None,
                                     rs_id,
                                     &active_heaps,
                                     &cmp_tables,
@@ -5215,6 +5218,7 @@ fn resolve_descriptor_entry_for_kind(
     sb_kind: u32,
     entry: &D3d12DescriptorEntry,
     vs_is_alr2: bool,
+    any_is_alr2: bool,
     referenced_ids: &mut Vec<u64>,
 ) -> Option<D3d12ExecResolvedBinding> {
     match (sb_kind, entry) {
@@ -5228,6 +5232,21 @@ fn resolve_descriptor_entry_for_kind(
         ) => {
             referenced_ids.push(*resource_id);
             Some(D3d12ExecResolvedBinding::UniformBuffer {
+                resource_id: *resource_id,
+                offset: *offset,
+                size: (*size_bytes).max(256),
+            })
+        }
+        (
+            2 | 4,
+            D3d12DescriptorEntry::Cbv {
+                resource_id,
+                offset,
+                size_bytes,
+            },
+        ) if any_is_alr2 => {
+            referenced_ids.push(*resource_id);
+            Some(D3d12ExecResolvedBinding::StorageBuffer {
                 resource_id: *resource_id,
                 offset: *offset,
                 size: (*size_bytes).max(256),
@@ -5494,6 +5513,7 @@ fn build_bound_slots_for_pso(
         pso.vs_is_alr2,
         pso.any_is_alr2,
         &pso.alr2_dt_fallbacks,
+        pso.alr2_vs_vb0_binding,
         root_sig_id,
         active_heaps,
         tables,
@@ -5514,6 +5534,7 @@ fn build_bound_slots_for_bindings(
     vs_is_alr2: bool,
     any_is_alr2: bool,
     alr2_dt_fallbacks: &BTreeMap<u32, (u8, u32)>,
+    alr2_vs_vb0_binding: Option<u32>,
     root_sig_id: u64,
     active_heaps: &[u64],
     tables: &BTreeMap<u32, u64>,
@@ -5672,6 +5693,28 @@ fn build_bound_slots_for_bindings(
                 stages,
                 payload: D3d12ExecResolvedBinding::DescriptorArray(items),
             });
+            continue;
+        }
+        // Dedicated `"alr2_vs_vb0"` slot: bind `active_vb_views[0]` exclusively to
+        // this slot so VS vertex fetches never collide with root-signature binding 0.
+        if !is_compute_or_rt && alr2_vs_vb0_binding == Some(sb.spirv_binding) {
+            if let Some(&(rid, off, _stride)) = active_vb_views.and_then(|vbs| vbs.get(&0)) {
+                referenced_ids.push(rid);
+                let size = st
+                    .resources
+                    .get(&rid)
+                    .map_or(65536, |r| r.desc.width.saturating_sub(off));
+                out.push(D3d12ExecBoundSlot {
+                    spirv_binding: sb.spirv_binding,
+                    kind: sb.kind,
+                    stages,
+                    payload: D3d12ExecResolvedBinding::StorageBuffer {
+                        resource_id: rid,
+                        offset: off,
+                        size,
+                    },
+                });
+            }
             continue;
         }
         let mut resolved: Option<D3d12ExecResolvedBinding> = None;
@@ -5876,280 +5919,15 @@ fn build_bound_slots_for_bindings(
                                                 * u64::from(DESCRIPTOR_INCREMENT_SIZE),
                                         );
                                         if let Some(entry) = st.descriptors.get(&handle) {
-                                            match (sb.kind, entry) {
-                                                (
-                                                    0,
-                                                    D3d12DescriptorEntry::Cbv {
-                                                        resource_id,
-                                                        offset,
-                                                        size_bytes,
-                                                    },
-                                                ) => {
-                                                    referenced_ids.push(*resource_id);
-                                                    resolved = Some(
-                                                        D3d12ExecResolvedBinding::UniformBuffer {
-                                                            resource_id: *resource_id,
-                                                            offset: *offset,
-                                                            size: (*size_bytes).max(256),
-                                                        },
-                                                    );
-                                                    break 'param_search;
-                                                }
-                                                (
-                                                    1,
-                                                    D3d12DescriptorEntry::Srv {
-                                                        resource_id,
-                                                        dimension,
-                                                        format,
-                                                        shader_4_component_mapping,
-                                                        most_detailed_mip,
-                                                        mip_levels,
-                                                        first_array_slice,
-                                                        array_size,
-                                                        ..
-                                                    },
-                                                ) if *dimension != 1 && *dimension != 11 => {
-                                                    referenced_ids.push(*resource_id);
-                                                    resolved = Some(
-                                                        D3d12ExecResolvedBinding::TextureSrv {
-                                                            resource_id: *resource_id,
-                                                            most_detailed_mip: *most_detailed_mip,
-                                                            mip_levels: *mip_levels,
-                                                            dxgi_format: *format,
-                                                            view_dimension: *dimension,
-                                                            shader_4_component_mapping:
-                                                                *shader_4_component_mapping,
-                                                            first_array_slice: *first_array_slice,
-                                                            array_size: *array_size,
-                                                        },
-                                                    );
-                                                    break 'param_search;
-                                                }
-                                                (
-                                                    12,
-                                                    D3d12DescriptorEntry::Srv {
-                                                        resource_id,
-                                                        format,
-                                                        first_element,
-                                                        num_elements,
-                                                        struct_stride,
-                                                        ..
-                                                    },
-                                                ) => {
-                                                    referenced_ids.push(*resource_id);
-                                                    let stride = if *struct_stride > 0 {
-                                                        *struct_stride
-                                                    } else {
-                                                        dxgi_format_element_bytes(*format)
-                                                    };
-                                                    let off = first_element
-                                                        .saturating_mul(u64::from(stride));
-                                                    let sz = u64::from(*num_elements)
-                                                        .saturating_mul(u64::from(stride));
-                                                    resolved = Some(
-                                                        D3d12ExecResolvedBinding::TexelBuffer {
-                                                            resource_id: *resource_id,
-                                                            dxgi_format: *format,
-                                                            offset: off,
-                                                            size: sz,
-                                                        },
-                                                    );
-                                                    break 'param_search;
-                                                }
-                                                (
-                                                    2,
-                                                    D3d12DescriptorEntry::Srv {
-                                                        resource_id,
-                                                        dimension,
-                                                        format,
-                                                        first_element,
-                                                        num_elements,
-                                                        struct_stride,
-                                                        ..
-                                                    },
-                                                ) if !vs_is_alr2 || *dimension == 1 => {
-                                                    referenced_ids.push(*resource_id);
-                                                    let stride = if *struct_stride > 0 {
-                                                        *struct_stride
-                                                    } else {
-                                                        dxgi_format_element_bytes(*format)
-                                                    };
-                                                    let off = first_element
-                                                        .saturating_mul(u64::from(stride));
-                                                    let sz = u64::from(*num_elements)
-                                                        .saturating_mul(u64::from(stride));
-                                                    resolved = Some(
-                                                        D3d12ExecResolvedBinding::StorageBuffer {
-                                                            resource_id: *resource_id,
-                                                            offset: off,
-                                                            size: sz,
-                                                        },
-                                                    );
-                                                    break 'param_search;
-                                                }
-                                                (
-                                                    13,
-                                                    D3d12DescriptorEntry::Uav {
-                                                        resource_id,
-                                                        format,
-                                                        first_element,
-                                                        num_elements,
-                                                        struct_stride,
-                                                        ..
-                                                    },
-                                                ) => {
-                                                    referenced_ids.push(*resource_id);
-                                                    let stride = if *struct_stride > 0 {
-                                                        *struct_stride
-                                                    } else {
-                                                        dxgi_format_element_bytes(*format)
-                                                    };
-                                                    let off = first_element
-                                                        .saturating_mul(u64::from(stride));
-                                                    let sz = u64::from(*num_elements)
-                                                        .saturating_mul(u64::from(stride));
-                                                    resolved = Some(
-                                                        D3d12ExecResolvedBinding::TexelBuffer {
-                                                            resource_id: *resource_id,
-                                                            dxgi_format: *format,
-                                                            offset: off,
-                                                            size: sz,
-                                                        },
-                                                    );
-                                                    break 'param_search;
-                                                }
-                                                (
-                                                    4,
-                                                    D3d12DescriptorEntry::Uav {
-                                                        resource_id,
-                                                        format,
-                                                        first_element,
-                                                        num_elements,
-                                                        struct_stride,
-                                                        ..
-                                                    },
-                                                ) => {
-                                                    referenced_ids.push(*resource_id);
-                                                    let stride = if *struct_stride > 0 {
-                                                        *struct_stride
-                                                    } else {
-                                                        dxgi_format_element_bytes(*format)
-                                                    };
-                                                    let off = first_element
-                                                        .saturating_mul(u64::from(stride));
-                                                    let sz = u64::from(*num_elements)
-                                                        .saturating_mul(u64::from(stride));
-                                                    resolved = Some(
-                                                        D3d12ExecResolvedBinding::StorageBuffer {
-                                                            resource_id: *resource_id,
-                                                            offset: off,
-                                                            size: sz,
-                                                        },
-                                                    );
-                                                    break 'param_search;
-                                                }
-                                                (
-                                                    9,
-                                                    D3d12DescriptorEntry::Uav {
-                                                        resource_id,
-                                                        counter_resource_id,
-                                                        counter_offset,
-                                                        ..
-                                                    },
-                                                ) => {
-                                                    let cid =
-                                                        counter_resource_id.unwrap_or(*resource_id);
-                                                    referenced_ids.push(cid);
-                                                    resolved = Some(
-                                                        D3d12ExecResolvedBinding::StorageBuffer {
-                                                            resource_id: cid,
-                                                            offset: *counter_offset,
-                                                            size: 4,
-                                                        },
-                                                    );
-                                                    break 'param_search;
-                                                }
-                                                (
-                                                    3,
-                                                    D3d12DescriptorEntry::Sampler {
-                                                        filter,
-                                                        address_u,
-                                                        address_v,
-                                                        address_w,
-                                                        mip_lod_bias,
-                                                        max_anisotropy,
-                                                        comparison_func,
-                                                        border_color,
-                                                        custom_border_rgba,
-                                                        min_lod,
-                                                        max_lod,
-                                                    },
-                                                ) => {
-                                                    resolved =
-                                                        Some(D3d12ExecResolvedBinding::Sampler {
-                                                            filter: *filter,
-                                                            address_u: *address_u,
-                                                            address_v: *address_v,
-                                                            address_w: *address_w,
-                                                            mip_lod_bias: *mip_lod_bias,
-                                                            max_anisotropy: *max_anisotropy,
-                                                            comparison_func: *comparison_func,
-                                                            border_color: *border_color,
-                                                            custom_border_rgba: *custom_border_rgba,
-                                                            min_lod: *min_lod,
-                                                            max_lod: *max_lod,
-                                                        });
-                                                    break 'param_search;
-                                                }
-                                                (
-                                                    10,
-                                                    D3d12DescriptorEntry::Uav {
-                                                        resource_id,
-                                                        dimension: dim @ (2 | 3 | 4 | 5 | 8),
-                                                        mip_slice,
-                                                        first_array_slice,
-                                                        array_size,
-                                                        ..
-                                                    },
-                                                ) => {
-                                                    referenced_ids.push(*resource_id);
-                                                    resolved = Some(
-                                                        D3d12ExecResolvedBinding::StorageImage {
-                                                            resource_id: *resource_id,
-                                                            mip_slice: *mip_slice,
-                                                            first_array_slice: *first_array_slice,
-                                                            array_size: *array_size,
-                                                            view_dimension: *dim,
-                                                        },
-                                                    );
-                                                    break 'param_search;
-                                                }
-                                                (
-                                                    11,
-                                                    D3d12DescriptorEntry::AccelerationStructure {
-                                                        resource_id,
-                                                        offset,
-                                                    },
-                                                )
-                                                | (
-                                                    11,
-                                                    D3d12DescriptorEntry::Srv {
-                                                        resource_id,
-                                                        dimension: 11,
-                                                        first_element: offset,
-                                                        ..
-                                                    },
-                                                ) => {
-                                                    referenced_ids.push(*resource_id);
-                                                    resolved = Some(
-                                                        D3d12ExecResolvedBinding::AccelerationStructure {
-                                                            resource_id: *resource_id,
-                                                            offset: *offset,
-                                                        },
-                                                    );
-                                                    break 'param_search;
-                                                }
-                                                _ => {}
+                                            if let Some(bound) = resolve_descriptor_entry_for_kind(
+                                                sb.kind,
+                                                entry,
+                                                vs_is_alr2,
+                                                any_is_alr2,
+                                                referenced_ids,
+                                            ) {
+                                                resolved = Some(bound);
+                                                break 'param_search;
                                             }
                                         }
                                     }
@@ -6168,91 +5946,86 @@ fn build_bound_slots_for_bindings(
         // strictly bounds-checked against the owning descriptor heap.
         if resolved.is_none() && any_is_alr2 {
             let stage_rem = sb.spirv_binding % 1000;
-            let skip_for_vs_vb0 = !is_compute_or_rt
-                && vs_is_alr2
-                && sb.kind == 2
-                && stage_rem < al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET
-                && !alr2_dt_fallbacks.contains_key(&sb.spirv_binding);
-            if !skip_for_vs_vb0 {
-                let fallback_desc_idx = alr2_dt_fallbacks
-                    .get(&sb.spirv_binding)
-                    .map(|&(_, idx)| idx)
-                    .unwrap_or(sb.register);
-                let want_heap_kind = if sb.kind == 3 {
-                    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
-                } else {
-                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+            let fallback_desc_idx = alr2_dt_fallbacks
+                .get(&sb.spirv_binding)
+                .map(|&(_, idx)| idx)
+                .unwrap_or(sb.register);
+            let want_heap_kind = if sb.kind == 3 {
+                D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+            } else {
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+            };
+            if let Some(rs) = parsed_rs {
+                let matches_vis = |vis: u32| -> bool {
+                    if is_compute_or_rt || !has_shifted_stages {
+                        vis == 0 || vis == 1 || vis == 4 || vis == 5 || vis == 6 || vis == 7
+                    } else if stage_rem >= al_rhi::d3d12_vk_exec::DS_SPIRV_BINDING_OFFSET {
+                        vis == 0 || vis == 3
+                    } else if stage_rem >= al_rhi::d3d12_vk_exec::HS_SPIRV_BINDING_OFFSET {
+                        vis == 0 || vis == 2
+                    } else if stage_rem >= al_rhi::d3d12_vk_exec::AS_SPIRV_BINDING_OFFSET {
+                        vis == 0 || vis == 6
+                    } else if stage_rem >= al_rhi::d3d12_vk_exec::GS_SPIRV_BINDING_OFFSET {
+                        vis == 0 || vis == 4
+                    } else if stage_rem >= al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET {
+                        vis == 0 || vis == 5
+                    } else {
+                        vis == 0 || vis == 1 || vis == 7
+                    }
                 };
-                if let Some(rs) = parsed_rs {
-                    let matches_vis = |vis: u32| -> bool {
-                        if is_compute_or_rt || !has_shifted_stages {
-                            vis == 0 || vis == 1 || vis == 4 || vis == 5 || vis == 6 || vis == 7
-                        } else if stage_rem >= al_rhi::d3d12_vk_exec::DS_SPIRV_BINDING_OFFSET {
-                            vis == 0 || vis == 3
-                        } else if stage_rem >= al_rhi::d3d12_vk_exec::HS_SPIRV_BINDING_OFFSET {
-                            vis == 0 || vis == 2
-                        } else if stage_rem >= al_rhi::d3d12_vk_exec::AS_SPIRV_BINDING_OFFSET {
-                            vis == 0 || vis == 6
-                        } else if stage_rem >= al_rhi::d3d12_vk_exec::GS_SPIRV_BINDING_OFFSET {
-                            vis == 0 || vis == 4
-                        } else if stage_rem >= al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET {
-                            vis == 0 || vis == 5
-                        } else {
-                            vis == 0 || vis == 1 || vis == 7
-                        }
+                for (pi, param) in rs.params.iter().enumerate() {
+                    let ParsedRootParam::DescriptorTable { visibility, .. } = param else {
+                        continue;
                     };
-                    for (pi, param) in rs.params.iter().enumerate() {
-                        let ParsedRootParam::DescriptorTable { visibility, .. } = param else {
-                            continue;
-                        };
-                        if !matches_vis(*visibility) {
-                            continue;
-                        }
-                        if let Some(&table_cpu_base) = tables.get(&(pi as u32)) {
-                            if let Some(handle) = descriptor_table_slot_in_bounds(
-                                &st.descriptor_heaps,
-                                active_heaps,
-                                table_cpu_base,
-                                fallback_desc_idx,
-                                want_heap_kind,
-                            ) {
-                                if let Some(entry) = st.descriptors.get(&handle) {
-                                    if let Some(bound) = resolve_descriptor_entry_for_kind(
-                                        sb.kind,
-                                        entry,
-                                        vs_is_alr2,
-                                        referenced_ids,
-                                    ) {
-                                        resolved = Some(bound);
-                                        break;
-                                    }
+                    if !matches_vis(*visibility) {
+                        continue;
+                    }
+                    if let Some(&table_cpu_base) = tables.get(&(pi as u32)) {
+                        if let Some(handle) = descriptor_table_slot_in_bounds(
+                            &st.descriptor_heaps,
+                            active_heaps,
+                            table_cpu_base,
+                            fallback_desc_idx,
+                            want_heap_kind,
+                        ) {
+                            if let Some(entry) = st.descriptors.get(&handle) {
+                                if let Some(bound) = resolve_descriptor_entry_for_kind(
+                                    sb.kind,
+                                    entry,
+                                    vs_is_alr2,
+                                    any_is_alr2,
+                                    referenced_ids,
+                                ) {
+                                    resolved = Some(bound);
+                                    break;
                                 }
                             }
                         }
                     }
                 }
-                if resolved.is_none() && sb.kind == 3 {
-                    // Sampler fallback: check active Sampler descriptor heap at `fallback_desc_idx`
-                    // (bounds-checked) when the root signature did not declare a Sampler table.
-                    for &hid in active_heaps {
-                        if let Some(heap) = st.descriptor_heaps.get(&hid) {
-                            if let Some(handle) = descriptor_table_slot_in_bounds(
-                                &st.descriptor_heaps,
-                                active_heaps,
-                                heap.cpu_start,
-                                fallback_desc_idx,
-                                D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
-                            ) {
-                                if let Some(entry) = st.descriptors.get(&handle) {
-                                    if let Some(bound) = resolve_descriptor_entry_for_kind(
-                                        sb.kind,
-                                        entry,
-                                        vs_is_alr2,
-                                        referenced_ids,
-                                    ) {
-                                        resolved = Some(bound);
-                                        break;
-                                    }
+            }
+            if resolved.is_none() && sb.kind == 3 {
+                // Sampler fallback: check active Sampler descriptor heap at `fallback_desc_idx`
+                // (bounds-checked) when the root signature did not declare a Sampler table.
+                for &hid in active_heaps {
+                    if let Some(heap) = st.descriptor_heaps.get(&hid) {
+                        if let Some(handle) = descriptor_table_slot_in_bounds(
+                            &st.descriptor_heaps,
+                            active_heaps,
+                            heap.cpu_start,
+                            fallback_desc_idx,
+                            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                        ) {
+                            if let Some(entry) = st.descriptors.get(&handle) {
+                                if let Some(bound) = resolve_descriptor_entry_for_kind(
+                                    sb.kind,
+                                    entry,
+                                    vs_is_alr2,
+                                    any_is_alr2,
+                                    referenced_ids,
+                                ) {
+                                    resolved = Some(bound);
+                                    break;
                                 }
                             }
                         }
@@ -6262,6 +6035,7 @@ fn build_bound_slots_for_bindings(
         }
 
         if resolved.is_none()
+            && alr2_vs_vb0_binding.is_none()
             && vs_is_alr2
             && !is_compute_or_rt
             && sb.kind == 2
@@ -8917,10 +8691,13 @@ fn collect_stage_alr2_dt_fallbacks(
 fn sync_alr2_emitted_bindings(
     final_bindings: &[BindingDesc],
     dxbc_bindings: &mut Vec<DxbcSpirvBinding>,
-) -> BTreeMap<u32, (u8, u32)> {
+) -> (BTreeMap<u32, (u8, u32)>, Option<u32>) {
     let mut dt_fallbacks = BTreeMap::new();
+    let mut vs_vb0_binding = None;
     for b in final_bindings {
-        if let Some(dt_entry) = parse_alr2_dt_fallback_name(&b.name) {
+        if b.name == "alr2_vs_vb0" {
+            vs_vb0_binding = Some(b.binding);
+        } else if let Some(dt_entry) = parse_alr2_dt_fallback_name(&b.name) {
             dt_fallbacks.insert(b.binding, dt_entry);
         }
         let (dxbc_kind, vec4_count_or_stride) = alr2_binding_kind_to_dxbc(b.kind);
@@ -8940,7 +8717,7 @@ fn sync_alr2_emitted_bindings(
             });
         }
     }
-    dt_fallbacks
+    (dt_fallbacks, vs_vb0_binding)
 }
 
 fn decode_alr2_shader_bytecode(
@@ -9095,7 +8872,8 @@ fn decode_alr2_shader_bytecode(
         }
     };
 
-    let alr2_dt_fallbacks = sync_alr2_emitted_bindings(&final_bindings, &mut dxbc_bindings);
+    let (alr2_dt_fallbacks, alr2_vs_vb0_binding) =
+        sync_alr2_emitted_bindings(&final_bindings, &mut dxbc_bindings);
     let alr2_vs_source = initial_rdna2_bindings_for_vs.map(|init_b| Alr2VsSource {
         stage_label: stage_label.to_owned(),
         rdna2_words: parsed.rdna2_words.clone(),
@@ -9111,6 +8889,7 @@ fn decode_alr2_shader_bytecode(
         inputs: Vec::new(),
         is_alr2: true,
         alr2_dt_fallbacks,
+        alr2_vs_vb0_binding,
         alr2_vs_source,
     };
     {
@@ -9264,6 +9043,7 @@ fn decode_shader_bytecode_or_dxbc(
                     inputs,
                     is_alr2: false,
                     alr2_dt_fallbacks: BTreeMap::new(),
+                    alr2_vs_vb0_binding: None,
                     alr2_vs_source: None,
                 }))
             }
@@ -9297,6 +9077,7 @@ fn decode_shader_bytecode_or_dxbc(
         inputs: Vec::new(),
         is_alr2: false,
         alr2_dt_fallbacks: BTreeMap::new(),
+        alr2_vs_vb0_binding: None,
         alr2_vs_source: None,
     }))
 }
@@ -10396,6 +10177,7 @@ fn payload_to_pso_entry(rs_id: u64, p: CachedPsoPayload) -> PipelineStateEntry {
         vs_is_alr2: false,
         any_is_alr2: false,
         alr2_dt_fallbacks: BTreeMap::new(),
+        alr2_vs_vb0_binding: None,
         vs_alr2_source: None,
         desc_hash: p.desc_hash,
         root_signature_id: rs_id,
@@ -10816,6 +10598,7 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
                     al_rhi::d3d12_vk_exec::DS_SPIRV_BINDING_OFFSET,
                 ),
             ]);
+            let alr2_vs_vb0_binding = vs_info.as_ref().and_then(|v| v.alr2_vs_vb0_binding);
             let vs_alr2_source = vs_info.as_ref().and_then(|v| v.alr2_vs_source.clone());
             let vs_spirv = vs_info.map(|v| v.words);
             let hs_spirv = shift_hs_spirv_words(hs_info.map(|h| h.words));
@@ -10851,6 +10634,7 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
                 vs_is_alr2,
                 any_is_alr2,
                 alr2_dt_fallbacks,
+                alr2_vs_vb0_binding,
                 vs_alr2_source,
                 desc_hash,
                 root_signature_id: rs_id,
@@ -10999,6 +10783,7 @@ unsafe fn d3d12_dev_create_compute_pso_impl(
                 vs_is_alr2: false,
                 any_is_alr2,
                 alr2_dt_fallbacks,
+                alr2_vs_vb0_binding: None,
                 vs_alr2_source: None,
                 desc_hash,
                 root_signature_id: rs_id,
@@ -11391,6 +11176,7 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
                 vs_is_alr2,
                 any_is_alr2,
                 alr2_dt_fallbacks,
+                alr2_vs_vb0_binding,
                 vs_alr2_source,
             ) = if is_compute {
                 let cs_info = match decode_shader_bytecode_or_dxbc(
@@ -11421,6 +11207,7 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
                     false,
                     any_is_alr2,
                     dt_fb,
+                    None,
                     None,
                 )
             } else if is_mesh {
@@ -11507,6 +11294,7 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
                     any_is_alr2,
                     dt_fb,
                     None,
+                    None,
                 )
             } else {
                 let vs_info = match decode_shader_bytecode_or_dxbc(
@@ -11579,6 +11367,7 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
                         al_rhi::d3d12_vk_exec::GS_SPIRV_BINDING_OFFSET,
                     ),
                 ]);
+                let alr2_vs_vb0_binding = vs_info.as_ref().and_then(|v| v.alr2_vs_vb0_binding);
                 let vs_alr2_source = vs_info.as_ref().and_then(|v| v.alr2_vs_source.clone());
                 (
                     vs_info.map(|v| v.words),
@@ -11592,6 +11381,7 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
                     vs_is_alr2,
                     any_is_alr2,
                     dt_fb,
+                    alr2_vs_vb0_binding,
                     vs_alr2_source,
                 )
             };
@@ -11601,6 +11391,7 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
                 vs_is_alr2,
                 any_is_alr2,
                 alr2_dt_fallbacks,
+                alr2_vs_vb0_binding,
                 vs_alr2_source,
                 desc_hash,
                 root_signature_id: rs_id,
