@@ -1074,3 +1074,62 @@ fn regression_rdna2_lifter_trailing_cbranch_and_type_coercion() {
     let spv = emit_spirv(&ir).expect("emit valid spirv");
     validate_spirv(&spv.words).expect("validate_spirv ok");
 }
+
+#[test]
+fn regression_rdna2_lifter_unaligned_vs_fetch_and_offen_load_advance_cursor() {
+    use al_shader::rdna2::Rdna2Encoder;
+
+    let bindings = vec![
+        BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::StorageBufferF32 { readonly: true },
+            name: "in_buf".to_owned(),
+        },
+        BindingDesc {
+            set: 0,
+            binding: 1,
+            kind: BindingKind::StorageBufferF32 { readonly: false },
+            name: "out_buf".to_owned(),
+        },
+    ];
+
+    // 1. Unaligned Vertex-stage buffer_load_dword (offset=2 on VertexIndex v0) hits
+    //    `is_unaligned_vs_fetch` and must advance past the instruction cleanly.
+    let mut enc_vs = Rdna2Encoder::new();
+    enc_vs.buffer_load_dword(2, 0, 0, 2);
+    enc_vs.s_endpgm();
+    let insns_vs = Rdna2Decoder::decode(&enc_vs.finish()).expect("decode unaligned vs fetch");
+    let mut ir_vs = lift_rdna2_to_ir(
+        "unaligned_vs_fetch",
+        ShaderStage::Vertex,
+        [1, 1, 1],
+        bindings.clone(),
+        &insns_vs,
+    )
+    .expect("lift unaligned vs fetch");
+    lower_wave64_to_wave32(&mut ir_vs, WaveTarget::Wave32).expect("wave32 ok");
+    structurize_cfg(&mut ir_vs).expect("structurize ok");
+    let spv_vs = emit_spirv(&ir_vs).expect("emit valid spirv");
+    validate_spirv(&spv_vs.words).expect("validate_spirv ok");
+
+    // 2. Unaligned MUBUF byte-offset load (offen=true, idxen=false, offset=2) hits
+    //    `is_unaligned_offen_load` and must advance past the instruction cleanly.
+    let mut enc_offen = Rdna2Encoder::new();
+    enc_offen.mubuf(0x0E, 2, 0, 0, 0x80, 2, true, false);
+    enc_offen.buffer_store_dword(2, 0, 4, 0);
+    enc_offen.s_endpgm();
+    let insns_offen = Rdna2Decoder::decode(&enc_offen.finish()).expect("decode unaligned offen");
+    let mut ir_offen = lift_rdna2_to_ir(
+        "unaligned_offen_load",
+        ShaderStage::Compute,
+        [64, 1, 1],
+        bindings,
+        &insns_offen,
+    )
+    .expect("lift unaligned offen load");
+    lower_wave64_to_wave32(&mut ir_offen, WaveTarget::Wave32).expect("wave32 ok");
+    structurize_cfg(&mut ir_offen).expect("structurize ok");
+    let spv_offen = emit_spirv(&ir_offen).expect("emit valid spirv");
+    validate_spirv(&spv_offen.words).expect("validate_spirv ok");
+}

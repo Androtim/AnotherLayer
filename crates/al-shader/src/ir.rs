@@ -2184,7 +2184,9 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
 
         let mut insn_idx = start;
         while insn_idx < end {
-            let insn = &insns[insn_idx];
+            let cur_insn_idx = insn_idx;
+            insn_idx += 1;
+            let insn = &insns[cur_insn_idx];
             match &insn.kind {
                 Rdna2InsnKind::ScalarAlu {
                     op,
@@ -2378,7 +2380,7 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
                     bound_ctrl,
                 } => {
                     if let Some((reduce_vdst, input_vgpr, steps)) =
-                        match_wave64_fadd_dpp_reduction(insns, insn_idx, end)
+                        match_wave64_fadd_dpp_reduction(insns, cur_insn_idx, end)
                     {
                         let input_val =
                             resolve_vgpr_f32(&mut module, cur_blk, input_vgpr, &state.vgpr_val);
@@ -2576,13 +2578,12 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
                     ..
                 } => {
                     if matches!(op, MemOp::SLoadDwordx4 | MemOp::SLoadDwordx8)
-                        && is_sgpr_used_as_descriptor_after(insns, insn_idx, *data_reg)
+                        && is_sgpr_used_as_descriptor_after(insns, cur_insn_idx, *data_reg)
                     {
                         let desc_idx = ((*offset).max(0) as u32) / 32;
                         state
                             .sgpr_desc_table
                             .insert(*data_reg, (*sbase_or_srsrc, desc_idx));
-                        insn_idx += 1;
                         continue;
                     }
                     let off_bytes = (*offset).max(0) as u32;
@@ -3779,7 +3780,6 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
                             },
                             StageTag::Shared,
                         );
-                        insn_idx += 1;
                         continue;
                     }
                     let c0 = resolve_vgpr_f32(&mut module, cur_blk, vsrcs[0], &state.vgpr_val);
@@ -3924,7 +3924,6 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
                 },
                 _ => {}
             }
-            insn_idx += 1;
         }
 
         if let Some(blk) = module.blocks.iter_mut().find(|b| b.id == cur_blk) {
