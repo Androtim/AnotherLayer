@@ -33,7 +33,7 @@ pub const ALSC_CODEC_LZ: u32 = 1;
 pub const DEFAULT_COMPILER_VERSION: &str = concat!(
     "al-shader-",
     env!("CARGO_PKG_VERSION"),
-    "-m14.242-rdna2-vs-vidx-prop"
+    "-m14.243-rdna2-smem-dt-alias"
 );
 
 const HEADER_BYTES: usize = 4 + 4 + 32 + 4 + 8 + 4 + 4 + 4 + 4 + 4; // 72 bytes

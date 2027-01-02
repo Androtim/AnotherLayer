@@ -1134,6 +1134,7 @@ fn alr2_vs_vertex_fetch_binds_active_vb0_and_smem_table_syncs_decoded_bindings()
                 heap_kind: 2,
                 host_upload_capable: true,
                 dirty_from_cpu: false,
+                mapped_cpu_write_count: 0,
                 current_state: 0,
                 gpu_va: 0x0001_0000_0000,
                 cpu_backing: None,
@@ -1653,6 +1654,7 @@ fn alr2_dedicated_vs_vb0_and_cbv_storage_buffer_resolution() {
                 heap_kind: 2,
                 host_upload_capable: true,
                 dirty_from_cpu: false,
+                mapped_cpu_write_count: 0,
                 current_state: 0,
                 gpu_va: 0x0002_0000_0000,
                 cpu_backing: None,
@@ -2039,6 +2041,7 @@ fn alr2_vs_base_vertex_add_propagates_vb0_binding_and_cbv_binding_0() {
                 heap_kind: 2,
                 host_upload_capable: true,
                 dirty_from_cpu: false,
+                mapped_cpu_write_count: 0,
                 current_state: 0,
                 gpu_va: 0x0003_0000_0000,
                 cpu_backing: None,
@@ -2960,6 +2963,436 @@ fn alr2_gfx_full_quad_sbuffer_and_mubuf_offen_renders_non_black_rgba8_on_vulkan(
                 && px[3] >= 253,
             "{label}: expected RGBA8 ~(32, 32, 44, 255) for (0.1255, 0.1255, 0.1725, 1.0), got {px:?}"
         );
+    }
+    assert_eq!(bridge.leaked_com_object_count(), 0);
+}
+
+#[test]
+fn entry979_ps_smem_dt_cbv_and_image_sample_resolve_live_without_synthetic_auto_fallbacks() {
+    let bridge = make_alr2_test_bridge();
+    let dev = bridge.alloc_com(ComObjectKind::D3d12Device, 1);
+
+    let rs_id = {
+        let mut st = bridge.state.lock().unwrap();
+        let id = st.next_id;
+        st.next_id += 1;
+        st.parsed_root_sigs.insert(
+            id,
+            ParsedRootSignature {
+                params: vec![ParsedRootParam::DescriptorTable {
+                    ranges: vec![ParsedDescriptorRange {
+                        range_type: 2, // CBV b27 space 1, n = 1
+                        num_descriptors: 1,
+                        base_shader_reg: 27,
+                        reg_space: 1,
+                        offset_in_table: 0,
+                    }],
+                    visibility: 0, // ALL
+                }],
+                static_samplers: vec![ParsedStaticSampler {
+                    shader_reg: 6,
+                    reg_space: 0,
+                    filter: 21,
+                    address_u: 1,
+                    address_v: 1,
+                    address_w: 1,
+                    mip_lod_bias: 0.0,
+                    max_anisotropy: 1,
+                    comparison_func: 1,
+                    border_color: 0,
+                    min_lod: 0.0,
+                    max_lod: 0.0,
+                }],
+            },
+        );
+        id
+    };
+    let rs = bridge.alloc_com(ComObjectKind::D3d12RootSignature, rs_id);
+
+    // 1. PS #1 shape: S_LOAD_DWORDX4 s8+0x0 -> s12; S_BUFFER_LOAD_DWORDX4 s12+0x20 -> s8.
+    let mut ps1_enc = Rdna2Encoder::new();
+    ps1_enc.s_load_dwordx4(12, 8, 0x0);
+    ps1_enc.s_buffer_load_dwordx4(8, 12, 0x20);
+    ps1_enc.v_mov_b32(0, al_shader::Rdna2Operand::Sgpr(8));
+    ps1_enc.v_mov_b32(1, al_shader::Rdna2Operand::Sgpr(9));
+    ps1_enc.v_mov_b32(2, al_shader::Rdna2Operand::Sgpr(10));
+    ps1_enc.v_mov_b32(3, al_shader::Rdna2Operand::Sgpr(11));
+    ps1_enc.exp(0, 0xF, true, false, [0, 1, 2, 3]);
+    ps1_enc.s_endpgm();
+    let ps1_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_PS,
+        ALR2_WAVE_32,
+        [1, 1, 1],
+        0,
+        &ps1_enc.finish(),
+    );
+
+    // 2. PS #2 shape: S_LOAD_DWORDX8 s8+0x20 -> s16; IMAGE_SAMPLE sr=s16, sp=s24.
+    let mut ps2_enc = Rdna2Encoder::new();
+    ps2_enc.s_load_dwordx8(16, 8, 0x20);
+    ps2_enc.image_sample(0, 0, 16, 24, 0xF);
+    ps2_enc.exp(0, 0xF, true, false, [0, 1, 2, 3]);
+    ps2_enc.s_endpgm();
+    let ps2_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_PS,
+        ALR2_WAVE_32,
+        [1, 1, 1],
+        0,
+        &ps2_enc.finish(),
+    );
+
+    let vs_words = build_rdna2_3d_vertex_program();
+    let vs_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_VS,
+        ALR2_WAVE_32,
+        [1, 1, 1],
+        0,
+        &vs_words,
+    );
+
+    let ps1_info = decode_shader_bytecode_or_dxbc(
+        &bridge,
+        "entry979_ps1",
+        rs_id,
+        ps1_blob.as_ptr() as usize as u64,
+        ps1_blob.len() as u64,
+    )
+    .expect("decode ps1")
+    .expect("some ps1");
+    assert!(
+        ps1_info.bindings.iter().any(|b| b.spirv_binding == 27),
+        "PS #1 must keep declared CBV binding 27, got {:?}",
+        ps1_info.bindings
+    );
+    assert!(
+        ps1_info
+            .bindings
+            .iter()
+            .all(|b| b.spirv_binding != 2 && b.spirv_binding != 3),
+        "PS #1 must NOT emit synthetic auto bindings 2/3, got {:?}",
+        ps1_info.bindings
+    );
+
+    let ps2_info = decode_shader_bytecode_or_dxbc(
+        &bridge,
+        "entry979_ps2",
+        rs_id,
+        ps2_blob.as_ptr() as usize as u64,
+        ps2_blob.len() as u64,
+    )
+    .expect("decode ps2")
+    .expect("some ps2");
+    let (&ps2_dt_binding, &ps2_dt_entry) = ps2_info
+        .alr2_dt_fallbacks
+        .iter()
+        .next()
+        .expect("PS #2 IMAGE_SAMPLE must record an alr2_dt_fallbacks entry");
+    assert_eq!(
+        ps2_dt_entry,
+        (8u8, 1u32),
+        "PS #2 IMAGE_SAMPLE must record (sbase=8, desc_idx=1), got {:?}",
+        ps2_info.alr2_dt_fallbacks
+    );
+    assert!(
+        ps2_info.bindings.iter().all(|b| b.spirv_binding != 4),
+        "PS #2 must NOT emit synthetic auto binding 4 (shifted 104), got {:?}",
+        ps2_info.bindings
+    );
+
+    // Create full graphics PSO for PS #2 and verify PS binding=128 resolves to live TextureSrv
+    // at descriptor table slot 1 with zero synthetic binding=104 fallback!
+    let mut pso_desc: D3d12GraphicsPipelineStateDesc = unsafe { std::mem::zeroed() };
+    pso_desc.p_root_signature = rs;
+    pso_desc.vs = D3d12ShaderBytecode {
+        p_shader_bytecode: vs_blob.as_ptr() as usize as u64,
+        bytecode_length: vs_blob.len() as u64,
+    };
+    pso_desc.ps = D3d12ShaderBytecode {
+        p_shader_bytecode: ps2_blob.as_ptr() as usize as u64,
+        bytecode_length: ps2_blob.len() as u64,
+    };
+    pso_desc.sample_mask = u32::MAX;
+    pso_desc.primitive_topology_type = 3;
+    pso_desc.num_render_targets = 1;
+    pso_desc.rtv_formats[0] = 28;
+    pso_desc.sample_desc = DxgiSampleDesc {
+        count: 1,
+        quality: 0,
+    };
+    let mut pso: *mut GuestComObject = ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            d3d12_dev_create_graphics_pso_impl(dev, &pso_desc, ptr::null(), &mut pso),
+            S_OK
+        );
+    }
+    let pso_id = unsafe { (*pso).id };
+
+    // Create CBV_SRV_UAV heap with CBV at slot 0 and Texture2D SRV at slot 1.
+    let mut heap: *mut GuestComObject = ptr::null_mut();
+    let mut tex: *mut GuestComObject = ptr::null_mut();
+    let mut cbv_buf: *mut GuestComObject = ptr::null_mut();
+    let default_heap = D3d12HeapProperties {
+        kind: 1,
+        cpu_page_property: 0,
+        memory_pool_preference: 0,
+        creation_node_mask: 1,
+        visible_node_mask: 1,
+    };
+    let upload_heap = D3d12HeapProperties {
+        kind: 2,
+        cpu_page_property: 0,
+        memory_pool_preference: 0,
+        creation_node_mask: 1,
+        visible_node_mask: 1,
+    };
+    let tex_desc = D3d12ResourceDesc {
+        dimension: 3, // TEXTURE2D
+        alignment: 0,
+        width: 64,
+        height: 64,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 28,
+        sample_desc: DxgiSampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        layout: 0,
+        flags: 0x1, // ALLOW_RENDER_TARGET
+    };
+    let cbv_desc_res = D3d12ResourceDesc {
+        dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        alignment: 0,
+        width: 256,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 0,
+        sample_desc: DxgiSampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        layout: 1,
+        flags: 0,
+    };
+    let heap_desc = D3d12DescriptorHeapDesc {
+        kind: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        num_descriptors: 16,
+        flags: 1,
+        node_mask: 0,
+    };
+    let mut heap_cpu = D3d12CpuDescriptorHandle { ptr: 0 };
+    unsafe {
+        assert_eq!(
+            d3d12_dev_create_descriptor_heap_impl(dev, &heap_desc, ptr::null(), &mut heap),
+            S_OK
+        );
+        d3d12_heap_get_cpu_start_impl(heap, &mut heap_cpu);
+        assert_eq!(
+            d3d12_dev_create_committed_resource_impl(
+                dev,
+                &default_heap,
+                0,
+                &tex_desc,
+                0,
+                ptr::null(),
+                ptr::null(),
+                &mut tex,
+            ),
+            S_OK
+        );
+        assert_eq!(
+            d3d12_dev_create_committed_resource_impl(
+                dev,
+                &upload_heap,
+                0,
+                &cbv_desc_res,
+                0,
+                ptr::null(),
+                ptr::null(),
+                &mut cbv_buf,
+            ),
+            S_OK
+        );
+        let cbv_va = bridge.state.lock().unwrap().resources[&(*cbv_buf).id].gpu_va;
+        let mut raw_cbv = [0u8; 16];
+        raw_cbv[0..8].copy_from_slice(&cbv_va.to_le_bytes());
+        raw_cbv[8..12].copy_from_slice(&256u32.to_le_bytes());
+        d3d12_dev_create_cbv_impl(dev, raw_cbv.as_ptr().cast::<c_void>(), heap_cpu);
+        let slot1 = D3d12CpuDescriptorHandle {
+            ptr: heap_cpu.ptr + u64::from(DESCRIPTOR_INCREMENT_SIZE),
+        };
+        d3d12_dev_create_srv_impl(dev, tex, ptr::null(), slot1);
+    }
+    let tex_id = unsafe { (*tex).id };
+    let heap_id = unsafe { (*heap).id };
+
+    {
+        let st = bridge.state.lock().unwrap();
+        let pso_entry = &st.psos[&pso_id];
+        assert!(
+            pso_entry.bindings.iter().all(|b| b.spirv_binding != 104),
+            "PSO #2 must NOT contain synthetic PS binding 104, got {:?}",
+            pso_entry.bindings
+        );
+        let mut tables = BTreeMap::new();
+        tables.insert(0u32, heap_cpu.ptr);
+        let mut refs = Vec::new();
+        let bound = build_bound_slots_for_pso(
+            &st,
+            pso_id,
+            rs_id,
+            &[heap_id],
+            &tables,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            &mut refs,
+        );
+        let shifted_dt_binding = ps2_dt_binding + al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET;
+        let b_dt = bound
+            .iter()
+            .find(|s| s.spirv_binding == shifted_dt_binding)
+            .expect("PS dt fallback binding must resolve live");
+        assert!(
+            matches!(
+                b_dt.payload,
+                D3d12ExecResolvedBinding::TextureSrv { resource_id, .. } if resource_id == tex_id
+            ),
+            "PS binding {shifted_dt_binding} must resolve to live TextureSrv(rid={tex_id}), got {:?}",
+            b_dt.payload
+        );
+    }
+
+    unsafe {
+        raw_iunknown_release(cbv_buf as usize);
+        raw_iunknown_release(tex as usize);
+        raw_iunknown_release(heap as usize);
+        raw_iunknown_release(pso as usize);
+        raw_iunknown_release(rs as usize);
+        raw_iunknown_release(dev as usize);
+    }
+    assert_eq!(bridge.leaked_com_object_count(), 0);
+}
+
+#[test]
+fn entry979_persistent_mapped_default_buffer_uploads_dirty_writes_without_unmap() {
+    let bridge = make_alr2_test_bridge();
+    let dev = bridge.alloc_com(ComObjectKind::D3d12Device, 1);
+
+    let default_heap = D3d12HeapProperties {
+        kind: 1, // D3D12_HEAP_TYPE_DEFAULT
+        cpu_page_property: 0,
+        memory_pool_preference: 0,
+        creation_node_mask: 1,
+        visible_node_mask: 1,
+    };
+    let buf_desc = D3d12ResourceDesc {
+        dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        alignment: 0,
+        width: 256,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 0,
+        sample_desc: DxgiSampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        layout: 1,
+        flags: 0,
+    };
+    let mut buf: *mut GuestComObject = ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            d3d12_dev_create_committed_resource_impl(
+                dev,
+                &default_heap,
+                0,
+                &buf_desc,
+                0,
+                ptr::null(),
+                ptr::null(),
+                &mut buf,
+            ),
+            S_OK
+        );
+    }
+    let rid = unsafe { (*buf).id };
+
+    // Map once persistently (NO Unmap!).
+    let mut mapped_ptr: *mut c_void = ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            d3d12_res_map_impl(buf, 0, ptr::null(), &mut mapped_ptr),
+            S_OK
+        );
+        assert!(!mapped_ptr.is_null());
+        let frame1 = [0x11u8; 64];
+        ptr::copy_nonoverlapping(frame1.as_ptr(), mapped_ptr.cast::<u8>(), 64);
+    }
+
+    // Submit #1: uploads frame1 bytes and clears `dirty_from_cpu`, while keeping
+    // `mapped_cpu_write_count == 1`.
+    {
+        let mut st = bridge.state.lock().unwrap();
+        assert_eq!(st.resources[&rid].mapped_cpu_write_count, 1);
+        let mut tracker = UploadRangeTracker::default();
+        tracker.record_range(rid, 0, 64);
+        let mut slices = Vec::new();
+        collect_referenced_uploads(&mut st, &tracker, &mut slices);
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].bytes, vec![0x11u8; 64]);
+        assert!(!st.resources[&rid].dirty_from_cpu);
+        assert_eq!(st.resources[&rid].mapped_cpu_write_count, 1);
+    }
+
+    // Frame 2: write new bytes through the persistently-mapped pointer WITHOUT calling Map/Unmap!
+    unsafe {
+        let frame2 = [0x22u8; 64];
+        ptr::copy_nonoverlapping(frame2.as_ptr(), mapped_ptr.cast::<u8>(), 64);
+    }
+
+    // Submit #2: MUST still upload the new frame2 bytes!
+    {
+        let mut st = bridge.state.lock().unwrap();
+        let mut tracker = UploadRangeTracker::default();
+        tracker.record_range(rid, 0, 64);
+        let mut slices = Vec::new();
+        collect_referenced_uploads(&mut st, &tracker, &mut slices);
+        assert_eq!(
+            slices.len(),
+            1,
+            "persistently-mapped DEFAULT buffer must re-upload referenced range on submit #2"
+        );
+        assert_eq!(slices[0].bytes, vec![0x22u8; 64]);
+    }
+
+    // After Unmap(0, NULL), `mapped_cpu_write_count` drops to 0 and subsequent submits do NOT
+    // re-upload a clean DEFAULT buffer.
+    unsafe {
+        d3d12_res_unmap_impl(buf, 0, ptr::null());
+    }
+    {
+        let mut st = bridge.state.lock().unwrap();
+        assert_eq!(st.resources[&rid].mapped_cpu_write_count, 0);
+        let mut tracker = UploadRangeTracker::default();
+        tracker.record_range(rid, 0, 64);
+        let mut slices = Vec::new();
+        collect_referenced_uploads(&mut st, &tracker, &mut slices);
+        assert!(
+            slices.is_empty(),
+            "unmapped clean DEFAULT buffer must not re-upload"
+        );
+    }
+
+    unsafe {
+        raw_iunknown_release(buf as usize);
+        raw_iunknown_release(dev as usize);
     }
     assert_eq!(bridge.leaked_com_object_count(), 0);
 }

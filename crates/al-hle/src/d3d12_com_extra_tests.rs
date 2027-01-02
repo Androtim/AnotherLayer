@@ -46,6 +46,7 @@ mod entry506_upload_range_tests {
             heap_kind,
             host_upload_capable,
             dirty_from_cpu,
+            mapped_cpu_write_count: 0,
             current_state: 0,
             gpu_va,
             cpu_backing: Some(Pin::new(vec![0u8; len].into_boxed_slice())),
@@ -308,6 +309,7 @@ mod entry506_upload_range_tests {
                 heap_kind: 2,
                 host_upload_capable: true,
                 dirty_from_cpu: false,
+                mapped_cpu_write_count: 0,
                 current_state: 0,
                 gpu_va: 0x3_0000_0000,
                 cpu_backing: None,
@@ -481,6 +483,7 @@ mod entry511_async_query_readback_tests {
                     heap_kind: 3, // READBACK
                     host_upload_capable: false,
                     dirty_from_cpu: false,
+                    mapped_cpu_write_count: 0,
                     current_state: 0,
                     gpu_va: 0x2000_0000,
                     cpu_backing: Some(Pin::new(vec![0u8; 64].into_boxed_slice())),

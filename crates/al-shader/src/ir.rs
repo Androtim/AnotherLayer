@@ -681,6 +681,7 @@ struct SrsrcBindingCtx {
     disambig_bindings: BTreeMap<(u8, SrsrcAccessClass), u32>,
     dt_fallback_bindings: BTreeMap<(u8, u32, SrsrcAccessClass), u32>,
     vs_vb0_binding: Option<u32>,
+    used_bindings: std::collections::BTreeSet<u32>,
     used_as_buffer: std::collections::BTreeSet<u32>,
     used_as_image: std::collections::BTreeSet<u32>,
 }
@@ -692,12 +693,14 @@ impl SrsrcBindingCtx {
             disambig_bindings: BTreeMap::new(),
             dt_fallback_bindings: BTreeMap::new(),
             vs_vb0_binding: None,
+            used_bindings: std::collections::BTreeSet::new(),
             used_as_buffer: std::collections::BTreeSet::new(),
             used_as_image: std::collections::BTreeSet::new(),
         }
     }
 
     fn record_use(&mut self, binding: u32, access: SrsrcAccessClass) {
+        self.used_bindings.insert(binding);
         match access {
             SrsrcAccessClass::UniformOrStorageBuffer
             | SrsrcAccessClass::StorageBuffer
@@ -962,6 +965,18 @@ fn resolve_srsrc_binding(
         if binding_kind_matches_access(primary.kind, access, needs_write) {
             update_binding_for_access(&mut primary.kind, needs_write, min_ubo_vec4s);
             let binding = primary.binding;
+            ctx.record_use(binding, access);
+            return binding;
+        }
+    }
+
+    if access == SrsrcAccessClass::Sampler {
+        if let Some(b) = module
+            .bindings
+            .iter()
+            .find(|b| is_root_sig_binding(b) && matches!(b.kind, BindingKind::Sampler))
+        {
+            let binding = b.binding;
             ctx.record_use(binding, access);
             return binding;
         }
@@ -1567,8 +1582,27 @@ fn is_sgpr_used_as_descriptor_after(
     after_idx: usize,
     dst_sgpr: u8,
 ) -> bool {
+    let mut tracked = std::collections::BTreeSet::new();
+    tracked.insert(dst_sgpr);
     for insn in insns.iter().skip(after_idx + 1) {
         match &insn.kind {
+            Rdna2InsnKind::ScalarAlu {
+                op: ScalarAluOp::SMovB32,
+                sdst: Rdna2Operand::Sgpr(sdst),
+                src0,
+                ..
+            } => {
+                if let Rdna2Operand::Sgpr(src_s) = *src0 {
+                    if tracked.contains(&src_s) {
+                        tracked.insert(*sdst);
+                        continue;
+                    }
+                }
+                tracked.remove(sdst);
+                if tracked.is_empty() {
+                    return false;
+                }
+            }
             Rdna2InsnKind::Memory {
                 op,
                 sbase_or_srsrc,
@@ -1583,7 +1617,7 @@ fn is_sgpr_used_as_descriptor_after(
                         | MemOp::SLoadDwordx8
                         | MemOp::SLoadDwordx16
                 );
-                if uses_desc && *sbase_or_srsrc == dst_sgpr {
+                if uses_desc && tracked.contains(sbase_or_srsrc) {
                     return true;
                 }
                 if matches!(
@@ -1598,19 +1632,24 @@ fn is_sgpr_used_as_descriptor_after(
                         | MemOp::SBufferLoadDwordx4
                         | MemOp::SBufferLoadDwordx8
                         | MemOp::SBufferLoadDwordx16
-                ) && *data_reg == dst_sgpr
+                ) && tracked.remove(data_reg)
+                    && tracked.is_empty()
                 {
                     return false;
                 }
             }
-            Rdna2InsnKind::Mtbuf(desc) if desc.srsrc == dst_sgpr => return true,
+            Rdna2InsnKind::Mtbuf(desc) if tracked.contains(&desc.srsrc) => return true,
             Rdna2InsnKind::ImageSample(desc)
-                if desc.srsrc_sgpr == dst_sgpr || desc.ssamp_sgpr == dst_sgpr =>
+                if tracked.contains(&desc.srsrc_sgpr) || tracked.contains(&desc.ssamp_sgpr) =>
             {
                 return true;
             }
-            Rdna2InsnKind::ImageLoadStore(desc) if desc.srsrc_sgpr == dst_sgpr => return true,
-            Rdna2InsnKind::Bvh64IntersectRay(desc) if desc.srsrc_sgpr == dst_sgpr => return true,
+            Rdna2InsnKind::ImageLoadStore(desc) if tracked.contains(&desc.srsrc_sgpr) => {
+                return true;
+            }
+            Rdna2InsnKind::Bvh64IntersectRay(desc) if tracked.contains(&desc.srsrc_sgpr) => {
+                return true;
+            }
             _ => {}
         }
     }
@@ -4148,6 +4187,14 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
                 }
             }
         }
+    }
+
+    // Prune unused auto-inferred `alr2_auto_b*` placeholder bindings that were superseded
+    // by SMEM descriptor-table indirection (`alr2_s*` / `alr2_dt_*`) during lifting.
+    if !srsrc_ctx.initial_bindings_empty {
+        module.bindings.retain(|b| {
+            !b.name.starts_with("alr2_auto_b") || srsrc_ctx.used_bindings.contains(&b.binding)
+        });
     }
 
     Ok(module)
@@ -7654,5 +7701,160 @@ mod tests {
         crate::passes::structurize_cfg(&mut ps_ir).expect("structurize PS");
         let ps_spv = crate::spirv::emit_spirv(&ps_ir).expect("emit PS SPIR-V");
         crate::spirv::validate_spirv(&ps_spv.words).expect("PS SPIR-V validates");
+    }
+
+    #[test]
+    fn ps_smem_dt_cbv_resolves_declared_binding_without_auto_placeholders() {
+        let mut enc = Rdna2Encoder::new();
+        // S_LOAD_DWORDX4 s12, s[8:9], 0x0 -> load CBV descriptor at desc_idx=0 from s8
+        enc.s_load_dwordx4(12, 8, 0x0);
+        // S_BUFFER_LOAD_DWORDX4 s8, s[12:15], 0x20 -> read vec4 at byte offset 0x20
+        enc.s_buffer_load_dwordx4(8, 12, 0x20);
+        enc.v_mov_b32(0, Rdna2Operand::Sgpr(8));
+        enc.v_mov_b32(1, Rdna2Operand::Sgpr(9));
+        enc.v_mov_b32(2, Rdna2Operand::Sgpr(10));
+        enc.v_mov_b32(3, Rdna2Operand::Sgpr(11));
+        enc.exp(0, 0xF, true, false, [0, 1, 2, 3]);
+        enc.s_endpgm();
+        let words = enc.finish();
+        let insns = Rdna2Decoder::decode(&words).expect("decode PS");
+
+        let initial_bindings = vec![
+            BindingDesc {
+                set: 0,
+                binding: 27,
+                kind: BindingKind::UniformBuffer { vec4_count: 16 },
+                name: "alr2_s1_r27_b27".to_owned(),
+            },
+            BindingDesc {
+                set: 0,
+                binding: 2,
+                kind: BindingKind::UniformBuffer { vec4_count: 16 },
+                name: "alr2_auto_b2".to_owned(),
+            },
+            BindingDesc {
+                set: 0,
+                binding: 3,
+                kind: BindingKind::UniformBuffer { vec4_count: 16 },
+                name: "alr2_auto_b3".to_owned(),
+            },
+        ];
+
+        let mut ir = lift_rdna2_to_ir(
+            "ps_smem_dt_cbv",
+            ShaderStage::Fragment,
+            [1, 1, 1],
+            initial_bindings,
+            &insns,
+        )
+        .expect("lift PS");
+
+        let uniform_bindings: Vec<u32> =
+            ir.blocks
+                .iter()
+                .flat_map(|b| b.ops.iter())
+                .filter_map(|inst| match inst.op {
+                    IrOp::UniformLoadScalar { binding, .. }
+                    | IrOp::UniformLoadVec4 { binding, .. } => Some(binding),
+                    _ => None,
+                })
+                .collect();
+        assert!(
+            !uniform_bindings.is_empty() && uniform_bindings.iter().all(|&b| b == 27),
+            "S_BUFFER_LOAD_DWORDX4 via s12 must resolve to declared binding 27, got {uniform_bindings:?}"
+        );
+        assert!(
+            ir.bindings
+                .iter()
+                .all(|b| !b.name.starts_with("alr2_auto_b")),
+            "unused alr2_auto_b* bindings must be pruned, got {:?}",
+            ir.bindings
+        );
+        assert_eq!(ir.bindings.len(), 1);
+        assert_eq!(ir.bindings[0].binding, 27);
+
+        crate::passes::structurize_cfg(&mut ir).expect("structurize");
+        let spv = crate::spirv::emit_spirv(&ir).expect("emit SPIR-V");
+        crate::spirv::validate_spirv(&spv.words).expect("SPIR-V validates");
+    }
+
+    #[test]
+    fn ps_smem_dt_image_sample_resolves_dt_fallback_without_auto_placeholders() {
+        let mut enc = Rdna2Encoder::new();
+        // S_LOAD_DWORDX8 s16, s[8:9], 0x20 -> load image descriptor at desc_idx=1 from s8
+        enc.s_load_dwordx8(16, 8, 0x20);
+        // IMAGE_SAMPLE v[0:3], v[0:1], s[16:23], s[24:27]
+        enc.image_sample(0, 0, 16, 24, 0xF);
+        enc.exp(0, 0xF, true, false, [0, 1, 2, 3]);
+        enc.s_endpgm();
+        let words = enc.finish();
+        let insns = Rdna2Decoder::decode(&words).expect("decode PS");
+
+        let initial_bindings = vec![
+            BindingDesc {
+                set: 0,
+                binding: 27,
+                kind: BindingKind::UniformBuffer { vec4_count: 16 },
+                name: "alr2_s1_r27_b27".to_owned(),
+            },
+            BindingDesc {
+                set: 0,
+                binding: 6,
+                kind: BindingKind::Sampler,
+                name: "alr2_s0_r6_b6".to_owned(),
+            },
+            BindingDesc {
+                set: 0,
+                binding: 4,
+                kind: BindingKind::SampledImage2d,
+                name: "alr2_auto_b4".to_owned(),
+            },
+        ];
+
+        let mut ir = lift_rdna2_to_ir(
+            "ps_smem_dt_img",
+            ShaderStage::Fragment,
+            [1, 1, 1],
+            initial_bindings,
+            &insns,
+        )
+        .expect("lift PS");
+
+        let sample_pairs: Vec<(u32, u32)> = ir
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter())
+            .filter_map(|inst| match inst.op {
+                IrOp::SampleTexture2d {
+                    image_binding,
+                    sampler_binding,
+                    ..
+                } => Some((image_binding, sampler_binding)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sample_pairs,
+            vec![(28, 6)],
+            "IMAGE_SAMPLE must bind alr2_dt_s8_i1_b28 (28) and declared Sampler (6)"
+        );
+        assert!(
+            ir.bindings
+                .iter()
+                .all(|b| !b.name.starts_with("alr2_auto_b")),
+            "unused alr2_auto_b4 must be pruned, got {:?}",
+            ir.bindings
+        );
+        assert!(
+            ir.bindings
+                .iter()
+                .any(|b| b.binding == 28 && b.name == "alr2_dt_s8_i1_b28"),
+            "expected alr2_dt_s8_i1_b28 binding, got {:?}",
+            ir.bindings
+        );
+
+        crate::passes::structurize_cfg(&mut ir).expect("structurize");
+        let spv = crate::spirv::emit_spirv(&ir).expect("emit SPIR-V");
+        crate::spirv::validate_spirv(&spv.words).expect("SPIR-V validates");
     }
 }

@@ -802,6 +802,7 @@ struct ResourceEntry {
     heap_kind: u32,
     host_upload_capable: bool,
     dirty_from_cpu: bool,
+    mapped_cpu_write_count: u32,
     current_state: u32,
     gpu_va: u64,
     cpu_backing: Option<Pin<Box<[u8]>>>,
@@ -1003,6 +1004,7 @@ struct BridgeState {
     alr2_mem_cache: BTreeMap<[u8; 32], DecodedShaderInfo>,
     alr2_stride_psos: BTreeMap<(u64, u32), u64>,
     logged_alr2_binding_psos: BTreeSet<u64>,
+    logged_alr2_exec_batches: u64,
 }
 
 impl BridgeState {
@@ -1651,6 +1653,7 @@ impl D3D12ComBridge {
                 alr2_mem_cache: BTreeMap::new(),
                 alr2_stride_psos: BTreeMap::new(),
                 logged_alr2_binding_psos: BTreeSet::new(),
+                logged_alr2_exec_batches: 0,
             }),
         });
         if has_vk {
@@ -3104,6 +3107,11 @@ impl D3D12ComBridge {
         let mut active_ib_view: Option<(u64, u64, u32, u32)> = None;
         let mut split_exec_scan_start = 0usize;
         let mut op_idx = 0usize;
+        let mut batch_has_alr2_pso = false;
+        let mut batch_alr2_pso_ids = BTreeSet::<u64>::new();
+        let mut batch_alr2_draw_rids = BTreeSet::<u64>::new();
+        let mut batch_draws = 0usize;
+        let mut batch_dispatches = 0usize;
 
         let shader_cache_for_exec = self
             .shader_cache
@@ -3857,6 +3865,29 @@ impl D3D12ComBridge {
                                     active_dsv_ptr,
                                 );
                                 upload_ranges.record_bound_slots(&bindings);
+                                batch_draws += 1;
+                                if st.psos.get(&eff_pid).is_some_and(|p| p.any_is_alr2) {
+                                    batch_has_alr2_pso = true;
+                                    batch_alr2_pso_ids.insert(eff_pid);
+                                    if let Some(&(vb_rid, _, _)) = active_vb_views.get(&0) {
+                                        batch_alr2_draw_rids.insert(vb_rid);
+                                    }
+                                    for slot in &bindings {
+                                        match slot.payload {
+                                            D3d12ExecResolvedBinding::UniformBuffer {
+                                                resource_id,
+                                                ..
+                                            }
+                                            | D3d12ExecResolvedBinding::StorageBuffer {
+                                                resource_id,
+                                                ..
+                                            } => {
+                                                batch_alr2_draw_rids.insert(resource_id);
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
                                 // D3D12 SV_InstanceID starts at 0 even when StartInstanceLocation > 0,
                                 // whereas Vulkan gl_InstanceIndex includes firstInstance. Advance any
                                 // PER_INSTANCE_DATA VB slot offsets and emit first_instance = 0.
@@ -3945,6 +3976,32 @@ impl D3D12ComBridge {
                                     active_dsv_ptr,
                                 );
                                 upload_ranges.record_bound_slots(&bindings);
+                                batch_draws += 1;
+                                if st.psos.get(&eff_pid).is_some_and(|p| p.any_is_alr2) {
+                                    batch_has_alr2_pso = true;
+                                    batch_alr2_pso_ids.insert(eff_pid);
+                                    if let Some(&(vb_rid, _, _)) = active_vb_views.get(&0) {
+                                        batch_alr2_draw_rids.insert(vb_rid);
+                                    }
+                                    if let Some((ib_rid, _, _, _)) = active_ib_view {
+                                        batch_alr2_draw_rids.insert(ib_rid);
+                                    }
+                                    for slot in &bindings {
+                                        match slot.payload {
+                                            D3d12ExecResolvedBinding::UniformBuffer {
+                                                resource_id,
+                                                ..
+                                            }
+                                            | D3d12ExecResolvedBinding::StorageBuffer {
+                                                resource_id,
+                                                ..
+                                            } => {
+                                                batch_alr2_draw_rids.insert(resource_id);
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
                                 let instance_shifts = if *start_instance > 0 {
                                     compute_per_instance_vb_shifts(
                                         st.psos.get(&eff_pid),
@@ -4262,6 +4319,26 @@ impl D3D12ComBridge {
                                     &mut st, "Dispatch", pid, &bindings, None, None, None, None,
                                 );
                                 upload_ranges.record_bound_slots(&bindings);
+                                batch_dispatches += 1;
+                                if st.psos.get(&pid).is_some_and(|p| p.any_is_alr2) {
+                                    batch_has_alr2_pso = true;
+                                    batch_alr2_pso_ids.insert(pid);
+                                    for slot in &bindings {
+                                        match slot.payload {
+                                            D3d12ExecResolvedBinding::UniformBuffer {
+                                                resource_id,
+                                                ..
+                                            }
+                                            | D3d12ExecResolvedBinding::StorageBuffer {
+                                                resource_id,
+                                                ..
+                                            } => {
+                                                batch_alr2_draw_rids.insert(resource_id);
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
                                 exec_commands.push(D3d12ExecCommand::Dispatch {
                                     pso_id: pid,
                                     bindings,
@@ -4834,7 +4911,7 @@ impl D3D12ComBridge {
                         || !pending_wait_fences.is_empty()
                     {
                         let waits = std::mem::take(&mut pending_wait_fences);
-                        let _pre_res = exec.0.execute_batch_on_queue_slices(
+                        let pre_res = exec.0.execute_batch_on_queue_slices(
                             queue_kind,
                             &resources_spec,
                             &upload_slices,
@@ -4846,7 +4923,19 @@ impl D3D12ComBridge {
                             &[],
                             true,
                             Some(&self.recorder),
-                        )?;
+                        );
+                        if let Err(ref err) = pre_res {
+                            if al_log_alr2_bindings_enabled() {
+                                eprintln!(
+                                    "[AL_LOG_ALR2_EXEC] pre_indirect vk_exec.execute_batch ERR queue={queue_kind:?} ops={} exec_cmds={} uploads={} alr2_psos={:?}: {err}",
+                                    ops_all.len(),
+                                    exec_commands.len(),
+                                    upload_slices.len(),
+                                    batch_alr2_pso_ids,
+                                );
+                            }
+                        }
+                        let _pre_res = pre_res?;
                     }
                     let stride = (sig.byte_stride as usize).max(
                         sig.args
@@ -4979,7 +5068,7 @@ impl D3D12ComBridge {
                 ));
             };
             let sync_wait = !readback_targets.is_empty();
-            exec.0.execute_batch_on_queue_slices(
+            let res = exec.0.execute_batch_on_queue_slices(
                 queue_kind,
                 &resources_spec,
                 &upload_slices,
@@ -4991,8 +5080,55 @@ impl D3D12ComBridge {
                 &[],
                 sync_wait,
                 Some(&self.recorder),
-            )?
+            );
+            if let Err(ref err) = res {
+                if al_log_alr2_bindings_enabled() {
+                    eprintln!(
+                        "[AL_LOG_ALR2_EXEC] vk_exec.execute_batch ERR queue={queue_kind:?} ops={} exec_cmds={} draws={} dispatches={} uploads={} alr2_psos={:?}: {err}",
+                        ops_all.len(),
+                        exec_commands.len(),
+                        batch_draws,
+                        batch_dispatches,
+                        upload_slices.len(),
+                        batch_alr2_pso_ids,
+                    );
+                }
+            }
+            res?
         };
+        if batch_has_alr2_pso && al_log_alr2_bindings_enabled() {
+            let should_log = {
+                let mut st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.logged_alr2_exec_batches = st.logged_alr2_exec_batches.saturating_add(1);
+                st.logged_alr2_exec_batches <= 64
+            };
+            if should_log {
+                let mut uploaded_by_rid = BTreeMap::<u64, usize>::new();
+                for u in &upload_pairs {
+                    *uploaded_by_rid.entry(u.res_id).or_insert(0) += u.bytes.len();
+                }
+                let draw_uploads: Vec<String> = batch_alr2_draw_rids
+                    .iter()
+                    .map(|rid| {
+                        let bytes = uploaded_by_rid.get(rid).copied().unwrap_or(0);
+                        format!("{rid}:{bytes}B")
+                    })
+                    .collect();
+                eprintln!(
+                    "[AL_LOG_ALR2_EXEC] vk_exec=OK queue={queue_kind:?} ops={} exec_cmds={} draws={} dispatches={} alr2_psos={:?} total_uploads={} draw_rid_uploads=[{}]",
+                    ops_all.len(),
+                    exec_commands.len(),
+                    batch_draws,
+                    batch_dispatches,
+                    batch_alr2_pso_ids,
+                    upload_pairs.len(),
+                    draw_uploads.join(", "),
+                );
+            }
+        }
 
         {
             let mut st = self
@@ -5712,6 +5848,10 @@ fn format_alr2_binding_trace(
     Some(lines.join("\n"))
 }
 
+fn al_log_alr2_bindings_enabled() -> bool {
+    std::env::var_os("AL_LOG_ALR2_BINDINGS").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn maybe_log_alr2_bindings_once(
     st: &mut BridgeState,
@@ -5727,9 +5867,7 @@ fn maybe_log_alr2_bindings_once(
     if !is_alr2 {
         return;
     }
-    let enabled =
-        std::env::var_os("AL_LOG_ALR2_BINDINGS").is_some_and(|v| !v.is_empty() && v != "0");
-    if !enabled {
+    if !al_log_alr2_bindings_enabled() {
         return;
     }
     if !st.logged_alr2_binding_psos.insert(pso_id) {
@@ -7279,7 +7417,9 @@ fn collect_referenced_uploads(
         if res.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
             continue;
         }
-        let is_upload_buf = res.heap_kind == 2 || res.host_upload_capable;
+        let is_upload_buf = res.heap_kind == 2
+            || res.host_upload_capable
+            || (res.heap_kind != 3 && res.mapped_cpu_write_count > 0);
         let cmd_cov = upload_ranges.entries.get(&rid);
         let unmapped = st.unmapped_dirty_ranges.get(&rid);
         let has_unmapped = unmapped.is_some_and(|v| !v.is_empty());
@@ -7701,9 +7841,11 @@ fn make_exec_resource_spec(
             res.heap_kind == 2
                 || res.heap_kind == 4
                 || res.host_upload_capable
-                || (res.heap_kind != 3 && res.dirty_from_cpu)
+                || (res.heap_kind != 3 && (res.dirty_from_cpu || res.mapped_cpu_write_count > 0))
         } else {
-            res.heap_kind == 2 || res.host_upload_capable
+            res.heap_kind == 2
+                || res.host_upload_capable
+                || (res.heap_kind != 3 && res.mapped_cpu_write_count > 0)
         };
         D3d12ExecResourceSpec {
             id: rid,
@@ -8750,13 +8892,94 @@ fn smem_required_vec4s(op: MemOp, offset: i32) -> u32 {
     req.clamp(MIN_ALR2_UBO_VEC4S, MAX_ALR2_UBO_VEC4S)
 }
 
+fn is_rdna2_sgpr_used_as_descriptor_after(
+    insns: &[al_shader::Rdna2Instruction],
+    after_idx: usize,
+    dst_sgpr: u8,
+) -> bool {
+    let mut tracked = BTreeSet::new();
+    tracked.insert(dst_sgpr);
+    for insn in insns.iter().skip(after_idx + 1) {
+        match &insn.kind {
+            Rdna2InsnKind::ScalarAlu {
+                op: al_shader::ScalarAluOp::SMovB32,
+                sdst: al_shader::Rdna2Operand::Sgpr(sdst),
+                src0,
+                ..
+            } => {
+                if let al_shader::Rdna2Operand::Sgpr(src_s) = *src0 {
+                    if tracked.contains(&src_s) {
+                        tracked.insert(*sdst);
+                        continue;
+                    }
+                }
+                tracked.remove(sdst);
+                if tracked.is_empty() {
+                    return false;
+                }
+            }
+            Rdna2InsnKind::Memory {
+                op,
+                sbase_or_srsrc,
+                data_reg,
+                ..
+            } => {
+                let uses_desc = !matches!(
+                    op,
+                    MemOp::SLoadDword
+                        | MemOp::SLoadDwordx2
+                        | MemOp::SLoadDwordx4
+                        | MemOp::SLoadDwordx8
+                        | MemOp::SLoadDwordx16
+                );
+                if uses_desc && tracked.contains(sbase_or_srsrc) {
+                    return true;
+                }
+                if matches!(
+                    op,
+                    MemOp::SLoadDword
+                        | MemOp::SLoadDwordx2
+                        | MemOp::SLoadDwordx4
+                        | MemOp::SLoadDwordx8
+                        | MemOp::SLoadDwordx16
+                        | MemOp::SBufferLoadDword
+                        | MemOp::SBufferLoadDwordx2
+                        | MemOp::SBufferLoadDwordx4
+                        | MemOp::SBufferLoadDwordx8
+                        | MemOp::SBufferLoadDwordx16
+                ) && tracked.remove(data_reg)
+                    && tracked.is_empty()
+                {
+                    return false;
+                }
+            }
+            Rdna2InsnKind::Mtbuf(desc) if tracked.contains(&desc.srsrc) => return true,
+            Rdna2InsnKind::ImageSample(desc)
+                if tracked.contains(&desc.srsrc_sgpr) || tracked.contains(&desc.ssamp_sgpr) =>
+            {
+                return true;
+            }
+            Rdna2InsnKind::ImageLoadStore(desc) if tracked.contains(&desc.srsrc_sgpr) => {
+                return true;
+            }
+            Rdna2InsnKind::Bvh64IntersectRay(desc) if tracked.contains(&desc.srsrc_sgpr) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn infer_missing_rdna2_bindings(
     rdna2_words: &[u32],
     rdna2_bindings: &mut Vec<BindingDesc>,
 ) -> Result<(), AlError> {
     let insns = Rdna2Decoder::decode(rdna2_words)?;
+    let has_root_sig = rdna2_bindings.iter().any(|b| b.name.starts_with("alr2_s"));
     let mut inferred: BTreeMap<usize, BindingKind> = BTreeMap::new();
     let mut buffer_slots: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let mut dt_loaded_sgprs: BTreeSet<u8> = BTreeSet::new();
 
     let merge_buffer_kind =
         |inferred: &mut BTreeMap<usize, BindingKind>, slot: usize, kind: BindingKind| {
@@ -8796,15 +9019,58 @@ fn infer_missing_rdna2_bindings(
                 .or_insert(kind);
         };
 
-    for insn in &insns {
+    for (insn_idx, insn) in insns.iter().enumerate() {
         match &insn.kind {
+            Rdna2InsnKind::ScalarAlu {
+                op: al_shader::ScalarAluOp::SMovB32,
+                sdst: al_shader::Rdna2Operand::Sgpr(sdst),
+                src0,
+                ..
+            } if has_root_sig => {
+                if let al_shader::Rdna2Operand::Sgpr(src_s) = *src0 {
+                    if dt_loaded_sgprs.contains(&src_s) {
+                        dt_loaded_sgprs.insert(*sdst);
+                    } else {
+                        dt_loaded_sgprs.remove(sdst);
+                    }
+                } else {
+                    dt_loaded_sgprs.remove(sdst);
+                }
+            }
             Rdna2InsnKind::Memory {
                 op,
+                data_reg,
                 sbase_or_srsrc,
                 offset,
                 is_scalar,
                 ..
             } => {
+                if has_root_sig
+                    && matches!(op, MemOp::SLoadDwordx4 | MemOp::SLoadDwordx8)
+                    && is_rdna2_sgpr_used_as_descriptor_after(&insns, insn_idx, *data_reg)
+                {
+                    dt_loaded_sgprs.insert(*data_reg);
+                    continue;
+                }
+                let is_dt_loaded = has_root_sig && dt_loaded_sgprs.contains(sbase_or_srsrc);
+                if has_root_sig
+                    && matches!(
+                        op,
+                        MemOp::SLoadDword
+                            | MemOp::SLoadDwordx2
+                            | MemOp::SLoadDwordx16
+                            | MemOp::SBufferLoadDword
+                            | MemOp::SBufferLoadDwordx2
+                            | MemOp::SBufferLoadDwordx4
+                            | MemOp::SBufferLoadDwordx8
+                            | MemOp::SBufferLoadDwordx16
+                    )
+                {
+                    dt_loaded_sgprs.remove(data_reg);
+                }
+                if is_dt_loaded {
+                    continue;
+                }
                 let slot = usize::from(*sbase_or_srsrc / 4);
                 buffer_slots.insert(slot);
                 let kind = if *is_scalar {
@@ -8829,6 +9095,9 @@ fn infer_missing_rdna2_bindings(
                 merge_buffer_kind(&mut inferred, slot, kind);
             }
             Rdna2InsnKind::Mtbuf(desc) => {
+                if has_root_sig && dt_loaded_sgprs.contains(&desc.srsrc) {
+                    continue;
+                }
                 let slot = usize::from(desc.srsrc / 4);
                 buffer_slots.insert(slot);
                 let kind = BindingKind::StorageBufferF32 {
@@ -8837,20 +9106,27 @@ fn infer_missing_rdna2_bindings(
                 merge_buffer_kind(&mut inferred, slot, kind);
             }
             Rdna2InsnKind::ImageSample(desc) => {
-                let img_slot = usize::from(desc.srsrc_sgpr / 4);
-                let samp_slot = usize::from(desc.ssamp_sgpr / 4);
-                inferred
-                    .entry(img_slot)
-                    .or_insert(BindingKind::SampledImage2d);
-                if !buffer_slots.contains(&img_slot) {
-                    inferred.insert(img_slot, BindingKind::SampledImage2d);
+                if !(has_root_sig && dt_loaded_sgprs.contains(&desc.srsrc_sgpr)) {
+                    let img_slot = usize::from(desc.srsrc_sgpr / 4);
+                    inferred
+                        .entry(img_slot)
+                        .or_insert(BindingKind::SampledImage2d);
+                    if !buffer_slots.contains(&img_slot) {
+                        inferred.insert(img_slot, BindingKind::SampledImage2d);
+                    }
                 }
-                inferred.entry(samp_slot).or_insert(BindingKind::Sampler);
-                if !buffer_slots.contains(&samp_slot) {
-                    inferred.insert(samp_slot, BindingKind::Sampler);
+                if !(has_root_sig && dt_loaded_sgprs.contains(&desc.ssamp_sgpr)) {
+                    let samp_slot = usize::from(desc.ssamp_sgpr / 4);
+                    inferred.entry(samp_slot).or_insert(BindingKind::Sampler);
+                    if !buffer_slots.contains(&samp_slot) {
+                        inferred.insert(samp_slot, BindingKind::Sampler);
+                    }
                 }
             }
             Rdna2InsnKind::ImageLoadStore(desc) => {
+                if has_root_sig && dt_loaded_sgprs.contains(&desc.srsrc_sgpr) {
+                    continue;
+                }
                 let img_slot = usize::from(desc.srsrc_sgpr / 4);
                 if !buffer_slots.contains(&img_slot) {
                     inferred
@@ -8864,6 +9140,9 @@ fn infer_missing_rdna2_bindings(
                 }
             }
             Rdna2InsnKind::Bvh64IntersectRay(desc) => {
+                if has_root_sig && dt_loaded_sgprs.contains(&desc.srsrc_sgpr) {
+                    continue;
+                }
                 let slot = usize::from(desc.srsrc_sgpr / 4);
                 if !buffer_slots.contains(&slot) {
                     inferred.insert(slot, BindingKind::AccelerationStructure);
@@ -13357,6 +13636,7 @@ unsafe fn d3d12_dev_create_committed_resource_core(
             heap_kind: eff_heap_kind,
             host_upload_capable,
             dirty_from_cpu: false,
+            mapped_cpu_write_count: 0,
             current_state: initial_state,
             gpu_va,
             cpu_backing,
@@ -14679,6 +14959,7 @@ unsafe fn d3d12_dev_create_placed_resource_impl(
             heap_kind,
             host_upload_capable,
             dirty_from_cpu: false,
+            mapped_cpu_write_count: 0,
             current_state: initial_state,
             gpu_va,
             cpu_backing: None,
@@ -14815,6 +15096,7 @@ unsafe fn d3d12_dev_create_reserved_resource_core(
             heap_kind: 1,
             host_upload_capable: false,
             dirty_from_cpu: false,
+            mapped_cpu_write_count: 0,
             current_state: initial_state,
             gpu_va,
             cpu_backing: None,
@@ -16573,6 +16855,12 @@ unsafe fn d3d12_queue_execute_command_lists_impl(
     }
     if !ids.is_empty() {
         if let Err(err) = obj.bridge.execute_recorded_lists(obj.id, &ids) {
+            if al_log_alr2_bindings_enabled() {
+                eprintln!(
+                    "[AL_LOG_ALR2_EXEC] ExecuteCommandLists ERR queue={} lists={:?}: {err}",
+                    obj.id, ids
+                );
+            }
             obj.bridge.recorder.record_runtime_error(
                 false,
                 "hle::d3d12_com",
@@ -19202,6 +19490,7 @@ unsafe fn d3d12_res_map_impl(
     let is_readback_capable = entry.heap_kind == 3 || entry.heap_kind == 4;
     if entry.heap_kind != 3 || entry.host_upload_capable {
         entry.dirty_from_cpu = true;
+        entry.mapped_cpu_write_count = entry.mapped_cpu_write_count.saturating_add(1);
     }
     let placed_heap = entry.placed_heap;
     if let Some((heap_id, offset)) = placed_heap {
@@ -19262,6 +19551,9 @@ unsafe fn d3d12_res_unmap_impl(
         if *cnt == 0 {
             st.mapped_readback_counts.remove(&obj.id);
         }
+    }
+    if let Some(entry) = st.resources.get_mut(&obj.id) {
+        entry.mapped_cpu_write_count = entry.mapped_cpu_write_count.saturating_sub(1);
     }
     let Some(range) = written_range else {
         return;
