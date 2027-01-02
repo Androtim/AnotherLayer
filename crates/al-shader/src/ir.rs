@@ -9,7 +9,7 @@ use crate::rdna2::{
     Vop3pDesc, Vop3pOp,
 };
 use al_core::{AlError, ErrorKind};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// Logical shader stage, including merged console pipeline stages prior to de-merging.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1472,12 +1472,44 @@ pub fn mtbuf_format_byte_size(format: u8, fallback_comp_count: u8) -> u32 {
         .unwrap_or_else(|| u32::from(fallback_comp_count) * 4)
 }
 
+fn is_scalar_or_const_operand(op: Rdna2Operand) -> bool {
+    matches!(
+        op,
+        Rdna2Operand::Sgpr(_)
+            | Rdna2Operand::InlineInt(_)
+            | Rdna2Operand::InlineFloatBits(_)
+            | Rdna2Operand::Literal32(_)
+    )
+}
+
 /// Infers the minimum vertex-buffer stride in bytes (rounded up to a multiple of 4,
-/// minimum 4 bytes) from `v0`-indexed `MUBUF` / `MTBUF` / `GLOBAL` loads in a vertex shader.
+/// minimum 4 bytes) from `v0`-indexed (or `v0`-derived via `V_MOV_B32`/`V_ADD_*_U32`)
+/// `MUBUF` / `MTBUF` / `GLOBAL` loads in a vertex shader.
 pub fn infer_vs_vertex_fetch_stride_bytes(insns: &[Rdna2Instruction]) -> u32 {
+    let mut vidx_vgprs = [false; 256];
+    vidx_vgprs[0] = true;
     let mut max_end_bytes = 0u32;
     for insn in insns {
         match &insn.kind {
+            Rdna2InsnKind::VectorAlu {
+                op,
+                vdst,
+                src0,
+                src1,
+                ..
+            } => {
+                let is_vidx = |operand: Rdna2Operand| matches!(operand, Rdna2Operand::Vgpr(v) if vidx_vgprs[usize::from(v)]);
+                let propagates = match op {
+                    VectorAluOp::VMovB32 => is_vidx(*src0),
+                    VectorAluOp::VAddNcU32 | VectorAluOp::VAddCoCiU32 => {
+                        let s1 = src1.unwrap_or(Rdna2Operand::InlineInt(0));
+                        (is_vidx(*src0) && is_scalar_or_const_operand(s1))
+                            || (is_vidx(s1) && is_scalar_or_const_operand(*src0))
+                    }
+                    _ => false,
+                };
+                vidx_vgprs[usize::from(*vdst)] = propagates;
+            }
             Rdna2InsnKind::Memory {
                 op,
                 addr_reg,
@@ -1486,7 +1518,7 @@ pub fn infer_vs_vertex_fetch_stride_bytes(insns: &[Rdna2Instruction]) -> u32 {
                 offen,
                 idxen,
                 ..
-            } if *addr_reg == 0 && !(*offen && !*idxen) => {
+            } if vidx_vgprs[usize::from(*addr_reg)] && !(*offen && !*idxen) => {
                 let bytes = match op {
                     MemOp::BufferLoadDword | MemOp::GlobalLoadDword => 4,
                     MemOp::BufferLoadDwordx2 => 8,
@@ -1499,7 +1531,9 @@ pub fn infer_vs_vertex_fetch_stride_bytes(insns: &[Rdna2Instruction]) -> u32 {
                     max_end_bytes = max_end_bytes.max(end);
                 }
             }
-            Rdna2InsnKind::Mtbuf(desc) if !desc.op.is_store() && desc.vaddr == 0 => {
+            Rdna2InsnKind::Mtbuf(desc)
+                if !desc.op.is_store() && vidx_vgprs[usize::from(desc.vaddr)] =>
+            {
                 let bytes = mtbuf_format_byte_size(desc.format, desc.op.component_count());
                 let end = u32::from(desc.offset).saturating_add(bytes);
                 max_end_bytes = max_end_bytes.max(end);
@@ -1847,7 +1881,7 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
     } else {
         4
     };
-    let mut vs_vertex_index_val: Option<ValueId> = None;
+    let mut vs_vertex_index_vals: HashSet<ValueId> = HashSet::new();
     let mut module = ShaderModule::new(name, stage, workgroup_size, bindings);
     module.blocks.clear();
     for b_idx in 0..ranges.len() {
@@ -2034,7 +2068,7 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
                             StageTag::Vertex,
                         );
                         s.vgpr_val.insert(0, (vid, IrType::U32));
-                        vs_vertex_index_val = Some(vid);
+                        vs_vertex_index_vals.insert(vid);
                         if vgpr_read_before_written(insns, 3) {
                             let iid = module.push_op(
                                 cur_blk,
@@ -2356,6 +2390,27 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
                     src1,
                     src2,
                 } => {
+                    let propagates_vs_vidx = !vs_vertex_index_vals.is_empty() && {
+                        let is_vidx = |operand: Rdna2Operand| {
+                            matches!(
+                                operand,
+                                Rdna2Operand::Vgpr(v)
+                                    if state
+                                        .vgpr_val
+                                        .get(&v)
+                                        .is_some_and(|&(id, _)| vs_vertex_index_vals.contains(&id))
+                            )
+                        };
+                        match op {
+                            VectorAluOp::VMovB32 => is_vidx(*src0),
+                            VectorAluOp::VAddNcU32 | VectorAluOp::VAddCoCiU32 => {
+                                let s1 = src1.unwrap_or(Rdna2Operand::InlineInt(0));
+                                (is_vidx(*src0) && is_scalar_or_const_operand(s1))
+                                    || (is_vidx(s1) && is_scalar_or_const_operand(*src0))
+                            }
+                            _ => false,
+                        }
+                    };
                     lift_vector_alu(
                         &mut module,
                         cur_blk,
@@ -2368,6 +2423,11 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
                         &mut state.vgpr_val,
                         &state.sgpr_val,
                     )?;
+                    if propagates_vs_vidx {
+                        if let Some(&(vid, _)) = state.vgpr_val.get(vdst) {
+                            vs_vertex_index_vals.insert(vid);
+                        }
+                    }
                 }
                 Rdna2InsnKind::VectorDpp {
                     op,
@@ -2559,7 +2619,7 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
                         &state.sgpr_desc_table,
                         cur_blk,
                         *desc,
-                        vs_vertex_index_val,
+                        &vs_vertex_index_vals,
                         vs_vertex_stride_bytes,
                         &mut input_loc_types,
                         &mut state.vgpr_val,
@@ -2634,11 +2694,11 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
                                 | MemOp::GlobalLoadDword
                                 | MemOp::GlobalLoadDwordx4
                         )
-                        && vs_vertex_index_val.is_some()
+                        && !vs_vertex_index_vals.is_empty()
                         && state
                             .vgpr_val
                             .get(addr_reg)
-                            .is_some_and(|&(v, _)| vs_vertex_index_val == Some(v));
+                            .is_some_and(|&(v, _)| vs_vertex_index_vals.contains(&v));
                     let binding = if is_vs_vertex_fetch_mem && has_alr2_bindings(&module) {
                         resolve_vs_vb0_binding(&mut module, &mut srsrc_ctx)
                     } else {
@@ -2911,7 +2971,7 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
                             let is_vs_vertex_fetch = !is_store
                                 && !is_byte_offset_mubuf
                                 && module.stage == ShaderStage::Vertex
-                                && vs_vertex_index_val == Some(raw_idx_val);
+                                && vs_vertex_index_vals.contains(&raw_idx_val);
                             let vs_stride_dwords = vs_vertex_stride_bytes / 4;
                             let is_unaligned_vs_fetch = is_vs_vertex_fetch
                                 && (vs_vertex_stride_bytes % 4 != 0 || base_off_bytes % 4 != 0);
@@ -6031,7 +6091,7 @@ fn lift_mtbuf(
     sgpr_desc_table: &BTreeMap<u8, (u8, u32)>,
     blk: BlockId,
     desc: MtbufDesc,
-    vs_vertex_index_val: Option<ValueId>,
+    vs_vertex_index_vals: &HashSet<ValueId>,
     vs_vertex_stride_bytes: u32,
     input_loc_types: &mut BTreeMap<u32, IrType>,
     vgpr_val: &mut BTreeMap<u8, (ValueId, IrType)>,
@@ -6056,18 +6116,17 @@ fn lift_mtbuf(
     let is_vs_vertex_fetch = !desc.op.is_store()
         && desc.idxen
         && module.stage == ShaderStage::Vertex
-        && raw_addr_opt.is_some()
-        && vs_vertex_index_val == raw_addr_opt;
+        && raw_addr_opt.is_some_and(|v| vs_vertex_index_vals.contains(&v));
     let is_dyn_unaligned_stride = is_vs_vertex_fetch && (vs_vertex_stride_bytes % 4 != 0);
 
     let is_undeclared_vs_fetch = module.stage == ShaderStage::Vertex
         && !desc.op.is_store()
         && !sgpr_desc_table.contains_key(&desc.srsrc)
         && usize::from(desc.srsrc / 4) >= module.bindings.len();
-    let binding = if is_undeclared_vs_fetch {
-        module.binding_for_srsrc(desc.srsrc)
-    } else if is_vs_vertex_fetch && has_alr2_bindings(module) {
+    let binding = if is_vs_vertex_fetch && has_alr2_bindings(module) {
         resolve_vs_vb0_binding(module, srsrc_ctx)
+    } else if is_undeclared_vs_fetch {
+        module.binding_for_srsrc(desc.srsrc)
     } else {
         resolve_srsrc_binding(
             module,

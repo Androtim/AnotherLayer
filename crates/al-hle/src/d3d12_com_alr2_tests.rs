@@ -1883,3 +1883,229 @@ fn alr2_mubuf_offen_matrix_vs_and_sbuffer_x16_vintrp_compr_ps_compile_and_valida
     }
     assert_eq!(bridge.leaked_com_object_count(), 0);
 }
+
+#[test]
+fn alr2_vs_base_vertex_add_propagates_vb0_binding_and_cbv_binding_0() {
+    use al_shader::Rdna2Operand;
+    let bridge = make_alr2_test_bridge();
+    let dev = bridge.alloc_com(ComObjectKind::D3d12Device, 1);
+    let rs = bridge.alloc_com(ComObjectKind::D3d12RootSignature, 1);
+    let rs_id = unsafe { (*rs).id };
+
+    // Root signature: p0 = DT[CBV(b0, offset=0)].
+    {
+        let mut st = bridge.state.lock().unwrap();
+        st.parsed_root_sigs.insert(
+            rs_id,
+            ParsedRootSignature {
+                params: vec![ParsedRootParam::DescriptorTable {
+                    ranges: vec![ParsedDescriptorRange {
+                        range_type: 2, // CBV b0 at table offset 0
+                        num_descriptors: 1,
+                        base_shader_reg: 0,
+                        reg_space: 0,
+                        offset_in_table: 0,
+                    }],
+                    visibility: 0,
+                }],
+                static_samplers: Vec::new(),
+            },
+        );
+    }
+
+    // VS starts with `V_ADD_NC_U32 v0, s2, v0` (BaseVertex + VertexIndex) before
+    // MUBUF + MTBUF vertex fetches and an S_BUFFER_LOAD_DWORDX16 4x4 matrix load.
+    let mut vs_enc = Rdna2Encoder::new();
+    vs_enc.v_add_nc_u32(0, Rdna2Operand::Sgpr(2), 0);
+    vs_enc.s_buffer_load_dwordx16(16, 0, 0);
+    vs_enc.buffer_load_dwordx3(1, 0, 12, 0);
+    vs_enc.mtbuf(0x3, 0x38, 4, 0, 12, 128, 12, false, true);
+    vs_enc.v_mul_f32(1, Rdna2Operand::Sgpr(16), 1);
+    vs_enc.v_mov_b32(8, Rdna2Operand::InlineFloatBits(0x3F80_0000));
+    vs_enc.exp(12, 0xF, false, false, [1, 2, 3, 8]);
+    vs_enc.exp(32, 0xF, false, true, [4, 5, 6, 7]);
+    vs_enc.s_endpgm();
+    let vs_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_VS,
+        ALR2_WAVE_32,
+        [1, 1, 1],
+        0,
+        &vs_enc.finish(),
+    );
+
+    let mut ps_enc = Rdna2Encoder::new();
+    ps_enc.v_mov_b32(0, Rdna2Operand::InlineFloatBits(0x3F80_0000));
+    ps_enc.exp(0, 0xF, false, true, [0, 0, 0, 0]);
+    ps_enc.s_endpgm();
+    let ps_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_PS,
+        ALR2_WAVE_32,
+        [1, 1, 1],
+        0,
+        &ps_enc.finish(),
+    );
+
+    let vs_decoded = decode_alr2_shader_bytecode(&bridge, "test_vs_vadd_vb0", rs_id, &vs_blob)
+        .expect("ALR2 VS with V_ADD_NC_U32(s2, v0) must decode cleanly");
+    validate_spirv(&vs_decoded.words).expect("VS SPIR-V must validate");
+    let vb0_binding = vs_decoded
+        .alr2_vs_vb0_binding
+        .expect("VS with V_ADD_NC_U32(s2, v0) must record dedicated alr2_vs_vb0_binding");
+    let cbv0_binding = spirv_binding_for_cbv(0);
+    assert_ne!(
+        vb0_binding, cbv0_binding,
+        "alr2_vs_vb0_binding must be distinct from CBV binding 0"
+    );
+
+    let mut gfx_desc = vec![0u8; std::mem::size_of::<D3d12GraphicsPipelineStateDesc>()];
+    unsafe {
+        ptr::write_unaligned(gfx_desc.as_mut_ptr().cast::<u64>(), rs as usize as u64);
+        ptr::write_unaligned(
+            gfx_desc.as_mut_ptr().add(8).cast::<u64>(),
+            vs_blob.as_ptr() as usize as u64,
+        );
+        ptr::write_unaligned(
+            gfx_desc.as_mut_ptr().add(16).cast::<u64>(),
+            vs_blob.len() as u64,
+        );
+        ptr::write_unaligned(
+            gfx_desc.as_mut_ptr().add(24).cast::<u64>(),
+            ps_blob.as_ptr() as usize as u64,
+        );
+        ptr::write_unaligned(
+            gfx_desc.as_mut_ptr().add(32).cast::<u64>(),
+            ps_blob.len() as u64,
+        );
+    }
+    let mut pso_gfx: *mut GuestComObject = ptr::null_mut();
+    let hr = unsafe {
+        d3d12_dev_create_graphics_pso_impl(
+            dev,
+            gfx_desc.as_ptr().cast::<D3d12GraphicsPipelineStateDesc>(),
+            ptr::null(),
+            &mut pso_gfx,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    let pso_id = unsafe { (*pso_gfx).id };
+
+    {
+        let mut st = bridge.state.lock().unwrap();
+        let pso = st.psos.get(&pso_id).expect("PSO entry");
+        assert_eq!(pso.alr2_vs_vb0_binding, Some(vb0_binding));
+
+        let heap_id = 4101u64;
+        let heap_cpu = 0x5100_0000u64;
+        st.descriptor_heaps.insert(
+            heap_id,
+            DescriptorHeapEntry {
+                kind: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: 4,
+                cpu_start: heap_cpu,
+                gpu_start: 0x6100_0000,
+            },
+        );
+        let cbv_rid = 5101u64;
+        st.descriptors.insert(
+            heap_cpu,
+            D3d12DescriptorEntry::Cbv {
+                resource_id: cbv_rid,
+                offset: 128,
+                size_bytes: 64,
+            },
+        );
+
+        let vb_rid = 889u64;
+        st.resources.insert(
+            vb_rid,
+            ResourceEntry {
+                desc: D3d12ResourceDesc {
+                    dimension: 1,
+                    alignment: 0,
+                    width: 2048,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format: 0,
+                    sample_desc: DxgiSampleDesc {
+                        count: 1,
+                        quality: 0,
+                    },
+                    layout: 1,
+                    flags: 0,
+                },
+                heap_kind: 2,
+                host_upload_capable: true,
+                dirty_from_cpu: false,
+                current_state: 0,
+                gpu_va: 0x0003_0000_0000,
+                cpu_backing: None,
+                placed_heap: None,
+                vram_charged_bytes: 0,
+                is_swapchain_backbuffer: false,
+                resident: true,
+                residency_count: 1,
+                residency_priority: 0,
+                is_reserved: false,
+            },
+        );
+
+        let mut tables = BTreeMap::new();
+        tables.insert(0u32, heap_cpu);
+        let mut vb_views = BTreeMap::new();
+        vb_views.insert(0u32, (vb_rid, 32u64, 16u32));
+        let mut refs = Vec::new();
+        let bound = build_bound_slots_for_pso(
+            &st,
+            pso_id,
+            rs_id,
+            &[heap_id],
+            &tables,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some(&vb_views),
+            &mut refs,
+        );
+
+        let slot_cbv0 = bound
+            .iter()
+            .find(|s| s.spirv_binding == cbv0_binding)
+            .expect("CBV binding 0 must be bound");
+        assert!(
+            matches!(
+                slot_cbv0.payload,
+                D3d12ExecResolvedBinding::UniformBuffer {
+                    resource_id: 5101,
+                    offset: 128,
+                    size: 256,
+                }
+            ),
+            "CBV b0 must bind to binding 0, got {slot_cbv0:?}"
+        );
+
+        let slot_vb0 = bound
+            .iter()
+            .find(|s| s.spirv_binding == vb0_binding)
+            .expect("dedicated alr2_vs_vb0 binding must be bound to active_vb_views[0]");
+        assert!(
+            matches!(
+                slot_vb0.payload,
+                D3d12ExecResolvedBinding::StorageBuffer {
+                    resource_id: 889,
+                    offset: 32,
+                    size: 2016,
+                }
+            ),
+            "alr2_vs_vb0 must bind active_vb_views[0], got {slot_vb0:?}"
+        );
+    }
+
+    unsafe {
+        raw_iunknown_release(pso_gfx as usize);
+        raw_iunknown_release(rs as usize);
+        raw_iunknown_release(dev as usize);
+    }
+    assert_eq!(bridge.leaked_com_object_count(), 0);
+}

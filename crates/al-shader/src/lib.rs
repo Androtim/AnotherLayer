@@ -2325,4 +2325,159 @@ mod tests {
             vb0_desc.binding
         );
     }
+
+    #[test]
+    fn rdna2_vs_vertex_index_propagates_across_v_add_nc_u32_both_orders() {
+        // Test BOTH operand orders for BaseVertex addition before vertex fetches:
+        // - VOP2 `V_ADD_NC_U32 v0, s2, v0` (src0=s2, src1=v0)
+        // - VOP3 `V_ADD_NC_U32 v0, v0, s2` (src0=v0, src1=s2)
+        for v0_first in [false, true] {
+            let mut enc = Rdna2Encoder::new();
+            // Load 4x4 matrix descriptor + 16 dwords from binding 0
+            enc.s_load_dwordx4(8, 4, 0);
+            enc.s_buffer_load_dwordx16(16, 8, 0);
+            // Add uninitialized BaseVertex SGPR s2 to VertexIndex v0
+            let mut words = enc.finish();
+            if v0_first {
+                // VOP3 V_ADD_NC_U32 (opcode 0x125): vdst=v0, src0=v0 (256), src1=s2 (2)
+                words.push((0b110101u32 << 26) | (0x125u32 << 16));
+                words.push((2u32 << 9) | 256u32);
+            } else {
+                // VOP2 V_ADD_NC_U32 (opcode 0x25): vdst=v0, src0=s2 (2), vsrc1=v0 (0)
+                let mut add_enc = Rdna2Encoder::new();
+                add_enc.v_add_nc_u32(0, Rdna2Operand::Sgpr(2), 0);
+                words.extend_from_slice(&add_enc.finish());
+            }
+            let mut tail = Rdna2Encoder::new();
+            tail.s_load_dwordx4(12, 6, 0);
+            // Fetch position (3 floats, offset 0) via MUBUF indexed by derived v0
+            tail.buffer_load_dwordx3(1, 0, 12, 0);
+            // Fetch packed RGBA8_UNORM color (4 bytes, offset 12 -> 16B stride) via MTBUF indexed by derived v0
+            tail.mtbuf(0x3, 0x38, 4, 0, 12, 128, 12, false, true);
+            tail.v_mul_f32(1, Rdna2Operand::Sgpr(16), 1);
+            tail.v_mov_b32(8, Rdna2Operand::InlineFloatBits(0x3F80_0000));
+            tail.exp(12, 0xF, false, false, [1, 2, 3, 8]);
+            tail.exp(32, 0xF, false, true, [4, 5, 6, 7]);
+            tail.s_endpgm();
+            words.extend_from_slice(&tail.finish());
+
+            let bindings = vec![
+                BindingDesc {
+                    set: 0,
+                    binding: 0,
+                    kind: BindingKind::StorageBufferF32 { readonly: true },
+                    name: "alr2_s0_r0_b0".to_owned(),
+                },
+                BindingDesc {
+                    set: 0,
+                    binding: 1,
+                    kind: BindingKind::UniformBuffer { vec4_count: 16 },
+                    name: "alr2_s0_r0_b1".to_owned(),
+                },
+            ];
+
+            let compiled = compile_rdna2_to_spirv(
+                if v0_first {
+                    "vs_vadd_v0_s2_vb0"
+                } else {
+                    "vs_vadd_s2_v0_vb0"
+                },
+                ShaderStage::Vertex,
+                [1, 1, 1],
+                bindings,
+                &words,
+                WaveTarget::Wave32,
+                None,
+            )
+            .expect(
+                "VS with V_ADD_NC_U32(s2, v0) + MUBUF/MTBUF + S_BUFFER_LOAD_DWORDX16 must compile",
+            );
+
+            let vb0_desc = compiled
+                .ir_module
+                .bindings
+                .iter()
+                .find(|b| b.name == "alr2_vs_vb0")
+                .expect(
+                    "VS vertex fetch after V_ADD_NC_U32 must emit dedicated alr2_vs_vb0 binding",
+                );
+            assert_ne!(
+                vb0_desc.binding, 0,
+                "alr2_vs_vb0 must be distinct from binding 0"
+            );
+
+            // Verify VertexIndex -> AddU32 -> MulU32(stride_dwords=4) feeds alr2_vs_vb0 loads,
+            // and S_BUFFER_LOAD_DWORDX16 reads from binding 0.
+            let mut vertex_index_id = None;
+            let mut derived_vidx_id = None;
+            let mut stride_mul_ids = Vec::new();
+            let mut uniform_bindings = Vec::new();
+            let mut storage_bindings = Vec::new();
+            let mut const_u32s = std::collections::HashMap::new();
+            for blk in &compiled.ir_module.blocks {
+                for inst in &blk.ops {
+                    match inst.op {
+                        IrOp::VertexIndex => vertex_index_id = inst.result,
+                        IrOp::ConstU32(c) => {
+                            if let Some(res) = inst.result {
+                                const_u32s.insert(res, c);
+                            }
+                        }
+                        IrOp::AddU32(a, b) => {
+                            if Some(a) == vertex_index_id || Some(b) == vertex_index_id {
+                                // Uninitialized s2 must resolve to ConstU32(0).
+                                let other = if Some(a) == vertex_index_id { b } else { a };
+                                assert_eq!(
+                                    const_u32s.get(&other).copied(),
+                                    Some(0),
+                                    "uninitialized BaseVertex SGPR s2 must default to 0"
+                                );
+                                derived_vidx_id = inst.result;
+                            }
+                        }
+                        IrOp::MulU32(a, b) => {
+                            if Some(a) == derived_vidx_id && const_u32s.get(&b).copied() == Some(4)
+                            {
+                                if let Some(res) = inst.result {
+                                    stride_mul_ids.push(res);
+                                }
+                            }
+                        }
+                        IrOp::UniformLoadVec4 { binding, .. }
+                        | IrOp::UniformLoadScalar { binding, .. } => uniform_bindings.push(binding),
+                        IrOp::LoadStorageF32 { binding, .. }
+                        | IrOp::LoadStorageU32 { binding, .. } => storage_bindings.push(binding),
+                        _ => {}
+                    }
+                }
+            }
+            assert!(
+                vertex_index_id.is_some() && derived_vidx_id.is_some(),
+                "VertexIndex and derived AddU32 must exist in IR (v0_first={v0_first})"
+            );
+            assert!(
+                !stride_mul_ids.is_empty(),
+                "derived VertexIndex must be multiplied by 16B stride (4 dwords) for alr2_vs_vb0 (v0_first={v0_first})"
+            );
+            assert!(
+                !uniform_bindings.is_empty() && uniform_bindings.iter().all(|&b| b == 0),
+                "S_BUFFER_LOAD_DWORDX16 must read from binding 0, got {uniform_bindings:?}"
+            );
+            assert!(
+                !storage_bindings.is_empty()
+                    && storage_bindings.iter().all(|&b| b == vb0_desc.binding),
+                "MUBUF/MTBUF vertex fetches must read from alr2_vs_vb0 ({}), got {storage_bindings:?}",
+                vb0_desc.binding
+            );
+
+            // Confirm SpvBuiltInVertexIndex (BuiltIn=42) is emitted in SPIR-V OpDecorate (opcode 71).
+            let has_spv_vertex_index = compiled.spirv.words[5..]
+                .windows(4)
+                .any(|w| (w[0] & 0xFFFF) == 71 && w[2] == 11 && w[3] == 42);
+            assert!(
+                has_spv_vertex_index,
+                "SPIR-V must decorate a BuiltIn VertexIndex (42) variable (v0_first={v0_first})"
+            );
+        }
+    }
 }
