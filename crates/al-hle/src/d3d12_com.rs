@@ -65,7 +65,7 @@ use al_rhi::{
 };
 use al_shader::{
     compile_dxil_library_entry_to_spirv, compile_rdna2_to_spirv, detect_dxbc_dual_source_outputs,
-    inspect_dxil_library_entries, lower_dxil_container_to_spirv_with_options,
+    inspect_dxil_library_entries, lift_rdna2_to_ir, lower_dxil_container_to_spirv_with_options,
     lower_sm5_dxbc_to_spirv_with_options, parse_dxbc_container, parse_dxil_rdat_subobjects,
     spirv_binding_for_cbv, spirv_binding_for_sampler, spirv_binding_for_srv, spirv_binding_for_uav,
     wrap_bitcode_as_dxil_chunk, BindingDesc, BindingKind, DxbcBindingKind, DxbcProgramStage,
@@ -512,6 +512,7 @@ struct DecodedShaderInfo {
     words: Vec<u32>,
     bindings: Vec<DxbcSpirvBinding>,
     inputs: Vec<(String, u32, u32)>,
+    is_alr2: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -816,6 +817,7 @@ struct CommandListEntry {
 #[derive(Debug, Clone)]
 struct PipelineStateEntry {
     is_compute: bool,
+    vs_is_alr2: bool,
     desc_hash: u64,
     root_signature_id: u64,
     vs_spirv: Option<Vec<u32>>,
@@ -3760,6 +3762,7 @@ impl D3D12ComBridge {
                                     &gfx_tables,
                                     &gfx_consts,
                                     &gfx_views,
+                                    Some(&active_vb_views),
                                     &mut referenced_ids,
                                 );
                                 upload_ranges.record_bound_slots(&bindings);
@@ -3818,6 +3821,7 @@ impl D3D12ComBridge {
                                     &gfx_tables,
                                     &gfx_consts,
                                     &gfx_views,
+                                    Some(&active_vb_views),
                                     &mut referenced_ids,
                                 );
                                 upload_ranges.record_bound_slots(&bindings);
@@ -4003,6 +4007,11 @@ impl D3D12ComBridge {
                                         } else {
                                             &gfx_views
                                         },
+                                        if is_compute_pso {
+                                            None
+                                        } else {
+                                            Some(&active_vb_views)
+                                        },
                                         &mut referenced_ids,
                                     );
                                     upload_ranges.record_bound_slots(&bindings);
@@ -4085,6 +4094,7 @@ impl D3D12ComBridge {
                                     &cmp_tables,
                                     &cmp_consts,
                                     &cmp_views,
+                                    None,
                                     &mut referenced_ids,
                                 );
                                 upload_ranges.record_bound_slots(&bindings);
@@ -4110,6 +4120,7 @@ impl D3D12ComBridge {
                                     &gfx_tables,
                                     &gfx_consts,
                                     &gfx_views,
+                                    None,
                                     &mut referenced_ids,
                                 );
                                 upload_ranges.record_bound_slots(&bindings);
@@ -4377,11 +4388,13 @@ impl D3D12ComBridge {
                                     0x0000_3F00,
                                     true,
                                     false,
+                                    false,
                                     rs_id,
                                     &active_heaps,
                                     &cmp_tables,
                                     &cmp_consts,
                                     &cmp_views,
+                                    None,
                                     &mut referenced_ids,
                                 );
                                 upload_ranges.record_bound_slots(&bindings);
@@ -5010,6 +5023,7 @@ fn build_bound_slots_for_pso(
     tables: &BTreeMap<u32, u64>,
     consts: &BTreeMap<u32, Vec<u32>>,
     views: &BTreeMap<u32, (u32, u64)>,
+    active_vb_views: Option<&BTreeMap<u32, (u64, u64, u32)>>,
     referenced_ids: &mut Vec<u64>,
 ) -> Vec<D3d12ExecBoundSlot> {
     let Some(pso) = st.psos.get(&pso_id) else {
@@ -5038,11 +5052,13 @@ fn build_bound_slots_for_pso(
         stages,
         pso.is_compute,
         has_shifted_stages,
+        pso.vs_is_alr2,
         root_sig_id,
         active_heaps,
         tables,
         consts,
         views,
+        active_vb_views,
         referenced_ids,
     )
 }
@@ -5054,11 +5070,13 @@ fn build_bound_slots_for_bindings(
     stages: u32,
     is_compute_or_rt: bool,
     has_shifted_stages: bool,
+    vs_is_alr2: bool,
     root_sig_id: u64,
     active_heaps: &[u64],
     tables: &BTreeMap<u32, u64>,
     consts: &BTreeMap<u32, Vec<u32>>,
     views: &BTreeMap<u32, (u32, u64)>,
+    active_vb_views: Option<&BTreeMap<u32, (u64, u64, u32)>>,
     referenced_ids: &mut Vec<u64>,
 ) -> Vec<D3d12ExecBoundSlot> {
     let parsed_rs = st.parsed_root_sigs.get(&root_sig_id);
@@ -5499,13 +5517,14 @@ fn build_bound_slots_for_bindings(
                                                     2,
                                                     D3d12DescriptorEntry::Srv {
                                                         resource_id,
+                                                        dimension,
                                                         format,
                                                         first_element,
                                                         num_elements,
                                                         struct_stride,
                                                         ..
                                                     },
-                                                ) => {
+                                                ) if !vs_is_alr2 || *dimension == 1 => {
                                                     referenced_ids.push(*resource_id);
                                                     let stride = if *struct_stride > 0 {
                                                         *struct_stride
@@ -5697,6 +5716,26 @@ fn build_bound_slots_for_bindings(
                         _ => {}
                     }
                 }
+            }
+        }
+
+        if resolved.is_none()
+            && vs_is_alr2
+            && !is_compute_or_rt
+            && sb.kind == 2
+            && (sb.spirv_binding % 1000) < al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET
+        {
+            if let Some(&(rid, off, _stride)) = active_vb_views.and_then(|vbs| vbs.get(&0)) {
+                referenced_ids.push(rid);
+                let size = st
+                    .resources
+                    .get(&rid)
+                    .map_or(65536, |r| r.desc.width.saturating_sub(off));
+                resolved = Some(D3d12ExecResolvedBinding::StorageBuffer {
+                    resource_id: rid,
+                    offset: off,
+                    size,
+                });
             }
         }
 
@@ -6859,6 +6898,7 @@ fn emit_indirect_commands_from_bytes(
                         base_tables,
                         &local_consts,
                         &local_views,
+                        None,
                         referenced_ids,
                     );
                     upload_ranges.record_bound_slots(&bindings);
@@ -6880,6 +6920,7 @@ fn emit_indirect_commands_from_bytes(
                         base_tables,
                         &local_consts,
                         &local_views,
+                        None,
                         referenced_ids,
                     );
                     upload_ranges.record_bound_slots(&bindings);
@@ -6902,6 +6943,7 @@ fn emit_indirect_commands_from_bytes(
                         base_tables,
                         &local_consts,
                         &local_views,
+                        None,
                         referenced_ids,
                     );
                     upload_ranges.record_bound_slots(&bindings);
@@ -8286,6 +8328,51 @@ fn infer_missing_rdna2_bindings(
     Ok(())
 }
 
+fn alr2_binding_kind_to_dxbc(kind: BindingKind) -> (DxbcBindingKind, u32) {
+    match kind {
+        BindingKind::UniformBuffer { vec4_count } => (DxbcBindingKind::ConstantBuffer, vec4_count),
+        BindingKind::SampledImage2d | BindingKind::SampledDepthImage2d => {
+            (DxbcBindingKind::TextureSrv, 4)
+        }
+        BindingKind::SampledImage2dArray => (DxbcBindingKind::BindlessTextureArray, 4),
+        BindingKind::BindlessStorageBufferArray { .. } => {
+            (DxbcBindingKind::BindlessStorageBufferArray, 4)
+        }
+        BindingKind::BindlessSamplerArray => (DxbcBindingKind::BindlessSamplerArray, 4),
+        BindingKind::StorageImage2d => (DxbcBindingKind::StorageImage, 4),
+        BindingKind::Sampler => (DxbcBindingKind::Sampler, 4),
+        BindingKind::AccelerationStructure => (DxbcBindingKind::AccelerationStructure, 4),
+        BindingKind::StorageBufferF32 { readonly: true }
+        | BindingKind::StorageBufferU32 { readonly: true } => (DxbcBindingKind::StructuredSrv, 4),
+        BindingKind::StorageBufferF32 { readonly: false }
+        | BindingKind::StorageBufferU32 { readonly: false } => (DxbcBindingKind::StructuredUav, 4),
+    }
+}
+
+fn sync_alr2_emitted_bindings(
+    final_bindings: &[BindingDesc],
+    dxbc_bindings: &mut Vec<DxbcSpirvBinding>,
+) {
+    for b in final_bindings {
+        let (dxbc_kind, vec4_count_or_stride) = alr2_binding_kind_to_dxbc(b.kind);
+        if let Some(existing) = dxbc_bindings
+            .iter_mut()
+            .find(|eb| eb.spirv_binding == b.binding)
+        {
+            existing.kind = dxbc_kind;
+            existing.vec4_count_or_stride = vec4_count_or_stride;
+        } else {
+            dxbc_bindings.push(DxbcSpirvBinding {
+                kind: dxbc_kind,
+                register: b.binding,
+                space: 0,
+                spirv_binding: b.binding,
+                vec4_count_or_stride,
+            });
+        }
+    }
+}
+
 fn decode_alr2_shader_bytecode(
     bridge: &D3D12ComBridge,
     stage_label: &str,
@@ -8304,7 +8391,7 @@ fn decode_alr2_shader_bytecode(
         }
     };
 
-    let (mut rdna2_bindings, dxbc_bindings) = if root_sig_id != 0 {
+    let (mut rdna2_bindings, mut dxbc_bindings) = if root_sig_id != 0 {
         let st = bridge
             .state
             .lock()
@@ -8372,9 +8459,26 @@ fn decode_alr2_shader_bytecode(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
 
-    let (words, disk_cache_hit) = if let Some(cache_ref) = cache.as_deref() {
+    let (words, final_bindings, disk_cache_hit) = if let Some(cache_ref) = cache.as_deref() {
         match cache_ref.load_or_compile(stage_label, &key_input, Some(&bridge.recorder)) {
-            Ok(art) => (art.spirv_words, art.cache_hit),
+            Ok(art) => {
+                // Re-run lightweight IR lift to reflect exact final bindings (including
+                // SMEM descriptor-table refinements and disambiguated slots) into
+                // DecodedShaderInfo.bindings even on disk-cache hits.
+                let lifted_bindings = Rdna2Decoder::decode(&parsed.rdna2_words)
+                    .and_then(|insns| {
+                        lift_rdna2_to_ir(
+                            stage_label,
+                            parsed.stage,
+                            parsed.workgroup_size,
+                            rdna2_bindings.clone(),
+                            &insns,
+                        )
+                    })
+                    .map(|m| m.bindings)
+                    .unwrap_or_else(|_| rdna2_bindings.clone());
+                (art.spirv_words, lifted_bindings, art.cache_hit)
+            }
             Err(err) => {
                 log_pso_shader_error(
                     bridge,
@@ -8394,7 +8498,7 @@ fn decode_alr2_shader_bytecode(
             wave_target,
             Some(&bridge.recorder),
         ) {
-            Ok(compiled) => (compiled.spirv.words, false),
+            Ok(compiled) => (compiled.spirv.words, compiled.ir_module.bindings, false),
             Err(err) => {
                 log_pso_shader_error(
                     bridge,
@@ -8406,10 +8510,13 @@ fn decode_alr2_shader_bytecode(
         }
     };
 
+    sync_alr2_emitted_bindings(&final_bindings, &mut dxbc_bindings);
+
     let info = DecodedShaderInfo {
         words,
         bindings: dxbc_bindings,
         inputs: Vec::new(),
+        is_alr2: true,
     };
     {
         let mut st = bridge
@@ -8560,6 +8667,7 @@ fn decode_shader_bytecode_or_dxbc(
                     words: compiled.spirv.words,
                     bindings: compiled.bindings,
                     inputs,
+                    is_alr2: false,
                 }))
             }
             Err(err) => {
@@ -8590,6 +8698,7 @@ fn decode_shader_bytecode_or_dxbc(
         words,
         bindings: Vec::new(),
         inputs: Vec::new(),
+        is_alr2: false,
     }))
 }
 
@@ -9685,6 +9794,7 @@ fn pso_entry_to_payload(p: &PipelineStateEntry) -> CachedPsoPayload {
 fn payload_to_pso_entry(rs_id: u64, p: CachedPsoPayload) -> PipelineStateEntry {
     PipelineStateEntry {
         is_compute: p.is_compute,
+        vs_is_alr2: false,
         desc_hash: p.desc_hash,
         root_signature_id: rs_id,
         vs_spirv: p.vs_spirv,
@@ -10079,6 +10189,7 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
                 (ds_bindings, al_rhi::d3d12_vk_exec::DS_SPIRV_BINDING_OFFSET),
             ]);
             let vs_inputs = vs_info.as_ref().map_or_else(Vec::new, |v| v.inputs.clone());
+            let vs_is_alr2 = vs_info.as_ref().is_some_and(|v| v.is_alr2);
             let vs_spirv = vs_info.map(|v| v.words);
             let hs_spirv = shift_hs_spirv_words(hs_info.map(|h| h.words));
             let ds_spirv = shift_ds_spirv_words(ds_info.map(|d| d.words));
@@ -10110,6 +10221,7 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
 
             PipelineStateEntry {
                 is_compute: false,
+                vs_is_alr2,
                 desc_hash,
                 root_signature_id: rs_id,
                 vs_spirv,
@@ -10252,6 +10364,7 @@ unsafe fn d3d12_dev_create_compute_pso_impl(
             let cs_spirv = cs_info.map(|c| c.words);
             PipelineStateEntry {
                 is_compute: true,
+                vs_is_alr2: false,
                 desc_hash,
                 root_signature_id: rs_id,
                 vs_spirv: None,
@@ -10631,169 +10744,183 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
         Err(hr) => return hr,
         Ok(Some(cached)) => payload_to_pso_entry(rs_id, cached),
         Ok(None) => {
-            let (vs_spirv, gs_spirv, as_spirv, ms_spirv, ps_spirv, cs_spirv, bindings, vs_inputs) =
-                if is_compute {
-                    let cs_info = match decode_shader_bytecode_or_dxbc(
-                        &obj.bridge,
-                        "d3d12_stream_cs",
-                        rs_id,
-                        cs_bc.p_shader_bytecode,
-                        cs_bc.bytecode_length,
-                    ) {
-                        Ok(v) => v,
-                        Err(hr) => return hr,
-                    };
-                    let bindings = {
-                        let cs_b = cs_info.as_ref().map_or(&[][..], |c| c.bindings.as_slice());
-                        collect_dedup_exec_bindings([cs_b, &[], &[]])
-                    };
+            let (
+                vs_spirv,
+                gs_spirv,
+                as_spirv,
+                ms_spirv,
+                ps_spirv,
+                cs_spirv,
+                bindings,
+                vs_inputs,
+                vs_is_alr2,
+            ) = if is_compute {
+                let cs_info = match decode_shader_bytecode_or_dxbc(
+                    &obj.bridge,
+                    "d3d12_stream_cs",
+                    rs_id,
+                    cs_bc.p_shader_bytecode,
+                    cs_bc.bytecode_length,
+                ) {
+                    Ok(v) => v,
+                    Err(hr) => return hr,
+                };
+                let bindings = {
+                    let cs_b = cs_info.as_ref().map_or(&[][..], |c| c.bindings.as_slice());
+                    collect_dedup_exec_bindings([cs_b, &[], &[]])
+                };
+                (
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    cs_info.map(|c| c.words),
+                    bindings,
+                    Vec::new(),
+                    false,
+                )
+            } else if is_mesh {
+                let as_info = match decode_shader_bytecode_or_dxbc(
+                    &obj.bridge,
+                    "d3d12_stream_as",
+                    rs_id,
+                    as_bc.p_shader_bytecode,
+                    as_bc.bytecode_length,
+                ) {
+                    Ok(v) => v,
+                    Err(hr) => return hr,
+                };
+                let ms_info = match decode_shader_bytecode_or_dxbc(
+                    &obj.bridge,
+                    "d3d12_stream_ms",
+                    rs_id,
+                    ms_bc.p_shader_bytecode,
+                    ms_bc.bytecode_length,
+                ) {
+                    Ok(v) => v,
+                    Err(hr) => return hr,
+                };
+                let ps_dual_src = blend_uses_dual_src(
+                    &blend_enable,
+                    &src_blend,
+                    &dst_blend,
+                    &src_blend_alpha,
+                    &dst_blend_alpha,
+                    num_rts,
+                );
+                let ps_decoded = match decode_shader_bytecode_or_dxbc(
+                    &obj.bridge,
+                    "d3d12_stream_ps",
+                    rs_id,
+                    ps_bc.p_shader_bytecode,
+                    ps_bc.bytecode_length,
+                ) {
+                    Ok(v) => v,
+                    Err(hr) => return hr,
+                };
+                let ps_info = maybe_override_ps_dual_source(
+                    &obj.bridge,
+                    "d3d12_stream_ps_dualsrc",
+                    ps_bc.p_shader_bytecode,
+                    ps_bc.bytecode_length,
+                    ps_dual_src,
+                    ps_decoded,
+                );
+                let bindings = {
+                    let ms_b = ms_info.as_ref().map_or(&[][..], |m| m.bindings.as_slice());
+                    let ps_b = ps_info.as_ref().map_or(&[][..], |p| p.bindings.as_slice());
+                    let as_b = as_info.as_ref().map_or(&[][..], |a| a.bindings.as_slice());
+                    collect_dedup_stage_bindings(&[
+                        (ms_b, 0),
+                        (ps_b, al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET),
+                        (as_b, al_rhi::d3d12_vk_exec::AS_SPIRV_BINDING_OFFSET),
+                    ])
+                };
+                (
+                    None,
+                    None,
+                    shift_as_spirv_words(as_info.map(|a| a.words)),
+                    ms_info.map(|m| m.words),
+                    shift_ps_spirv_words(ps_info.map(|p| p.words)),
+                    None,
+                    bindings,
+                    Vec::new(),
+                    false,
+                )
+            } else {
+                let vs_info = match decode_shader_bytecode_or_dxbc(
+                    &obj.bridge,
+                    "d3d12_stream_vs",
+                    rs_id,
+                    vs_bc.p_shader_bytecode,
+                    vs_bc.bytecode_length,
+                ) {
+                    Ok(v) => v,
+                    Err(hr) => return hr,
+                };
+                let gs_info = match decode_shader_bytecode_or_dxbc(
+                    &obj.bridge,
+                    "d3d12_stream_gs",
+                    rs_id,
+                    gs_bc.p_shader_bytecode,
+                    gs_bc.bytecode_length,
+                ) {
+                    Ok(v) => v,
+                    Err(hr) => return hr,
+                };
+                let ps_dual_src = blend_uses_dual_src(
+                    &blend_enable,
+                    &src_blend,
+                    &dst_blend,
+                    &src_blend_alpha,
+                    &dst_blend_alpha,
+                    num_rts,
+                );
+                let ps_decoded = match decode_shader_bytecode_or_dxbc(
+                    &obj.bridge,
+                    "d3d12_stream_ps",
+                    rs_id,
+                    ps_bc.p_shader_bytecode,
+                    ps_bc.bytecode_length,
+                ) {
+                    Ok(v) => v,
+                    Err(hr) => return hr,
+                };
+                let ps_info = maybe_override_ps_dual_source(
+                    &obj.bridge,
+                    "d3d12_stream_ps_dualsrc",
+                    ps_bc.p_shader_bytecode,
+                    ps_bc.bytecode_length,
+                    ps_dual_src,
+                    ps_decoded,
+                );
+                let (bindings, vs_in) = {
+                    let vs_b = vs_info.as_ref().map_or(&[][..], |v| v.bindings.as_slice());
+                    let gs_b = gs_info.as_ref().map_or(&[][..], |g| g.bindings.as_slice());
+                    let ps_b = ps_info.as_ref().map_or(&[][..], |p| p.bindings.as_slice());
                     (
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        cs_info.map(|c| c.words),
-                        bindings,
-                        Vec::new(),
-                    )
-                } else if is_mesh {
-                    let as_info = match decode_shader_bytecode_or_dxbc(
-                        &obj.bridge,
-                        "d3d12_stream_as",
-                        rs_id,
-                        as_bc.p_shader_bytecode,
-                        as_bc.bytecode_length,
-                    ) {
-                        Ok(v) => v,
-                        Err(hr) => return hr,
-                    };
-                    let ms_info = match decode_shader_bytecode_or_dxbc(
-                        &obj.bridge,
-                        "d3d12_stream_ms",
-                        rs_id,
-                        ms_bc.p_shader_bytecode,
-                        ms_bc.bytecode_length,
-                    ) {
-                        Ok(v) => v,
-                        Err(hr) => return hr,
-                    };
-                    let ps_dual_src = blend_uses_dual_src(
-                        &blend_enable,
-                        &src_blend,
-                        &dst_blend,
-                        &src_blend_alpha,
-                        &dst_blend_alpha,
-                        num_rts,
-                    );
-                    let ps_decoded = match decode_shader_bytecode_or_dxbc(
-                        &obj.bridge,
-                        "d3d12_stream_ps",
-                        rs_id,
-                        ps_bc.p_shader_bytecode,
-                        ps_bc.bytecode_length,
-                    ) {
-                        Ok(v) => v,
-                        Err(hr) => return hr,
-                    };
-                    let ps_info = maybe_override_ps_dual_source(
-                        &obj.bridge,
-                        "d3d12_stream_ps_dualsrc",
-                        ps_bc.p_shader_bytecode,
-                        ps_bc.bytecode_length,
-                        ps_dual_src,
-                        ps_decoded,
-                    );
-                    let bindings = {
-                        let ms_b = ms_info.as_ref().map_or(&[][..], |m| m.bindings.as_slice());
-                        let ps_b = ps_info.as_ref().map_or(&[][..], |p| p.bindings.as_slice());
-                        let as_b = as_info.as_ref().map_or(&[][..], |a| a.bindings.as_slice());
-                        collect_dedup_stage_bindings(&[
-                            (ms_b, 0),
-                            (ps_b, al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET),
-                            (as_b, al_rhi::d3d12_vk_exec::AS_SPIRV_BINDING_OFFSET),
-                        ])
-                    };
-                    (
-                        None,
-                        None,
-                        shift_as_spirv_words(as_info.map(|a| a.words)),
-                        ms_info.map(|m| m.words),
-                        shift_ps_spirv_words(ps_info.map(|p| p.words)),
-                        None,
-                        bindings,
-                        Vec::new(),
-                    )
-                } else {
-                    let vs_info = match decode_shader_bytecode_or_dxbc(
-                        &obj.bridge,
-                        "d3d12_stream_vs",
-                        rs_id,
-                        vs_bc.p_shader_bytecode,
-                        vs_bc.bytecode_length,
-                    ) {
-                        Ok(v) => v,
-                        Err(hr) => return hr,
-                    };
-                    let gs_info = match decode_shader_bytecode_or_dxbc(
-                        &obj.bridge,
-                        "d3d12_stream_gs",
-                        rs_id,
-                        gs_bc.p_shader_bytecode,
-                        gs_bc.bytecode_length,
-                    ) {
-                        Ok(v) => v,
-                        Err(hr) => return hr,
-                    };
-                    let ps_dual_src = blend_uses_dual_src(
-                        &blend_enable,
-                        &src_blend,
-                        &dst_blend,
-                        &src_blend_alpha,
-                        &dst_blend_alpha,
-                        num_rts,
-                    );
-                    let ps_decoded = match decode_shader_bytecode_or_dxbc(
-                        &obj.bridge,
-                        "d3d12_stream_ps",
-                        rs_id,
-                        ps_bc.p_shader_bytecode,
-                        ps_bc.bytecode_length,
-                    ) {
-                        Ok(v) => v,
-                        Err(hr) => return hr,
-                    };
-                    let ps_info = maybe_override_ps_dual_source(
-                        &obj.bridge,
-                        "d3d12_stream_ps_dualsrc",
-                        ps_bc.p_shader_bytecode,
-                        ps_bc.bytecode_length,
-                        ps_dual_src,
-                        ps_decoded,
-                    );
-                    let (bindings, vs_in) = {
-                        let vs_b = vs_info.as_ref().map_or(&[][..], |v| v.bindings.as_slice());
-                        let gs_b = gs_info.as_ref().map_or(&[][..], |g| g.bindings.as_slice());
-                        let ps_b = ps_info.as_ref().map_or(&[][..], |p| p.bindings.as_slice());
-                        (
-                            collect_dedup_exec_bindings([vs_b, ps_b, gs_b]),
-                            vs_info.as_ref().map_or_else(Vec::new, |v| v.inputs.clone()),
-                        )
-                    };
-                    (
-                        vs_info.map(|v| v.words),
-                        shift_gs_spirv_words(gs_info.map(|g| g.words)),
-                        None,
-                        None,
-                        shift_ps_spirv_words(ps_info.map(|p| p.words)),
-                        None,
-                        bindings,
-                        vs_in,
+                        collect_dedup_exec_bindings([vs_b, ps_b, gs_b]),
+                        vs_info.as_ref().map_or_else(Vec::new, |v| v.inputs.clone()),
                     )
                 };
+                let vs_is_alr2 = vs_info.as_ref().is_some_and(|v| v.is_alr2);
+                (
+                    vs_info.map(|v| v.words),
+                    shift_gs_spirv_words(gs_info.map(|g| g.words)),
+                    None,
+                    None,
+                    shift_ps_spirv_words(ps_info.map(|p| p.words)),
+                    None,
+                    bindings,
+                    vs_in,
+                    vs_is_alr2,
+                )
+            };
 
             PipelineStateEntry {
                 is_compute,
+                vs_is_alr2,
                 desc_hash,
                 root_signature_id: rs_id,
                 vs_spirv,

@@ -1811,4 +1811,180 @@ mod tests {
         let unique: std::collections::BTreeSet<u32> = targets.iter().map(|&(_, t)| t).collect();
         assert_eq!(unique.len(), targets.len());
     }
+
+    #[test]
+    fn rdna2_vs_empty_inputs_emits_vertex_index_and_scales_vertex_fetch_stride() {
+        let mut enc = Rdna2Encoder::new();
+        // Load vertex attributes from s[8:11] indexed by v0:
+        // offset 0 (vec4 = 16 bytes) + offset 16 (vec2 = 8 bytes) -> stride = 24 bytes (6 dwords).
+        enc.buffer_load_dwordx4(1, 0, 8, 0);
+        enc.buffer_load_dwordx2(5, 0, 8, 16);
+        enc.exp(12, 0xF, false, false, [1, 2, 3, 4]);
+        enc.exp(32, 0x3, false, true, [5, 6, 0, 0]);
+        enc.s_endpgm();
+        let words = enc.finish();
+
+        let bindings = vec![
+            BindingDesc {
+                set: 0,
+                binding: 0,
+                kind: BindingKind::UniformBuffer { vec4_count: 16 },
+                name: "alr2_s0_r0_b0".to_owned(),
+            },
+            BindingDesc {
+                set: 0,
+                binding: 1,
+                kind: BindingKind::StorageBufferF32 { readonly: true },
+                name: "alr2_auto_b1".to_owned(),
+            },
+            BindingDesc {
+                set: 0,
+                binding: 2,
+                kind: BindingKind::StorageBufferF32 { readonly: true },
+                name: "alr2_auto_b2".to_owned(),
+            },
+        ];
+
+        let compiled = compile_rdna2_to_spirv(
+            "vs_vertex_fetch_v0",
+            ShaderStage::Vertex,
+            [1, 1, 1],
+            bindings,
+            &words,
+            WaveTarget::Wave32,
+            None,
+        )
+        .expect("vertex-fetch VS must compile to valid SPIR-V 1.5");
+
+        let all_ops: Vec<&IrOp> = compiled
+            .ir_module
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter().map(|i| &i.op))
+            .collect();
+        assert!(
+            all_ops.iter().any(|op| matches!(op, IrOp::VertexIndex)),
+            "VS with empty stage_inputs must emit IrOp::VertexIndex for v0"
+        );
+        assert!(
+            all_ops.iter().any(|op| matches!(op, IrOp::ConstU32(6))),
+            "VS vertex fetch must infer 6-dword (24-byte) stride"
+        );
+        assert!(
+            all_ops.iter().any(|op| matches!(op, IrOp::MulU32(_, _))),
+            "VS vertex fetch must scale VertexIndex by inferred stride"
+        );
+
+        // Verify SPIR-V emits OpDecorate %id BuiltIn 42 (VertexIndex).
+        let spv = &compiled.spirv.words;
+        let mut idx = 5;
+        let mut found_vertex_index_builtin = false;
+        while idx < spv.len() {
+            let word = spv[idx];
+            let op = word & 0xFFFF;
+            let len = (word >> 16) as usize;
+            if op == 71 && len >= 4 && spv[idx + 2] == 11 && spv[idx + 3] == 42 {
+                found_vertex_index_builtin = true;
+            }
+            idx += len.max(1);
+        }
+        assert!(
+            found_vertex_index_builtin,
+            "emitted SPIR-V must decorate an Input variable with BuiltIn VertexIndex (42)"
+        );
+        assert_eq!(compiled.spirv.validation.execution_model, EXEC_MODEL_VERTEX);
+    }
+
+    #[test]
+    fn rdna2_smem_descriptor_table_indirection_resolves_root_bindings() {
+        let mut enc = Rdna2Encoder::new();
+        // Load CBV descriptor from root table s[8:9]+0x0 -> s[12:15], then S_BUFFER_LOAD s12+0x20.
+        enc.s_load_dwordx4(12, 8, 0);
+        enc.s_buffer_load_dwordx4(16, 12, 32);
+        // Load SRV image descriptor from s[8:9]+0x20 -> s[20:27] and sampler from s[8:9]+0x0 -> s[28:31].
+        enc.s_load_dwordx8(20, 8, 32);
+        enc.s_load_dwordx4(28, 8, 0);
+        enc.image_sample_lz(4, 0, 20, 28, 0xF);
+        // Load UAV image descriptor from s[10:11]+0x40 -> s[40:47], then image_store.
+        enc.s_load_dwordx8(40, 10, 64);
+        enc.v_add_f32(4, Rdna2Operand::Sgpr(16), 4);
+        enc.image_store(4, 0, 40, 0xF);
+        enc.s_endpgm();
+
+        let bindings = vec![
+            BindingDesc {
+                set: 0,
+                binding: 0,
+                kind: BindingKind::UniformBuffer { vec4_count: 16 },
+                name: "alr2_s0_r0_b0".to_owned(),
+            },
+            BindingDesc {
+                set: 0,
+                binding: 32,
+                kind: BindingKind::StorageBufferU32 { readonly: true },
+                name: "alr2_s0_r0_b32".to_owned(),
+            },
+            BindingDesc {
+                set: 0,
+                binding: 64,
+                kind: BindingKind::StorageBufferU32 { readonly: false },
+                name: "alr2_s0_r0_b64".to_owned(),
+            },
+            BindingDesc {
+                set: 0,
+                binding: 96,
+                kind: BindingKind::Sampler,
+                name: "alr2_s0_r0_b96".to_owned(),
+            },
+        ];
+
+        let compiled = compile_rdna2_to_spirv(
+            "smem_table_indirection_cs",
+            ShaderStage::Compute,
+            [8, 8, 1],
+            bindings,
+            &enc.finish(),
+            WaveTarget::Wave64,
+            None,
+        )
+        .expect("SMEM descriptor-table indirection shader must compile cleanly");
+
+        let b32 = compiled
+            .ir_module
+            .bindings
+            .iter()
+            .find(|b| b.binding == 32)
+            .expect("SRV t0 binding 32");
+        assert_eq!(b32.kind, BindingKind::SampledImage2d);
+
+        let b64 = compiled
+            .ir_module
+            .bindings
+            .iter()
+            .find(|b| b.binding == 64)
+            .expect("UAV u0 binding 64");
+        assert_eq!(b64.kind, BindingKind::StorageImage2d);
+
+        let all_ops: Vec<&IrOp> = compiled
+            .ir_module
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter().map(|i| &i.op))
+            .collect();
+        assert!(all_ops.iter().any(|op| matches!(
+            op,
+            IrOp::SampleTexture2d {
+                image_binding: 32,
+                sampler_binding: 96,
+                ..
+            }
+        )));
+        assert!(all_ops.iter().any(|op| matches!(
+            op,
+            IrOp::StoreStorageImage2d {
+                image_binding: 64,
+                ..
+            }
+        )));
+    }
 }

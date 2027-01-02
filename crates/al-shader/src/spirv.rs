@@ -732,6 +732,8 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
     let mut uses_quad = false;
     let mut uses_u64 = false;
     let mut uses_gid = false;
+    let mut uses_vertex_index = false;
+    let mut uses_instance_index = false;
     let mut uses_sub_id = false;
     let mut uses_sub_size = false;
     let mut uses_builtin_pos = false;
@@ -919,6 +921,8 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                     uses_quad = true;
                 }
                 IrOp::GlobalInvocationIdX | IrOp::GlobalInvocationIdY => uses_gid = true,
+                IrOp::VertexIndex => uses_vertex_index = true,
+                IrOp::InstanceIndex => uses_instance_index = true,
                 IrOp::SubgroupLocalInvocationId => {
                     uses_subgroup = true;
                     uses_sub_id = true;
@@ -1015,7 +1019,7 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
     let t_v3u32 = w.alloc_id();
     let t_v4u32 = w.alloc_id();
     let t_ptr_in_v3u32 = w.alloc_id();
-    let t_ptr_in_u32 = if uses_sub_id || uses_sub_size {
+    let t_ptr_in_u32 = if uses_sub_id || uses_sub_size || uses_vertex_index || uses_instance_index {
         Some(w.alloc_id())
     } else {
         None
@@ -1059,6 +1063,16 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
     }
 
     let gl_gid_var = if uses_gid { Some(w.alloc_id()) } else { None };
+    let gl_vid_var = if uses_vertex_index {
+        Some(w.alloc_id())
+    } else {
+        None
+    };
+    let gl_iid_var = if uses_instance_index {
+        Some(w.alloc_id())
+    } else {
+        None
+    };
     let gl_sub_id_var = if uses_sub_id {
         Some(w.alloc_id())
     } else {
@@ -1405,6 +1419,12 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
     if let Some(gid) = gl_gid_var {
         ep_ops.push(gid);
     }
+    if let Some(vid) = gl_vid_var {
+        ep_ops.push(vid);
+    }
+    if let Some(iid) = gl_iid_var {
+        ep_ops.push(iid);
+    }
     if let Some(sid) = gl_sub_id_var {
         ep_ops.push(sid);
     }
@@ -1451,6 +1471,12 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
             OP_DECORATE,
             &[gid, DEC_BUILTIN, BUILTIN_GLOBAL_INVOCATION_ID],
         );
+    }
+    if let Some(vid) = gl_vid_var {
+        w.emit(OP_DECORATE, &[vid, DEC_BUILTIN, BUILTIN_VERTEX_INDEX]);
+    }
+    if let Some(iid) = gl_iid_var {
+        w.emit(OP_DECORATE, &[iid, DEC_BUILTIN, BUILTIN_INSTANCE_INDEX]);
     }
     if let Some(sid) = gl_sub_id_var {
         w.emit(
@@ -1747,6 +1773,12 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
     if let Some(gid) = gl_gid_var {
         w.emit(OP_VARIABLE, &[t_ptr_in_v3u32, gid, SC_INPUT]);
     }
+    if let (Some(vid), Some(ptr_u32)) = (gl_vid_var, t_ptr_in_u32) {
+        w.emit(OP_VARIABLE, &[ptr_u32, vid, SC_INPUT]);
+    }
+    if let (Some(iid), Some(ptr_u32)) = (gl_iid_var, t_ptr_in_u32) {
+        w.emit(OP_VARIABLE, &[ptr_u32, iid, SC_INPUT]);
+    }
     if let (Some(sid), Some(ptr_u32)) = (gl_sub_id_var, t_ptr_in_u32) {
         w.emit(OP_VARIABLE, &[ptr_u32, sid, SC_INPUT]);
     }
@@ -1905,6 +1937,22 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                     let ssz_var = gl_sub_size_var.expect("sub size variable present");
                     let loaded = w.alloc_id();
                     w.emit(OP_LOAD, &[t_u32, loaded, ssz_var]);
+                    if let Some(r) = inst.result {
+                        val_map.insert(r, loaded);
+                    }
+                }
+                IrOp::VertexIndex => {
+                    let vid_var = gl_vid_var.expect("vertex index variable present");
+                    let loaded = w.alloc_id();
+                    w.emit(OP_LOAD, &[t_u32, loaded, vid_var]);
+                    if let Some(r) = inst.result {
+                        val_map.insert(r, loaded);
+                    }
+                }
+                IrOp::InstanceIndex => {
+                    let iid_var = gl_iid_var.expect("instance index variable present");
+                    let loaded = w.alloc_id();
+                    w.emit(OP_LOAD, &[t_u32, loaded, iid_var]);
                     if let Some(r) = inst.result {
                         val_map.insert(r, loaded);
                     }

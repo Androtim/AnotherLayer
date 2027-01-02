@@ -597,6 +597,7 @@ mod entry511_async_query_readback_tests {
     fn per_instance_vb_shifts_advance_only_instance_slots() {
         let mut pso = PipelineStateEntry {
             is_compute: false,
+            vs_is_alr2: false,
             desc_hash: 0,
             root_signature_id: 0,
             vs_spirv: None,

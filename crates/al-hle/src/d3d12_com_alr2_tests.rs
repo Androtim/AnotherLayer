@@ -590,7 +590,7 @@ fn alr2_roundtrip_cs_storage_image_and_vs_mubuf_x2_x3_with_large_smem() {
         0,
         &cs_enc.finish(),
     );
-    let mut cs_desc = [0u64; 5];
+    let mut cs_desc = [0u64; 7];
     cs_desc[0] = 0; // null root signature (pure ISA binding inference)
     cs_desc[1] = cs_blob.as_ptr() as usize as u64;
     cs_desc[2] = cs_blob.len() as u64;
@@ -695,7 +695,7 @@ fn alr2_roundtrip_large_sgpr_smem_mimg_null_root_sig_and_reused_sgpr_quad() {
         0,
         &hi_enc.finish(),
     );
-    let mut hi_desc = [0u64; 5];
+    let mut hi_desc = [0u64; 7];
     hi_desc[0] = 0; // null root signature
     hi_desc[1] = hi_blob.as_ptr() as usize as u64;
     hi_desc[2] = hi_blob.len() as u64;
@@ -738,7 +738,7 @@ fn alr2_roundtrip_large_sgpr_smem_mimg_null_root_sig_and_reused_sgpr_quad() {
     );
 
     // 2a. Null root signature.
-    let mut reuse_null_desc = [0u64; 5];
+    let mut reuse_null_desc = [0u64; 7];
     reuse_null_desc[0] = 0;
     reuse_null_desc[1] = reuse_blob.as_ptr() as usize as u64;
     reuse_null_desc[2] = reuse_blob.len() as u64;
@@ -805,7 +805,7 @@ fn alr2_roundtrip_large_sgpr_smem_mimg_null_root_sig_and_reused_sgpr_quad() {
             },
         );
     }
-    let mut reuse_rs_desc = [0u64; 5];
+    let mut reuse_rs_desc = [0u64; 7];
     reuse_rs_desc[0] = rs as usize as u64;
     reuse_rs_desc[1] = reuse_blob.as_ptr() as usize as u64;
     reuse_rs_desc[2] = reuse_blob.len() as u64;
@@ -874,7 +874,7 @@ fn alr2_compute_shader_with_nested_shared_merge_branches_validates() {
     );
 
     // 1. Null root signature path.
-    let mut desc_null = [0u64; 5];
+    let mut desc_null = [0u64; 7];
     desc_null[0] = 0;
     desc_null[1] = blob.as_ptr() as usize as u64;
     desc_null[2] = blob.len() as u64;
@@ -927,7 +927,7 @@ fn alr2_compute_shader_with_nested_shared_merge_branches_validates() {
             },
         );
     }
-    let mut desc_rs = [0u64; 5];
+    let mut desc_rs = [0u64; 7];
     desc_rs[0] = rs as usize as u64;
     desc_rs[1] = blob.as_ptr() as usize as u64;
     desc_rs[2] = blob.len() as u64;
@@ -955,6 +955,256 @@ fn alr2_compute_shader_with_nested_shared_merge_branches_validates() {
     unsafe {
         raw_iunknown_release(pso_rs as usize);
         raw_iunknown_release(pso_null as usize);
+        raw_iunknown_release(rs as usize);
+        raw_iunknown_release(dev as usize);
+    }
+    assert_eq!(bridge.leaked_com_object_count(), 0);
+}
+
+#[test]
+fn alr2_vs_vertex_fetch_binds_active_vb0_and_smem_table_syncs_decoded_bindings() {
+    use al_shader::Rdna2Operand;
+    let bridge = make_alr2_test_bridge();
+    let dev = bridge.alloc_com(ComObjectKind::D3d12Device, 1);
+    let rs = bridge.alloc_com(ComObjectKind::D3d12RootSignature, 1);
+    let rs_id = unsafe { (*rs).id };
+    {
+        let mut st = bridge.state.lock().unwrap();
+        st.parsed_root_sigs.insert(
+            rs_id,
+            ParsedRootSignature {
+                params: vec![
+                    ParsedRootParam::DescriptorTable {
+                        ranges: vec![
+                            ParsedDescriptorRange {
+                                range_type: 2, // CBV b0
+                                num_descriptors: 1,
+                                base_shader_reg: 0,
+                                reg_space: 0,
+                                offset_in_table: 0,
+                            },
+                            ParsedDescriptorRange {
+                                range_type: 0, // SRV t0
+                                num_descriptors: 1,
+                                base_shader_reg: 0,
+                                reg_space: 0,
+                                offset_in_table: 1,
+                            },
+                            ParsedDescriptorRange {
+                                range_type: 1, // UAV u0
+                                num_descriptors: 1,
+                                base_shader_reg: 0,
+                                reg_space: 0,
+                                offset_in_table: 2,
+                            },
+                        ],
+                        visibility: 0,
+                    },
+                    ParsedRootParam::DescriptorTable {
+                        ranges: vec![ParsedDescriptorRange {
+                            range_type: 3, // Sampler s0
+                            num_descriptors: 1,
+                            base_shader_reg: 0,
+                            reg_space: 0,
+                            offset_in_table: 0,
+                        }],
+                        visibility: 0,
+                    },
+                ],
+                static_samplers: Vec::new(),
+            },
+        );
+    }
+
+    // 1. Vertex-fetch ALR2 VS loading vertex data from s[8:11] indexed by v0.
+    let mut vs_enc = Rdna2Encoder::new();
+    vs_enc.s_load_dwordx4(8, 8, 0);
+    vs_enc.buffer_load_dwordx4(1, 0, 8, 0);
+    vs_enc.buffer_load_dwordx2(5, 0, 8, 16);
+    vs_enc.exp(12, 0xF, false, false, [1, 2, 3, 4]);
+    vs_enc.exp(32, 0x3, false, true, [5, 6, 0, 0]);
+    vs_enc.s_endpgm();
+    let vs_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_VS,
+        ALR2_WAVE_32,
+        [1, 1, 1],
+        0,
+        &vs_enc.finish(),
+    );
+
+    // 2. Fragment ALR2 PS using SMEM descriptor-table indirection into temp SGPR quads.
+    let mut ps_enc = Rdna2Encoder::new();
+    ps_enc.s_load_dwordx4(12, 8, 0);
+    ps_enc.s_buffer_load_dwordx4(16, 12, 0);
+    ps_enc.s_load_dwordx8(20, 8, 32);
+    ps_enc.s_load_dwordx4(24, 8, 0);
+    ps_enc.image_sample_lz(4, 0, 20, 24, 0xF);
+    ps_enc.v_add_f32(4, Rdna2Operand::Sgpr(16), 4);
+    ps_enc.exp(0, 0xF, false, true, [4, 5, 6, 7]);
+    ps_enc.s_endpgm();
+    let ps_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_PS,
+        ALR2_WAVE_32,
+        [1, 1, 1],
+        0,
+        &ps_enc.finish(),
+    );
+
+    let ps_decoded = decode_alr2_shader_bytecode(&bridge, "test_smem_ps", rs_id, &ps_blob)
+        .expect("SMEM-indirected PS must decode");
+    assert!(ps_decoded.is_alr2);
+    assert!(
+        ps_decoded.bindings.iter().any(|b| {
+            b.spirv_binding == spirv_binding_for_srv(0) && b.kind == DxbcBindingKind::TextureSrv
+        }),
+        "SRV t0 must be refined to TextureSrv in DecodedShaderInfo.bindings: {:?}",
+        ps_decoded.bindings
+    );
+    assert!(
+        ps_decoded.bindings.iter().any(|b| {
+            b.spirv_binding == spirv_binding_for_sampler(0) && b.kind == DxbcBindingKind::Sampler
+        }),
+        "Sampler s0 must be present in DecodedShaderInfo.bindings: {:?}",
+        ps_decoded.bindings
+    );
+
+    // Create a graphics PSO with the ALR2 VS + PS and verify build_bound_slots_for_pso binds VB0.
+    let mut gfx_desc = vec![0u8; std::mem::size_of::<D3d12GraphicsPipelineStateDesc>()];
+    unsafe {
+        ptr::write_unaligned(gfx_desc.as_mut_ptr().cast::<u64>(), rs as usize as u64);
+        ptr::write_unaligned(
+            gfx_desc.as_mut_ptr().add(8).cast::<u64>(),
+            vs_blob.as_ptr() as usize as u64,
+        );
+        ptr::write_unaligned(
+            gfx_desc.as_mut_ptr().add(16).cast::<u64>(),
+            vs_blob.len() as u64,
+        );
+        ptr::write_unaligned(
+            gfx_desc.as_mut_ptr().add(24).cast::<u64>(),
+            ps_blob.as_ptr() as usize as u64,
+        );
+        ptr::write_unaligned(
+            gfx_desc.as_mut_ptr().add(32).cast::<u64>(),
+            ps_blob.len() as u64,
+        );
+    }
+    let mut pso_gfx: *mut GuestComObject = ptr::null_mut();
+    let hr_gfx = unsafe {
+        d3d12_dev_create_graphics_pso_impl(
+            dev,
+            gfx_desc.as_ptr().cast::<D3d12GraphicsPipelineStateDesc>(),
+            ptr::null(),
+            &mut pso_gfx,
+        )
+    };
+    assert_eq!(hr_gfx, S_OK);
+    assert!(!pso_gfx.is_null());
+    {
+        let pso_id = unsafe { (*pso_gfx).id };
+        let mut st = bridge.state.lock().unwrap();
+        let entry = st.psos.get(&pso_id).expect("ALR2 graphics PSO entry");
+        assert!(entry.vs_is_alr2);
+        let vs_words = entry.vs_spirv.as_ref().expect("compiled VS SPIR-V");
+        validate_spirv(vs_words).expect("VS SPIR-V validates");
+
+        // Insert a synthetic VB0 resource and verify build_bound_slots_for_pso binds it
+        // to the VS vertex-fetch StorageBuffer binding.
+        let vb_rid = 777u64;
+        st.resources.insert(
+            vb_rid,
+            ResourceEntry {
+                desc: D3d12ResourceDesc {
+                    dimension: 1,
+                    alignment: 0,
+                    width: 4096,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format: 0,
+                    sample_desc: DxgiSampleDesc {
+                        count: 1,
+                        quality: 0,
+                    },
+                    layout: 1,
+                    flags: 0,
+                },
+                heap_kind: 2,
+                host_upload_capable: true,
+                dirty_from_cpu: false,
+                current_state: 0,
+                gpu_va: 0x0001_0000_0000,
+                cpu_backing: None,
+                placed_heap: None,
+                vram_charged_bytes: 0,
+                is_swapchain_backbuffer: false,
+                resident: true,
+                residency_count: 1,
+                residency_priority: 0,
+                is_reserved: false,
+            },
+        );
+        let mut vb_views = BTreeMap::new();
+        vb_views.insert(0u32, (vb_rid, 128u64, 24u32));
+        let mut refs = Vec::new();
+        let bound = build_bound_slots_for_pso(
+            &st,
+            pso_id,
+            rs_id,
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some(&vb_views),
+            &mut refs,
+        );
+        assert!(
+            bound.iter().any(|slot| {
+                slot.kind == 2
+                    && (slot.spirv_binding % 1000) < al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET
+                    && matches!(
+                        slot.payload,
+                        D3d12ExecResolvedBinding::StorageBuffer {
+                            resource_id: 777,
+                            offset: 128,
+                            size: 3968,
+                        }
+                    )
+            }),
+            "ALR2 VS vertex-fetch StorageBuffer slot must bind active_vb_views[0]: {bound:?}"
+        );
+        assert!(refs.contains(&vb_rid));
+        st.resources.remove(&vb_rid);
+    }
+
+    // 3. Compute ALR2 CS with SMEM descriptor-table indirection into UAV StorageImage.
+    let mut cs_enc = Rdna2Encoder::new();
+    cs_enc.s_load_dwordx8(40, 10, 64);
+    cs_enc.v_mov_b32(4, Rdna2Operand::InlineFloatBits(0x3F80_0000));
+    cs_enc.image_store(4, 0, 40, 0xF);
+    cs_enc.s_endpgm();
+    let cs_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_CS,
+        ALR2_WAVE_64,
+        [8, 8, 1],
+        0,
+        &cs_enc.finish(),
+    );
+    let cs_decoded = decode_alr2_shader_bytecode(&bridge, "test_smem_cs", rs_id, &cs_blob)
+        .expect("SMEM-indirected CS must decode");
+    assert!(
+        cs_decoded.bindings.iter().any(|b| {
+            b.spirv_binding == spirv_binding_for_uav(0) && b.kind == DxbcBindingKind::StorageImage
+        }),
+        "UAV u0 must be refined to StorageImage in DecodedShaderInfo.bindings: {:?}",
+        cs_decoded.bindings
+    );
+
+    unsafe {
+        raw_iunknown_release(pso_gfx as usize);
         raw_iunknown_release(rs as usize);
         raw_iunknown_release(dev as usize);
     }
