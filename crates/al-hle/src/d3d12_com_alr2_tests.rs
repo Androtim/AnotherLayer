@@ -1769,3 +1769,117 @@ fn alr2_dedicated_vs_vb0_and_cbv_storage_buffer_resolution() {
     }
     assert_eq!(bridge.leaked_com_object_count(), 0);
 }
+
+#[test]
+fn alr2_mubuf_offen_matrix_vs_and_sbuffer_x16_vintrp_compr_ps_compile_and_validate() {
+    use al_shader::Rdna2Operand;
+    let bridge = make_alr2_test_bridge();
+    let dev = bridge.alloc_com(ComObjectKind::D3d12Device, 1);
+    let rs = bridge.alloc_com(ComObjectKind::D3d12RootSignature, 1);
+    let rs_id = unsafe { (*rs).id };
+
+    {
+        let mut st = bridge.state.lock().unwrap();
+        st.parsed_root_sigs.insert(
+            rs_id,
+            ParsedRootSignature {
+                params: vec![ParsedRootParam::DescriptorTable {
+                    ranges: vec![ParsedDescriptorRange {
+                        range_type: 2, // CBV b0 at table offset 0
+                        num_descriptors: 1,
+                        base_shader_reg: 0,
+                        reg_space: 0,
+                        offset_in_table: 0,
+                    }],
+                    visibility: 0,
+                }],
+                static_samplers: Vec::new(),
+            },
+        );
+    }
+
+    // VS 1: MUBUF idxen=0, offen=1 byte-offset matrix rows (0, 16, 32, 48) + idxen=1 VB0 fetch.
+    let mut vs1_enc = Rdna2Encoder::new();
+    vs1_enc.v_mov_b32(8, Rdna2Operand::InlineInt(0));
+    vs1_enc.v_mov_b32(9, Rdna2Operand::InlineInt(16));
+    vs1_enc.v_mov_b32(10, Rdna2Operand::InlineInt(32));
+    vs1_enc.v_mov_b32(2, Rdna2Operand::InlineInt(48));
+    vs1_enc.mubuf(0x0E, 12, 8, 8, 0x80, 0, true, false);
+    vs1_enc.mubuf(0x0E, 16, 9, 8, 0x80, 0, true, false);
+    vs1_enc.mubuf(0x0E, 20, 10, 8, 0x80, 0, true, false);
+    vs1_enc.mubuf(0x0E, 24, 2, 8, 0x80, 0, true, false);
+    vs1_enc.mubuf(0x0E, 4, 0, 12, 0x80, 8, false, true);
+    vs1_enc.exp(12, 0xF, false, false, [4, 5, 6, 7]);
+    vs1_enc.exp(32, 0xF, false, true, [16, 17, 18, 19]);
+    vs1_enc.s_endpgm();
+    let vs1_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_VS,
+        ALR2_WAVE_32,
+        [1, 1, 1],
+        0,
+        &vs1_enc.finish(),
+    );
+    let vs1_decoded = decode_alr2_shader_bytecode(&bridge, "test_mubuf_offen_vs", rs_id, &vs1_blob)
+        .expect("MUBUF offen VS decodes");
+    assert!(vs1_decoded.is_alr2);
+    validate_spirv(&vs1_decoded.words).expect("MUBUF offen VS SPIR-V validates");
+
+    // VS 2: S_BUFFER_LOAD_DWORDX16 from CBV(64B) -> EXP pos0 + EXP param0.
+    let mut vs2_enc = Rdna2Encoder::new();
+    vs2_enc.s_buffer_load_dwordx16(16, 0, 0);
+    vs2_enc.v_mov_b32(4, Rdna2Operand::Sgpr(16));
+    vs2_enc.v_mov_b32(5, Rdna2Operand::Sgpr(21));
+    vs2_enc.v_mov_b32(6, Rdna2Operand::Sgpr(26));
+    vs2_enc.v_mov_b32(7, Rdna2Operand::Sgpr(31));
+    vs2_enc.v_mov_b32(8, Rdna2Operand::Sgpr(20));
+    vs2_enc.v_mov_b32(9, Rdna2Operand::Sgpr(21));
+    vs2_enc.v_mov_b32(10, Rdna2Operand::Sgpr(22));
+    vs2_enc.v_mov_b32(11, Rdna2Operand::Sgpr(23));
+    vs2_enc.exp(12, 0xF, false, false, [4, 5, 6, 7]);
+    vs2_enc.exp(32, 0xF, false, true, [8, 9, 10, 11]);
+    vs2_enc.s_endpgm();
+    let vs2_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_VS,
+        ALR2_WAVE_32,
+        [1, 1, 1],
+        0,
+        &vs2_enc.finish(),
+    );
+    let vs2_decoded = decode_alr2_shader_bytecode(&bridge, "test_sbuffer_x16_vs", rs_id, &vs2_blob)
+        .expect("S_BUFFER_LOAD_DWORDX16 VS decodes");
+    assert!(vs2_decoded.is_alr2);
+    validate_spirv(&vs2_decoded.words).expect("S_BUFFER_LOAD_DWORDX16 VS SPIR-V validates");
+
+    // PS: VINTRP attr=0 -> v_cvt_pkrtz_f16_f32 -> EXP mrt0 compr=true.
+    let mut ps_enc = Rdna2Encoder::new();
+    for ch in 0..4u8 {
+        ps_enc.v_interp_p2_f32(ch, 0, 0, ch);
+    }
+    let mut ps_words = ps_enc.finish();
+    ps_words.push((0x2Fu32 << 25) | (4u32 << 17) | (1u32 << 9) | 256u32);
+    ps_words.push((0x2Fu32 << 25) | (5u32 << 17) | (3u32 << 9) | 258u32);
+    let mut ps_tail = Rdna2Encoder::new();
+    ps_tail.exp(0, 0xF, true, true, [4, 5, 0, 0]);
+    ps_tail.s_endpgm();
+    ps_words.extend_from_slice(&ps_tail.finish());
+    let ps_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_PS,
+        ALR2_WAVE_32,
+        [1, 1, 1],
+        0,
+        &ps_words,
+    );
+    let ps_decoded = decode_alr2_shader_bytecode(&bridge, "test_vintrp_compr_ps", rs_id, &ps_blob)
+        .expect("VINTRP + compr EXP PS decodes");
+    assert!(ps_decoded.is_alr2);
+    validate_spirv(&ps_decoded.words).expect("VINTRP + compr EXP PS SPIR-V validates");
+
+    unsafe {
+        raw_iunknown_release(rs as usize);
+        raw_iunknown_release(dev as usize);
+    }
+    assert_eq!(bridge.leaked_com_object_count(), 0);
+}

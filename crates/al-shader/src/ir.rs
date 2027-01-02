@@ -1483,8 +1483,10 @@ pub fn infer_vs_vertex_fetch_stride_bytes(insns: &[Rdna2Instruction]) -> u32 {
                 addr_reg,
                 offset,
                 is_scalar: false,
+                offen,
+                idxen,
                 ..
-            } if *addr_reg == 0 => {
+            } if *addr_reg == 0 && !(*offen && !*idxen) => {
                 let bytes = match op {
                     MemOp::BufferLoadDword | MemOp::GlobalLoadDword => 4,
                     MemOp::BufferLoadDwordx2 => 8,
@@ -2568,6 +2570,9 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
                     addr_reg,
                     sbase_or_srsrc,
                     offset,
+                    offen,
+                    idxen,
+                    soffset,
                     ..
                 } => {
                     if matches!(op, MemOp::SLoadDwordx4 | MemOp::SLoadDwordx8)
@@ -2595,17 +2600,17 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
                         MemOp::SLoadDwordx4 | MemOp::SBufferLoadDwordx4 => (
                             SrsrcAccessClass::UniformOrStorageBuffer,
                             false,
-                            (off_bytes / 16).saturating_add(1),
+                            ((off_bytes / 4).saturating_add(3) / 4).saturating_add(1),
                         ),
                         MemOp::SLoadDwordx8 | MemOp::SBufferLoadDwordx8 => (
                             SrsrcAccessClass::UniformOrStorageBuffer,
                             false,
-                            (off_bytes / 16).saturating_add(2),
+                            ((off_bytes / 4).saturating_add(7) / 4).saturating_add(1),
                         ),
                         MemOp::SLoadDwordx16 | MemOp::SBufferLoadDwordx16 => (
                             SrsrcAccessClass::UniformOrStorageBuffer,
                             false,
-                            (off_bytes / 16).saturating_add(4),
+                            ((off_bytes / 4).saturating_add(15) / 4).saturating_add(1),
                         ),
                         MemOp::BufferAtomicAdd => (SrsrcAccessClass::StorageBufferU32, true, 0),
                         MemOp::BufferStoreDword
@@ -2616,7 +2621,9 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
                         | MemOp::GlobalStoreDwordx4 => (SrsrcAccessClass::StorageBuffer, true, 0),
                         _ => (SrsrcAccessClass::StorageBuffer, false, 0),
                     };
+                    let is_byte_offset_mubuf = *offen && !*idxen;
                     let is_vs_vertex_fetch_mem = module.stage == ShaderStage::Vertex
+                        && !is_byte_offset_mubuf
                         && matches!(
                             op,
                             MemOp::BufferLoadDword
@@ -2697,91 +2704,151 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
                             module.telemetry.uniform_loads += 1;
                         }
                         MemOp::SLoadDwordx4 | MemOp::SBufferLoadDwordx4 => {
-                            let vec4_index = (*offset).max(0) as u32 / 16;
-                            let loaded_vec4 = module.push_op(
-                                cur_blk,
-                                IrType::Vec4F32,
-                                IrOp::UniformLoadVec4 {
-                                    binding,
-                                    vec4_index,
-                                },
-                                StageTag::Shared,
-                            );
-                            module.telemetry.uniform_loads += 1;
-                            for lane in 0..4u32 {
-                                let comp = module.push_op(
+                            if off_bytes % 16 == 0 {
+                                let vec4_index = off_bytes / 16;
+                                let loaded_vec4 = module.push_op(
                                     cur_blk,
-                                    IrType::F32,
-                                    IrOp::ExtractVecF32 {
-                                        vec: loaded_vec4,
-                                        index: lane,
+                                    IrType::Vec4F32,
+                                    IrOp::UniformLoadVec4 {
+                                        binding,
+                                        vec4_index,
                                     },
                                     StageTag::Shared,
                                 );
-                                state.sgpr_val.insert(
-                                    data_reg.saturating_add(lane as u8),
-                                    (comp, IrType::F32),
-                                );
+                                module.telemetry.uniform_loads += 1;
+                                for lane in 0..4u32 {
+                                    let comp = module.push_op(
+                                        cur_blk,
+                                        IrType::F32,
+                                        IrOp::ExtractVecF32 {
+                                            vec: loaded_vec4,
+                                            index: lane,
+                                        },
+                                        StageTag::Shared,
+                                    );
+                                    state.sgpr_val.insert(
+                                        data_reg.saturating_add(lane as u8),
+                                        (comp, IrType::F32),
+                                    );
+                                }
+                            } else {
+                                let base_dword = off_bytes / 4;
+                                for lane in 0..4u32 {
+                                    let loaded = module.push_op(
+                                        cur_blk,
+                                        IrType::F32,
+                                        IrOp::UniformLoadScalar {
+                                            binding,
+                                            dword_index: base_dword + lane,
+                                        },
+                                        StageTag::Shared,
+                                    );
+                                    state.sgpr_val.insert(
+                                        data_reg.saturating_add(lane as u8),
+                                        (loaded, IrType::F32),
+                                    );
+                                }
+                                module.telemetry.uniform_loads += 1;
                             }
                         }
                         MemOp::SLoadDwordx8 | MemOp::SBufferLoadDwordx8 => {
-                            let base_vec4 = (*offset).max(0) as u32 / 16;
-                            for block in 0..2u32 {
-                                let loaded_vec4 = module.push_op(
-                                    cur_blk,
-                                    IrType::Vec4F32,
-                                    IrOp::UniformLoadVec4 {
-                                        binding,
-                                        vec4_index: base_vec4 + block,
-                                    },
-                                    StageTag::Shared,
-                                );
-                                module.telemetry.uniform_loads += 1;
-                                for lane in 0..4u32 {
-                                    let comp = module.push_op(
+                            if off_bytes % 16 == 0 {
+                                let base_vec4 = off_bytes / 16;
+                                for block in 0..2u32 {
+                                    let loaded_vec4 = module.push_op(
+                                        cur_blk,
+                                        IrType::Vec4F32,
+                                        IrOp::UniformLoadVec4 {
+                                            binding,
+                                            vec4_index: base_vec4 + block,
+                                        },
+                                        StageTag::Shared,
+                                    );
+                                    module.telemetry.uniform_loads += 1;
+                                    for lane in 0..4u32 {
+                                        let comp = module.push_op(
+                                            cur_blk,
+                                            IrType::F32,
+                                            IrOp::ExtractVecF32 {
+                                                vec: loaded_vec4,
+                                                index: lane,
+                                            },
+                                            StageTag::Shared,
+                                        );
+                                        state.sgpr_val.insert(
+                                            data_reg.saturating_add((block * 4 + lane) as u8),
+                                            (comp, IrType::F32),
+                                        );
+                                    }
+                                }
+                            } else {
+                                let base_dword = off_bytes / 4;
+                                for lane in 0..8u32 {
+                                    let loaded = module.push_op(
                                         cur_blk,
                                         IrType::F32,
-                                        IrOp::ExtractVecF32 {
-                                            vec: loaded_vec4,
-                                            index: lane,
+                                        IrOp::UniformLoadScalar {
+                                            binding,
+                                            dword_index: base_dword + lane,
                                         },
                                         StageTag::Shared,
                                     );
                                     state.sgpr_val.insert(
-                                        data_reg.saturating_add((block * 4 + lane) as u8),
-                                        (comp, IrType::F32),
+                                        data_reg.saturating_add(lane as u8),
+                                        (loaded, IrType::F32),
                                     );
                                 }
+                                module.telemetry.uniform_loads += 2;
                             }
                         }
                         MemOp::SLoadDwordx16 | MemOp::SBufferLoadDwordx16 => {
-                            let base_vec4 = (*offset).max(0) as u32 / 16;
-                            for block in 0..4u32 {
-                                let loaded_vec4 = module.push_op(
-                                    cur_blk,
-                                    IrType::Vec4F32,
-                                    IrOp::UniformLoadVec4 {
-                                        binding,
-                                        vec4_index: base_vec4 + block,
-                                    },
-                                    StageTag::Shared,
-                                );
-                                module.telemetry.uniform_loads += 1;
-                                for lane in 0..4u32 {
-                                    let comp = module.push_op(
+                            if off_bytes % 16 == 0 {
+                                let base_vec4 = off_bytes / 16;
+                                for block in 0..4u32 {
+                                    let loaded_vec4 = module.push_op(
+                                        cur_blk,
+                                        IrType::Vec4F32,
+                                        IrOp::UniformLoadVec4 {
+                                            binding,
+                                            vec4_index: base_vec4 + block,
+                                        },
+                                        StageTag::Shared,
+                                    );
+                                    module.telemetry.uniform_loads += 1;
+                                    for lane in 0..4u32 {
+                                        let comp = module.push_op(
+                                            cur_blk,
+                                            IrType::F32,
+                                            IrOp::ExtractVecF32 {
+                                                vec: loaded_vec4,
+                                                index: lane,
+                                            },
+                                            StageTag::Shared,
+                                        );
+                                        state.sgpr_val.insert(
+                                            data_reg.saturating_add((block * 4 + lane) as u8),
+                                            (comp, IrType::F32),
+                                        );
+                                    }
+                                }
+                            } else {
+                                let base_dword = off_bytes / 4;
+                                for lane in 0..16u32 {
+                                    let loaded = module.push_op(
                                         cur_blk,
                                         IrType::F32,
-                                        IrOp::ExtractVecF32 {
-                                            vec: loaded_vec4,
-                                            index: lane,
+                                        IrOp::UniformLoadScalar {
+                                            binding,
+                                            dword_index: base_dword + lane,
                                         },
                                         StageTag::Shared,
                                     );
                                     state.sgpr_val.insert(
-                                        data_reg.saturating_add((block * 4 + lane) as u8),
-                                        (comp, IrType::F32),
+                                        data_reg.saturating_add(lane as u8),
+                                        (loaded, IrType::F32),
                                     );
                                 }
+                                module.telemetry.uniform_loads += 4;
                             }
                         }
                         MemOp::BufferAtomicAdd => {
@@ -2841,11 +2908,35 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
                             );
                             let base_off_bytes = (*offset).max(0) as u32;
                             let is_vs_vertex_fetch = !is_store
+                                && !is_byte_offset_mubuf
                                 && module.stage == ShaderStage::Vertex
                                 && vs_vertex_index_val == Some(raw_idx_val);
                             let vs_stride_dwords = vs_vertex_stride_bytes / 4;
                             let is_unaligned_vs_fetch = is_vs_vertex_fetch
                                 && (vs_vertex_stride_bytes % 4 != 0 || base_off_bytes % 4 != 0);
+                            let const_soffset_bytes = if (129..=192).contains(soffset) {
+                                u32::from(*soffset - 128)
+                            } else {
+                                0
+                            };
+                            let dyn_soffset_bytes = if *soffset <= 105
+                                && state.sgpr_val.contains_key(soffset)
+                                && !state.sgpr_desc_table.contains_key(soffset)
+                            {
+                                Some(resolve_operand_u32(
+                                    &mut module,
+                                    cur_blk,
+                                    Rdna2Operand::Sgpr(*soffset),
+                                    &state.vgpr_val,
+                                    &state.sgpr_val,
+                                ))
+                            } else {
+                                None
+                            };
+                            let total_const_off_bytes =
+                                base_off_bytes.saturating_add(const_soffset_bytes);
+                            let is_unaligned_offen_load =
+                                is_byte_offset_mubuf && !is_store && total_const_off_bytes % 4 != 0;
                             let idx_val = if is_vs_vertex_fetch
                                 && !is_unaligned_vs_fetch
                                 && vs_stride_dwords > 1
@@ -2861,6 +2952,48 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
                                     IrType::U32,
                                     IrOp::MulU32(raw_idx_val, stride_c),
                                     StageTag::Vertex,
+                                )
+                            } else if is_byte_offset_mubuf && !is_unaligned_offen_load {
+                                let byte_base = if let Some(soff_val) = dyn_soffset_bytes {
+                                    module.push_op(
+                                        cur_blk,
+                                        IrType::U32,
+                                        IrOp::AddU32(raw_idx_val, soff_val),
+                                        StageTag::Shared,
+                                    )
+                                } else {
+                                    raw_idx_val
+                                };
+                                let two_c = module.push_op(
+                                    cur_blk,
+                                    IrType::U32,
+                                    IrOp::ConstU32(2),
+                                    StageTag::Shared,
+                                );
+                                module.push_op(
+                                    cur_blk,
+                                    IrType::U32,
+                                    IrOp::ShrU32(byte_base, two_c),
+                                    StageTag::Shared,
+                                )
+                            } else if let Some(soff_val) = dyn_soffset_bytes {
+                                let two_c = module.push_op(
+                                    cur_blk,
+                                    IrType::U32,
+                                    IrOp::ConstU32(2),
+                                    StageTag::Shared,
+                                );
+                                let soff_dwords = module.push_op(
+                                    cur_blk,
+                                    IrType::U32,
+                                    IrOp::ShrU32(soff_val, two_c),
+                                    StageTag::Shared,
+                                );
+                                module.push_op(
+                                    cur_blk,
+                                    IrType::U32,
+                                    IrOp::AddU32(raw_idx_val, soff_dwords),
+                                    StageTag::Shared,
                                 )
                             } else {
                                 raw_idx_val
@@ -2938,7 +3071,55 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
                                 }
                                 continue;
                             }
-                            let base_off_dwords = base_off_bytes / 4;
+                            if is_unaligned_offen_load {
+                                let byte_base = if let Some(soff_val) = dyn_soffset_bytes {
+                                    module.push_op(
+                                        cur_blk,
+                                        IrType::U32,
+                                        IrOp::AddU32(raw_idx_val, soff_val),
+                                        StageTag::Shared,
+                                    )
+                                } else {
+                                    raw_idx_val
+                                };
+                                for lane in 0..dword_count {
+                                    let lane_off_bytes =
+                                        total_const_off_bytes.saturating_add(lane * 4);
+                                    let off_c = module.push_op(
+                                        cur_blk,
+                                        IrType::U32,
+                                        IrOp::ConstU32(lane_off_bytes),
+                                        StageTag::Shared,
+                                    );
+                                    let byte_addr = module.push_op(
+                                        cur_blk,
+                                        IrType::U32,
+                                        IrOp::AddU32(byte_base, off_c),
+                                        StageTag::Shared,
+                                    );
+                                    let word_u32 = emit_load_unaligned_u32_at_byte_addr(
+                                        &mut module,
+                                        cur_blk,
+                                        binding,
+                                        is_u32_buf,
+                                        byte_addr,
+                                    );
+                                    let reg = data_reg.saturating_add(lane as u8);
+                                    if is_u32_buf {
+                                        state.vgpr_val.insert(reg, (word_u32, IrType::U32));
+                                    } else {
+                                        let fval = module.push_op(
+                                            cur_blk,
+                                            IrType::F32,
+                                            IrOp::BitcastU32ToF32(word_u32),
+                                            StageTag::Shared,
+                                        );
+                                        state.vgpr_val.insert(reg, (fval, IrType::F32));
+                                    }
+                                }
+                                continue;
+                            }
+                            let base_off_dwords = total_const_off_bytes / 4;
 
                             for lane in 0..dword_count {
                                 let off_dwords = base_off_dwords.saturating_add(lane);
@@ -3529,9 +3710,78 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
                 Rdna2InsnKind::Export {
                     target,
                     en_mask,
+                    compr,
                     vsrcs,
                     ..
                 } => {
+                    if *compr && *target < 8 {
+                        let rg_u32 = resolve_operand_u32(
+                            &mut module,
+                            cur_blk,
+                            Rdna2Operand::Vgpr(vsrcs[0]),
+                            &state.vgpr_val,
+                            &state.sgpr_val,
+                        );
+                        let ba_u32 = resolve_operand_u32(
+                            &mut module,
+                            cur_blk,
+                            Rdna2Operand::Vgpr(vsrcs[1]),
+                            &state.vgpr_val,
+                            &state.sgpr_val,
+                        );
+                        let rg = module.push_op(
+                            cur_blk,
+                            IrType::Vec2F32,
+                            IrOp::UnpackHalf2x16(rg_u32),
+                            StageTag::Shared,
+                        );
+                        let ba = module.push_op(
+                            cur_blk,
+                            IrType::Vec2F32,
+                            IrOp::UnpackHalf2x16(ba_u32),
+                            StageTag::Shared,
+                        );
+                        let c0 = module.push_op(
+                            cur_blk,
+                            IrType::F32,
+                            IrOp::ExtractVecF32 { vec: rg, index: 0 },
+                            StageTag::Shared,
+                        );
+                        let c1 = module.push_op(
+                            cur_blk,
+                            IrType::F32,
+                            IrOp::ExtractVecF32 { vec: rg, index: 1 },
+                            StageTag::Shared,
+                        );
+                        let c2 = module.push_op(
+                            cur_blk,
+                            IrType::F32,
+                            IrOp::ExtractVecF32 { vec: ba, index: 0 },
+                            StageTag::Shared,
+                        );
+                        let c3 = module.push_op(
+                            cur_blk,
+                            IrType::F32,
+                            IrOp::ExtractVecF32 { vec: ba, index: 1 },
+                            StageTag::Shared,
+                        );
+                        let exported = module.push_op(
+                            cur_blk,
+                            IrType::Vec4F32,
+                            IrOp::MakeVec4F32(c0, c1, c2, c3),
+                            StageTag::Shared,
+                        );
+                        module.push_void_op(
+                            cur_blk,
+                            IrOp::StoreOutput {
+                                location: u32::from(*target),
+                                value: exported,
+                            },
+                            StageTag::Shared,
+                        );
+                        insn_idx += 1;
+                        continue;
+                    }
                     let c0 = resolve_vgpr_f32(&mut module, cur_blk, vsrcs[0], &state.vgpr_val);
                     let c1 = resolve_vgpr_f32(&mut module, cur_blk, vsrcs[1], &state.vgpr_val);
                     if *target == 12 {
@@ -5851,6 +6101,14 @@ fn lift_mtbuf(
                 IrOp::MulU32(raw_addr, stride_c),
                 StageTag::Vertex,
             )
+        } else if desc.offen && !desc.idxen {
+            let two_c = module.push_op(blk, IrType::U32, IrOp::ConstU32(2), StageTag::Shared);
+            module.push_op(
+                blk,
+                IrType::U32,
+                IrOp::ShrU32(raw_addr, two_c),
+                StageTag::Shared,
+            )
         } else {
             raw_addr
         };
@@ -7136,5 +7394,207 @@ mod tests {
             lift_words("non_vadd_dpp", &words).unwrap_err().kind(),
             ErrorKind::Unsupported
         );
+    }
+
+    #[test]
+    fn mubuf_offen_byte_offset_shifts_to_dword_indices() {
+        let mut enc = Rdna2Encoder::new();
+        // Byte offsets 0, 16, 32, 48 for 4 vec4 rows of a 4x4 matrix.
+        enc.v_mov_b32(8, Rdna2Operand::InlineInt(0));
+        enc.v_mov_b32(9, Rdna2Operand::InlineInt(16));
+        enc.v_mov_b32(10, Rdna2Operand::InlineInt(32));
+        enc.v_mov_b32(2, Rdna2Operand::InlineInt(48));
+        // 4 MUBUF BUFFER_LOAD_DWORDX4 loads with idxen=false, offen=true from s[4:7].
+        enc.mubuf(0x0E, 12, 8, 4, 0x80, 0, true, false);
+        enc.mubuf(0x0E, 16, 9, 4, 0x80, 0, true, false);
+        enc.mubuf(0x0E, 20, 10, 4, 0x80, 0, true, false);
+        enc.mubuf(0x0E, 24, 2, 4, 0x80, 0, true, false);
+        // Export row 3 (v24..v27) as gl_Position (target=12).
+        enc.exp(12, 0xF, false, true, [24, 25, 26, 27]);
+        enc.s_endpgm();
+
+        let words = enc.finish();
+        let insns = Rdna2Decoder::decode(&words).expect("decode MUBUF offen VS");
+        // Byte-offset loads must not inflate vertex-fetch stride inference.
+        assert_eq!(infer_vs_vertex_fetch_stride_bytes(&insns), 4);
+
+        let bindings = vec![
+            BindingDesc {
+                set: 0,
+                binding: 0,
+                kind: BindingKind::StorageBufferF32 { readonly: true },
+                name: "vb0".to_owned(),
+            },
+            BindingDesc {
+                set: 0,
+                binding: 1,
+                kind: BindingKind::StorageBufferF32 { readonly: true },
+                name: "cbv_ssbo".to_owned(),
+            },
+        ];
+        let mut ir = lift_rdna2_to_ir(
+            "mubuf_offen_vs",
+            ShaderStage::Vertex,
+            [1, 1, 1],
+            bindings,
+            &insns,
+        )
+        .expect("lift MUBUF offen VS");
+
+        let shr_count = ir
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter())
+            .filter(|op| matches!(op.op, IrOp::ShrU32(_, _)))
+            .count();
+        assert_eq!(
+            shr_count, 4,
+            "all 4 offen=1, idxen=0 MUBUF loads must shift byte offsets >> 2 to dword indices"
+        );
+
+        let load_count = ir
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter())
+            .filter(|op| matches!(op.op, IrOp::LoadStorageF32 { binding: 1, .. }))
+            .count();
+        assert_eq!(
+            load_count, 16,
+            "4x DWORDX4 loads must emit 16 scalar LoadStorageF32 ops on binding 1"
+        );
+
+        crate::passes::structurize_cfg(&mut ir).expect("structurize MUBUF offen VS");
+        let spirv = crate::spirv::emit_spirv(&ir).expect("emit SPIR-V");
+        crate::spirv::validate_spirv(&spirv.words).expect("SPIR-V validates");
+    }
+
+    #[test]
+    fn s_buffer_load_dwordx16_vs_exp_param_to_ps_vintrp_and_compr_mrt0() {
+        // 1. VS: S_BUFFER_LOAD_DWORDX16 from StorageBufferF32 (64B CBV) -> s16..s31,
+        // compute gl_Position (target=12) and export param0 (target=32).
+        let mut vs_enc = Rdna2Encoder::new();
+        vs_enc.s_buffer_load_dwordx16(16, 0, 0);
+        // v4 = s16, v5 = s21, v6 = s26, v7 = s31 (diagonal of 4x4 matrix from s16..s31)
+        vs_enc.v_mov_b32(4, Rdna2Operand::Sgpr(16));
+        vs_enc.v_mov_b32(5, Rdna2Operand::Sgpr(21));
+        vs_enc.v_mov_b32(6, Rdna2Operand::Sgpr(26));
+        vs_enc.v_mov_b32(7, Rdna2Operand::Sgpr(31));
+        // v8..v11 = row 1 color (s20..s23)
+        vs_enc.v_mov_b32(8, Rdna2Operand::Sgpr(20));
+        vs_enc.v_mov_b32(9, Rdna2Operand::Sgpr(21));
+        vs_enc.v_mov_b32(10, Rdna2Operand::Sgpr(22));
+        vs_enc.v_mov_b32(11, Rdna2Operand::Sgpr(23));
+        vs_enc.exp(12, 0xF, false, false, [4, 5, 6, 7]);
+        vs_enc.exp(32, 0xF, false, true, [8, 9, 10, 11]);
+        vs_enc.s_endpgm();
+
+        let vs_insns = Rdna2Decoder::decode(&vs_enc.finish()).expect("decode VS");
+        let vs_bindings = vec![BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::StorageBufferF32 { readonly: true },
+            name: "cbv_64b".to_owned(),
+        }];
+        let mut vs_ir = lift_rdna2_to_ir(
+            "sbuf_x16_vs",
+            ShaderStage::Vertex,
+            [1, 1, 1],
+            vs_bindings,
+            &vs_insns,
+        )
+        .expect("lift VS");
+
+        let vec4_loads: Vec<u32> = vs_ir
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter())
+            .filter_map(|op| match op.op {
+                IrOp::UniformLoadVec4 {
+                    binding: 0,
+                    vec4_index,
+                } => Some(vec4_index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            vec4_loads,
+            vec![0, 1, 2, 3],
+            "S_BUFFER_LOAD_DWORDX16 must emit 4 consecutive UniformLoadVec4 ops"
+        );
+        assert!(
+            vs_ir
+                .blocks
+                .iter()
+                .flat_map(|b| b.ops.iter())
+                .any(|op| matches!(op.op, IrOp::StoreBuiltInPosition(_))),
+            "VS must emit StoreBuiltInPosition for EXP pos0 (target=12)"
+        );
+        assert!(
+            vs_ir
+                .blocks
+                .iter()
+                .flat_map(|b| b.ops.iter())
+                .any(|op| matches!(op.op, IrOp::StoreOutput { location: 0, .. })),
+            "VS must map EXP param0 (target=32) to output Location 0"
+        );
+        crate::passes::structurize_cfg(&mut vs_ir).expect("structurize VS");
+        let vs_spv = crate::spirv::emit_spirv(&vs_ir).expect("emit VS SPIR-V");
+        crate::spirv::validate_spirv(&vs_spv.words).expect("VS SPIR-V validates");
+
+        // 2. PS: VINTRP attr=0 channels 0..3 -> pack f16x2 via v_cvt_pkrtz_f16_f32 ->
+        // EXP mrt0 with compr=true.
+        let mut ps_enc = Rdna2Encoder::new();
+        for ch in 0..4u8 {
+            ps_enc.v_interp_p2_f32(ch, 0, 0, ch);
+        }
+        // VOP2 v_cvt_pkrtz_f16_f32 (op 0x2F): pack (v0, v1) -> v4 and (v2, v3) -> v5.
+        let pk_rg = (0x2Fu32 << 25) | (4u32 << 17) | (1u32 << 9) | 256u32;
+        let pk_ba = (0x2Fu32 << 25) | (5u32 << 17) | (3u32 << 9) | (256u32 + 2);
+        let mut ps_words = ps_enc.finish();
+        ps_words.push(pk_rg);
+        ps_words.push(pk_ba);
+        let mut tail = Rdna2Encoder::new();
+        tail.exp(0, 0xF, true, true, [4, 5, 0, 0]);
+        tail.s_endpgm();
+        ps_words.extend_from_slice(&tail.finish());
+
+        let ps_insns = Rdna2Decoder::decode(&ps_words).expect("decode PS");
+        let mut ps_ir = lift_rdna2_to_ir(
+            "vintrp_compr_ps",
+            ShaderStage::Fragment,
+            [1, 1, 1],
+            vec![],
+            &ps_insns,
+        )
+        .expect("lift PS");
+        let unpack_count = ps_ir
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter())
+            .filter(|op| matches!(op.op, IrOp::UnpackHalf2x16(_)))
+            .count();
+        assert_eq!(
+            unpack_count, 2,
+            "compressed EXP mrt0 (compr=true) must unpack vsrcs[0] (R,G) and vsrcs[1] (B,A)"
+        );
+        assert!(
+            ps_ir
+                .blocks
+                .iter()
+                .flat_map(|b| b.ops.iter())
+                .any(|op| matches!(op.op, IrOp::LoadInput { location: 0 })),
+            "PS VINTRP attr=0 must read Location 0 matching VS EXP param0"
+        );
+        assert!(
+            ps_ir
+                .blocks
+                .iter()
+                .flat_map(|b| b.ops.iter())
+                .any(|op| matches!(op.op, IrOp::StoreOutput { location: 0, .. })),
+            "PS EXP mrt0 must write output Location 0"
+        );
+        crate::passes::structurize_cfg(&mut ps_ir).expect("structurize PS");
+        let ps_spv = crate::spirv::emit_spirv(&ps_ir).expect("emit PS SPIR-V");
+        crate::spirv::validate_spirv(&ps_spv.words).expect("PS SPIR-V validates");
     }
 }

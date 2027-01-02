@@ -612,6 +612,9 @@ pub enum Rdna2InsnKind {
         sbase_or_srsrc: u8,
         offset: i32,
         is_scalar: bool,
+        offen: bool,
+        idxen: bool,
+        soffset: u8,
     },
     Bvh64IntersectRay(BvhIntersectRayDesc),
     ImageSample(ImageSampleDesc),
@@ -1379,6 +1382,7 @@ impl Rdna2Decoder {
         let sdata = ((w0 >> 6) & 0x7F) as u8;
         let sbase = ((w0 & 0x3F) as u8).saturating_mul(2);
         let offset = (w1 & 0x001F_FFFF) as i32;
+        let soffset = ((w1 >> 25) & 0x7F) as u8;
         let op = match op_raw {
             0x00 => MemOp::SLoadDword,
             0x01 => MemOp::SLoadDwordx2,
@@ -1403,6 +1407,9 @@ impl Rdna2Decoder {
                 sbase_or_srsrc: sbase,
                 offset,
                 is_scalar: true,
+                offen: false,
+                idxen: false,
+                soffset,
             },
         })
     }
@@ -1414,8 +1421,15 @@ impl Rdna2Decoder {
                 format!("truncated MUBUF instruction at word {pc}"),
             )
         })?;
+        // GFX10.3 MUBUF Word0: [31:26]=0b111000, [24:18]=OP, [15]=DLC, [14]=GLC,
+        //                      [13]=IDXEN, [12]=OFFEN, [11:0]=OFFSET
+        // GFX10.3 MUBUF Word1: [31:24]=SOFFSET, [23]=TFE, [22]=SLC,
+        //                      [20:16]=SRSRC/4, [15:8]=VDATA, [7:0]=VADDR
         let op_raw = ((w0 >> 18) & 0x7F) as u8;
+        let idxen = ((w0 >> 13) & 0x1) != 0;
+        let offen = ((w0 >> 12) & 0x1) != 0;
         let offset = (w0 & 0xFFF) as i32;
+        let soffset = ((w1 >> 24) & 0xFF) as u8;
         let srsrc = (((w1 >> 16) & 0x1F) as u8).saturating_mul(4);
         let vdata = ((w1 >> 8) & 0xFF) as u8;
         let vaddr = (w1 & 0xFF) as u8;
@@ -1443,6 +1457,9 @@ impl Rdna2Decoder {
                 sbase_or_srsrc: srsrc,
                 offset,
                 is_scalar: false,
+                offen,
+                idxen,
+                soffset,
             },
         })
     }
@@ -1553,6 +1570,9 @@ impl Rdna2Decoder {
                 sbase_or_srsrc: saddr,
                 offset: signed_off,
                 is_scalar: false,
+                offen: false,
+                idxen: false,
+                soffset: 0x80,
             },
         })
     }
@@ -2304,11 +2324,60 @@ impl Rdna2Encoder {
         self.encode_vopc(0xC2, src0, vsrc1);
     }
 
-    fn encode_mubuf(&mut self, op: u32, vdata: u8, vaddr: u8, srsrc_sgpr: u8, offset: u16) {
-        self.words
-            .push((0b111000 << 26) | ((op & 0x7F) << 18) | u32::from(offset & 0xFFF));
+    #[allow(clippy::too_many_arguments)]
+    fn encode_mubuf_flags(
+        &mut self,
+        op: u32,
+        vdata: u8,
+        vaddr: u8,
+        srsrc_sgpr: u8,
+        offset: u16,
+        offen: bool,
+        idxen: bool,
+        soffset: u8,
+    ) {
         self.words.push(
-            (u32::from((srsrc_sgpr / 4) & 0x1F) << 16) | (u32::from(vdata) << 8) | u32::from(vaddr),
+            (0b111000 << 26)
+                | ((op & 0x7F) << 18)
+                | (u32::from(idxen) << 13)
+                | (u32::from(offen) << 12)
+                | u32::from(offset & 0xFFF),
+        );
+        self.words.push(
+            (u32::from(soffset) << 24)
+                | (u32::from((srsrc_sgpr / 4) & 0x1F) << 16)
+                | (u32::from(vdata) << 8)
+                | u32::from(vaddr),
+        );
+    }
+
+    fn encode_mubuf(&mut self, op: u32, vdata: u8, vaddr: u8, srsrc_sgpr: u8, offset: u16) {
+        self.encode_mubuf_flags(op, vdata, vaddr, srsrc_sgpr, offset, false, false, 0);
+    }
+
+    /// Encodes a 64-bit GFX10.3 `MUBUF` instruction with explicit `offen`, `idxen`, and `soffset`.
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    #[allow(clippy::too_many_arguments)]
+    pub fn mubuf(
+        &mut self,
+        op: u8,
+        vdata: u8,
+        vaddr: u8,
+        srsrc_sgpr: u8,
+        soffset: u8,
+        offset: u16,
+        offen: bool,
+        idxen: bool,
+    ) {
+        self.encode_mubuf_flags(
+            u32::from(op),
+            vdata,
+            vaddr,
+            srsrc_sgpr,
+            offset,
+            offen,
+            idxen,
+            soffset,
         );
     }
 
@@ -3292,6 +3361,9 @@ mod tests {
                     sbase_or_srsrc: 6,
                     offset: 16,
                     is_scalar: false,
+                    offen: false,
+                    idxen: false,
+                    soffset: 0x80,
                 }
             );
         }
@@ -3745,5 +3817,62 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn mubuf_offen_idxen_soffset_round_trip() {
+        let mut enc = Rdna2Encoder::new();
+        // 1. Byte-offset MUBUF load: idxen=false, offen=true, soffset=0x80 (inline 0), offset=0
+        enc.mubuf(0x0E, 12, 9, 8, 0x80, 0, true, false);
+        // 2. Indexed MUBUF load: idxen=true, offen=false, soffset=0x84 (inline +4), offset=8
+        enc.mubuf(0x0E, 16, 0, 12, 0x84, 8, false, true);
+        // 3. Default helper (idxen=false, offen=false, soffset=0x80)
+        enc.buffer_load_dwordx4(20, 2, 4, 16);
+        enc.s_endpgm();
+
+        let decoded = Rdna2Decoder::decode(&enc.finish()).expect("MUBUF flags decode");
+        assert_eq!(decoded.len(), 4);
+        assert_eq!(
+            decoded[0].kind,
+            Rdna2InsnKind::Memory {
+                op: MemOp::BufferLoadDwordx4,
+                data_reg: 12,
+                addr_reg: 9,
+                sbase_or_srsrc: 8,
+                offset: 0,
+                is_scalar: false,
+                offen: true,
+                idxen: false,
+                soffset: 0x80,
+            }
+        );
+        assert_eq!(
+            decoded[1].kind,
+            Rdna2InsnKind::Memory {
+                op: MemOp::BufferLoadDwordx4,
+                data_reg: 16,
+                addr_reg: 0,
+                sbase_or_srsrc: 12,
+                offset: 8,
+                is_scalar: false,
+                offen: false,
+                idxen: true,
+                soffset: 0x84,
+            }
+        );
+        assert_eq!(
+            decoded[2].kind,
+            Rdna2InsnKind::Memory {
+                op: MemOp::BufferLoadDwordx4,
+                data_reg: 20,
+                addr_reg: 2,
+                sbase_or_srsrc: 4,
+                offset: 16,
+                is_scalar: false,
+                offen: false,
+                idxen: false,
+                soffset: 0,
+            }
+        );
     }
 }
