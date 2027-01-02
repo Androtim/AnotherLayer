@@ -2109,3 +2109,857 @@ fn alr2_vs_base_vertex_add_propagates_vb0_binding_and_cbv_binding_0() {
     }
     assert_eq!(bridge.leaked_com_object_count(), 0);
 }
+
+#[test]
+fn desc_heap_giant_span_has_zero_overlap_and_exact_handle_resolution() {
+    let bridge = make_alr2_test_bridge();
+    let dev = bridge.create_d3d12_device();
+
+    let giant_count = 0x130000u32; // 1,245,184 descriptors -> 38 MiB span at 32 B/descriptor
+    let specs = [
+        (D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, giant_count, 1u32),
+        (D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 64u32, 0u32),
+        (D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 64u32, 0u32),
+        (D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2048u32, 1u32),
+    ];
+
+    let mut heaps: Vec<*mut GuestComObject> = Vec::new();
+    let mut ranges_cpu: Vec<(u64, u64)> = Vec::new();
+    let mut ranges_gpu: Vec<(u64, u64)> = Vec::new();
+
+    for &(kind, num_descriptors, flags) in &specs {
+        let desc = D3d12DescriptorHeapDesc {
+            kind,
+            num_descriptors,
+            flags,
+            node_mask: 0,
+        };
+        let mut heap: *mut GuestComObject = ptr::null_mut();
+        let hr =
+            unsafe { d3d12_dev_create_descriptor_heap_impl(dev, &desc, ptr::null(), &mut heap) };
+        assert_eq!(hr, S_OK);
+        assert!(!heap.is_null());
+
+        let mut cpu_start = D3d12CpuDescriptorHandle { ptr: 0 };
+        let mut gpu_start = D3d12GpuDescriptorHandle { ptr: 0 };
+        unsafe {
+            d3d12_heap_get_cpu_start_impl(heap, &mut cpu_start);
+            d3d12_heap_get_gpu_start_impl(heap, &mut gpu_start);
+        }
+        let span = u64::from(num_descriptors) * u64::from(DESCRIPTOR_INCREMENT_SIZE);
+        ranges_cpu.push((cpu_start.ptr, cpu_start.ptr + span));
+        ranges_gpu.push((gpu_start.ptr, gpu_start.ptr + span));
+        heaps.push(heap);
+    }
+
+    // Assert zero overlap across every pair of heaps in both CPU and GPU handle spaces.
+    for i in 0..heaps.len() {
+        for j in (i + 1)..heaps.len() {
+            let (a0, a1) = ranges_cpu[i];
+            let (b0, b1) = ranges_cpu[j];
+            assert!(
+                a1 <= b0 || b1 <= a0,
+                "CPU descriptor heap ranges {i} (0x{a0:x}..0x{a1:x}) and {j} (0x{b0:x}..0x{b1:x}) overlap!"
+            );
+            let (ga0, ga1) = ranges_gpu[i];
+            let (gb0, gb1) = ranges_gpu[j];
+            assert!(
+                ga1 <= gb0 || gb1 <= ga0,
+                "GPU descriptor heap ranges {i} (0x{ga0:x}..0x{ga1:x}) and {j} (0x{gb0:x}..0x{gb1:x}) overlap!"
+            );
+        }
+    }
+
+    // Verify exact handle resolution inside the giant 0x130000-descriptor heap at
+    // offsets 0x10_0000, 0x20_0000, and 0x130000 * 32 - 32.
+    let giant_id = unsafe { (*heaps[0]).id };
+    let (giant_cpu_start, _) = ranges_cpu[0];
+    let (giant_gpu_start, _) = ranges_gpu[0];
+    let probe_byte_offsets = [
+        0x10_0000u64,
+        0x20_0000u64,
+        u64::from(giant_count) * u64::from(DESCRIPTOR_INCREMENT_SIZE)
+            - u64::from(DESCRIPTOR_INCREMENT_SIZE),
+    ];
+    {
+        let st = bridge.state.lock().unwrap();
+        for &byte_off in &probe_byte_offsets {
+            let gpu_h = giant_gpu_start + byte_off;
+            let expected_cpu_h = giant_cpu_start + byte_off;
+            assert_eq!(
+                resolve_gpu_descriptor_to_cpu(&st.descriptor_heaps, gpu_h),
+                expected_cpu_h,
+                "GPU->CPU descriptor resolution mismatch at byte_off=0x{byte_off:x}"
+            );
+            let desc_idx = (byte_off / u64::from(DESCRIPTOR_INCREMENT_SIZE)) as u32;
+            assert_eq!(
+                descriptor_table_slot_in_bounds(
+                    &st.descriptor_heaps,
+                    &[giant_id],
+                    giant_cpu_start,
+                    desc_idx,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                ),
+                Some(expected_cpu_h),
+                "in-bounds check failed at desc_idx={desc_idx}"
+            );
+        }
+        // One slot past the end must be out of bounds.
+        assert_eq!(
+            descriptor_table_slot_in_bounds(
+                &st.descriptor_heaps,
+                &[giant_id],
+                giant_cpu_start,
+                giant_count,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            ),
+            None
+        );
+    }
+
+    // Verify `format_alr2_binding_trace` includes all expected diagnostic fields.
+    {
+        let mut st = bridge.state.lock().unwrap();
+        let trace_pso_id = 7777u64;
+        st.psos.insert(
+            trace_pso_id,
+            PipelineStateEntry {
+                is_compute: false,
+                vs_is_alr2: true,
+                any_is_alr2: true,
+                alr2_dt_fallbacks: BTreeMap::new(),
+                alr2_vs_vb0_binding: Some(501),
+                alr2_vs_stride_bytes: Some(4),
+                vs_alr2_source: None,
+                desc_hash: 0x1234_5678_9ABC_DEF0,
+                root_signature_id: 1,
+                vs_spirv: None,
+                hs_spirv: None,
+                ds_spirv: None,
+                gs_spirv: None,
+                as_spirv: None,
+                ms_spirv: None,
+                ps_spirv: None,
+                cs_spirv: None,
+                bindings: vec![
+                    D3d12ExecShaderBindingSpec {
+                        spirv_binding: 0,
+                        kind: 0,
+                        register: 0,
+                        space: 1,
+                    },
+                    D3d12ExecShaderBindingSpec {
+                        spirv_binding: 501,
+                        kind: 2,
+                        register: 501,
+                        space: 0,
+                    },
+                ],
+                vs_inputs: Vec::new(),
+                input_elements: Vec::new(),
+                fill_mode: 3,
+                cull_mode: 1,
+                front_ccw: false,
+                depth_bias: 0,
+                slope_scaled_depth_bias: 0.0,
+                depth_enable: false,
+                depth_write: false,
+                depth_func: 2,
+                depth_bounds_test_enable: false,
+                stencil_enable: false,
+                stencil_read_mask: 0xFF,
+                stencil_write_mask: 0xFF,
+                front_stencil: D3d12ExecStencilOpDesc::default(),
+                back_stencil: D3d12ExecStencilOpDesc::default(),
+                sample_count: 1,
+                depth_clamp_enable: false,
+                alpha_to_coverage_enable: false,
+                blend_enable: [false; 8],
+                src_blend: [2; 8],
+                dst_blend: [1; 8],
+                blend_op: [1; 8],
+                src_blend_alpha: [2; 8],
+                dst_blend_alpha: [1; 8],
+                blend_op_alpha: [1; 8],
+                write_mask: [0xF; 8],
+                num_rts: 1,
+                rtv_formats: [28, 0, 0, 0, 0, 0, 0, 0],
+                dsv_format: 0,
+            },
+        );
+        let bound = vec![D3d12ExecBoundSlot {
+            spirv_binding: 501,
+            kind: 2,
+            stages: 0x1F,
+            payload: D3d12ExecResolvedBinding::StorageBuffer {
+                resource_id: 42,
+                offset: 0,
+                size: 16,
+            },
+        }];
+        let trace = format_alr2_binding_trace(
+            &st,
+            "DrawIndexedInstanced",
+            trace_pso_id,
+            &bound,
+            Some((42, 0, 16, 4)),
+            Some((43, 0, 12, 57)),
+            Some(ranges_cpu[1].0),
+            Some(ranges_cpu[2].0),
+        )
+        .expect("ALR2 PSO must produce binding trace");
+        assert!(trace.contains("has_alr2_vs_vb0=true"), "{trace}");
+        assert!(trace.contains("alr2_vs_vb0_binding=Some(501)"), "{trace}");
+        assert!(trace.contains("vs_stride_bytes=Some(4)"), "{trace}");
+        assert!(trace.contains("FALLBACK(dummy_buf)"), "{trace}");
+        assert!(
+            trace.contains("LIVE StorageBuffer(rid=42,off=0,size=16)"),
+            "{trace}"
+        );
+        assert!(trace.contains("dsv_format=0"), "{trace}");
+    }
+
+    unsafe {
+        for h in heaps {
+            raw_iunknown_release(h as usize);
+        }
+        raw_iunknown_release(dev as usize);
+    }
+    assert_eq!(bridge.leaked_com_object_count(), 0);
+}
+
+#[test]
+fn alr2_gfx_full_quad_sbuffer_and_mubuf_offen_renders_non_black_rgba8_on_vulkan() {
+    use al_rhi::VulkanDevice;
+    use al_shader::Rdna2Operand;
+
+    let _vk_guard = lock_vulkan_for_test();
+    let Ok(vk_dev) = VulkanDevice::new_best_hardware(None) else {
+        return;
+    };
+    let rec = FlightRecorder::new(al_core::ProvenanceMetadata::new(
+        "entry978-alr2-gfx-e2e",
+        "AnotherLayer",
+        "0.1.0",
+        al_core::HostCpuFeatures::default(),
+        false,
+        al_core::RunKind::SyntheticUnitHarness,
+    ));
+    let caps = vk_dev.capabilities().clone();
+    let budget = vk_dev
+        .query_memory_budget()
+        .unwrap_or(MemoryBudgetSnapshot {
+            budget_bytes: 8 * 1024 * 1024 * 1024,
+            used_bytes: 0,
+            external_process_bytes: 0,
+            timestamp_ns: 0,
+        });
+    let bridge = D3D12ComBridge::new(caps, budget, Some(vk_dev), None, rec)
+        .expect("real Vulkan D3D12ComBridge");
+
+    // Shared helper to run one variant (S_BUFFER_LOAD_DWORDX16 vs MUBUF offen=1) and return
+    // the rendered center pixel [r, g, b, a].
+    let run_variant = |use_mubuf_offen: bool| -> [u8; 4] {
+        let dev = bridge.create_d3d12_device();
+        let rs = bridge.alloc_com(
+            ComObjectKind::D3d12RootSignature,
+            9001 + u64::from(use_mubuf_offen),
+        );
+        let rs_id = unsafe { (*rs).id };
+
+        // Root signature:
+        // p0: DT[SRV(r=2, s=1, o=0), CBV(r=0, s=1, o=1)]
+        // p1: Constants(r=500, s=0, num_32bit_values=16)
+        {
+            let mut st = bridge.state.lock().unwrap();
+            st.parsed_root_sigs.insert(
+                rs_id,
+                ParsedRootSignature {
+                    params: vec![
+                        ParsedRootParam::DescriptorTable {
+                            ranges: vec![
+                                ParsedDescriptorRange {
+                                    range_type: 0, // SRV t2 space1 at table offset 0
+                                    num_descriptors: 1,
+                                    base_shader_reg: 2,
+                                    reg_space: 1,
+                                    offset_in_table: 0,
+                                },
+                                ParsedDescriptorRange {
+                                    range_type: 2, // CBV b0 space1 at table offset 1
+                                    num_descriptors: 1,
+                                    base_shader_reg: 0,
+                                    reg_space: 1,
+                                    offset_in_table: 1,
+                                },
+                            ],
+                            visibility: if use_mubuf_offen { 1 } else { 0 },
+                        },
+                        ParsedRootParam::Constants {
+                            shader_reg: 500,
+                            reg_space: 0,
+                            num_32bit_values: 16,
+                            visibility: if use_mubuf_offen { 1 } else { 0 },
+                        },
+                    ],
+                    static_samplers: Vec::new(),
+                },
+            );
+        }
+
+        // VS: V_ADD_NC_U32 v0, s2, v0 + MTBUF fmt=0x38 (RGBA8_UNORM) + SMEM descriptor-table
+        // load of CBV at p0 offset 1 (byte offset 32) into s[4:7], then CBV read
+        // (either S_BUFFER_LOAD_DWORDX16 or MUBUF offen=1) -> EXP pos0 + EXP param0.
+        let mut vs_enc = Rdna2Encoder::new();
+        vs_enc.v_add_nc_u32(0, Rdna2Operand::Sgpr(2), 0);
+        vs_enc.mtbuf(0x3, 0x38, 1, 0, 12, 128, 0, false, true);
+        vs_enc.s_load_dwordx4(4, 0, 32);
+        if !use_mubuf_offen {
+            vs_enc.s_buffer_load_dwordx16(16, 4, 0);
+            vs_enc.v_mul_f32(1, Rdna2Operand::Sgpr(16), 1);
+            vs_enc.v_add_f32(1, Rdna2Operand::Sgpr(19), 1);
+            vs_enc.v_mul_f32(2, Rdna2Operand::Sgpr(21), 2);
+            vs_enc.v_add_f32(2, Rdna2Operand::Sgpr(23), 2);
+            vs_enc.v_mov_b32(3, Rdna2Operand::InlineFloatBits(0x0000_0000));
+            vs_enc.v_mov_b32(4, Rdna2Operand::InlineFloatBits(0x3F80_0000));
+            vs_enc.exp(12, 0xF, false, false, [1, 2, 3, 4]);
+            vs_enc.v_mov_b32(5, Rdna2Operand::Sgpr(24));
+            vs_enc.v_mov_b32(6, Rdna2Operand::Sgpr(25));
+            vs_enc.v_mov_b32(7, Rdna2Operand::Sgpr(26));
+            vs_enc.v_mov_b32(8, Rdna2Operand::Sgpr(27));
+            vs_enc.exp(32, 0xF, false, true, [5, 6, 7, 8]);
+        } else {
+            // MUBUF offen=1 loading 4 dwords at byte offset 0 (scale=2, bias=-1) and 32 (color) from CBV b0.
+            vs_enc.v_mov_b32(10, Rdna2Operand::InlineInt(0));
+            vs_enc.mubuf(0x0E, 12, 10, 4, 0x80, 0, true, false);
+            vs_enc.mubuf(0x0E, 16, 10, 4, 0x80, 32, true, false);
+            vs_enc.v_mul_f32(1, Rdna2Operand::Vgpr(12), 1);
+            vs_enc.v_add_f32(1, Rdna2Operand::Vgpr(15), 1);
+            vs_enc.v_mul_f32(2, Rdna2Operand::Vgpr(12), 2);
+            vs_enc.v_add_f32(2, Rdna2Operand::Vgpr(15), 2);
+            vs_enc.v_mov_b32(3, Rdna2Operand::InlineFloatBits(0x0000_0000));
+            vs_enc.v_mov_b32(4, Rdna2Operand::InlineFloatBits(0x3F80_0000));
+            vs_enc.exp(12, 0xF, false, false, [1, 2, 3, 4]);
+            vs_enc.exp(32, 0xF, false, true, [16, 17, 18, 19]);
+        }
+        vs_enc.s_endpgm();
+        let vs_blob = encode_alr2_blob(
+            ALR2_VERSION,
+            ALR2_STAGE_VS,
+            ALR2_WAVE_32,
+            [1, 1, 1],
+            0,
+            &vs_enc.finish(),
+        );
+
+        // PS: VINTRP param0 -> V_FMA_MIXLO_F16 / V_FMA_MIXHI_F16 -> EXP mrt0 (compr=true).
+        let mut ps_enc = Rdna2Encoder::new();
+        for ch in 0..4u8 {
+            ps_enc.v_interp_p2_f32(ch, 0, 0, ch);
+        }
+        ps_enc.v_mov_b32(6, Rdna2Operand::InlineFloatBits(0x3F80_0000)); // 1.0
+        ps_enc.v_mov_b32(7, Rdna2Operand::InlineFloatBits(0x0000_0000)); // 0.0
+                                                                         // Pack (v0, v1) -> v4 and (v2, v3) -> v5 via V_FMA_MIXLO_F16 / V_FMA_MIXHI_F16.
+        ps_enc.vop3p(
+            0x21,
+            4,
+            Rdna2Operand::Vgpr(0),
+            Rdna2Operand::Vgpr(6),
+            Some(Rdna2Operand::Vgpr(7)),
+            0,
+            0,
+            0,
+            0,
+            false,
+        );
+        ps_enc.vop3p(
+            0x22,
+            4,
+            Rdna2Operand::Vgpr(1),
+            Rdna2Operand::Vgpr(6),
+            Some(Rdna2Operand::Vgpr(7)),
+            0,
+            0,
+            0,
+            0,
+            false,
+        );
+        ps_enc.vop3p(
+            0x21,
+            5,
+            Rdna2Operand::Vgpr(2),
+            Rdna2Operand::Vgpr(6),
+            Some(Rdna2Operand::Vgpr(7)),
+            0,
+            0,
+            0,
+            0,
+            false,
+        );
+        ps_enc.vop3p(
+            0x22,
+            5,
+            Rdna2Operand::Vgpr(3),
+            Rdna2Operand::Vgpr(6),
+            Some(Rdna2Operand::Vgpr(7)),
+            0,
+            0,
+            0,
+            0,
+            false,
+        );
+        ps_enc.exp(0, 0xF, true, true, [4, 5, 0, 0]);
+        ps_enc.s_endpgm();
+        let ps_blob = encode_alr2_blob(
+            ALR2_VERSION,
+            ALR2_STAGE_PS,
+            ALR2_WAVE_32,
+            [1, 1, 1],
+            0,
+            &ps_enc.finish(),
+        );
+
+        // Build Graphics PSO matching the exact quad-draw state:
+        // FillMode=SOLID(3), CullMode=NONE(1), DepthEnable=FALSE, ColorWriteEnable=0xF,
+        // num_render_targets=1, rtv_formats[0]=28 (RGBA8_UNORM), dsv_format=0.
+        let mut gfx_desc: D3d12GraphicsPipelineStateDesc = unsafe { std::mem::zeroed() };
+        gfx_desc.p_root_signature = rs;
+        gfx_desc.vs = D3d12ShaderBytecode {
+            p_shader_bytecode: vs_blob.as_ptr() as usize as u64,
+            bytecode_length: vs_blob.len() as u64,
+        };
+        gfx_desc.ps = D3d12ShaderBytecode {
+            p_shader_bytecode: ps_blob.as_ptr() as usize as u64,
+            bytecode_length: ps_blob.len() as u64,
+        };
+        // BlendState: RenderTarget[0].RenderTargetWriteMask = 0xF (offset 8 + 36 = 44 in blend_state_bytes).
+        gfx_desc.blend_state_bytes[44] = 0xF;
+        gfx_desc.sample_mask = u32::MAX;
+        // RasterizerState: FillMode=3 (SOLID), CullMode=1 (NONE).
+        gfx_desc.rasterizer_state_bytes[0..4].copy_from_slice(&3u32.to_le_bytes());
+        gfx_desc.rasterizer_state_bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        // DepthStencilState: all zero => DepthEnable = false.
+        gfx_desc.primitive_topology_type = 3; // TRIANGLE
+        gfx_desc.num_render_targets = 1;
+        gfx_desc.rtv_formats[0] = 28; // DXGI_FORMAT_R8G8B8A8_UNORM
+        gfx_desc.dsv_format = 0; // DXGI_FORMAT_UNKNOWN while DSV is still bound!
+        gfx_desc.sample_desc = DxgiSampleDesc {
+            count: 1,
+            quality: 0,
+        };
+
+        let mut pso: *mut GuestComObject = ptr::null_mut();
+        let hr =
+            unsafe { d3d12_dev_create_graphics_pso_impl(dev, &gfx_desc, ptr::null(), &mut pso) };
+        assert_eq!(hr, S_OK, "ALR2 GFX PSO creation failed");
+
+        // Create giant CBV_SRV_UAV heap (0x130000 descriptors), RTV heap, DSV heap.
+        let mut cbv_heap: *mut GuestComObject = ptr::null_mut();
+        let mut rtv_heap: *mut GuestComObject = ptr::null_mut();
+        let mut dsv_heap: *mut GuestComObject = ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                d3d12_dev_create_descriptor_heap_impl(
+                    dev,
+                    &D3d12DescriptorHeapDesc {
+                        kind: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        num_descriptors: 0x130000,
+                        flags: 1,
+                        node_mask: 0,
+                    },
+                    ptr::null(),
+                    &mut cbv_heap,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                d3d12_dev_create_descriptor_heap_impl(
+                    dev,
+                    &D3d12DescriptorHeapDesc {
+                        kind: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                        num_descriptors: 8,
+                        flags: 0,
+                        node_mask: 0,
+                    },
+                    ptr::null(),
+                    &mut rtv_heap,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                d3d12_dev_create_descriptor_heap_impl(
+                    dev,
+                    &D3d12DescriptorHeapDesc {
+                        kind: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                        num_descriptors: 8,
+                        flags: 0,
+                        node_mask: 0,
+                    },
+                    ptr::null(),
+                    &mut dsv_heap,
+                ),
+                S_OK
+            );
+        }
+
+        let mut cbv_cpu = D3d12CpuDescriptorHandle { ptr: 0 };
+        let mut cbv_gpu = D3d12GpuDescriptorHandle { ptr: 0 };
+        let mut rtv_cpu = D3d12CpuDescriptorHandle { ptr: 0 };
+        let mut dsv_cpu = D3d12CpuDescriptorHandle { ptr: 0 };
+        unsafe {
+            d3d12_heap_get_cpu_start_impl(cbv_heap, &mut cbv_cpu);
+            d3d12_heap_get_gpu_start_impl(cbv_heap, &mut cbv_gpu);
+            d3d12_heap_get_cpu_start_impl(rtv_heap, &mut rtv_cpu);
+            d3d12_heap_get_cpu_start_impl(dsv_heap, &mut dsv_cpu);
+        }
+
+        // Create RTV (64x64 RGBA8_UNORM), DSV (64x64 D32_FLOAT), VB (upload), IB (upload),
+        // CBV (upload 64B or 1536B), and readback buffer (64x64x4 with 256B row pitch).
+        let default_heap = D3d12HeapProperties {
+            kind: 1, // DEFAULT
+            ..Default::default()
+        };
+        let upload_heap = D3d12HeapProperties {
+            kind: 2, // UPLOAD
+            ..Default::default()
+        };
+        let readback_heap = D3d12HeapProperties {
+            kind: 3, // READBACK
+            ..Default::default()
+        };
+        let buf_desc = |size: u64| D3d12ResourceDesc {
+            dimension: 1, // BUFFER
+            alignment: 0,
+            width: size,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_desc: DxgiSampleDesc {
+                count: 1,
+                quality: 0,
+            },
+            layout: 1, // ROW_MAJOR
+            flags: 0,
+        };
+
+        let mut rtv_tex: *mut GuestComObject = ptr::null_mut();
+        let mut dsv_tex: *mut GuestComObject = ptr::null_mut();
+        let mut vb_res: *mut GuestComObject = ptr::null_mut();
+        let mut ib_res: *mut GuestComObject = ptr::null_mut();
+        let mut cbv_res: *mut GuestComObject = ptr::null_mut();
+        let mut rb_res: *mut GuestComObject = ptr::null_mut();
+
+        let cbv_size = if use_mubuf_offen { 1536u32 } else { 64u32 };
+        let cbv_alloc_size = if use_mubuf_offen { 1536u64 } else { 256u64 };
+        let rb_row_pitch = 256u32; // 64 * 4 = 256 (already 256B aligned)
+        let rb_size = u64::from(rb_row_pitch) * 64;
+
+        unsafe {
+            assert_eq!(
+                d3d12_dev_create_committed_resource_impl(
+                    dev,
+                    &default_heap,
+                    0,
+                    &D3d12ResourceDesc {
+                        dimension: 3, // TEXTURE2D
+                        alignment: 0,
+                        width: 64,
+                        height: 64,
+                        depth_or_array_size: 1,
+                        mip_levels: 1,
+                        format: 28, // R8G8B8A8_UNORM
+                        sample_desc: DxgiSampleDesc {
+                            count: 1,
+                            quality: 0,
+                        },
+                        layout: 0,
+                        flags: 1, // ALLOW_RENDER_TARGET
+                    },
+                    4, // RENDER_TARGET
+                    ptr::null(),
+                    ptr::null(),
+                    &mut rtv_tex,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                d3d12_dev_create_committed_resource_impl(
+                    dev,
+                    &default_heap,
+                    0,
+                    &D3d12ResourceDesc {
+                        dimension: 3, // TEXTURE2D
+                        alignment: 0,
+                        width: 64,
+                        height: 64,
+                        depth_or_array_size: 1,
+                        mip_levels: 1,
+                        format: 40, // D32_FLOAT
+                        sample_desc: DxgiSampleDesc {
+                            count: 1,
+                            quality: 0,
+                        },
+                        layout: 0,
+                        flags: 2, // ALLOW_DEPTH_STENCIL
+                    },
+                    0x10, // DEPTH_WRITE
+                    ptr::null(),
+                    ptr::null(),
+                    &mut dsv_tex,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                d3d12_dev_create_committed_resource_impl(
+                    dev,
+                    &upload_heap,
+                    0,
+                    &buf_desc(256),
+                    0x0000_0ADF, // GENERIC_READ
+                    ptr::null(),
+                    ptr::null(),
+                    &mut vb_res,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                d3d12_dev_create_committed_resource_impl(
+                    dev,
+                    &upload_heap,
+                    0,
+                    &buf_desc(256),
+                    0x0000_0ADF,
+                    ptr::null(),
+                    ptr::null(),
+                    &mut ib_res,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                d3d12_dev_create_committed_resource_impl(
+                    dev,
+                    &upload_heap,
+                    0,
+                    &buf_desc(cbv_alloc_size),
+                    0x0000_0ADF,
+                    ptr::null(),
+                    ptr::null(),
+                    &mut cbv_res,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                d3d12_dev_create_committed_resource_impl(
+                    dev,
+                    &readback_heap,
+                    0,
+                    &buf_desc(rb_size),
+                    0x400, // COPY_DEST
+                    ptr::null(),
+                    ptr::null(),
+                    &mut rb_res,
+                ),
+                S_OK
+            );
+        }
+
+        // Upload VB (4 RGBA8_UNORM vertices for MTBUF fmt=0x38 mapping [0..1] -> [-1..+1]),
+        // IB (6 R16_UINT indices), and CBV.
+        let vb_verts: [[u8; 4]; 4] = [
+            [0, 0, 0, 255],
+            [255, 0, 0, 255],
+            [255, 255, 0, 255],
+            [0, 255, 0, 255],
+        ];
+        let ib_indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let cbv_floats: [f32; 16] = [
+            2.0, 0.0, 0.0, -1.0, // s16..s19 (x scale=2, bias=-1)
+            0.0, 2.0, 0.0, -1.0, // s20..s23 (y scale=2, bias=-1)
+            0.1255, 0.1255, 0.1725, 1.0, // s24..s27 (expected RGBA)
+            0.0, 0.0, 0.0, 0.0,
+        ];
+        unsafe {
+            let mut p: *mut c_void = ptr::null_mut();
+            assert_eq!(d3d12_res_map_impl(vb_res, 0, ptr::null(), &mut p), S_OK);
+            ptr::copy_nonoverlapping(vb_verts.as_ptr().cast::<u8>(), p.cast::<u8>(), 16);
+            d3d12_res_unmap_impl(vb_res, 0, ptr::null());
+
+            assert_eq!(d3d12_res_map_impl(ib_res, 0, ptr::null(), &mut p), S_OK);
+            ptr::copy_nonoverlapping(ib_indices.as_ptr().cast::<u8>(), p.cast::<u8>(), 12);
+            d3d12_res_unmap_impl(ib_res, 0, ptr::null());
+
+            assert_eq!(d3d12_res_map_impl(cbv_res, 0, ptr::null(), &mut p), S_OK);
+            ptr::copy_nonoverlapping(cbv_floats.as_ptr().cast::<u8>(), p.cast::<u8>(), 64);
+            d3d12_res_unmap_impl(cbv_res, 0, ptr::null());
+        }
+
+        let (vb_va, ib_va, cbv_va) = {
+            let st = bridge.state.lock().unwrap();
+            unsafe {
+                (
+                    st.resources[&(*vb_res).id].gpu_va,
+                    st.resources[&(*ib_res).id].gpu_va,
+                    st.resources[&(*cbv_res).id].gpu_va,
+                )
+            }
+        };
+
+        // Create RTV, DSV, and CBV at offset 1 of the giant CBV_SRV_UAV heap (matching p0: o=1).
+        unsafe {
+            d3d12_dev_create_rtv_impl(dev, rtv_tex, ptr::null(), rtv_cpu);
+            d3d12_dev_create_dsv_impl(dev, dsv_tex, ptr::null(), dsv_cpu);
+            let cbv_slot1 = D3d12CpuDescriptorHandle {
+                ptr: cbv_cpu.ptr + u64::from(DESCRIPTOR_INCREMENT_SIZE),
+            };
+            let mut cbv_desc = [0u8; 16];
+            cbv_desc[0..8].copy_from_slice(&cbv_va.to_le_bytes());
+            cbv_desc[8..12].copy_from_slice(&cbv_size.to_le_bytes());
+            d3d12_dev_create_cbv_impl(dev, cbv_desc.as_ptr().cast::<c_void>(), cbv_slot1);
+        }
+
+        // Create queue, allocator, command list.
+        let mut queue: *mut GuestComObject = ptr::null_mut();
+        let mut alloc: *mut GuestComObject = ptr::null_mut();
+        let mut cl: *mut GuestComObject = ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                d3d12_dev_create_command_queue_impl(
+                    dev,
+                    &D3d12CommandQueueDesc {
+                        kind: 0,
+                        priority: 0,
+                        flags: 0,
+                        node_mask: 0,
+                    },
+                    ptr::null(),
+                    &mut queue,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                d3d12_dev_create_command_allocator_impl(dev, 0, ptr::null(), &mut alloc),
+                S_OK
+            );
+            assert_eq!(
+                d3d12_dev_create_command_list_impl(dev, 0, 0, alloc, pso, ptr::null(), &mut cl,),
+                S_OK
+            );
+        }
+
+        // Record draw + readback copy.
+        unsafe {
+            let clear = [0.0f32, 0.0, 0.0, 0.0];
+            d3d12_cl_clear_rtv_impl(cl, rtv_cpu, &clear, 0, ptr::null());
+            d3d12_cl_om_set_render_targets_impl(cl, 1, &rtv_cpu, 0, &dsv_cpu);
+            let vp = D3d12Viewport {
+                top_left_x: 0.0,
+                top_left_y: 0.0,
+                width: 64.0,
+                height: 64.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            let sc = D3d12Rect {
+                left: 0,
+                top: 0,
+                right: 64,
+                bottom: 64,
+            };
+            d3d12_cl_rs_set_viewports_impl(cl, 1, &vp);
+            d3d12_cl_rs_set_scissor_rects_impl(cl, 1, &sc);
+            d3d12_cl_set_descriptor_heaps_impl(cl, 1, &cbv_heap);
+            d3d12_cl_set_gfx_root_sig_impl(cl, rs);
+            d3d12_cl_set_gfx_root_table_impl(cl, 0, cbv_gpu);
+            let root_consts = [0u32; 16];
+            d3d12_cl_set_gfx_root_consts_impl(cl, 1, 16, root_consts.as_ptr(), 0);
+            d3d12_cl_set_pipeline_state_impl(cl, pso);
+            d3d12_cl_ia_set_topology_impl(cl, 4); // TRIANGLELIST
+            let vbv = D3d12VertexBufferView {
+                buffer_location: vb_va,
+                size_in_bytes: 16,
+                stride_in_bytes: 4,
+            };
+            d3d12_cl_ia_set_vertex_buffers_impl(cl, 0, 1, &vbv);
+            let ibv = D3d12IndexBufferView {
+                buffer_location: ib_va,
+                size_in_bytes: 12,
+                format: 57, // DXGI_FORMAT_R16_UINT
+            };
+            d3d12_cl_ia_set_index_buffer_impl(cl, &ibv);
+            d3d12_cl_draw_indexed_instanced_impl(cl, 6, 1, 0, 0, 0);
+
+            // Copy 64x64 RTV to readback buffer.
+            let dst_loc = D3d12TextureCopyLocation {
+                p_resource: rb_res,
+                kind: 1, // PLACED_FOOTPRINT
+                u: D3d12TextureCopyLocationUnion {
+                    placed_footprint: D3d12PlacedSubresourceFootprint {
+                        offset: 0,
+                        footprint: D3d12SubresourceFootprint {
+                            format: 28,
+                            width: 64,
+                            height: 64,
+                            depth: 1,
+                            row_pitch: rb_row_pitch,
+                        },
+                    },
+                },
+            };
+            let src_loc = D3d12TextureCopyLocation {
+                p_resource: rtv_tex,
+                kind: 0, // SUBRESOURCE_INDEX
+                u: D3d12TextureCopyLocationUnion {
+                    subresource_index: 0,
+                },
+            };
+            d3d12_cl_copy_texture_region_impl(cl, &dst_loc, 0, 0, 0, &src_loc, ptr::null());
+            assert_eq!(d3d12_cl_close_impl(cl), S_OK);
+            d3d12_queue_execute_command_lists_impl(queue, 1, &cl);
+        }
+
+        // Read back center pixel (32, 32).
+        let mut center = [0u8; 4];
+        unsafe {
+            let mut p: *mut c_void = ptr::null_mut();
+            assert_eq!(d3d12_res_map_impl(rb_res, 0, ptr::null(), &mut p), S_OK);
+            let row_off = 32usize * rb_row_pitch as usize + 32 * 4;
+            ptr::copy_nonoverlapping(p.cast::<u8>().add(row_off), center.as_mut_ptr(), 4);
+            d3d12_res_unmap_impl(rb_res, 0, ptr::null());
+        }
+
+        unsafe {
+            raw_iunknown_release(cl as usize);
+            raw_iunknown_release(alloc as usize);
+            raw_iunknown_release(queue as usize);
+            raw_iunknown_release(rb_res as usize);
+            raw_iunknown_release(cbv_res as usize);
+            raw_iunknown_release(ib_res as usize);
+            raw_iunknown_release(vb_res as usize);
+            raw_iunknown_release(dsv_tex as usize);
+            raw_iunknown_release(rtv_tex as usize);
+            raw_iunknown_release(dsv_heap as usize);
+            raw_iunknown_release(rtv_heap as usize);
+            raw_iunknown_release(cbv_heap as usize);
+            raw_iunknown_release(pso as usize);
+            raw_iunknown_release(rs as usize);
+            raw_iunknown_release(dev as usize);
+        }
+        center
+    };
+
+    for (label, use_mubuf) in [
+        ("S_BUFFER_LOAD_DWORDX16(64B CBV)", false),
+        ("MUBUF offen=1(1536B CBV)", true),
+    ] {
+        let px = run_variant(use_mubuf);
+        assert!(
+            px[0].abs_diff(32) <= 2
+                && px[1].abs_diff(32) <= 2
+                && px[2].abs_diff(44) <= 2
+                && px[3] >= 253,
+            "{label}: expected RGBA8 ~(32, 32, 44, 255) for (0.1255, 0.1255, 0.1725, 1.0), got {px:?}"
+        );
+    }
+    assert_eq!(bridge.leaked_com_object_count(), 0);
+}

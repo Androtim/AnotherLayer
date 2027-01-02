@@ -836,6 +836,7 @@ struct PipelineStateEntry {
     any_is_alr2: bool,
     alr2_dt_fallbacks: BTreeMap<u32, (u8, u32)>,
     alr2_vs_vb0_binding: Option<u32>,
+    alr2_vs_stride_bytes: Option<u32>,
     vs_alr2_source: Option<Alr2VsSource>,
     desc_hash: u64,
     root_signature_id: u64,
@@ -944,6 +945,8 @@ pub struct D3D12ComStats {
 struct BridgeState {
     next_id: u64,
     next_gpu_va: u64,
+    next_desc_heap_cpu_offset: u64,
+    next_desc_heap_gpu_offset: u64,
     fallback_budget: MemoryBudgetSnapshot,
     vram_ctrl: AdaptiveVramController,
     swapchains: BTreeMap<u64, SwapChainEntry>,
@@ -999,6 +1002,7 @@ struct BridgeState {
     alr2_cache_misses: u64,
     alr2_mem_cache: BTreeMap<[u8; 32], DecodedShaderInfo>,
     alr2_stride_psos: BTreeMap<(u64, u32), u64>,
+    logged_alr2_binding_psos: BTreeSet<u64>,
 }
 
 impl BridgeState {
@@ -1007,6 +1011,23 @@ impl BridgeState {
         let stride = align_up_u64_saturating(byte_span.max(65536), 65536);
         self.next_gpu_va = self.next_gpu_va.saturating_add(stride);
         gpu_va
+    }
+
+    fn alloc_desc_heap_handles(&mut self, num_descriptors: u32) -> (u64, u64) {
+        const DESC_HEAP_STRIDE_ALIGN: u64 = 0x0010_0000;
+        let count = u64::from(num_descriptors.max(1));
+        let span_bytes = count.saturating_mul(u64::from(DESCRIPTOR_INCREMENT_SIZE));
+        let aligned_span = align_up_u64_saturating(
+            span_bytes.max(DESC_HEAP_STRIDE_ALIGN),
+            DESC_HEAP_STRIDE_ALIGN,
+        );
+        let cpu_off = self.next_desc_heap_cpu_offset;
+        let gpu_off = self.next_desc_heap_gpu_offset;
+        self.next_desc_heap_cpu_offset = cpu_off.saturating_add(aligned_span);
+        self.next_desc_heap_gpu_offset = gpu_off.saturating_add(aligned_span);
+        let cpu_start = 0xDEAD_0000_0000u64.saturating_add(cpu_off);
+        let gpu_start = 0xBEEF_0000_0000u64.saturating_add(gpu_off);
+        (cpu_start, gpu_start)
     }
 }
 
@@ -1572,6 +1593,8 @@ impl D3D12ComBridge {
             state: Mutex::new(BridgeState {
                 next_id: 1,
                 next_gpu_va: 0x0000_0010_0000_0000,
+                next_desc_heap_cpu_offset: 0x0010_0000,
+                next_desc_heap_gpu_offset: 0x0010_0000,
                 fallback_budget,
                 vram_ctrl,
                 swapchains: BTreeMap::new(),
@@ -1627,6 +1650,7 @@ impl D3D12ComBridge {
                 alr2_cache_misses: 0,
                 alr2_mem_cache: BTreeMap::new(),
                 alr2_stride_psos: BTreeMap::new(),
+                logged_alr2_binding_psos: BTreeSet::new(),
             }),
         });
         if has_vk {
@@ -3076,6 +3100,8 @@ impl D3D12ComBridge {
         let mut batch_referenced_ids = BTreeSet::<u64>::new();
         let mut split_render_state = IndirectSplitRenderState::default();
         let mut active_vb_views = BTreeMap::<u32, (u64, u64, u32)>::new();
+        let mut active_vb_sizes = BTreeMap::<u32, u32>::new();
+        let mut active_ib_view: Option<(u64, u64, u32, u32)> = None;
         let mut split_exec_scan_start = 0usize;
         let mut op_idx = 0usize;
 
@@ -3115,6 +3141,9 @@ impl D3D12ComBridge {
                             cmp_views.clear();
                             active_rtv_ptrs.clear();
                             active_dsv_ptr = None;
+                            active_vb_views.clear();
+                            active_vb_sizes.clear();
+                            active_ib_view = None;
                             split_render_state.clear();
                             split_exec_scan_start = exec_commands.len();
                             if let Some(pid) = *maybe_pso {
@@ -3420,6 +3449,8 @@ impl D3D12ComBridge {
                                         start_slot + idx as u32,
                                         (rid, off, v.stride_in_bytes),
                                     );
+                                    active_vb_sizes
+                                        .insert(start_slot + idx as u32, v.size_in_bytes);
                                     resolved.push((rid, off, v.stride_in_bytes));
                                 }
                             }
@@ -3429,6 +3460,7 @@ impl D3D12ComBridge {
                             });
                         }
                         RecordedD3d12Op::SetIndexBuffer(view) => {
+                            active_ib_view = None;
                             let resolved = view.and_then(|v| {
                                 resolve_gpu_va(&st.resources, v.buffer_location).map(
                                     |(rid, off)| {
@@ -3436,6 +3468,8 @@ impl D3D12ComBridge {
                                         let sz = u64::from(v.size_in_bytes);
                                         upload_ranges.record_opt_range(rid, off, sz);
                                         split_render_state.ib_range = Some(Some((rid, off, sz)));
+                                        active_ib_view =
+                                            Some((rid, off, v.size_in_bytes, v.format));
                                         (rid, off, v.format)
                                     },
                                 )
@@ -3805,6 +3839,23 @@ impl D3D12ComBridge {
                                     Some(&active_vb_views),
                                     &mut referenced_ids,
                                 );
+                                maybe_log_alr2_bindings_once(
+                                    &mut st,
+                                    "DrawInstanced",
+                                    eff_pid,
+                                    &bindings,
+                                    active_vb_views.get(&0).map(|&(rid, off, stride)| {
+                                        (
+                                            rid,
+                                            off,
+                                            active_vb_sizes.get(&0).copied().unwrap_or(0),
+                                            stride,
+                                        )
+                                    }),
+                                    active_ib_view,
+                                    active_rtv_ptrs.first().copied(),
+                                    active_dsv_ptr,
+                                );
                                 upload_ranges.record_bound_slots(&bindings);
                                 // D3D12 SV_InstanceID starts at 0 even when StartInstanceLocation > 0,
                                 // whereas Vulkan gl_InstanceIndex includes firstInstance. Advance any
@@ -3875,6 +3926,23 @@ impl D3D12ComBridge {
                                     &gfx_views,
                                     Some(&active_vb_views),
                                     &mut referenced_ids,
+                                );
+                                maybe_log_alr2_bindings_once(
+                                    &mut st,
+                                    "DrawIndexedInstanced",
+                                    eff_pid,
+                                    &bindings,
+                                    active_vb_views.get(&0).map(|&(rid, off, stride)| {
+                                        (
+                                            rid,
+                                            off,
+                                            active_vb_sizes.get(&0).copied().unwrap_or(0),
+                                            stride,
+                                        )
+                                    }),
+                                    active_ib_view,
+                                    active_rtv_ptrs.first().copied(),
+                                    active_dsv_ptr,
                                 );
                                 upload_ranges.record_bound_slots(&bindings);
                                 let instance_shifts = if *start_instance > 0 {
@@ -4082,6 +4150,31 @@ impl D3D12ComBridge {
                                         },
                                         &mut referenced_ids,
                                     );
+                                    maybe_log_alr2_bindings_once(
+                                        &mut st,
+                                        "ExecuteIndirect",
+                                        eff_pid,
+                                        &bindings,
+                                        if is_compute_pso {
+                                            None
+                                        } else {
+                                            active_vb_views.get(&0).map(|&(rid, off, stride)| {
+                                                (
+                                                    rid,
+                                                    off,
+                                                    active_vb_sizes.get(&0).copied().unwrap_or(0),
+                                                    stride,
+                                                )
+                                            })
+                                        },
+                                        if is_compute_pso { None } else { active_ib_view },
+                                        if is_compute_pso {
+                                            None
+                                        } else {
+                                            active_rtv_ptrs.first().copied()
+                                        },
+                                        if is_compute_pso { None } else { active_dsv_ptr },
+                                    );
                                     upload_ranges.record_bound_slots(&bindings);
                                     match terminal {
                                         D3d12IndirectArgKind::Dispatch => {
@@ -4164,6 +4257,9 @@ impl D3D12ComBridge {
                                     &cmp_views,
                                     None,
                                     &mut referenced_ids,
+                                );
+                                maybe_log_alr2_bindings_once(
+                                    &mut st, "Dispatch", pid, &bindings, None, None, None, None,
                                 );
                                 upload_ranges.record_bound_slots(&bindings);
                                 exec_commands.push(D3d12ExecCommand::Dispatch {
@@ -5174,6 +5270,7 @@ fn resolve_alr2_vb_stride_pso(
         None => return base_pid,
     };
     specialized.vs_spirv = Some(new_vs_spirv);
+    specialized.alr2_vs_stride_bytes = Some(vb0_stride);
     specialized.vs_alr2_source = None;
     let spec_pid = st.next_id;
     st.next_id = st.next_id.saturating_add(1);
@@ -5473,6 +5570,186 @@ fn resolve_descriptor_entry_for_kind(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn infer_stage_binding_offset(sb: &D3d12ExecShaderBindingSpec) -> u32 {
+    let rem = sb.spirv_binding % 1000;
+    if sb.register >= al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET {
+        rem.saturating_sub(sb.register % 1000)
+    } else {
+        rem
+    }
+}
+
+fn alr2_binding_stage_label(is_compute: bool, sb: &D3d12ExecShaderBindingSpec) -> &'static str {
+    if is_compute {
+        return "CS";
+    }
+    let rem = infer_stage_binding_offset(sb);
+    if rem >= al_rhi::d3d12_vk_exec::DS_SPIRV_BINDING_OFFSET {
+        "DS"
+    } else if rem >= al_rhi::d3d12_vk_exec::HS_SPIRV_BINDING_OFFSET {
+        "HS"
+    } else if rem >= al_rhi::d3d12_vk_exec::AS_SPIRV_BINDING_OFFSET {
+        "AS"
+    } else if rem >= al_rhi::d3d12_vk_exec::GS_SPIRV_BINDING_OFFSET {
+        "GS"
+    } else if rem >= al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET {
+        "PS"
+    } else {
+        "VS"
+    }
+}
+
+fn alr2_dummy_fallback_label(kind: u32) -> &'static str {
+    match kind {
+        1 | 8 | 9 => "dummy_tex",
+        3 | 7 => "dummy_sampler",
+        _ => "dummy_buf",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_alr2_binding_trace(
+    st: &BridgeState,
+    op_name: &str,
+    pso_id: u64,
+    bound_slots: &[D3d12ExecBoundSlot],
+    active_vb0: Option<(u64, u64, u32, u32)>,
+    cur_ib: Option<(u64, u64, u32, u32)>,
+    rtv0_ptr: Option<u64>,
+    dsv_ptr: Option<u64>,
+) -> Option<String> {
+    let pso = st.psos.get(&pso_id)?;
+    if !pso.any_is_alr2 {
+        return None;
+    }
+    let rtv0_info = rtv0_ptr.map(|ptr| {
+        let rid = st.rtv_bindings.get(&ptr).copied().unwrap_or(0);
+        let fmt = st.rtv_formats.get(&ptr).copied().unwrap_or(0);
+        format!("0x{ptr:x}(rid={rid},fmt={fmt})")
+    });
+    let dsv_info = dsv_ptr.map(|ptr| {
+        let rid = st
+            .dsv_bindings
+            .get(&ptr)
+            .map(|&(r, _, _, _)| r)
+            .unwrap_or(0);
+        format!("0x{ptr:x}(rid={rid})")
+    });
+    let mut lines = Vec::with_capacity(pso.bindings.len() + 2);
+    lines.push(format!(
+        "[AL_LOG_ALR2_BINDINGS] op={op_name} pso_key=(id={pso_id},hash=0x{:016x},compute={}) vs_is_alr2={} has_alr2_vs_vb0={} alr2_vs_vb0_binding={:?} vs_stride_bytes={:?} vb0={:?} cur_ib={:?} rtv0={} dsv={} dsv_format={}",
+        pso.desc_hash,
+        pso.is_compute,
+        pso.vs_is_alr2,
+        pso.alr2_vs_vb0_binding.is_some(),
+        pso.alr2_vs_vb0_binding,
+        pso.alr2_vs_stride_bytes,
+        active_vb0,
+        cur_ib,
+        rtv0_info.as_deref().unwrap_or("none"),
+        dsv_info.as_deref().unwrap_or("none"),
+        pso.dsv_format,
+    ));
+    for sb in &pso.bindings {
+        let stage = alr2_binding_stage_label(pso.is_compute, sb);
+        let resolved_str = match bound_slots
+            .iter()
+            .find(|bs| bs.spirv_binding == sb.spirv_binding)
+        {
+            Some(bs) => match &bs.payload {
+                D3d12ExecResolvedBinding::UniformBuffer {
+                    resource_id,
+                    offset,
+                    size,
+                } => format!("LIVE UniformBuffer(rid={resource_id},off={offset},size={size})"),
+                D3d12ExecResolvedBinding::StorageBuffer {
+                    resource_id,
+                    offset,
+                    size,
+                } => format!("LIVE StorageBuffer(rid={resource_id},off={offset},size={size})"),
+                D3d12ExecResolvedBinding::TexelBuffer {
+                    resource_id,
+                    dxgi_format,
+                    offset,
+                    size,
+                } => format!(
+                    "LIVE TexelBuffer(rid={resource_id},fmt={dxgi_format},off={offset},size={size})"
+                ),
+                D3d12ExecResolvedBinding::TextureSrv {
+                    resource_id,
+                    dxgi_format,
+                    view_dimension,
+                    ..
+                } => format!(
+                    "LIVE TextureSrv(rid={resource_id},fmt={dxgi_format},dim={view_dimension})"
+                ),
+                D3d12ExecResolvedBinding::StorageImage {
+                    resource_id,
+                    mip_slice,
+                    ..
+                } => format!("LIVE StorageImage(rid={resource_id},mip={mip_slice})"),
+                D3d12ExecResolvedBinding::Sampler { filter, .. } => {
+                    format!("LIVE Sampler(filter={filter})")
+                }
+                D3d12ExecResolvedBinding::InlineConstants { words } => {
+                    format!("LIVE InlineConstants(words={})", words.len())
+                }
+                D3d12ExecResolvedBinding::DescriptorArray(items) => {
+                    format!("LIVE DescriptorArray(items={})", items.len())
+                }
+                D3d12ExecResolvedBinding::AccelerationStructure {
+                    resource_id,
+                    offset,
+                } => format!("LIVE AccelerationStructure(rid={resource_id},off={offset})"),
+            },
+            None => format!("FALLBACK({})", alr2_dummy_fallback_label(sb.kind)),
+        };
+        lines.push(format!(
+            "  sb[binding={} kind={} reg={} space={} stage={}] -> {}",
+            sb.spirv_binding, sb.kind, sb.register, sb.space, stage, resolved_str
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_log_alr2_bindings_once(
+    st: &mut BridgeState,
+    op_name: &str,
+    pso_id: u64,
+    bound_slots: &[D3d12ExecBoundSlot],
+    active_vb0: Option<(u64, u64, u32, u32)>,
+    cur_ib: Option<(u64, u64, u32, u32)>,
+    rtv0_ptr: Option<u64>,
+    dsv_ptr: Option<u64>,
+) {
+    let is_alr2 = st.psos.get(&pso_id).is_some_and(|p| p.any_is_alr2);
+    if !is_alr2 {
+        return;
+    }
+    let enabled =
+        std::env::var_os("AL_LOG_ALR2_BINDINGS").is_some_and(|v| !v.is_empty() && v != "0");
+    if !enabled {
+        return;
+    }
+    if !st.logged_alr2_binding_psos.insert(pso_id) {
+        return;
+    }
+    if let Some(msg) = format_alr2_binding_trace(
+        st,
+        op_name,
+        pso_id,
+        bound_slots,
+        active_vb0,
+        cur_ib,
+        rtv0_ptr,
+        dsv_ptr,
+    ) {
+        eprintln!("{msg}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_bound_slots_for_pso(
     st: &BridgeState,
     pso_id: u64,
@@ -5500,10 +5777,9 @@ fn build_bound_slots_for_pso(
         0x1F
     };
     let has_shifted_stages = !pso.is_compute
-        && pso
-            .bindings
-            .iter()
-            .any(|b| (b.spirv_binding % 1000) >= al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET);
+        && pso.bindings.iter().any(|b| {
+            infer_stage_binding_offset(b) >= al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET
+        });
     build_bound_slots_for_bindings(
         st,
         &pso.bindings,
@@ -5743,7 +6019,7 @@ fn build_bound_slots_for_bindings(
             }
 
             if resolved.is_none() {
-                let stage_rem = sb.spirv_binding % 1000;
+                let stage_rem = infer_stage_binding_offset(sb);
                 let matches_vis = |vis: u32| -> bool {
                     if is_compute_or_rt || !has_shifted_stages {
                         vis == 0 || vis == 1 || vis == 4 || vis == 5 || vis == 6 || vis == 7
@@ -5945,7 +6221,7 @@ fn build_bound_slots_for_bindings(
         // safely fall back to `tables[table_param] + desc_idx * DESCRIPTOR_INCREMENT_SIZE`
         // strictly bounds-checked against the owning descriptor heap.
         if resolved.is_none() && any_is_alr2 {
-            let stage_rem = sb.spirv_binding % 1000;
+            let stage_rem = infer_stage_binding_offset(sb);
             let fallback_desc_idx = alr2_dt_fallbacks
                 .get(&sb.spirv_binding)
                 .map(|&(_, idx)| idx)
@@ -10178,6 +10454,7 @@ fn payload_to_pso_entry(rs_id: u64, p: CachedPsoPayload) -> PipelineStateEntry {
         any_is_alr2: false,
         alr2_dt_fallbacks: BTreeMap::new(),
         alr2_vs_vb0_binding: None,
+        alr2_vs_stride_bytes: None,
         vs_alr2_source: None,
         desc_hash: p.desc_hash,
         root_signature_id: rs_id,
@@ -10600,6 +10877,7 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
             ]);
             let alr2_vs_vb0_binding = vs_info.as_ref().and_then(|v| v.alr2_vs_vb0_binding);
             let vs_alr2_source = vs_info.as_ref().and_then(|v| v.alr2_vs_source.clone());
+            let alr2_vs_stride_bytes = vs_alr2_source.as_ref().map(|s| s.inferred_stride_bytes);
             let vs_spirv = vs_info.map(|v| v.words);
             let hs_spirv = shift_hs_spirv_words(hs_info.map(|h| h.words));
             let ds_spirv = shift_ds_spirv_words(ds_info.map(|d| d.words));
@@ -10635,6 +10913,7 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
                 any_is_alr2,
                 alr2_dt_fallbacks,
                 alr2_vs_vb0_binding,
+                alr2_vs_stride_bytes,
                 vs_alr2_source,
                 desc_hash,
                 root_signature_id: rs_id,
@@ -10784,6 +11063,7 @@ unsafe fn d3d12_dev_create_compute_pso_impl(
                 any_is_alr2,
                 alr2_dt_fallbacks,
                 alr2_vs_vb0_binding: None,
+                alr2_vs_stride_bytes: None,
                 vs_alr2_source: None,
                 desc_hash,
                 root_signature_id: rs_id,
@@ -11386,12 +11666,14 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
                 )
             };
 
+            let alr2_vs_stride_bytes = vs_alr2_source.as_ref().map(|s| s.inferred_stride_bytes);
             PipelineStateEntry {
                 is_compute,
                 vs_is_alr2,
                 any_is_alr2,
                 alr2_dt_fallbacks,
                 alr2_vs_vb0_binding,
+                alr2_vs_stride_bytes,
                 vs_alr2_source,
                 desc_hash,
                 root_signature_id: rs_id,
@@ -12144,13 +12426,13 @@ unsafe fn d3d12_dev_create_descriptor_heap_impl(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let id = st.next_id;
     st.next_id += 1;
-    let cpu_start = 0xDEAD_0000_0000u64 | (id << 20);
-    let gpu_start = 0xBEEF_0000_0000u64 | (id << 20);
+    let num_descriptors = desc.num_descriptors.max(1);
+    let (cpu_start, gpu_start) = st.alloc_desc_heap_handles(num_descriptors);
     st.descriptor_heaps.insert(
         id,
         DescriptorHeapEntry {
             kind: desc.kind,
-            num_descriptors: desc.num_descriptors.max(1),
+            num_descriptors,
             cpu_start,
             gpu_start,
         },
