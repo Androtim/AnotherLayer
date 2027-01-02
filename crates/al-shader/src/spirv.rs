@@ -5,9 +5,9 @@
 //! Spec: https://github.com/KhronosGroup/SPIRV-Registry/blob/main/extensions/KHR/SPV_KHR_ray_query.asciidoc
 
 use crate::ir::{
-    lift_rdna2_to_ir, lift_rdna2_to_ir_with_inputs, BindingDesc, BindingKind, BlockId, IrOp,
-    IrTerminator, IrType, ShaderModule, ShaderStage, StageInputAttr, SubgroupOpKind,
-    SubgroupScanMode, ValueId,
+    lift_rdna2_to_ir_with_inputs_and_vs_stride, lift_rdna2_to_ir_with_vs_stride, BindingDesc,
+    BindingKind, BlockId, IrOp, IrTerminator, IrType, ShaderModule, ShaderStage, StageInputAttr,
+    SubgroupOpKind, SubgroupScanMode, ValueId,
 };
 use crate::passes::{
     demerge_stages, lower_bvh_to_ray_query, lower_wave64_to_wave32, structurize_cfg, WaveTarget,
@@ -14349,6 +14349,33 @@ pub fn compile_rdna2_to_spirv(
         workgroup_size,
         bindings,
         None,
+        None,
+        rdna2_words,
+        wave_target,
+        recorder,
+    )
+}
+
+/// Compiles a raw RDNA2 machine-word stream with an optional explicit runtime
+/// vertex-buffer-0 byte stride override for vertex-fetch shaders.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_rdna2_to_spirv_with_vs_stride(
+    name: impl Into<String>,
+    stage: ShaderStage,
+    workgroup_size: [u32; 3],
+    bindings: Vec<BindingDesc>,
+    vs_vertex_stride_bytes: Option<u32>,
+    rdna2_words: &[u32],
+    wave_target: WaveTarget,
+    recorder: Option<&FlightRecorder>,
+) -> Result<CompiledRdna2Shader, AlError> {
+    compile_rdna2_to_spirv_inner(
+        name,
+        stage,
+        workgroup_size,
+        bindings,
+        None,
+        vs_vertex_stride_bytes,
         rdna2_words,
         wave_target,
         recorder,
@@ -14374,6 +14401,7 @@ pub fn compile_rdna2_to_spirv_with_inputs(
         workgroup_size,
         bindings,
         Some(stage_inputs),
+        None,
         rdna2_words,
         wave_target,
         recorder,
@@ -14387,6 +14415,7 @@ fn compile_rdna2_to_spirv_inner(
     workgroup_size: [u32; 3],
     bindings: Vec<BindingDesc>,
     stage_inputs: Option<&[StageInputAttr]>,
+    vs_vertex_stride_bytes: Option<u32>,
     rdna2_words: &[u32],
     wave_target: WaveTarget,
     recorder: Option<&FlightRecorder>,
@@ -14397,15 +14426,23 @@ fn compile_rdna2_to_spirv_inner(
     let insn_count = decoded.len();
 
     let lifted = match stage_inputs {
-        Some(inputs) => lift_rdna2_to_ir_with_inputs(
+        Some(inputs) => lift_rdna2_to_ir_with_inputs_and_vs_stride(
             name.clone(),
             stage,
             workgroup_size,
             bindings,
             inputs,
+            vs_vertex_stride_bytes,
             &decoded,
         )?,
-        None => lift_rdna2_to_ir(name.clone(), stage, workgroup_size, bindings, &decoded)?,
+        None => lift_rdna2_to_ir_with_vs_stride(
+            name.clone(),
+            stage,
+            workgroup_size,
+            bindings,
+            vs_vertex_stride_bytes,
+            &decoded,
+        )?,
     };
     let mut demerged = demerge_stages(&lifted)?;
     let mut module = demerged.remove(0);

@@ -7,7 +7,7 @@
 use crate::ir::{BindingDesc, BindingKind, IrType, ShaderStage, StageInputAttr};
 use crate::passes::WaveTarget;
 use crate::spirv::{
-    compile_rdna2_to_spirv, compile_rdna2_to_spirv_with_inputs, validate_spirv,
+    compile_rdna2_to_spirv_with_inputs, compile_rdna2_to_spirv_with_vs_stride, validate_spirv,
     SpirvValidationReport,
 };
 use al_core::{
@@ -30,8 +30,11 @@ pub const ALSC_CODEC_RAW: u32 = 0;
 /// Payload codec tag: pure-`std` LZ77 byte-token compression (`ALZ1`).
 pub const ALSC_CODEC_LZ: u32 = 1;
 /// Default compiler version tag included in the cache key hash.
-pub const DEFAULT_COMPILER_VERSION: &str =
-    concat!("al-shader-", env!("CARGO_PKG_VERSION"), "-m14.238-rdna2-vi");
+pub const DEFAULT_COMPILER_VERSION: &str = concat!(
+    "al-shader-",
+    env!("CARGO_PKG_VERSION"),
+    "-m14.239-rdna2-mtbuf-vbstride"
+);
 
 const HEADER_BYTES: usize = 4 + 4 + 32 + 4 + 8 + 4 + 4 + 4 + 4 + 4; // 72 bytes
 const TRAILER_BYTES: usize = 32; // trailing SHA-256 over [0..len-32]
@@ -231,14 +234,28 @@ impl LocalShaderCache {
         key_input: &ShaderCacheKeyInput<'_>,
         recorder: Option<&FlightRecorder>,
     ) -> Result<CachedShaderArtifact, AlError> {
+        self.load_or_compile_with_vs_stride(shader_name, key_input, None, recorder)
+    }
+
+    /// Loads a cached SPIR-V shader or compiles it with an optional runtime vertex-buffer-0
+    /// byte stride override. Callers passing `Some(stride)` should include the stride in
+    /// `key_input.compiler_version` so cache keys stay unique per stride.
+    pub fn load_or_compile_with_vs_stride(
+        &self,
+        shader_name: &str,
+        key_input: &ShaderCacheKeyInput<'_>,
+        vs_vertex_stride_bytes: Option<u32>,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<CachedShaderArtifact, AlError> {
         let (key_digest, key_hex) = Self::compute_key(key_input);
         self.load_or_compile_with(shader_name, key_digest, key_hex, recorder, || {
             let compiled = if key_input.stage_inputs.is_empty() {
-                compile_rdna2_to_spirv(
+                compile_rdna2_to_spirv_with_vs_stride(
                     shader_name,
                     key_input.stage,
                     key_input.workgroup_size,
                     key_input.bindings.to_vec(),
+                    vs_vertex_stride_bytes,
                     key_input.rdna2_words,
                     key_input.wave_target,
                     recorder,

@@ -598,6 +598,9 @@ mod entry511_async_query_readback_tests {
         let mut pso = PipelineStateEntry {
             is_compute: false,
             vs_is_alr2: false,
+            any_is_alr2: false,
+            alr2_dt_fallbacks: BTreeMap::new(),
+            vs_alr2_source: None,
             desc_hash: 0,
             root_signature_id: 0,
             vs_spirv: None,

@@ -674,6 +674,7 @@ fn update_binding_for_access(kind: &mut BindingKind, needs_write: bool, min_ubo_
 struct SrsrcBindingCtx {
     initial_bindings_empty: bool,
     disambig_bindings: BTreeMap<(u8, SrsrcAccessClass), u32>,
+    dt_fallback_bindings: BTreeMap<(u8, u32, SrsrcAccessClass), u32>,
     used_as_buffer: std::collections::BTreeSet<u32>,
     used_as_image: std::collections::BTreeSet<u32>,
 }
@@ -683,6 +684,7 @@ impl SrsrcBindingCtx {
         Self {
             initial_bindings_empty,
             disambig_bindings: BTreeMap::new(),
+            dt_fallback_bindings: BTreeMap::new(),
             used_as_buffer: std::collections::BTreeSet::new(),
             used_as_image: std::collections::BTreeSet::new(),
         }
@@ -801,7 +803,7 @@ fn resolve_srsrc_binding(
     // 1. SMEM descriptor-table indirection: if `srsrc_sgpr` was loaded via
     //    `S_LOAD_DWORDX4`/`X8` from a descriptor-table base SGPR at `desc_idx = offset / 32`,
     //    resolve directly against the root-signature entries in `module.bindings`.
-    if let Some(&(_table_sbase, desc_idx)) = sgpr_desc_table.get(&srsrc_sgpr) {
+    if let Some(&(table_sbase, desc_idx)) = sgpr_desc_table.get(&srsrc_sgpr) {
         if access == SrsrcAccessClass::Sampler {
             let sampler_indices: Vec<usize> = module
                 .bindings
@@ -856,6 +858,59 @@ fn resolve_srsrc_binding(
                 }
             }
         }
+
+        // `desc_idx` lies outside the declared root-signature ranges (e.g. a shader
+        // indexing past a declared `n=1` CBV range into an adjacent SRV/Sampler slot).
+        // Preserve `(table_sbase, desc_idx)` in the emitted binding name so the runtime
+        // can resolve `table_cpu_base + desc_idx * 32` with heap bounds checking.
+        if let Some(&existing_binding) =
+            ctx.dt_fallback_bindings
+                .get(&(table_sbase, desc_idx, access))
+        {
+            if let Some(desc) = module
+                .bindings
+                .iter_mut()
+                .find(|b| b.binding == existing_binding)
+            {
+                update_binding_for_access(&mut desc.kind, needs_write, min_ubo_vec4s);
+            }
+            ctx.record_use(existing_binding, access);
+            return existing_binding;
+        }
+        let mut next_binding = module
+            .bindings
+            .iter()
+            .map(|b| b.binding)
+            .max()
+            .map_or(0, |m| m.saturating_add(1));
+        while module.bindings.iter().any(|b| b.binding == next_binding) {
+            next_binding = next_binding.saturating_add(1);
+        }
+        let kind = match access {
+            SrsrcAccessClass::UniformOrStorageBuffer => BindingKind::UniformBuffer {
+                vec4_count: min_ubo_vec4s.max(16),
+            },
+            SrsrcAccessClass::StorageBuffer => BindingKind::StorageBufferF32 {
+                readonly: !needs_write,
+            },
+            SrsrcAccessClass::StorageBufferU32 => BindingKind::StorageBufferU32 {
+                readonly: !needs_write,
+            },
+            SrsrcAccessClass::SampledImage => BindingKind::SampledImage2d,
+            SrsrcAccessClass::Sampler => BindingKind::Sampler,
+            SrsrcAccessClass::StorageImage => BindingKind::StorageImage2d,
+            SrsrcAccessClass::AccelerationStructure => BindingKind::AccelerationStructure,
+        };
+        module.bindings.push(BindingDesc {
+            set: 0,
+            binding: next_binding,
+            kind,
+            name: format!("alr2_dt_s{table_sbase}_i{desc_idx}_b{next_binding}"),
+        });
+        ctx.dt_fallback_bindings
+            .insert((table_sbase, desc_idx, access), next_binding);
+        ctx.record_use(next_binding, access);
+        return next_binding;
     }
 
     if let Some(primary) = module.bindings.get_mut(usize::from(slot)) {
@@ -932,7 +987,455 @@ struct LifterRegState {
     scc_cond: Option<ValueId>,
 }
 
-fn infer_vs_vertex_fetch_stride_dwords(insns: &[Rdna2Instruction]) -> u32 {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MtbufNumKind {
+    Unorm,
+    Snorm,
+    Uscaled,
+    Sscaled,
+    Uint,
+    Sint,
+    Float,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MtbufPacking {
+    Bits8 { channels: u8 },
+    Bits16 { channels: u8 },
+    Bits32 { channels: u8 },
+    Bits10_11_11,
+    Bits11_11_10,
+    Bits10_10_10_2,
+    Bits2_10_10_10,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MtbufFormatInfo {
+    byte_size: u32,
+    packing: MtbufPacking,
+    num_kind: MtbufNumKind,
+}
+
+/// Decodes an AMD GFX10.3 (RDNA2) unified 7-bit `MTBUF` `FORMAT` field (word 0 bits `25:19`).
+// Spec: AMD RDNA 2 Instruction Set Architecture Reference Guide (MTBUF Unified Format table).
+fn mtbuf_format_info(format: u8) -> Option<MtbufFormatInfo> {
+    let f = format & 0x7F;
+    let info = match f {
+        0x01 => MtbufFormatInfo {
+            byte_size: 1,
+            packing: MtbufPacking::Bits8 { channels: 1 },
+            num_kind: MtbufNumKind::Unorm,
+        },
+        0x02 => MtbufFormatInfo {
+            byte_size: 1,
+            packing: MtbufPacking::Bits8 { channels: 1 },
+            num_kind: MtbufNumKind::Snorm,
+        },
+        0x03 => MtbufFormatInfo {
+            byte_size: 1,
+            packing: MtbufPacking::Bits8 { channels: 1 },
+            num_kind: MtbufNumKind::Uscaled,
+        },
+        0x04 => MtbufFormatInfo {
+            byte_size: 1,
+            packing: MtbufPacking::Bits8 { channels: 1 },
+            num_kind: MtbufNumKind::Sscaled,
+        },
+        0x05 => MtbufFormatInfo {
+            byte_size: 1,
+            packing: MtbufPacking::Bits8 { channels: 1 },
+            num_kind: MtbufNumKind::Uint,
+        },
+        0x06 => MtbufFormatInfo {
+            byte_size: 1,
+            packing: MtbufPacking::Bits8 { channels: 1 },
+            num_kind: MtbufNumKind::Sint,
+        },
+
+        0x07 => MtbufFormatInfo {
+            byte_size: 2,
+            packing: MtbufPacking::Bits16 { channels: 1 },
+            num_kind: MtbufNumKind::Unorm,
+        },
+        0x08 => MtbufFormatInfo {
+            byte_size: 2,
+            packing: MtbufPacking::Bits16 { channels: 1 },
+            num_kind: MtbufNumKind::Snorm,
+        },
+        0x09 => MtbufFormatInfo {
+            byte_size: 2,
+            packing: MtbufPacking::Bits16 { channels: 1 },
+            num_kind: MtbufNumKind::Uscaled,
+        },
+        0x0A => MtbufFormatInfo {
+            byte_size: 2,
+            packing: MtbufPacking::Bits16 { channels: 1 },
+            num_kind: MtbufNumKind::Sscaled,
+        },
+        0x0B => MtbufFormatInfo {
+            byte_size: 2,
+            packing: MtbufPacking::Bits16 { channels: 1 },
+            num_kind: MtbufNumKind::Uint,
+        },
+        0x0C => MtbufFormatInfo {
+            byte_size: 2,
+            packing: MtbufPacking::Bits16 { channels: 1 },
+            num_kind: MtbufNumKind::Sint,
+        },
+        0x0D => MtbufFormatInfo {
+            byte_size: 2,
+            packing: MtbufPacking::Bits16 { channels: 1 },
+            num_kind: MtbufNumKind::Float,
+        },
+
+        0x0E => MtbufFormatInfo {
+            byte_size: 2,
+            packing: MtbufPacking::Bits8 { channels: 2 },
+            num_kind: MtbufNumKind::Unorm,
+        },
+        0x0F => MtbufFormatInfo {
+            byte_size: 2,
+            packing: MtbufPacking::Bits8 { channels: 2 },
+            num_kind: MtbufNumKind::Snorm,
+        },
+        0x10 => MtbufFormatInfo {
+            byte_size: 2,
+            packing: MtbufPacking::Bits8 { channels: 2 },
+            num_kind: MtbufNumKind::Uscaled,
+        },
+        0x11 => MtbufFormatInfo {
+            byte_size: 2,
+            packing: MtbufPacking::Bits8 { channels: 2 },
+            num_kind: MtbufNumKind::Sscaled,
+        },
+        0x12 => MtbufFormatInfo {
+            byte_size: 2,
+            packing: MtbufPacking::Bits8 { channels: 2 },
+            num_kind: MtbufNumKind::Uint,
+        },
+        0x13 => MtbufFormatInfo {
+            byte_size: 2,
+            packing: MtbufPacking::Bits8 { channels: 2 },
+            num_kind: MtbufNumKind::Sint,
+        },
+
+        0x14 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits32 { channels: 1 },
+            num_kind: MtbufNumKind::Uint,
+        },
+        0x15 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits32 { channels: 1 },
+            num_kind: MtbufNumKind::Sint,
+        },
+        0x16 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits32 { channels: 1 },
+            num_kind: MtbufNumKind::Float,
+        },
+
+        0x17 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits16 { channels: 2 },
+            num_kind: MtbufNumKind::Unorm,
+        },
+        0x18 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits16 { channels: 2 },
+            num_kind: MtbufNumKind::Snorm,
+        },
+        0x19 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits16 { channels: 2 },
+            num_kind: MtbufNumKind::Uscaled,
+        },
+        0x1A => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits16 { channels: 2 },
+            num_kind: MtbufNumKind::Sscaled,
+        },
+        0x1B => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits16 { channels: 2 },
+            num_kind: MtbufNumKind::Uint,
+        },
+        0x1C => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits16 { channels: 2 },
+            num_kind: MtbufNumKind::Sint,
+        },
+        0x1D => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits16 { channels: 2 },
+            num_kind: MtbufNumKind::Float,
+        },
+
+        0x1E => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits10_11_11,
+            num_kind: MtbufNumKind::Unorm,
+        },
+        0x1F => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits10_11_11,
+            num_kind: MtbufNumKind::Snorm,
+        },
+        0x20 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits10_11_11,
+            num_kind: MtbufNumKind::Uscaled,
+        },
+        0x21 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits10_11_11,
+            num_kind: MtbufNumKind::Sscaled,
+        },
+        0x22 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits10_11_11,
+            num_kind: MtbufNumKind::Uint,
+        },
+        0x23 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits10_11_11,
+            num_kind: MtbufNumKind::Sint,
+        },
+        0x24 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits10_11_11,
+            num_kind: MtbufNumKind::Float,
+        },
+
+        0x25 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits11_11_10,
+            num_kind: MtbufNumKind::Unorm,
+        },
+        0x26 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits11_11_10,
+            num_kind: MtbufNumKind::Snorm,
+        },
+        0x27 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits11_11_10,
+            num_kind: MtbufNumKind::Uscaled,
+        },
+        0x28 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits11_11_10,
+            num_kind: MtbufNumKind::Sscaled,
+        },
+        0x29 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits11_11_10,
+            num_kind: MtbufNumKind::Uint,
+        },
+        0x2A => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits11_11_10,
+            num_kind: MtbufNumKind::Sint,
+        },
+        0x2B => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits11_11_10,
+            num_kind: MtbufNumKind::Float,
+        },
+
+        0x2C => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits10_10_10_2,
+            num_kind: MtbufNumKind::Unorm,
+        },
+        0x2D => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits10_10_10_2,
+            num_kind: MtbufNumKind::Snorm,
+        },
+        0x2E => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits10_10_10_2,
+            num_kind: MtbufNumKind::Uscaled,
+        },
+        0x2F => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits10_10_10_2,
+            num_kind: MtbufNumKind::Sscaled,
+        },
+        0x30 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits10_10_10_2,
+            num_kind: MtbufNumKind::Uint,
+        },
+        0x31 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits10_10_10_2,
+            num_kind: MtbufNumKind::Sint,
+        },
+
+        0x32 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits2_10_10_10,
+            num_kind: MtbufNumKind::Unorm,
+        },
+        0x33 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits2_10_10_10,
+            num_kind: MtbufNumKind::Snorm,
+        },
+        0x34 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits2_10_10_10,
+            num_kind: MtbufNumKind::Uscaled,
+        },
+        0x35 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits2_10_10_10,
+            num_kind: MtbufNumKind::Sscaled,
+        },
+        0x36 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits2_10_10_10,
+            num_kind: MtbufNumKind::Uint,
+        },
+        0x37 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits2_10_10_10,
+            num_kind: MtbufNumKind::Sint,
+        },
+
+        0x38 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits8 { channels: 4 },
+            num_kind: MtbufNumKind::Unorm,
+        },
+        0x39 => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits8 { channels: 4 },
+            num_kind: MtbufNumKind::Snorm,
+        },
+        0x3A => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits8 { channels: 4 },
+            num_kind: MtbufNumKind::Uscaled,
+        },
+        0x3B => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits8 { channels: 4 },
+            num_kind: MtbufNumKind::Sscaled,
+        },
+        0x3C => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits8 { channels: 4 },
+            num_kind: MtbufNumKind::Uint,
+        },
+        0x3D => MtbufFormatInfo {
+            byte_size: 4,
+            packing: MtbufPacking::Bits8 { channels: 4 },
+            num_kind: MtbufNumKind::Sint,
+        },
+
+        0x3E => MtbufFormatInfo {
+            byte_size: 8,
+            packing: MtbufPacking::Bits32 { channels: 2 },
+            num_kind: MtbufNumKind::Uint,
+        },
+        0x3F => MtbufFormatInfo {
+            byte_size: 8,
+            packing: MtbufPacking::Bits32 { channels: 2 },
+            num_kind: MtbufNumKind::Sint,
+        },
+        0x40 => MtbufFormatInfo {
+            byte_size: 8,
+            packing: MtbufPacking::Bits32 { channels: 2 },
+            num_kind: MtbufNumKind::Float,
+        },
+
+        0x41 => MtbufFormatInfo {
+            byte_size: 8,
+            packing: MtbufPacking::Bits16 { channels: 4 },
+            num_kind: MtbufNumKind::Unorm,
+        },
+        0x42 => MtbufFormatInfo {
+            byte_size: 8,
+            packing: MtbufPacking::Bits16 { channels: 4 },
+            num_kind: MtbufNumKind::Snorm,
+        },
+        0x43 => MtbufFormatInfo {
+            byte_size: 8,
+            packing: MtbufPacking::Bits16 { channels: 4 },
+            num_kind: MtbufNumKind::Uscaled,
+        },
+        0x44 => MtbufFormatInfo {
+            byte_size: 8,
+            packing: MtbufPacking::Bits16 { channels: 4 },
+            num_kind: MtbufNumKind::Sscaled,
+        },
+        0x45 => MtbufFormatInfo {
+            byte_size: 8,
+            packing: MtbufPacking::Bits16 { channels: 4 },
+            num_kind: MtbufNumKind::Uint,
+        },
+        0x46 => MtbufFormatInfo {
+            byte_size: 8,
+            packing: MtbufPacking::Bits16 { channels: 4 },
+            num_kind: MtbufNumKind::Sint,
+        },
+        0x47 => MtbufFormatInfo {
+            byte_size: 8,
+            packing: MtbufPacking::Bits16 { channels: 4 },
+            num_kind: MtbufNumKind::Float,
+        },
+
+        0x48 => MtbufFormatInfo {
+            byte_size: 12,
+            packing: MtbufPacking::Bits32 { channels: 3 },
+            num_kind: MtbufNumKind::Uint,
+        },
+        0x49 => MtbufFormatInfo {
+            byte_size: 12,
+            packing: MtbufPacking::Bits32 { channels: 3 },
+            num_kind: MtbufNumKind::Sint,
+        },
+        0x4A => MtbufFormatInfo {
+            byte_size: 12,
+            packing: MtbufPacking::Bits32 { channels: 3 },
+            num_kind: MtbufNumKind::Float,
+        },
+
+        0x4B => MtbufFormatInfo {
+            byte_size: 16,
+            packing: MtbufPacking::Bits32 { channels: 4 },
+            num_kind: MtbufNumKind::Uint,
+        },
+        0x4C => MtbufFormatInfo {
+            byte_size: 16,
+            packing: MtbufPacking::Bits32 { channels: 4 },
+            num_kind: MtbufNumKind::Sint,
+        },
+        0x4D => MtbufFormatInfo {
+            byte_size: 16,
+            packing: MtbufPacking::Bits32 { channels: 4 },
+            num_kind: MtbufNumKind::Float,
+        },
+
+        _ => return None,
+    };
+    Some(info)
+}
+
+/// Returns the memory footprint in bytes of an AMD GFX10.3 unified 7-bit `MTBUF` format.
+/// Falls back to `fallback_comp_count * 4` for `0x00` or unrecognized format codes.
+pub fn mtbuf_format_byte_size(format: u8, fallback_comp_count: u8) -> u32 {
+    mtbuf_format_info(format)
+        .map(|info| info.byte_size)
+        .unwrap_or_else(|| u32::from(fallback_comp_count) * 4)
+}
+
+/// Infers the minimum vertex-buffer stride in bytes (rounded up to a multiple of 4,
+/// minimum 4 bytes) from `v0`-indexed `MUBUF` / `MTBUF` / `GLOBAL` loads in a vertex shader.
+pub fn infer_vs_vertex_fetch_stride_bytes(insns: &[Rdna2Instruction]) -> u32 {
     let mut max_end_bytes = 0u32;
     for insn in insns {
         match &insn.kind {
@@ -956,14 +1459,14 @@ fn infer_vs_vertex_fetch_stride_dwords(insns: &[Rdna2Instruction]) -> u32 {
                 }
             }
             Rdna2InsnKind::Mtbuf(desc) if !desc.op.is_store() && desc.vaddr == 0 => {
-                let bytes = u32::from(desc.op.component_count()) * 4;
+                let bytes = mtbuf_format_byte_size(desc.format, desc.op.component_count());
                 let end = u32::from(desc.offset).saturating_add(bytes);
                 max_end_bytes = max_end_bytes.max(end);
             }
             _ => {}
         }
     }
-    max_end_bytes.div_ceil(4).max(1)
+    max_end_bytes.div_ceil(4).max(1) * 4
 }
 
 fn is_vertex_fetch_shader(insns: &[Rdna2Instruction]) -> bool {
@@ -1135,6 +1638,19 @@ pub fn lift_rdna2_to_ir(
     bindings: Vec<BindingDesc>,
     insns: &[Rdna2Instruction],
 ) -> Result<ShaderModule, AlError> {
+    lift_rdna2_to_ir_with_vs_stride(name, stage, workgroup_size, bindings, None, insns)
+}
+
+/// Lifts a decoded RDNA2 instruction stream into typed SSA IR with an optional explicit
+/// runtime vertex-buffer-0 byte stride override for vertex-fetch shaders.
+pub fn lift_rdna2_to_ir_with_vs_stride(
+    name: impl Into<String>,
+    stage: ShaderStage,
+    workgroup_size: [u32; 3],
+    bindings: Vec<BindingDesc>,
+    vs_vertex_stride_bytes: Option<u32>,
+    insns: &[Rdna2Instruction],
+) -> Result<ShaderModule, AlError> {
     let default_inputs: Vec<StageInputAttr> = match stage {
         ShaderStage::Vertex if is_vertex_fetch_shader(insns) => Vec::new(),
         ShaderStage::Vertex => vec![
@@ -1156,12 +1672,13 @@ pub fn lift_rdna2_to_ir(
         }],
         _ => Vec::new(),
     };
-    lift_rdna2_to_ir_with_inputs(
+    lift_rdna2_to_ir_with_inputs_and_vs_stride(
         name,
         stage,
         workgroup_size,
         bindings,
         &default_inputs,
+        vs_vertex_stride_bytes,
         insns,
     )
 }
@@ -1174,6 +1691,28 @@ pub fn lift_rdna2_to_ir_with_inputs(
     workgroup_size: [u32; 3],
     bindings: Vec<BindingDesc>,
     stage_inputs: &[StageInputAttr],
+    insns: &[Rdna2Instruction],
+) -> Result<ShaderModule, AlError> {
+    lift_rdna2_to_ir_with_inputs_and_vs_stride(
+        name,
+        stage,
+        workgroup_size,
+        bindings,
+        stage_inputs,
+        None,
+        insns,
+    )
+}
+
+/// Lifts decoded RDNA2 instructions into typed SSA IR with explicit graphics stage input
+/// mappings and an optional runtime vertex-buffer-0 byte stride override.
+pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
+    name: impl Into<String>,
+    stage: ShaderStage,
+    workgroup_size: [u32; 3],
+    bindings: Vec<BindingDesc>,
+    stage_inputs: &[StageInputAttr],
+    vs_vertex_stride_bytes: Option<u32>,
     insns: &[Rdna2Instruction],
 ) -> Result<ShaderModule, AlError> {
     if insns.is_empty() {
@@ -1260,10 +1799,12 @@ pub fn lift_rdna2_to_ir_with_inputs(
     };
 
     let mut srsrc_ctx = SrsrcBindingCtx::new(bindings.is_empty());
-    let vs_vertex_stride_dwords = if stage == ShaderStage::Vertex {
-        infer_vs_vertex_fetch_stride_dwords(insns)
+    let vs_vertex_stride_bytes = if stage == ShaderStage::Vertex {
+        vs_vertex_stride_bytes
+            .filter(|&s| s > 0)
+            .unwrap_or_else(|| infer_vs_vertex_fetch_stride_bytes(insns))
     } else {
-        1
+        4
     };
     let mut vs_vertex_index_val: Option<ValueId> = None;
     let mut module = ShaderModule::new(name, stage, workgroup_size, bindings);
@@ -1976,7 +2517,7 @@ pub fn lift_rdna2_to_ir_with_inputs(
                         cur_blk,
                         *desc,
                         vs_vertex_index_val,
-                        vs_vertex_stride_dwords,
+                        vs_vertex_stride_bytes,
                         &mut input_loc_types,
                         &mut state.vgpr_val,
                         &state.sgpr_val,
@@ -2240,15 +2781,21 @@ pub fn lift_rdna2_to_ir_with_inputs(
                                 &state.vgpr_val,
                                 &state.sgpr_val,
                             );
-                            let idx_val = if !is_store
+                            let base_off_bytes = (*offset).max(0) as u32;
+                            let is_vs_vertex_fetch = !is_store
                                 && module.stage == ShaderStage::Vertex
-                                && vs_vertex_stride_dwords > 1
-                                && vs_vertex_index_val == Some(raw_idx_val)
+                                && vs_vertex_index_val == Some(raw_idx_val);
+                            let vs_stride_dwords = vs_vertex_stride_bytes / 4;
+                            let is_unaligned_vs_fetch = is_vs_vertex_fetch
+                                && (vs_vertex_stride_bytes % 4 != 0 || base_off_bytes % 4 != 0);
+                            let idx_val = if is_vs_vertex_fetch
+                                && !is_unaligned_vs_fetch
+                                && vs_stride_dwords > 1
                             {
                                 let stride_c = module.push_op(
                                     cur_blk,
                                     IrType::U32,
-                                    IrOp::ConstU32(vs_vertex_stride_dwords),
+                                    IrOp::ConstU32(vs_stride_dwords),
                                     StageTag::Vertex,
                                 );
                                 module.push_op(
@@ -2280,7 +2827,60 @@ pub fn lift_rdna2_to_ir_with_inputs(
                                 | MemOp::GlobalStoreDwordx4 => 4,
                                 _ => 1,
                             };
-                            let base_off_dwords = (*offset).max(0) as u32 / 4;
+                            if is_unaligned_vs_fetch {
+                                let stride_c = module.push_op(
+                                    cur_blk,
+                                    IrType::U32,
+                                    IrOp::ConstU32(vs_vertex_stride_bytes),
+                                    StageTag::Vertex,
+                                );
+                                let vert_byte_base = module.push_op(
+                                    cur_blk,
+                                    IrType::U32,
+                                    IrOp::MulU32(raw_idx_val, stride_c),
+                                    StageTag::Vertex,
+                                );
+                                for lane in 0..dword_count {
+                                    let lane_off_bytes = base_off_bytes.saturating_add(lane * 4);
+                                    let byte_addr = if lane_off_bytes == 0 {
+                                        vert_byte_base
+                                    } else {
+                                        let off_c = module.push_op(
+                                            cur_blk,
+                                            IrType::U32,
+                                            IrOp::ConstU32(lane_off_bytes),
+                                            StageTag::Vertex,
+                                        );
+                                        module.push_op(
+                                            cur_blk,
+                                            IrType::U32,
+                                            IrOp::AddU32(vert_byte_base, off_c),
+                                            StageTag::Vertex,
+                                        )
+                                    };
+                                    let word_u32 = emit_load_unaligned_u32_at_byte_addr(
+                                        &mut module,
+                                        cur_blk,
+                                        binding,
+                                        is_u32_buf,
+                                        byte_addr,
+                                    );
+                                    let reg = data_reg.saturating_add(lane as u8);
+                                    if is_u32_buf {
+                                        state.vgpr_val.insert(reg, (word_u32, IrType::U32));
+                                    } else {
+                                        let fval = module.push_op(
+                                            cur_blk,
+                                            IrType::F32,
+                                            IrOp::BitcastU32ToF32(word_u32),
+                                            StageTag::Shared,
+                                        );
+                                        state.vgpr_val.insert(reg, (fval, IrType::F32));
+                                    }
+                                }
+                                continue;
+                            }
+                            let base_off_dwords = base_off_bytes / 4;
 
                             for lane in 0..dword_count {
                                 let off_dwords = base_off_dwords.saturating_add(lane);
@@ -4841,6 +5441,282 @@ fn lift_vop3p(
     Ok(())
 }
 
+fn emit_load_storage_raw_u32(
+    module: &mut ShaderModule,
+    blk: BlockId,
+    binding: u32,
+    is_u32_buf: bool,
+    dword_idx: ValueId,
+) -> ValueId {
+    if is_u32_buf {
+        module.push_op(
+            blk,
+            IrType::U32,
+            IrOp::LoadStorageU32 {
+                binding,
+                index: dword_idx,
+            },
+            StageTag::Shared,
+        )
+    } else {
+        let f = module.push_op(
+            blk,
+            IrType::F32,
+            IrOp::LoadStorageF32 {
+                binding,
+                index: dword_idx,
+            },
+            StageTag::Shared,
+        );
+        module.push_op(blk, IrType::U32, IrOp::BitcastF32ToU32(f), StageTag::Shared)
+    }
+}
+
+fn emit_load_unaligned_u32_at_byte_addr(
+    module: &mut ShaderModule,
+    blk: BlockId,
+    binding: u32,
+    is_u32_buf: bool,
+    byte_addr: ValueId,
+) -> ValueId {
+    let two_c = module.push_op(blk, IrType::U32, IrOp::ConstU32(2), StageTag::Shared);
+    let three_c = module.push_op(blk, IrType::U32, IrOp::ConstU32(3), StageTag::Shared);
+    let dword_idx = module.push_op(
+        blk,
+        IrType::U32,
+        IrOp::ShrU32(byte_addr, two_c),
+        StageTag::Shared,
+    );
+    let byte_rem = module.push_op(
+        blk,
+        IrType::U32,
+        IrOp::AndU32(byte_addr, three_c),
+        StageTag::Shared,
+    );
+    let bit_shift = module.push_op(
+        blk,
+        IrType::U32,
+        IrOp::ShlU32(byte_rem, three_c),
+        StageTag::Shared,
+    );
+    let w0 = emit_load_storage_raw_u32(module, blk, binding, is_u32_buf, dword_idx);
+    let one_c = module.push_op(blk, IrType::U32, IrOp::ConstU32(1), StageTag::Shared);
+    let next_dword = module.push_op(
+        blk,
+        IrType::U32,
+        IrOp::AddU32(dword_idx, one_c),
+        StageTag::Shared,
+    );
+    let w1 = emit_load_storage_raw_u32(module, blk, binding, is_u32_buf, next_dword);
+    let lo = module.push_op(
+        blk,
+        IrType::U32,
+        IrOp::ShrU32(w0, bit_shift),
+        StageTag::Shared,
+    );
+    let c32 = module.push_op(blk, IrType::U32, IrOp::ConstU32(32), StageTag::Shared);
+    let c31 = module.push_op(blk, IrType::U32, IrOp::ConstU32(31), StageTag::Shared);
+    let raw_inv = module.push_op(
+        blk,
+        IrType::U32,
+        IrOp::SubU32(c32, bit_shift),
+        StageTag::Shared,
+    );
+    let inv_shift = module.push_op(
+        blk,
+        IrType::U32,
+        IrOp::AndU32(raw_inv, c31),
+        StageTag::Shared,
+    );
+    let hi = module.push_op(
+        blk,
+        IrType::U32,
+        IrOp::ShlU32(w1, inv_shift),
+        StageTag::Shared,
+    );
+    let combined = module.push_op(blk, IrType::U32, IrOp::OrU32(lo, hi), StageTag::Shared);
+    let zero_c = module.push_op(blk, IrType::U32, IrOp::ConstU32(0), StageTag::Shared);
+    let is_aligned = module.push_op(
+        blk,
+        IrType::Bool,
+        IrOp::CmpEqU32(bit_shift, zero_c),
+        StageTag::Shared,
+    );
+    module.push_op(
+        blk,
+        IrType::U32,
+        IrOp::Select {
+            cond: is_aligned,
+            if_true: w0,
+            if_false: combined,
+        },
+        StageTag::Shared,
+    )
+}
+
+fn emit_extract_and_convert_field(
+    module: &mut ShaderModule,
+    blk: BlockId,
+    word: ValueId,
+    bit_offset: u32,
+    bit_width: u32,
+    num_kind: MtbufNumKind,
+) -> (ValueId, IrType) {
+    let is_signed = matches!(
+        num_kind,
+        MtbufNumKind::Snorm | MtbufNumKind::Sscaled | MtbufNumKind::Sint
+    );
+    let extracted = if is_signed {
+        let off_c = module.push_op(
+            blk,
+            IrType::U32,
+            IrOp::ConstU32(bit_offset),
+            StageTag::Shared,
+        );
+        let width_c = module.push_op(
+            blk,
+            IrType::U32,
+            IrOp::ConstU32(bit_width),
+            StageTag::Shared,
+        );
+        module.push_op(
+            blk,
+            IrType::U32,
+            IrOp::BfeI32 {
+                base: word,
+                offset: off_c,
+                width: width_c,
+            },
+            StageTag::Shared,
+        )
+    } else {
+        let shifted = if bit_offset == 0 {
+            word
+        } else {
+            let sh_c = module.push_op(
+                blk,
+                IrType::U32,
+                IrOp::ConstU32(bit_offset),
+                StageTag::Shared,
+            );
+            module.push_op(blk, IrType::U32, IrOp::ShrU32(word, sh_c), StageTag::Shared)
+        };
+        if bit_width >= 32 {
+            shifted
+        } else {
+            let mask_c = module.push_op(
+                blk,
+                IrType::U32,
+                IrOp::ConstU32((1u32 << bit_width) - 1),
+                StageTag::Shared,
+            );
+            module.push_op(
+                blk,
+                IrType::U32,
+                IrOp::AndU32(shifted, mask_c),
+                StageTag::Shared,
+            )
+        }
+    };
+
+    match num_kind {
+        MtbufNumKind::Uint | MtbufNumKind::Sint => (extracted, IrType::U32),
+        MtbufNumKind::Uscaled => {
+            let f = module.push_op(
+                blk,
+                IrType::F32,
+                IrOp::CvtU32ToF32(extracted),
+                StageTag::Shared,
+            );
+            (f, IrType::F32)
+        }
+        MtbufNumKind::Sscaled => {
+            let f = module.push_op(
+                blk,
+                IrType::F32,
+                IrOp::CvtI32ToF32(extracted),
+                StageTag::Shared,
+            );
+            (f, IrType::F32)
+        }
+        MtbufNumKind::Unorm => {
+            let f = module.push_op(
+                blk,
+                IrType::F32,
+                IrOp::CvtU32ToF32(extracted),
+                StageTag::Shared,
+            );
+            let max_u = ((1u64 << bit_width) - 1) as f32;
+            let scale = module.push_op(
+                blk,
+                IrType::F32,
+                IrOp::ConstF32(1.0 / max_u),
+                StageTag::Shared,
+            );
+            let norm = module.push_op(blk, IrType::F32, IrOp::MulF32(f, scale), StageTag::Shared);
+            (norm, IrType::F32)
+        }
+        MtbufNumKind::Snorm => {
+            let f = module.push_op(
+                blk,
+                IrType::F32,
+                IrOp::CvtI32ToF32(extracted),
+                StageTag::Shared,
+            );
+            let max_s = ((1u64 << (bit_width - 1)) - 1).max(1) as f32;
+            let scale = module.push_op(
+                blk,
+                IrType::F32,
+                IrOp::ConstF32(1.0 / max_s),
+                StageTag::Shared,
+            );
+            let scaled = module.push_op(blk, IrType::F32, IrOp::MulF32(f, scale), StageTag::Shared);
+            let neg_one = module.push_op(blk, IrType::F32, IrOp::ConstF32(-1.0), StageTag::Shared);
+            let clamped = module.push_op(
+                blk,
+                IrType::F32,
+                IrOp::MaxF32(scaled, neg_one),
+                StageTag::Shared,
+            );
+            (clamped, IrType::F32)
+        }
+        MtbufNumKind::Float => {
+            let f = module.push_op(
+                blk,
+                IrType::F32,
+                IrOp::BitcastU32ToF32(extracted),
+                StageTag::Shared,
+            );
+            (f, IrType::F32)
+        }
+    }
+}
+
+fn emit_mtbuf_default_lane(
+    module: &mut ShaderModule,
+    blk: BlockId,
+    lane: u32,
+    is_int_format: bool,
+) -> (ValueId, IrType) {
+    if is_int_format {
+        let v = module.push_op(
+            blk,
+            IrType::U32,
+            IrOp::ConstU32(u32::from(lane == 3)),
+            StageTag::Shared,
+        );
+        (v, IrType::U32)
+    } else {
+        let v = module.push_op(
+            blk,
+            IrType::F32,
+            IrOp::ConstF32(if lane == 3 { 1.0 } else { 0.0 }),
+            StageTag::Shared,
+        );
+        (v, IrType::F32)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lift_mtbuf(
     module: &mut ShaderModule,
@@ -4849,7 +5725,7 @@ fn lift_mtbuf(
     blk: BlockId,
     desc: MtbufDesc,
     vs_vertex_index_val: Option<ValueId>,
-    vs_vertex_stride_dwords: u32,
+    vs_vertex_stride_bytes: u32,
     input_loc_types: &mut BTreeMap<u32, IrType>,
     vgpr_val: &mut BTreeMap<u8, (ValueId, IrType)>,
     sgpr_val: &BTreeMap<u8, (ValueId, IrType)>,
@@ -4878,25 +5754,35 @@ fn lift_mtbuf(
         .find(|b| b.binding == binding)
         .map(|b| b.kind);
 
-    let offset_dwords = u32::from(desc.offset) / 4;
-    let base_idx = if desc.idxen || desc.offen {
-        let raw_addr = resolve_operand_u32(
+    let offset_bytes = u32::from(desc.offset);
+    let offset_dwords = offset_bytes / 4;
+    let sub_byte_offset = offset_bytes % 4;
+    let vs_stride_dwords = vs_vertex_stride_bytes / 4;
+
+    let raw_addr_opt = if desc.idxen || desc.offen {
+        Some(resolve_operand_u32(
             module,
             blk,
             Rdna2Operand::Vgpr(desc.vaddr),
             vgpr_val,
             sgpr_val,
-        );
-        let addr = if !desc.op.is_store()
-            && desc.idxen
-            && module.stage == ShaderStage::Vertex
-            && vs_vertex_stride_dwords > 1
-            && vs_vertex_index_val == Some(raw_addr)
-        {
+        ))
+    } else {
+        None
+    };
+    let is_vs_vertex_fetch = !desc.op.is_store()
+        && desc.idxen
+        && module.stage == ShaderStage::Vertex
+        && raw_addr_opt.is_some()
+        && vs_vertex_index_val == raw_addr_opt;
+    let is_dyn_unaligned_stride = is_vs_vertex_fetch && (vs_vertex_stride_bytes % 4 != 0);
+
+    let base_idx = if let Some(raw_addr) = raw_addr_opt {
+        let addr = if is_vs_vertex_fetch && !is_dyn_unaligned_stride && vs_stride_dwords > 1 {
             let stride_c = module.push_op(
                 blk,
                 IrType::U32,
-                IrOp::ConstU32(vs_vertex_stride_dwords),
+                IrOp::ConstU32(vs_stride_dwords),
                 StageTag::Vertex,
             );
             module.push_op(
@@ -4989,56 +5875,357 @@ fn lift_mtbuf(
     // Typed buffer load: use declared storage buffer if present, else vertex Input location
     // in Vertex shaders (matching vertex-fetch tbuffer_load_format_* lowering).
     match binding_kind {
-        Some(BindingKind::StorageBufferF32 { .. }) => {
-            for lane in 0..comp_count {
-                let elem_idx = if lane == 0 {
+        Some(BindingKind::StorageBufferF32 { .. } | BindingKind::StorageBufferU32 { .. }) => {
+            let is_u32_buf = matches!(binding_kind, Some(BindingKind::StorageBufferU32 { .. }));
+            let fmt_info = mtbuf_format_info(desc.format);
+
+            // Helper closure to load a 32-bit word starting at `word_offset_bytes` relative
+            // to this MTBUF instruction's byte offset.
+            let load_word_at = |module: &mut ShaderModule,
+                                word_offset_bytes: u32,
+                                need_bytes: u32|
+             -> ValueId {
+                if is_dyn_unaligned_stride {
+                    let raw_idx = raw_addr_opt.unwrap();
+                    let stride_c = module.push_op(
+                        blk,
+                        IrType::U32,
+                        IrOp::ConstU32(vs_vertex_stride_bytes),
+                        StageTag::Vertex,
+                    );
+                    let vert_bytes = module.push_op(
+                        blk,
+                        IrType::U32,
+                        IrOp::MulU32(raw_idx, stride_c),
+                        StageTag::Vertex,
+                    );
+                    let total_off = offset_bytes.saturating_add(word_offset_bytes);
+                    let byte_addr = if total_off == 0 {
+                        vert_bytes
+                    } else {
+                        let off_c = module.push_op(
+                            blk,
+                            IrType::U32,
+                            IrOp::ConstU32(total_off),
+                            StageTag::Vertex,
+                        );
+                        module.push_op(
+                            blk,
+                            IrType::U32,
+                            IrOp::AddU32(vert_bytes, off_c),
+                            StageTag::Vertex,
+                        )
+                    };
+                    return emit_load_unaligned_u32_at_byte_addr(
+                        module, blk, binding, is_u32_buf, byte_addr,
+                    );
+                }
+
+                let rel_dwords = (sub_byte_offset + word_offset_bytes) / 4;
+                let rem_bytes = (sub_byte_offset + word_offset_bytes) % 4;
+                let dword_idx = if rel_dwords == 0 {
                     base_idx
                 } else {
-                    let lane_c =
-                        module.push_op(blk, IrType::U32, IrOp::ConstU32(lane), StageTag::Shared);
+                    let d_c = module.push_op(
+                        blk,
+                        IrType::U32,
+                        IrOp::ConstU32(rel_dwords),
+                        StageTag::Shared,
+                    );
                     module.push_op(
                         blk,
                         IrType::U32,
-                        IrOp::AddU32(base_idx, lane_c),
+                        IrOp::AddU32(base_idx, d_c),
                         StageTag::Shared,
                     )
                 };
-                let loaded = module.push_op(
-                    blk,
-                    IrType::F32,
-                    IrOp::LoadStorageF32 {
-                        binding,
-                        index: elem_idx,
-                    },
-                    StageTag::Shared,
-                );
-                vgpr_val.insert(desc.vdata.saturating_add(lane as u8), (loaded, IrType::F32));
-            }
-        }
-        Some(BindingKind::StorageBufferU32 { .. }) => {
-            for lane in 0..comp_count {
-                let elem_idx = if lane == 0 {
-                    base_idx
+                let w0 = emit_load_storage_raw_u32(module, blk, binding, is_u32_buf, dword_idx);
+                if rem_bytes == 0 {
+                    w0
                 } else {
-                    let lane_c =
-                        module.push_op(blk, IrType::U32, IrOp::ConstU32(lane), StageTag::Shared);
-                    module.push_op(
+                    let sh_c = module.push_op(
                         blk,
                         IrType::U32,
-                        IrOp::AddU32(base_idx, lane_c),
+                        IrOp::ConstU32(rem_bytes * 8),
                         StageTag::Shared,
-                    )
-                };
-                let loaded = module.push_op(
-                    blk,
-                    IrType::U32,
-                    IrOp::LoadStorageU32 {
-                        binding,
-                        index: elem_idx,
-                    },
-                    StageTag::Shared,
-                );
-                vgpr_val.insert(desc.vdata.saturating_add(lane as u8), (loaded, IrType::U32));
+                    );
+                    let lo =
+                        module.push_op(blk, IrType::U32, IrOp::ShrU32(w0, sh_c), StageTag::Shared);
+                    if rem_bytes + need_bytes <= 4 {
+                        lo
+                    } else {
+                        let one_c =
+                            module.push_op(blk, IrType::U32, IrOp::ConstU32(1), StageTag::Shared);
+                        let next_idx = module.push_op(
+                            blk,
+                            IrType::U32,
+                            IrOp::AddU32(dword_idx, one_c),
+                            StageTag::Shared,
+                        );
+                        let w1 =
+                            emit_load_storage_raw_u32(module, blk, binding, is_u32_buf, next_idx);
+                        let inv_c = module.push_op(
+                            blk,
+                            IrType::U32,
+                            IrOp::ConstU32((4 - rem_bytes) * 8),
+                            StageTag::Shared,
+                        );
+                        let hi = module.push_op(
+                            blk,
+                            IrType::U32,
+                            IrOp::ShlU32(w1, inv_c),
+                            StageTag::Shared,
+                        );
+                        module.push_op(blk, IrType::U32, IrOp::OrU32(lo, hi), StageTag::Shared)
+                    }
+                }
+            };
+
+            match fmt_info {
+                Some(MtbufFormatInfo {
+                    byte_size,
+                    packing: MtbufPacking::Bits8 { channels },
+                    num_kind,
+                }) => {
+                    let word = load_word_at(module, 0, byte_size);
+                    let is_int = matches!(num_kind, MtbufNumKind::Uint | MtbufNumKind::Sint);
+                    for lane in 0..comp_count {
+                        let (val, ty) = if lane < u32::from(channels) {
+                            emit_extract_and_convert_field(module, blk, word, lane * 8, 8, num_kind)
+                        } else {
+                            emit_mtbuf_default_lane(module, blk, lane, is_int)
+                        };
+                        vgpr_val.insert(desc.vdata.saturating_add(lane as u8), (val, ty));
+                    }
+                }
+                Some(MtbufFormatInfo {
+                    byte_size,
+                    packing: MtbufPacking::Bits16 { channels },
+                    num_kind,
+                }) => {
+                    let w0 = load_word_at(module, 0, byte_size.min(4));
+                    let w1 = if channels > 2 && comp_count > 2 {
+                        Some(load_word_at(module, 4, 4))
+                    } else {
+                        None
+                    };
+                    let is_int = matches!(num_kind, MtbufNumKind::Uint | MtbufNumKind::Sint);
+                    if num_kind == MtbufNumKind::Float {
+                        let pair0 = module.push_op(
+                            blk,
+                            IrType::Vec2F32,
+                            IrOp::UnpackHalf2x16(w0),
+                            StageTag::Shared,
+                        );
+                        let pair1 = w1.map(|w| {
+                            module.push_op(
+                                blk,
+                                IrType::Vec2F32,
+                                IrOp::UnpackHalf2x16(w),
+                                StageTag::Shared,
+                            )
+                        });
+                        for lane in 0..comp_count {
+                            let (val, ty) = if lane < u32::from(channels) {
+                                let vec = if lane < 2 { pair0 } else { pair1.unwrap() };
+                                let f = module.push_op(
+                                    blk,
+                                    IrType::F32,
+                                    IrOp::ExtractVecF32 {
+                                        vec,
+                                        index: lane % 2,
+                                    },
+                                    StageTag::Shared,
+                                );
+                                (f, IrType::F32)
+                            } else {
+                                emit_mtbuf_default_lane(module, blk, lane, false)
+                            };
+                            vgpr_val.insert(desc.vdata.saturating_add(lane as u8), (val, ty));
+                        }
+                    } else {
+                        for lane in 0..comp_count {
+                            let (val, ty) = if lane < u32::from(channels) {
+                                let word = if lane < 2 { w0 } else { w1.unwrap() };
+                                emit_extract_and_convert_field(
+                                    module,
+                                    blk,
+                                    word,
+                                    (lane % 2) * 16,
+                                    16,
+                                    num_kind,
+                                )
+                            } else {
+                                emit_mtbuf_default_lane(module, blk, lane, is_int)
+                            };
+                            vgpr_val.insert(desc.vdata.saturating_add(lane as u8), (val, ty));
+                        }
+                    }
+                }
+                Some(MtbufFormatInfo {
+                    packing: MtbufPacking::Bits10_10_10_2,
+                    num_kind,
+                    ..
+                }) => {
+                    let word = load_word_at(module, 0, 4);
+                    let specs = [(0u32, 10u32), (10, 10), (20, 10), (30, 2)];
+                    for lane in 0..comp_count.min(4) {
+                        let (boff, bw) = specs[lane as usize];
+                        let (val, ty) =
+                            emit_extract_and_convert_field(module, blk, word, boff, bw, num_kind);
+                        vgpr_val.insert(desc.vdata.saturating_add(lane as u8), (val, ty));
+                    }
+                }
+                Some(MtbufFormatInfo {
+                    packing: MtbufPacking::Bits2_10_10_10,
+                    num_kind,
+                    ..
+                }) => {
+                    let word = load_word_at(module, 0, 4);
+                    let specs = [(0u32, 10u32), (10, 10), (20, 10), (30, 2)];
+                    for lane in 0..comp_count.min(4) {
+                        let (boff, bw) = specs[lane as usize];
+                        let (val, ty) =
+                            emit_extract_and_convert_field(module, blk, word, boff, bw, num_kind);
+                        vgpr_val.insert(desc.vdata.saturating_add(lane as u8), (val, ty));
+                    }
+                }
+                Some(MtbufFormatInfo {
+                    packing: packing @ (MtbufPacking::Bits11_11_10 | MtbufPacking::Bits10_11_11),
+                    num_kind,
+                    ..
+                }) => {
+                    let word = load_word_at(module, 0, 4);
+                    let specs = if packing == MtbufPacking::Bits11_11_10 {
+                        [(0u32, 11u32), (11, 11), (22, 10)]
+                    } else {
+                        [(0u32, 10u32), (10, 11), (21, 11)]
+                    };
+                    if num_kind == MtbufNumKind::Float {
+                        // Unsigned minifloat (e5m6 for 11-bit, e5m5 for 10-bit) shifted into
+                        // IEEE-754 f16 bit layout and unpacked with UnpackHalf2x16.
+                        for lane in 0..comp_count {
+                            let (val, ty) = if (lane as usize) < specs.len() {
+                                let (boff, bw) = specs[lane as usize];
+                                let sh = if boff == 0 {
+                                    word
+                                } else {
+                                    let c = module.push_op(
+                                        blk,
+                                        IrType::U32,
+                                        IrOp::ConstU32(boff),
+                                        StageTag::Shared,
+                                    );
+                                    module.push_op(
+                                        blk,
+                                        IrType::U32,
+                                        IrOp::ShrU32(word, c),
+                                        StageTag::Shared,
+                                    )
+                                };
+                                let mask = module.push_op(
+                                    blk,
+                                    IrType::U32,
+                                    IrOp::ConstU32((1u32 << bw) - 1),
+                                    StageTag::Shared,
+                                );
+                                let bits = module.push_op(
+                                    blk,
+                                    IrType::U32,
+                                    IrOp::AndU32(sh, mask),
+                                    StageTag::Shared,
+                                );
+                                let f16_shift = module.push_op(
+                                    blk,
+                                    IrType::U32,
+                                    IrOp::ConstU32(15 - bw),
+                                    StageTag::Shared,
+                                );
+                                let f16_word = module.push_op(
+                                    blk,
+                                    IrType::U32,
+                                    IrOp::ShlU32(bits, f16_shift),
+                                    StageTag::Shared,
+                                );
+                                let pair = module.push_op(
+                                    blk,
+                                    IrType::Vec2F32,
+                                    IrOp::UnpackHalf2x16(f16_word),
+                                    StageTag::Shared,
+                                );
+                                let f = module.push_op(
+                                    blk,
+                                    IrType::F32,
+                                    IrOp::ExtractVecF32 {
+                                        vec: pair,
+                                        index: 0,
+                                    },
+                                    StageTag::Shared,
+                                );
+                                (f, IrType::F32)
+                            } else {
+                                emit_mtbuf_default_lane(module, blk, lane, false)
+                            };
+                            vgpr_val.insert(desc.vdata.saturating_add(lane as u8), (val, ty));
+                        }
+                    } else {
+                        let is_int = matches!(num_kind, MtbufNumKind::Uint | MtbufNumKind::Sint);
+                        for lane in 0..comp_count {
+                            let (val, ty) = if (lane as usize) < specs.len() {
+                                let (boff, bw) = specs[lane as usize];
+                                emit_extract_and_convert_field(
+                                    module, blk, word, boff, bw, num_kind,
+                                )
+                            } else {
+                                emit_mtbuf_default_lane(module, blk, lane, is_int)
+                            };
+                            vgpr_val.insert(desc.vdata.saturating_add(lane as u8), (val, ty));
+                        }
+                    }
+                }
+                Some(MtbufFormatInfo {
+                    packing: MtbufPacking::Bits32 { channels },
+                    num_kind,
+                    ..
+                }) => {
+                    let is_int = matches!(num_kind, MtbufNumKind::Uint | MtbufNumKind::Sint);
+                    for lane in 0..comp_count {
+                        let (val, ty) = if lane < u32::from(channels) {
+                            let word = load_word_at(module, lane * 4, 4);
+                            if is_int {
+                                (word, IrType::U32)
+                            } else {
+                                let f = module.push_op(
+                                    blk,
+                                    IrType::F32,
+                                    IrOp::BitcastU32ToF32(word),
+                                    StageTag::Shared,
+                                );
+                                (f, IrType::F32)
+                            }
+                        } else {
+                            emit_mtbuf_default_lane(module, blk, lane, is_int)
+                        };
+                        vgpr_val.insert(desc.vdata.saturating_add(lane as u8), (val, ty));
+                    }
+                }
+                None => {
+                    for lane in 0..comp_count {
+                        let word = load_word_at(module, lane * 4, 4);
+                        let (val, ty) = if is_u32_buf {
+                            (word, IrType::U32)
+                        } else {
+                            let f = module.push_op(
+                                blk,
+                                IrType::F32,
+                                IrOp::BitcastU32ToF32(word),
+                                StageTag::Shared,
+                            );
+                            (f, IrType::F32)
+                        };
+                        vgpr_val.insert(desc.vdata.saturating_add(lane as u8), (val, ty));
+                    }
+                }
             }
         }
         _ if module.stage == ShaderStage::Vertex => {

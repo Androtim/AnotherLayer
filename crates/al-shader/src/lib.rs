@@ -64,9 +64,10 @@ pub use sm5_spirv::{
 };
 
 pub use ir::{
-    lift_rdna2_to_ir, lift_rdna2_to_ir_with_inputs, BindingDesc, BindingKind, BlockId, IrBlock,
-    IrInst, IrOp, IrTerminator, IrType, PassTelemetry, ShaderModule, ShaderStage, StageInputAttr,
-    StageTag, ValueId,
+    infer_vs_vertex_fetch_stride_bytes, lift_rdna2_to_ir, lift_rdna2_to_ir_with_inputs,
+    lift_rdna2_to_ir_with_inputs_and_vs_stride, lift_rdna2_to_ir_with_vs_stride,
+    mtbuf_format_byte_size, BindingDesc, BindingKind, BlockId, IrBlock, IrInst, IrOp, IrTerminator,
+    IrType, PassTelemetry, ShaderModule, ShaderStage, StageInputAttr, StageTag, ValueId,
 };
 pub use passes::{
     demerge_stages, lower_bvh_to_ray_query, lower_wave64_to_wave32, simulate_wave_semantics,
@@ -101,19 +102,20 @@ pub use spirv::{
     compile_m6_lod_probe_compute_shader, compile_m6_visibility_compute_shader,
     compile_m6_wave_ballot_shader, compile_m7_bitfield_frexp_ldexp_shader,
     compile_m7_depth_gather_compute_shader, compile_m7_depth_gather_fragment_shader,
-    compile_rdna2_to_spirv, compile_rdna2_to_spirv_with_inputs, emit_spirv,
-    m4_ubo_compute_bindings, pkrtz_words_match, reference_4k_rtoff_rgba8, reference_4k_rton_rgba8,
-    reference_compute_alu_f32, reference_compute_loop_f32, reference_expanded_tex_branch_rgba8,
-    reference_f32_to_f16_rtz, reference_m6_visibility_med3, reference_m6_wave_ballot,
-    reference_m7_bitfield_frexp_ldexp, reference_m7_depth_gather, reference_pkrtz_f16x2,
-    reference_rayquery_triangle_rgba8, reference_ubo_compute_f32, reference_valu_f32,
-    shift_spirv_bindings, transform_spirv_bindings, validate_spirv, CompiledRdna2Shader,
-    M6WaveBallotReference, M7BitfieldFrexpLdexpReference, M7DepthGatherReference,
-    SpirvCompileResult, SpirvValidationReport, EXEC_MODEL_ANY_HIT_KHR, EXEC_MODEL_CALLABLE_KHR,
-    EXEC_MODEL_CLOSEST_HIT_KHR, EXEC_MODEL_FRAGMENT, EXEC_MODEL_GL_COMPUTE,
-    EXEC_MODEL_INTERSECTION_KHR, EXEC_MODEL_MISS_KHR, EXEC_MODEL_RAY_GENERATION_KHR,
-    EXEC_MODEL_VERTEX, M4_4K_RT_TRIANGLE_VERTICES, M4_LOOP_ITERATIONS, M4_TRIANGLE_VERTICES,
-    M6_WAVE_BALLOT_THRESHOLD, SPIRV_MAGIC, SPIRV_VERSION_1_5,
+    compile_rdna2_to_spirv, compile_rdna2_to_spirv_with_inputs,
+    compile_rdna2_to_spirv_with_vs_stride, emit_spirv, m4_ubo_compute_bindings, pkrtz_words_match,
+    reference_4k_rtoff_rgba8, reference_4k_rton_rgba8, reference_compute_alu_f32,
+    reference_compute_loop_f32, reference_expanded_tex_branch_rgba8, reference_f32_to_f16_rtz,
+    reference_m6_visibility_med3, reference_m6_wave_ballot, reference_m7_bitfield_frexp_ldexp,
+    reference_m7_depth_gather, reference_pkrtz_f16x2, reference_rayquery_triangle_rgba8,
+    reference_ubo_compute_f32, reference_valu_f32, shift_spirv_bindings, transform_spirv_bindings,
+    validate_spirv, CompiledRdna2Shader, M6WaveBallotReference, M7BitfieldFrexpLdexpReference,
+    M7DepthGatherReference, SpirvCompileResult, SpirvValidationReport, EXEC_MODEL_ANY_HIT_KHR,
+    EXEC_MODEL_CALLABLE_KHR, EXEC_MODEL_CLOSEST_HIT_KHR, EXEC_MODEL_FRAGMENT,
+    EXEC_MODEL_GL_COMPUTE, EXEC_MODEL_INTERSECTION_KHR, EXEC_MODEL_MISS_KHR,
+    EXEC_MODEL_RAY_GENERATION_KHR, EXEC_MODEL_VERTEX, M4_4K_RT_TRIANGLE_VERTICES,
+    M4_LOOP_ITERATIONS, M4_TRIANGLE_VERTICES, M6_WAVE_BALLOT_THRESHOLD, SPIRV_MAGIC,
+    SPIRV_VERSION_1_5,
 };
 
 #[cfg(test)]
@@ -1986,5 +1988,249 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    fn eval_vertex_ir_on_ssbo(
+        module: &ShaderModule,
+        vertex_index: u32,
+        ssbo_words: &[u32],
+    ) -> ([f32; 4], [f32; 4]) {
+        use std::collections::BTreeMap;
+        #[derive(Clone, Copy)]
+        enum Val {
+            F(f32),
+            U(u32),
+            B(bool),
+            V4([f32; 4]),
+        }
+        let as_u = |v: Val| match v {
+            Val::U(u) => u,
+            Val::F(f) => f.to_bits(),
+            _ => panic!("expected u32"),
+        };
+        let as_f = |v: Val| match v {
+            Val::F(f) => f,
+            Val::U(u) => f32::from_bits(u),
+            _ => panic!("expected f32"),
+        };
+        let mut vals = BTreeMap::<ValueId, Val>::new();
+        let mut pos_out = [0.0f32; 4];
+        let mut param0_out = [0.0f32; 4];
+        for blk in &module.blocks {
+            for inst in &blk.ops {
+                match &inst.op {
+                    IrOp::StoreBuiltInPosition(v) => {
+                        if let Val::V4(arr) = vals[v] {
+                            pos_out = arr;
+                        }
+                    }
+                    IrOp::StoreOutput { location: 0, value } => {
+                        if let Val::V4(arr) = vals[value] {
+                            param0_out = arr;
+                        }
+                    }
+                    op => {
+                        let Some(res_id) = inst.result else {
+                            continue;
+                        };
+                        let val = match op {
+                            IrOp::VertexIndex => Val::U(vertex_index),
+                            IrOp::ConstU32(c) => Val::U(*c),
+                            IrOp::ConstF32(c) => Val::F(*c),
+                            IrOp::AddU32(a, b) => Val::U(as_u(vals[a]).wrapping_add(as_u(vals[b]))),
+                            IrOp::SubU32(a, b) => Val::U(as_u(vals[a]).wrapping_sub(as_u(vals[b]))),
+                            IrOp::MulU32(a, b) => Val::U(as_u(vals[a]).wrapping_mul(as_u(vals[b]))),
+                            IrOp::AndU32(a, b) => Val::U(as_u(vals[a]) & as_u(vals[b])),
+                            IrOp::OrU32(a, b) => Val::U(as_u(vals[a]) | as_u(vals[b])),
+                            IrOp::ShlU32(a, b) => Val::U(as_u(vals[a]) << (as_u(vals[b]) & 31)),
+                            IrOp::ShrU32(a, b) => Val::U(as_u(vals[a]) >> (as_u(vals[b]) & 31)),
+                            IrOp::CmpEqU32(a, b) => Val::B(as_u(vals[a]) == as_u(vals[b])),
+                            IrOp::Select {
+                                cond,
+                                if_true,
+                                if_false,
+                            } => {
+                                let c = match vals[cond] {
+                                    Val::B(b) => b,
+                                    _ => panic!("expected bool"),
+                                };
+                                if c {
+                                    vals[if_true]
+                                } else {
+                                    vals[if_false]
+                                }
+                            }
+                            IrOp::LoadStorageF32 { index, .. } => {
+                                let idx = as_u(vals[index]) as usize;
+                                Val::F(f32::from_bits(ssbo_words[idx]))
+                            }
+                            IrOp::LoadStorageU32 { index, .. } => {
+                                let idx = as_u(vals[index]) as usize;
+                                Val::U(ssbo_words[idx])
+                            }
+                            IrOp::BitcastF32ToU32(a) => Val::U(as_f(vals[a]).to_bits()),
+                            IrOp::BitcastU32ToF32(a) => Val::F(f32::from_bits(as_u(vals[a]))),
+                            IrOp::CvtU32ToF32(a) => Val::F(as_u(vals[a]) as f32),
+                            IrOp::MulF32(a, b) => Val::F(as_f(vals[a]) * as_f(vals[b])),
+                            IrOp::MakeVec4F32(x, y, z, w) => Val::V4([
+                                as_f(vals[x]),
+                                as_f(vals[y]),
+                                as_f(vals[z]),
+                                as_f(vals[w]),
+                            ]),
+                            _ => continue,
+                        };
+                        vals.insert(res_id, val);
+                    }
+                }
+            }
+        }
+        (pos_out, param0_out)
+    }
+
+    #[test]
+    fn rdna2_mtbuf_packed_unorm_byte_size_and_subdword_unpacking() {
+        assert_eq!(mtbuf_format_byte_size(0x01, 4), 1); // 8_UNORM
+        assert_eq!(mtbuf_format_byte_size(0x0E, 4), 2); // 8_8_UNORM
+        assert_eq!(mtbuf_format_byte_size(0x38, 4), 4); // 8_8_8_8_UNORM
+        assert_eq!(mtbuf_format_byte_size(0x2B, 4), 4); // 11_11_10_FLOAT
+        assert_eq!(mtbuf_format_byte_size(0x2C, 4), 4); // 10_10_10_2_UNORM
+        assert_eq!(mtbuf_format_byte_size(0x40, 2), 8); // 32_32_FLOAT
+        assert_eq!(mtbuf_format_byte_size(0x41, 4), 8); // 16_16_16_16_UNORM
+        assert_eq!(mtbuf_format_byte_size(0x4A, 3), 12); // 32_32_32_FLOAT
+        assert_eq!(mtbuf_format_byte_size(0x4D, 4), 16); // 32_32_32_32_FLOAT
+
+        // Vertex shader fetching:
+        // - +0x0: 4B 8_8_8_8_UNORM (fmt=0x38) -> v[4:7]
+        // - +0x6: 2B 8_8_UNORM     (fmt=0x0e) -> v[8:9]
+        // - +0x7: 1B 8_UNORM       (fmt=0x01) -> v[10]
+        // Max end = 8 bytes (NOT 16+ bytes!).
+        let mut enc = Rdna2Encoder::new();
+        enc.mtbuf(0x3, 0x38, 4, 0, 0, 128, 0, false, true);
+        enc.mtbuf(0x1, 0x0E, 8, 0, 0, 128, 6, false, true);
+        enc.mtbuf(0x0, 0x01, 10, 0, 0, 128, 7, false, true);
+        enc.exp(12, 0xF, false, false, [4, 5, 6, 7]);
+        enc.exp(32, 0xF, false, true, [8, 9, 10, 4]);
+        enc.s_endpgm();
+        let words = enc.finish();
+        let decoded = Rdna2Decoder::decode(&words).expect("decode");
+        assert_eq!(infer_vs_vertex_fetch_stride_bytes(&decoded), 8);
+
+        let bindings = vec![BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::StorageBufferF32 { readonly: true },
+            name: "vb0".to_owned(),
+        }];
+        let compiled = compile_rdna2_to_spirv(
+            "mtbuf_packed_unorm_vs",
+            ShaderStage::Vertex,
+            [1, 1, 1],
+            bindings,
+            &words,
+            WaveTarget::Wave32,
+            None,
+        )
+        .expect("MTBUF packed-UNORM shader must compile to valid SPIR-V 1.5");
+
+        // Vertex 0: dword0 = 0xFFFF_FFFF (RGBA = [1,1,1,1]), dword1 = 0xFF80_0000 (byte6=0x80, byte7=0xFF)
+        let vb_words = [0xFFFF_FFFFu32, 0xFF80_0000u32];
+        let (rgba, sub) = eval_vertex_ir_on_ssbo(&compiled.ir_module, 0, &vb_words);
+        for c in rgba {
+            assert!(!c.is_nan(), "UNORM unpack must never produce NaN");
+            assert!((c - 1.0).abs() < 1e-6, "0xFF must unpack to 1.0, got {c}");
+        }
+        assert!(
+            (sub[0] - (128.0 / 255.0)).abs() < 1e-6,
+            "+0x6 low byte must unpack to 128/255, got {}",
+            sub[0]
+        );
+        assert!(
+            (sub[1] - 1.0).abs() < 1e-6,
+            "+0x6 high byte must unpack to 1.0, got {}",
+            sub[1]
+        );
+        assert!(
+            (sub[2] - 1.0).abs() < 1e-6,
+            "+0x7 byte must unpack to 1.0, got {}",
+            sub[2]
+        );
+    }
+
+    #[test]
+    fn rdna2_vs_runtime_vb0_stride_override_fetches_exact_24b_fullscreen_triangle() {
+        // VS reads only pos (+0x0, 12B) and color (+0xc, 4B 8_8_8_8_UNORM), skipping a trailing
+        // 8-byte UV in a 24-byte-stride VB.
+        let mut enc = Rdna2Encoder::new();
+        enc.buffer_load_dwordx3(1, 0, 0, 0);
+        enc.mtbuf(0x3, 0x38, 4, 0, 0, 128, 12, false, true);
+        enc.v_mov_b32(8, Rdna2Operand::InlineFloatBits(0x3F80_0000));
+        enc.exp(12, 0xF, false, false, [1, 2, 3, 8]);
+        enc.exp(32, 0xF, false, true, [4, 5, 6, 7]);
+        enc.s_endpgm();
+        let words = enc.finish();
+        let decoded = Rdna2Decoder::decode(&words).expect("decode");
+        // From ISA alone, max_end = 12 + 4 = 16 bytes (NOT 28 bytes!).
+        assert_eq!(infer_vs_vertex_fetch_stride_bytes(&decoded), 16);
+
+        let bindings = vec![BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::StorageBufferF32 { readonly: true },
+            name: "vb0".to_owned(),
+        }];
+        // Override with live draw-time active_vb_views[0].stride = 24 bytes (6 dwords).
+        let compiled = compile_rdna2_to_spirv_with_vs_stride(
+            "fullscreen_tri_24b_vs",
+            ShaderStage::Vertex,
+            [1, 1, 1],
+            bindings,
+            Some(24),
+            &words,
+            WaveTarget::Wave32,
+            None,
+        )
+        .expect("24-byte-stride VS must compile to valid SPIR-V 1.5");
+
+        let vb_words = [
+            // v0: [-1.0,  1.0, 0.0], 0xffffffff, uv=[0.0, 0.0]
+            (-1.0f32).to_bits(),
+            1.0f32.to_bits(),
+            0.0f32.to_bits(),
+            0xFFFF_FFFFu32,
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            // v1: [-1.0, -1.0, 0.0], 0xffffffff, uv=[0.0, 1.0]
+            (-1.0f32).to_bits(),
+            (-1.0f32).to_bits(),
+            0.0f32.to_bits(),
+            0xFFFF_FFFFu32,
+            0.0f32.to_bits(),
+            1.0f32.to_bits(),
+            // v2: [ 1.0, -1.0, 0.0], 0xffffffff, uv=[1.0, 1.0]
+            1.0f32.to_bits(),
+            (-1.0f32).to_bits(),
+            0.0f32.to_bits(),
+            0xFFFF_FFFFu32,
+            1.0f32.to_bits(),
+            1.0f32.to_bits(),
+        ];
+
+        let expected_pos = [
+            [-1.0f32, 1.0, 0.0, 1.0],
+            [-1.0, -1.0, 0.0, 1.0],
+            [1.0, -1.0, 0.0, 1.0],
+        ];
+        for (vi, exp) in expected_pos.iter().enumerate() {
+            let (pos, col) = eval_vertex_ir_on_ssbo(&compiled.ir_module, vi as u32, &vb_words);
+            assert_eq!(pos, *exp, "vertex {vi} position mismatch");
+            for c in col {
+                assert!(!c.is_nan(), "vertex {vi} color must not be NaN");
+                assert!(
+                    (c - 1.0).abs() < 1e-6,
+                    "vertex {vi} color must be 1.0, got {c}"
+                );
+            }
+        }
     }
 }

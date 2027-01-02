@@ -1210,3 +1210,270 @@ fn alr2_vs_vertex_fetch_binds_active_vb0_and_smem_table_syncs_decoded_bindings()
     }
     assert_eq!(bridge.leaked_com_object_count(), 0);
 }
+
+#[test]
+fn alr2_runtime_vb0_stride_specialization_and_dt_fallback_past_declared_range() {
+    use al_shader::Rdna2Operand;
+    let bridge = make_alr2_test_bridge();
+    let dev = bridge.alloc_com(ComObjectKind::D3d12Device, 1);
+    let rs = bridge.alloc_com(ComObjectKind::D3d12RootSignature, 1);
+    let rs_id = unsafe { (*rs).id };
+    {
+        // Root signature declares ONLY a single n=1 CBV range in p0 (matching a shader that
+        // indexes past the declared CBV range at s8 + 0x20 for its texture SRV).
+        let mut st = bridge.state.lock().unwrap();
+        st.parsed_root_sigs.insert(
+            rs_id,
+            ParsedRootSignature {
+                params: vec![ParsedRootParam::DescriptorTable {
+                    ranges: vec![ParsedDescriptorRange {
+                        range_type: 2, // CBV b27 space 1, n = 1
+                        num_descriptors: 1,
+                        base_shader_reg: 27,
+                        reg_space: 1,
+                        offset_in_table: 0,
+                    }],
+                    visibility: 0,
+                }],
+                static_samplers: Vec::new(),
+            },
+        );
+    }
+
+    // VS reads pos (+0x0, 12B) + color (+0xc, 4B 8_8_8_8_UNORM) from VB0 -> inferred stride 16B.
+    let mut vs_enc = Rdna2Encoder::new();
+    vs_enc.buffer_load_dwordx3(1, 0, 8, 0);
+    vs_enc.mtbuf(0x3, 0x38, 4, 0, 8, 128, 12, false, true);
+    vs_enc.v_mov_b32(8, Rdna2Operand::InlineFloatBits(0x3F80_0000));
+    vs_enc.exp(12, 0xF, false, false, [1, 2, 3, 8]);
+    vs_enc.exp(32, 0xF, false, true, [4, 5, 6, 7]);
+    vs_enc.s_endpgm();
+    let vs_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_VS,
+        ALR2_WAVE_32,
+        [1, 1, 1],
+        0,
+        &vs_enc.finish(),
+    );
+
+    // PS loads texture SRV from s8 + 0x20 (desc_idx = 1, past n = 1 CBV range) and sampler from s8 + 0x0.
+    let mut ps_enc = Rdna2Encoder::new();
+    ps_enc.s_load_dwordx8(16, 8, 32);
+    ps_enc.s_load_dwordx4(24, 8, 0);
+    ps_enc.image_sample_lz(4, 0, 16, 24, 0xF);
+    ps_enc.exp(0, 0xF, false, true, [4, 5, 6, 7]);
+    ps_enc.s_endpgm();
+    let ps_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_PS,
+        ALR2_WAVE_32,
+        [1, 1, 1],
+        0,
+        &ps_enc.finish(),
+    );
+
+    let mut gfx_desc = vec![0u8; std::mem::size_of::<D3d12GraphicsPipelineStateDesc>()];
+    unsafe {
+        ptr::write_unaligned(gfx_desc.as_mut_ptr().cast::<u64>(), rs as usize as u64);
+        ptr::write_unaligned(
+            gfx_desc.as_mut_ptr().add(8).cast::<u64>(),
+            vs_blob.as_ptr() as usize as u64,
+        );
+        ptr::write_unaligned(
+            gfx_desc.as_mut_ptr().add(16).cast::<u64>(),
+            vs_blob.len() as u64,
+        );
+        ptr::write_unaligned(
+            gfx_desc.as_mut_ptr().add(24).cast::<u64>(),
+            ps_blob.as_ptr() as usize as u64,
+        );
+        ptr::write_unaligned(
+            gfx_desc.as_mut_ptr().add(32).cast::<u64>(),
+            ps_blob.len() as u64,
+        );
+    }
+    let mut pso_gfx: *mut GuestComObject = ptr::null_mut();
+    let hr = unsafe {
+        d3d12_dev_create_graphics_pso_impl(
+            dev,
+            gfx_desc.as_ptr().cast::<D3d12GraphicsPipelineStateDesc>(),
+            ptr::null(),
+            &mut pso_gfx,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    let base_pso_id = unsafe { (*pso_gfx).id };
+
+    {
+        let mut st = bridge.state.lock().unwrap();
+        let base_spirv = st.psos[&base_pso_id].vs_spirv.clone().unwrap();
+        assert!(st.psos[&base_pso_id].any_is_alr2);
+        assert!(
+            !st.psos[&base_pso_id].alr2_dt_fallbacks.is_empty(),
+            "PS SMEM desc_idx=1 past n=1 range must record an alr2_dt_fallback entry"
+        );
+
+        // 1. Test runtime vb0 stride specialization: stride=24 != inferred 16 -> specializes & caches.
+        let mut active_vb = BTreeMap::new();
+        active_vb.insert(9001u32, (9001u64, 0u64, 0u32));
+        active_vb.clear();
+        active_vb.insert(0u32, (9001u64, 0u64, 24u32));
+        let mut seen_gfx = Vec::new();
+        let mut gfx_out = Vec::new();
+        let mut seen_cmp = Vec::new();
+        let mut cmp_out = Vec::new();
+        let spec_pid = resolve_alr2_vb_stride_pso(
+            &mut st,
+            None,
+            &bridge.recorder,
+            (0x10DE, 0x2803, 1),
+            base_pso_id,
+            &active_vb,
+            &mut seen_gfx,
+            &mut gfx_out,
+            &mut seen_cmp,
+            &mut cmp_out,
+        );
+        assert_ne!(
+            spec_pid, base_pso_id,
+            "stride=24 must specialize a distinct PSO variant from inferred stride=16"
+        );
+        assert_ne!(
+            st.psos[&spec_pid].vs_spirv.as_ref().unwrap(),
+            &base_spirv,
+            "specialized 24-byte-stride SPIR-V must differ from 16-byte-stride base"
+        );
+        // Second lookup with the same (base_pso_id, 24) hits the cache.
+        let spec_pid_2 = resolve_alr2_vb_stride_pso(
+            &mut st,
+            None,
+            &bridge.recorder,
+            (0x10DE, 0x2803, 1),
+            base_pso_id,
+            &active_vb,
+            &mut seen_gfx,
+            &mut gfx_out,
+            &mut seen_cmp,
+            &mut cmp_out,
+        );
+        assert_eq!(spec_pid, spec_pid_2);
+
+        // 2. Test SMEM descriptor-table fallback past declared n=1 CBV range.
+        let cbv_heap_id = 7001u64;
+        let samp_heap_id = 7002u64;
+        let cbv_heap_cpu = 0xDEAD_1000_0000u64;
+        let samp_heap_cpu = 0xDEAD_2000_0000u64;
+        st.descriptor_heaps.insert(
+            cbv_heap_id,
+            DescriptorHeapEntry {
+                kind: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: 4,
+                cpu_start: cbv_heap_cpu,
+                gpu_start: 0x1000_0000,
+            },
+        );
+        st.descriptor_heaps.insert(
+            samp_heap_id,
+            DescriptorHeapEntry {
+                kind: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                num_descriptors: 2,
+                cpu_start: samp_heap_cpu,
+                gpu_start: 0x2000_0000,
+            },
+        );
+        let tex_rid = 8888u64;
+        st.descriptors.insert(
+            cbv_heap_cpu + u64::from(DESCRIPTOR_INCREMENT_SIZE), // desc_idx = 1 (+0x20)
+            D3d12DescriptorEntry::Srv {
+                resource_id: tex_rid,
+                dimension: 4, // Texture2D
+                format: 28,
+                shader_4_component_mapping: 0x1688,
+                most_detailed_mip: 0,
+                mip_levels: 1,
+                first_element: 0,
+                num_elements: 0,
+                struct_stride: 0,
+                first_array_slice: 0,
+                array_size: 1,
+            },
+        );
+        st.descriptors.insert(
+            samp_heap_cpu, // desc_idx = 0 in sampler heap
+            D3d12DescriptorEntry::Sampler {
+                filter: 0x15,
+                address_u: 3,
+                address_v: 3,
+                address_w: 3,
+                mip_lod_bias: 0.0,
+                max_anisotropy: 1,
+                comparison_func: 1,
+                border_color: 0,
+                custom_border_rgba: None,
+                min_lod: 0.0,
+                max_lod: 1000.0,
+            },
+        );
+
+        let mut tables = BTreeMap::new();
+        tables.insert(0u32, cbv_heap_cpu);
+        let mut refs = Vec::new();
+        let bound = build_bound_slots_for_pso(
+            &st,
+            spec_pid,
+            rs_id,
+            &[cbv_heap_id, samp_heap_id],
+            &tables,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some(&active_vb),
+            &mut refs,
+        );
+        assert!(
+            bound.iter().any(|s| matches!(
+                s.payload,
+                D3d12ExecResolvedBinding::TextureSrv {
+                    resource_id: r, ..
+                } if r == tex_rid
+            )),
+            "ALR2 PS SMEM desc_idx=1 past n=1 CBV range must resolve live TextureSrv: {bound:?}"
+        );
+        assert!(
+            bound
+                .iter()
+                .any(|s| matches!(s.payload, D3d12ExecResolvedBinding::Sampler { .. })),
+            "ALR2 PS Sampler must resolve safely from active sampler heap: {bound:?}"
+        );
+        assert!(refs.contains(&tex_rid));
+
+        // 3. Out-of-bounds desc_idx must safely return None (no panic or OOB).
+        assert_eq!(
+            descriptor_table_slot_in_bounds(
+                &st.descriptor_heaps,
+                &[cbv_heap_id],
+                cbv_heap_cpu,
+                999,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            ),
+            None
+        );
+        assert_eq!(
+            descriptor_table_slot_in_bounds(
+                &st.descriptor_heaps,
+                &[cbv_heap_id],
+                cbv_heap_cpu,
+                u32::MAX,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            ),
+            None
+        );
+    }
+
+    unsafe {
+        raw_iunknown_release(pso_gfx as usize);
+        raw_iunknown_release(rs as usize);
+        raw_iunknown_release(dev as usize);
+    }
+    assert_eq!(bridge.leaked_com_object_count(), 0);
+}
