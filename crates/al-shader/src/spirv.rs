@@ -1996,6 +1996,8 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                 IrOp::AbsF32(a)
                 | IrOp::Exp2F32(a)
                 | IrOp::Log2F32(a)
+                | IrOp::SinF32(a)
+                | IrOp::CosF32(a)
                 | IrOp::FloorF32(a)
                 | IrOp::CeilF32(a)
                 | IrOp::TruncF32(a)
@@ -2005,6 +2007,8 @@ pub fn emit_spirv(module: &ShaderModule) -> Result<SpirvCompileResult, AlError> 
                         IrOp::AbsF32(_) => GLSL_STD_450_FABS,
                         IrOp::Exp2F32(_) => GLSL_STD_450_EXP2,
                         IrOp::Log2F32(_) => GLSL_STD_450_LOG2,
+                        IrOp::SinF32(_) => GLSL_STD_450_SIN,
+                        IrOp::CosF32(_) => GLSL_STD_450_COS,
                         IrOp::FloorF32(_) => GLSL_STD_450_FLOOR,
                         IrOp::CeilF32(_) => GLSL_STD_450_CEIL,
                         IrOp::TruncF32(_) => GLSL_STD_450_TRUNC,

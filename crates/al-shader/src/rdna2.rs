@@ -236,6 +236,16 @@ pub enum VectorAluOp {
     VRcpF32,
     VRsqF32,
     VSqrtF32,
+    /// `V_SIN_F32` (VOP1 `0x35` / VOP3 `0x1B5`): `sin(src0 * 2 * pi)`.
+    VSinF32,
+    /// `V_COS_F32` (VOP1 `0x36` / VOP3 `0x1B6`): `cos(src0 * 2 * pi)`.
+    VCosF32,
+    /// `V_DOT2C_F32_F16` (VOP2 `0x02` / VOP3 `0x102`): packed f16x2 dot product accumulating into `vdst`.
+    VDot2cF32F16,
+    /// `V_READFIRSTLANE_B32` (VOP1 `0x02` / VOP3 `0x182`): broadcast first active lane of `src0` to `sdst`.
+    VReadfirstlaneB32,
+    /// `V_AND_OR_B32` (VOP3 `0x371`): `(src0 & src1) | src2`.
+    VAndOrB32,
     /// `V_CVT_PKRTZ_F16_F32`: two f32 -> packed f16x2, round toward zero (low = src0, high = src1).
     VCvtPkrtzF16F32,
     VAddNcU32,
@@ -918,6 +928,7 @@ impl Rdna2Decoder {
         // Spec: AMD RDNA2 (GFX10.3) ISA VOP2 opcode table.
         let op = match op_raw {
             0x01 => VectorAluOp::VCndmaskB32,
+            0x02 => VectorAluOp::VDot2cF32F16,
             0x03 => VectorAluOp::VAddF32,
             0x04 => VectorAluOp::VSubF32,
             0x05 => VectorAluOp::VSubrevF32,
@@ -1038,6 +1049,7 @@ impl Rdna2Decoder {
         let op = match op_raw {
             0x00 => VectorAluOp::VNop,
             0x01 => VectorAluOp::VMovB32,
+            0x02 => VectorAluOp::VReadfirstlaneB32,
             0x05 => VectorAluOp::VCvtF32I32,
             0x06 => VectorAluOp::VCvtF32U32,
             0x07 => VectorAluOp::VCvtU32F32,
@@ -1054,6 +1066,8 @@ impl Rdna2Decoder {
             0x2A => VectorAluOp::VRcpF32,
             0x2E => VectorAluOp::VRsqF32,
             0x33 => VectorAluOp::VSqrtF32,
+            0x35 => VectorAluOp::VSinF32,
+            0x36 => VectorAluOp::VCosF32,
             0x40 => VectorAluOp::VFrexpMantF32,
             other => VectorAluOp::Unknown(0x180 + u16::from(other)),
         };
@@ -1277,6 +1291,7 @@ impl Rdna2Decoder {
 
         let op = match op_raw {
             0x101 => VectorAluOp::VCndmaskB32,
+            0x102 => VectorAluOp::VDot2cF32F16,
             0x103 => VectorAluOp::VAddF32,
             0x104 => VectorAluOp::VSubF32,
             0x105 => VectorAluOp::VSubrevF32,
@@ -1312,6 +1327,7 @@ impl Rdna2Decoder {
             0x14B => VectorAluOp::VFmaF32,
             0x157 => VectorAluOp::VMed3F32,
             0x181 => VectorAluOp::VMovB32,
+            0x182 => VectorAluOp::VReadfirstlaneB32,
             0x185 => VectorAluOp::VCvtF32I32,
             0x186 => VectorAluOp::VCvtF32U32,
             0x187 => VectorAluOp::VCvtU32F32,
@@ -1328,9 +1344,12 @@ impl Rdna2Decoder {
             0x1AA => VectorAluOp::VRcpF32,
             0x1AE => VectorAluOp::VRsqF32,
             0x1B3 => VectorAluOp::VSqrtF32,
+            0x1B5 => VectorAluOp::VSinF32,
+            0x1B6 => VectorAluOp::VCosF32,
             0x1C0 => VectorAluOp::VFrexpMantF32,
             0x346 => VectorAluOp::VLshlAddU32,
             0x362 => VectorAluOp::VLdexpF32,
+            0x371 => VectorAluOp::VAndOrB32,
             other => VectorAluOp::Unknown(other),
         };
         let has_src2 = matches!(
@@ -1342,6 +1361,7 @@ impl Rdna2Decoder {
                 | VectorAluOp::VBfeI32
                 | VectorAluOp::VBfiB32
                 | VectorAluOp::VLshlAddU32
+                | VectorAluOp::VAndOrB32
         );
         let has_src1 = !(0x180..0x200).contains(&op_raw);
         let has_lit =
@@ -2785,6 +2805,87 @@ impl Rdna2Encoder {
         src2: Rdna2Operand,
     ) {
         self.encode_vop3_3src(0x346, vdst, src0, src1, src2);
+    }
+
+    /// Encodes AMD RDNA2 `V_SIN_F32` (`VOP1` opcode `0x35`).
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    pub fn v_sin_f32(&mut self, vdst: u8, src0: Rdna2Operand) {
+        let (s0, lit) = src0.to_src9();
+        self.words
+            .push((0b011_1111 << 25) | (u32::from(vdst) << 17) | (0x35u32 << 9) | u32::from(s0));
+        if let Some(l) = lit {
+            self.words.push(l);
+        }
+    }
+
+    /// Encodes AMD RDNA2 `V_SIN_F32` (`VOP3` opcode `0x1B5`).
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    pub fn v_sin_f32_e64(&mut self, vdst: u8, src0: Rdna2Operand) {
+        self.encode_vop3_3src(
+            0x1B5,
+            vdst,
+            src0,
+            Rdna2Operand::InlineInt(0),
+            Rdna2Operand::InlineInt(0),
+        );
+    }
+
+    /// Encodes AMD RDNA2 `V_COS_F32` (`VOP1` opcode `0x36`).
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    pub fn v_cos_f32(&mut self, vdst: u8, src0: Rdna2Operand) {
+        let (s0, lit) = src0.to_src9();
+        self.words
+            .push((0b011_1111 << 25) | (u32::from(vdst) << 17) | (0x36u32 << 9) | u32::from(s0));
+        if let Some(l) = lit {
+            self.words.push(l);
+        }
+    }
+
+    /// Encodes AMD RDNA2 `V_COS_F32` (`VOP3` opcode `0x1B6`).
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    pub fn v_cos_f32_e64(&mut self, vdst: u8, src0: Rdna2Operand) {
+        self.encode_vop3_3src(
+            0x1B6,
+            vdst,
+            src0,
+            Rdna2Operand::InlineInt(0),
+            Rdna2Operand::InlineInt(0),
+        );
+    }
+
+    /// Encodes AMD RDNA2 `V_DOT2C_F32_F16` (`VOP2` opcode `0x02`).
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    pub fn v_dot2c_f32_f16(&mut self, vdst: u8, src0: Rdna2Operand, vsrc1: u8) {
+        let (s0, lit) = src0.to_src9();
+        self.words.push(
+            (0x02u32 << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | u32::from(s0),
+        );
+        if let Some(l) = lit {
+            self.words.push(l);
+        }
+    }
+
+    /// Encodes AMD RDNA2 `V_READFIRSTLANE_B32` (`VOP1` opcode `0x02`).
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    pub fn v_readfirstlane_b32(&mut self, sdst: u8, src0: Rdna2Operand) {
+        let (s0, lit) = src0.to_src9();
+        self.words
+            .push((0b011_1111 << 25) | (u32::from(sdst) << 17) | (0x02u32 << 9) | u32::from(s0));
+        if let Some(l) = lit {
+            self.words.push(l);
+        }
+    }
+
+    /// Encodes AMD RDNA2 `V_AND_OR_B32` (`VOP3` opcode `0x371`).
+    // Spec: https://gpuopen.com/documentation/amd-isa-documentation/
+    pub fn v_and_or_b32(
+        &mut self,
+        vdst: u8,
+        src0: Rdna2Operand,
+        src1: Rdna2Operand,
+        src2: Rdna2Operand,
+    ) {
+        self.encode_vop3_3src(0x371, vdst, src0, src1, src2);
     }
 
     pub fn v_cmp_e64(&mut self, op: u8, sdst: u8, src0: Rdna2Operand, src1: Rdna2Operand) {

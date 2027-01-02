@@ -180,6 +180,8 @@ pub enum IrOp {
     AbsF32(ValueId),
     Exp2F32(ValueId),
     Log2F32(ValueId),
+    SinF32(ValueId),
+    CosF32(ValueId),
     FloorF32(ValueId),
     CeilF32(ValueId),
     TruncF32(ValueId),
@@ -2460,7 +2462,7 @@ pub fn lift_rdna2_to_ir_with_inputs_and_vs_stride(
                         *src2,
                         state.vcc_cond,
                         &mut state.vgpr_val,
-                        &state.sgpr_val,
+                        &mut state.sgpr_val,
                     )?;
                     if propagates_vs_vidx {
                         if let Some(&(vid, _)) = state.vgpr_val.get(vdst) {
@@ -4531,7 +4533,7 @@ fn lift_vector_alu(
     src2: Option<Rdna2Operand>,
     vcc_cond: Option<ValueId>,
     vgpr_val: &mut BTreeMap<u8, (ValueId, IrType)>,
-    sgpr_val: &BTreeMap<u8, (ValueId, IrType)>,
+    sgpr_val: &mut BTreeMap<u8, (ValueId, IrType)>,
 ) -> Result<(), AlError> {
     match op {
         VectorAluOp::VNop => {}
@@ -4982,6 +4984,135 @@ fn lift_vector_alu(
             let f = resolve_operand_f32(module, entry, src0, vgpr_val, sgpr_val);
             let r = module.push_op(entry, IrType::F32, IrOp::SqrtF32(f), StageTag::Shared);
             vgpr_val.insert(vdst, (r, IrType::F32));
+        }
+        VectorAluOp::VSinF32 => {
+            // AMD GFX10.3 V_SIN_F32 takes turns: sin(src0 * 2 * pi).
+            let turns = resolve_operand_f32(module, entry, src0, vgpr_val, sgpr_val);
+            let tau = module.push_op(
+                entry,
+                IrType::F32,
+                IrOp::ConstF32(std::f32::consts::TAU),
+                StageTag::Shared,
+            );
+            let rad = module.push_op(
+                entry,
+                IrType::F32,
+                IrOp::MulF32(turns, tau),
+                StageTag::Shared,
+            );
+            let r = module.push_op(entry, IrType::F32, IrOp::SinF32(rad), StageTag::Shared);
+            vgpr_val.insert(vdst, (r, IrType::F32));
+        }
+        VectorAluOp::VCosF32 => {
+            // AMD GFX10.3 V_COS_F32 takes turns: cos(src0 * 2 * pi).
+            let turns = resolve_operand_f32(module, entry, src0, vgpr_val, sgpr_val);
+            let tau = module.push_op(
+                entry,
+                IrType::F32,
+                IrOp::ConstF32(std::f32::consts::TAU),
+                StageTag::Shared,
+            );
+            let rad = module.push_op(
+                entry,
+                IrType::F32,
+                IrOp::MulF32(turns, tau),
+                StageTag::Shared,
+            );
+            let r = module.push_op(entry, IrType::F32, IrOp::CosF32(rad), StageTag::Shared);
+            vgpr_val.insert(vdst, (r, IrType::F32));
+        }
+        VectorAluOp::VDot2cF32F16 => {
+            // AMD GFX10.3 V_DOT2C_F32_F16: vdst = s0.f16[0]*s1.f16[0] + s0.f16[1]*s1.f16[1] + vdst.
+            let s0_u = resolve_operand_u32(module, entry, src0, vgpr_val, sgpr_val);
+            let s1_u = resolve_operand_u32(
+                module,
+                entry,
+                src1.unwrap_or(Rdna2Operand::InlineInt(0)),
+                vgpr_val,
+                sgpr_val,
+            );
+            let acc = resolve_vgpr_f32(module, entry, vdst, vgpr_val);
+            let a = module.push_op(
+                entry,
+                IrType::Vec2F32,
+                IrOp::UnpackHalf2x16(s0_u),
+                StageTag::Shared,
+            );
+            let b = module.push_op(
+                entry,
+                IrType::Vec2F32,
+                IrOp::UnpackHalf2x16(s1_u),
+                StageTag::Shared,
+            );
+            let a0 = module.push_op(
+                entry,
+                IrType::F32,
+                IrOp::ExtractVecF32 { vec: a, index: 0 },
+                StageTag::Shared,
+            );
+            let a1 = module.push_op(
+                entry,
+                IrType::F32,
+                IrOp::ExtractVecF32 { vec: a, index: 1 },
+                StageTag::Shared,
+            );
+            let b0 = module.push_op(
+                entry,
+                IrType::F32,
+                IrOp::ExtractVecF32 { vec: b, index: 0 },
+                StageTag::Shared,
+            );
+            let b1 = module.push_op(
+                entry,
+                IrType::F32,
+                IrOp::ExtractVecF32 { vec: b, index: 1 },
+                StageTag::Shared,
+            );
+            let p0 = module.push_op(
+                entry,
+                IrType::F32,
+                IrOp::FmaF32(a0, b0, acc),
+                StageTag::Shared,
+            );
+            let r = module.push_op(
+                entry,
+                IrType::F32,
+                IrOp::FmaF32(a1, b1, p0),
+                StageTag::Shared,
+            );
+            vgpr_val.insert(vdst, (r, IrType::F32));
+        }
+        VectorAluOp::VReadfirstlaneB32 => {
+            // AMD GFX10.3 V_READFIRSTLANE_B32: broadcast first active lane of src0 to scalar sdst.
+            let (val, ty) = resolve_operand_any(module, entry, src0, vgpr_val, sgpr_val);
+            let r = module.push_op(
+                entry,
+                ty,
+                IrOp::SubgroupBroadcastFirst { val },
+                StageTag::Shared,
+            );
+            sgpr_val.insert(vdst & 0x7F, (r, ty));
+        }
+        VectorAluOp::VAndOrB32 => {
+            // AMD GFX10.3 V_AND_OR_B32: (src0 & src1) | src2.
+            let a = resolve_operand_u32(module, entry, src0, vgpr_val, sgpr_val);
+            let b = resolve_operand_u32(
+                module,
+                entry,
+                src1.unwrap_or(Rdna2Operand::InlineInt(0)),
+                vgpr_val,
+                sgpr_val,
+            );
+            let c = resolve_operand_u32(
+                module,
+                entry,
+                src2.unwrap_or(Rdna2Operand::InlineInt(0)),
+                vgpr_val,
+                sgpr_val,
+            );
+            let and_v = module.push_op(entry, IrType::U32, IrOp::AndU32(a, b), StageTag::Shared);
+            let r = module.push_op(entry, IrType::U32, IrOp::OrU32(and_v, c), StageTag::Shared);
+            vgpr_val.insert(vdst, (r, IrType::U32));
         }
         VectorAluOp::VCvtPkrtzF16F32 => {
             let a = resolve_operand_f32(module, entry, src0, vgpr_val, sgpr_val);
@@ -7852,6 +7983,153 @@ mod tests {
             "expected alr2_dt_s8_i1_b28 binding, got {:?}",
             ir.bindings
         );
+
+        crate::passes::structurize_cfg(&mut ir).expect("structurize");
+        let spv = crate::spirv::emit_spirv(&ir).expect("emit SPIR-V");
+        crate::spirv::validate_spirv(&spv.words).expect("SPIR-V validates");
+    }
+
+    #[test]
+    fn rdna2_v_cos_and_v_sin_vop1_and_vop3_lift_with_tau_scale_and_validate() {
+        let mut enc = Rdna2Encoder::new();
+        // VOP1 V_COS_F32 (0x36) and VOP3 V_COS_F32 (0x1B6), plus VOP1/VOP3 V_SIN_F32 (0x35 / 0x1B5)
+        enc.v_mov_b32(0, Rdna2Operand::InlineFloatBits(0.25f32.to_bits()));
+        enc.v_cos_f32(1, Rdna2Operand::Vgpr(0));
+        enc.v_cos_f32_e64(2, Rdna2Operand::Vgpr(0));
+        enc.v_sin_f32(3, Rdna2Operand::Vgpr(0));
+        enc.v_sin_f32_e64(4, Rdna2Operand::Vgpr(0));
+        enc.v_add_f32(1, Rdna2Operand::Vgpr(1), 2);
+        enc.v_add_f32(3, Rdna2Operand::Vgpr(3), 4);
+        enc.v_add_f32(0, Rdna2Operand::Vgpr(1), 3);
+        enc.buffer_store_dword(0, 0, 0, 0);
+        enc.s_endpgm();
+
+        let words = enc.finish();
+        let insns = Rdna2Decoder::decode(&words).expect("decode RDNA2 trig shader");
+        let ops: Vec<VectorAluOp> = insns
+            .iter()
+            .filter_map(|i| match i.kind {
+                Rdna2InsnKind::VectorAlu { op, .. } => Some(op),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ops.iter().filter(|&&o| o == VectorAluOp::VCosF32).count(),
+            2,
+            "expected VOP1 + VOP3 V_COS_F32 decoded, got {ops:?}"
+        );
+        assert_eq!(
+            ops.iter().filter(|&&o| o == VectorAluOp::VSinF32).count(),
+            2,
+            "expected VOP1 + VOP3 V_SIN_F32 decoded, got {ops:?}"
+        );
+
+        let bindings = vec![BindingDesc {
+            set: 0,
+            binding: 0,
+            kind: BindingKind::StorageBufferF32 { readonly: false },
+            name: "out_buf".to_owned(),
+        }];
+        let mut ir = lift_rdna2_to_ir(
+            "cs_trig",
+            ShaderStage::Compute,
+            [64, 1, 1],
+            bindings,
+            &insns,
+        )
+        .expect("lift RDNA2 trig shader");
+
+        let ir_ops: Vec<&IrOp> = ir
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter().map(|i| &i.op))
+            .collect();
+        assert_eq!(
+            ir_ops
+                .iter()
+                .filter(|o| matches!(o, IrOp::CosF32(_)))
+                .count(),
+            2
+        );
+        assert_eq!(
+            ir_ops
+                .iter()
+                .filter(|o| matches!(o, IrOp::SinF32(_)))
+                .count(),
+            2
+        );
+        assert!(
+            ir_ops.iter().any(
+                |o| matches!(o, IrOp::ConstF32(v) if (*v - std::f32::consts::TAU).abs() < 1e-6)
+            ),
+            "expected TAU (2*pi) turns-to-radians scale constant"
+        );
+
+        crate::passes::structurize_cfg(&mut ir).expect("structurize");
+        let spv = crate::spirv::emit_spirv(&ir).expect("emit SPIR-V");
+        crate::spirv::validate_spirv(&spv.words).expect("SPIR-V validates");
+    }
+
+    #[test]
+    fn rdna2_v_dot2c_readfirstlane_and_and_or_lift_and_validate() {
+        let mut enc = Rdna2Encoder::new();
+        // VOP2 V_DOT2C_F32_F16 (0x02): v2 += dot2(v0.f16x2, v1.f16x2)
+        enc.v_mov_b32(0, Rdna2Operand::Literal32(0x3C00_3C00)); // (1.0h, 1.0h)
+        enc.v_mov_b32(1, Rdna2Operand::Literal32(0x4000_3C00)); // (1.0h, 2.0h)
+        enc.v_mov_b32(2, Rdna2Operand::InlineFloatBits(0.5f32.to_bits()));
+        enc.v_dot2c_f32_f16(2, Rdna2Operand::Vgpr(0), 1);
+        // VOP1 V_READFIRSTLANE_B32 (0x02): s4 = first_active_lane(v2)
+        enc.v_readfirstlane_b32(4, Rdna2Operand::Vgpr(2));
+        // VOP3 V_AND_OR_B32 (0x371): v3 = (v0 & 0xFFFF) | s4
+        enc.v_and_or_b32(
+            3,
+            Rdna2Operand::Vgpr(0),
+            Rdna2Operand::Literal32(0x0000_FFFF),
+            Rdna2Operand::Sgpr(4),
+        );
+        enc.exp(0, 0xF, true, false, [2, 3, 2, 3]);
+        enc.s_endpgm();
+
+        let words = enc.finish();
+        let insns =
+            Rdna2Decoder::decode(&words).expect("decode PS with dot2c/readfirstlane/and_or");
+        let ops: Vec<VectorAluOp> = insns
+            .iter()
+            .filter_map(|i| match i.kind {
+                Rdna2InsnKind::VectorAlu { op, .. } => Some(op),
+                _ => None,
+            })
+            .collect();
+        assert!(ops.contains(&VectorAluOp::VDot2cF32F16), "ops={ops:?}");
+        assert!(ops.contains(&VectorAluOp::VReadfirstlaneB32), "ops={ops:?}");
+        assert!(ops.contains(&VectorAluOp::VAndOrB32), "ops={ops:?}");
+
+        let mut ir = lift_rdna2_to_ir(
+            "ps_dot2c_readfirstlane",
+            ShaderStage::Fragment,
+            [1, 1, 1],
+            Vec::new(),
+            &insns,
+        )
+        .expect("lift PS");
+
+        let ir_ops: Vec<&IrOp> = ir
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter().map(|i| &i.op))
+            .collect();
+        assert!(
+            ir_ops
+                .iter()
+                .filter(|o| matches!(o, IrOp::UnpackHalf2x16(_)))
+                .count()
+                >= 2
+        );
+        assert!(ir_ops
+            .iter()
+            .any(|o| matches!(o, IrOp::SubgroupBroadcastFirst { .. })));
+        assert!(ir_ops.iter().any(|o| matches!(o, IrOp::AndU32(_, _))));
+        assert!(ir_ops.iter().any(|o| matches!(o, IrOp::OrU32(_, _))));
 
         crate::passes::structurize_cfg(&mut ir).expect("structurize");
         let spv = crate::spirv::emit_spirv(&ir).expect("emit SPIR-V");
