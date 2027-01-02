@@ -3396,3 +3396,168 @@ fn entry979_persistent_mapped_default_buffer_uploads_dirty_writes_without_unmap(
     }
     assert_eq!(bridge.leaked_com_object_count(), 0);
 }
+
+#[test]
+fn entry980_alr2_cs_uav_binding_resolves_through_srv_declared_range() {
+    let bridge = make_alr2_test_bridge();
+    let dev = bridge.alloc_com(ComObjectKind::D3d12Device, 1);
+    let rs = bridge.alloc_com(ComObjectKind::D3d12RootSignature, 1);
+    let rs_id = unsafe { (*rs).id };
+    let uav_rid = 9803u64;
+    let srv_rid = 9804u64;
+    let table_base = 0x1000_0000u64;
+    let slot1_handle = table_base + u64::from(DESCRIPTOR_INCREMENT_SIZE);
+
+    {
+        let mut st = bridge.state.lock().unwrap();
+        // Root signature declares descriptor table slot #1 (`reg=240, space=1`) as `range_type=0` (SRV).
+        st.parsed_root_sigs.insert(
+            rs_id,
+            ParsedRootSignature {
+                params: vec![ParsedRootParam::DescriptorTable {
+                    ranges: vec![ParsedDescriptorRange {
+                        range_type: 0, // SRV
+                        num_descriptors: 1,
+                        base_shader_reg: 240,
+                        reg_space: 1,
+                        offset_in_table: 1,
+                    }],
+                    visibility: 0,
+                }],
+                static_samplers: Vec::new(),
+            },
+        );
+    }
+
+    let mut cs_enc = Rdna2Encoder::new();
+    cs_enc.s_endpgm();
+    let cs_blob = encode_alr2_blob(
+        ALR2_VERSION,
+        ALR2_STAGE_CS,
+        ALR2_WAVE_64,
+        [8, 8, 1],
+        0,
+        &cs_enc.finish(),
+    );
+    let mut desc_cs = [0u64; 7];
+    desc_cs[0] = rs as usize as u64;
+    desc_cs[1] = cs_blob.as_ptr() as usize as u64;
+    desc_cs[2] = cs_blob.len() as u64;
+    let mut pso_cs: *mut GuestComObject = ptr::null_mut();
+    let hr_cs = unsafe {
+        d3d12_dev_create_compute_pso_impl(
+            dev,
+            desc_cs.as_ptr().cast::<c_void>(),
+            ptr::null(),
+            &mut pso_cs,
+        )
+    };
+    assert_eq!(hr_cs, S_OK);
+    assert!(!pso_cs.is_null());
+    let pso_id = unsafe { (*pso_cs).id };
+
+    {
+        let mut st = bridge.state.lock().unwrap();
+        // Configure the ALR2 compute PSO to ask for `sb.kind == 4` (StorageBuffer UAV)
+        // at `reg=240, space=1, spirv_binding=256`.
+        let pso = st.psos.get_mut(&pso_id).expect("ALR2 compute PSO");
+        assert!(pso.any_is_alr2);
+        pso.bindings = vec![D3d12ExecShaderBindingSpec {
+            spirv_binding: 256,
+            kind: 4, // StorageBuffer UAV
+            register: 240,
+            space: 1,
+        }];
+        // Slot #1 holds a live replayed UAV descriptor.
+        st.descriptors.insert(
+            slot1_handle,
+            D3d12DescriptorEntry::Uav {
+                resource_id: uav_rid,
+                dimension: 1,
+                format: 0,
+                first_element: 4,
+                num_elements: 64,
+                struct_stride: 16,
+                counter_resource_id: None,
+                counter_offset: 0,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+            },
+        );
+
+        let mut tables = BTreeMap::new();
+        tables.insert(0u32, table_base);
+        let mut refs = Vec::new();
+        let bound = build_bound_slots_for_pso(
+            &st,
+            pso_id,
+            rs_id,
+            &[],
+            &tables,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            &mut refs,
+        );
+        assert_eq!(bound.len(), 1);
+        assert_eq!(bound[0].spirv_binding, 256);
+        assert_eq!(bound[0].kind, 4);
+        assert!(
+            matches!(
+                bound[0].payload,
+                D3d12ExecResolvedBinding::StorageBuffer {
+                    resource_id,
+                    offset: 64,
+                    size: 1024,
+                } if resource_id == uav_rid
+            ),
+            "ALR2 CS UAV binding=256 must promote to LIVE through SRV-declared descriptor-table range: {:?}",
+            bound[0].payload
+        );
+        assert_eq!(refs, vec![uav_rid]);
+
+        // If slot #1 holds an SRV descriptor instead of a UAV descriptor, `sb.kind == 4`
+        // must NOT falsely bind the SRV descriptor.
+        st.descriptors.insert(
+            slot1_handle,
+            D3d12DescriptorEntry::Srv {
+                resource_id: srv_rid,
+                dimension: 1,
+                format: 0,
+                shader_4_component_mapping: 0x1688,
+                first_element: 0,
+                num_elements: 16,
+                struct_stride: 16,
+                most_detailed_mip: 0,
+                mip_levels: 1,
+                first_array_slice: 0,
+                array_size: 1,
+            },
+        );
+        let mut refs_srv = Vec::new();
+        let bound_srv = build_bound_slots_for_pso(
+            &st,
+            pso_id,
+            rs_id,
+            &[],
+            &tables,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            &mut refs_srv,
+        );
+        assert!(
+            bound_srv.is_empty(),
+            "ALR2 CS UAV binding must not falsely bind an SRV descriptor: {bound_srv:?}"
+        );
+        assert!(refs_srv.is_empty());
+    }
+
+    unsafe {
+        raw_iunknown_release(pso_cs as usize);
+        raw_iunknown_release(rs as usize);
+        raw_iunknown_release(dev as usize);
+    }
+    assert_eq!(bridge.leaked_com_object_count(), 0);
+}

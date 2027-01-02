@@ -6351,6 +6351,52 @@ fn build_bound_slots_for_bindings(
                         _ => {}
                     }
                 }
+                // For `"ALR2"` shaders, a compute/graphics descriptor-table range declared as
+                // `range_type == 0` (`SRV`) in the root signature can carry a live replayed `UAV`
+                // descriptor for a `sb.kind == 4` (`StorageBuffer` UAV) binding. Only fall back
+                // here after exact `UAV` (`range_type == 1`) range matching fails, and only when
+                // `resolve_descriptor_entry_for_kind` accepts the live descriptor entry.
+                if resolved.is_none() && any_is_alr2 && sb.kind == 4 {
+                    'alr2_uav_in_srv_range: for (pi, param) in rs.params.iter().enumerate() {
+                        let ParsedRootParam::DescriptorTable { visibility, ranges } = param else {
+                            continue;
+                        };
+                        if !matches_vis(*visibility) {
+                            continue;
+                        }
+                        let pidx = pi as u32;
+                        let Some(&table_cpu_base) = tables.get(&pidx) else {
+                            continue;
+                        };
+                        for range in ranges {
+                            if range.range_type == 0
+                                && range.reg_space == sb.space
+                                && sb.register >= range.base_shader_reg
+                                && u64::from(sb.register - range.base_shader_reg)
+                                    < u64::from(range.num_descriptors.max(1))
+                            {
+                                let slot_idx = range
+                                    .offset_in_table
+                                    .saturating_add(sb.register - range.base_shader_reg);
+                                let handle = table_cpu_base.saturating_add(
+                                    u64::from(slot_idx) * u64::from(DESCRIPTOR_INCREMENT_SIZE),
+                                );
+                                if let Some(entry) = st.descriptors.get(&handle) {
+                                    if let Some(bound) = resolve_descriptor_entry_for_kind(
+                                        sb.kind,
+                                        entry,
+                                        vs_is_alr2,
+                                        any_is_alr2,
+                                        referenced_ids,
+                                    ) {
+                                        resolved = Some(bound);
+                                        break 'alr2_uav_in_srv_range;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 

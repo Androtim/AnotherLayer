@@ -93,8 +93,60 @@ fn checked_sub_ref(ref_count: &AtomicU32) -> Option<u32> {
     }
 }
 
+#[inline]
+fn checked_inc_live_ref(ref_count: &AtomicU32) -> Option<u32> {
+    let mut cur = ref_count.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return None;
+        }
+        let next = cur.saturating_add(1);
+        match ref_count.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(next),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 /// `GameInputKind::GameInputKindGamepad` (`0x00040000`).
 pub const GAMEINPUT_KIND_GAMEPAD: u32 = 0x0004_0000;
+
+/// `GAMEINPUT_E_READING_NOT_FOUND` (`0x838A0001`) from `GameInput.h`.
+pub const GAMEINPUT_E_READING_NOT_FOUND: i32 = 0x838A_0001u32 as i32;
+
+/// `GameInputDeviceStatus::GameInputDeviceNoStatus` (`0`).
+pub const GAMEINPUT_DEVICE_NO_STATUS: u32 = 0x0000_0000;
+
+/// `GameInputDeviceStatus::GameInputDeviceConnected` (`1`).
+pub const GAMEINPUT_DEVICE_CONNECTED: u32 = 0x0000_0001;
+
+/// `GameInputEnumerationKind` values matching `GameInput.h`.
+pub const GAMEINPUT_NO_ENUMERATION: u32 = 0;
+pub const GAMEINPUT_ASYNC_ENUMERATION: u32 = 1;
+pub const GAMEINPUT_BLOCKING_ENUMERATION: u32 = 2;
+
+/// `GameInputDeviceFamily::GameInputFamilyVirtual` (`2`).
+pub const GAMEINPUT_FAMILY_VIRTUAL: u32 = 2;
+
+/// Win32 virtual-key constants used by the focused keyboard-to-gamepad fallback.
+pub const VK_BACK: u16 = 0x08;
+pub const VK_TAB: u16 = 0x09;
+pub const VK_RETURN: u16 = 0x0D;
+pub const VK_ESCAPE: u16 = 0x1B;
+pub const VK_SPACE: u16 = 0x20;
+pub const VK_LEFT: u16 = 0x25;
+pub const VK_UP: u16 = 0x26;
+pub const VK_RIGHT: u16 = 0x27;
+pub const VK_DOWN: u16 = 0x28;
+pub const VK_A: u16 = 0x41;
+pub const VK_D: u16 = 0x44;
+pub const VK_E: u16 = 0x45;
+pub const VK_M: u16 = 0x4D;
+pub const VK_Q: u16 = 0x51;
+pub const VK_S: u16 = 0x53;
+pub const VK_W: u16 = 0x57;
+pub const VK_X: u16 = 0x58;
+pub const VK_Y: u16 = 0x59;
 
 /// Microsoft `GameInputGamepadButtons` flags matching `GameInput.h`.
 pub const GAMEINPUT_GAMEPAD_MENU: u32 = 0x0000_0001;
@@ -176,6 +228,238 @@ pub struct GameInputGamepadState {
     pub right_thumbstick_y: f32,
 }
 
+/// Binary ABI layout for `GameInputUsage` (4 bytes) matching `GameInput.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GameInputUsage {
+    pub page: u16,
+    pub id: u16,
+}
+
+/// Binary ABI layout for `GameInputVersion` (8 bytes) matching `GameInput.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GameInputVersion {
+    pub major: u16,
+    pub minor: u16,
+    pub build: u16,
+    pub revision: u16,
+}
+
+/// Binary ABI layout for `GameInputString` (16 bytes on x64) matching `GameInput.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GameInputString {
+    pub size_in_bytes: u32,
+    pub code_point_count: u32,
+    pub data: *const u8,
+}
+
+/// Binary ABI layout for `GameInputGamepadInfo` (76 bytes) matching `GameInput.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GameInputGamepadInfo {
+    pub supported_buttons: u32,
+    pub menu_button_label: u32,
+    pub view_button_label: u32,
+    pub a_button_label: u32,
+    pub b_button_label: u32,
+    pub x_button_label: u32,
+    pub y_button_label: u32,
+    pub dpad_up_label: u32,
+    pub dpad_down_label: u32,
+    pub dpad_left_label: u32,
+    pub dpad_right_label: u32,
+    pub left_shoulder_label: u32,
+    pub right_shoulder_label: u32,
+    pub left_thumbstick_button_label: u32,
+    pub right_thumbstick_button_label: u32,
+    pub paddle_left_1_label: u32,
+    pub paddle_left_2_label: u32,
+    pub paddle_right_1_label: u32,
+    pub paddle_right_2_label: u32,
+}
+
+/// Binary ABI layout for `GameInputBatteryState` (16 bytes) matching `GameInput.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GameInputBatteryState {
+    pub charge_rate: f32,
+    pub max_charge_rate: f32,
+    pub remaining_capacity: f32,
+    pub full_charge_capacity: f32,
+    pub status: u32,
+}
+
+/// Binary ABI layout for `GameInputDeviceInfo` (v0, 320 bytes on x64) matching `GameInput.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GameInputDeviceInfo {
+    pub info_size: u32,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub revision_number: u16,
+    pub interface_number: u8,
+    pub collection_number: u8,
+    pub usage: GameInputUsage,
+    pub hardware_version: GameInputVersion,
+    pub firmware_version: GameInputVersion,
+    pub device_id: [u8; 32],
+    pub device_root_id: [u8; 32],
+    pub device_family: u32,
+    pub capabilities: u32,
+    pub supported_input: u32,
+    pub supported_rumble_motors: u32,
+    pub input_report_count: u32,
+    pub output_report_count: u32,
+    pub feature_report_count: u32,
+    pub controller_axis_count: u32,
+    pub controller_button_count: u32,
+    pub controller_switch_count: u32,
+    pub touch_point_count: u32,
+    pub touch_sensor_count: u32,
+    pub force_feedback_motor_count: u32,
+    pub haptic_feedback_motor_count: u32,
+    pub device_string_count: u32,
+    pub device_descriptor_size: u32,
+    pub input_report_info: *const c_void,
+    pub output_report_info: *const c_void,
+    pub feature_report_info: *const c_void,
+    pub controller_axis_info: *const c_void,
+    pub controller_button_info: *const c_void,
+    pub controller_switch_info: *const c_void,
+    pub keyboard_info: *const c_void,
+    pub mouse_info: *const c_void,
+    pub touch_sensor_info: *const c_void,
+    pub motion_info: *const c_void,
+    pub arcade_stick_info: *const c_void,
+    pub flight_stick_info: *const c_void,
+    pub gamepad_info: *const GameInputGamepadInfo,
+    pub racing_wheel_info: *const c_void,
+    pub ui_navigation_info: *const c_void,
+    pub force_feedback_motor_info: *const c_void,
+    pub haptic_feedback_motor_info: *const c_void,
+    pub display_name: *const GameInputString,
+    pub device_strings: *const GameInputString,
+    pub device_descriptor_data: *const c_void,
+}
+
+struct SyncGameInputString(GameInputString);
+unsafe impl Sync for SyncGameInputString {}
+
+struct SyncGameInputDeviceInfo(GameInputDeviceInfo);
+unsafe impl Sync for SyncGameInputDeviceInfo {}
+
+static VIRTUAL_GAMEPAD_NAME_BYTES: &[u8] = b"Virtual Gamepad\0";
+static VIRTUAL_GAMEPAD_DISPLAY_NAME: SyncGameInputString = SyncGameInputString(GameInputString {
+    size_in_bytes: 15,
+    code_point_count: 15,
+    data: VIRTUAL_GAMEPAD_NAME_BYTES.as_ptr(),
+});
+static VIRTUAL_GAMEPAD_INFO: GameInputGamepadInfo = GameInputGamepadInfo {
+    supported_buttons: GAMEINPUT_GAMEPAD_MENU
+        | GAMEINPUT_GAMEPAD_VIEW
+        | GAMEINPUT_GAMEPAD_A
+        | GAMEINPUT_GAMEPAD_B
+        | GAMEINPUT_GAMEPAD_X
+        | GAMEINPUT_GAMEPAD_Y
+        | GAMEINPUT_GAMEPAD_DPAD_UP
+        | GAMEINPUT_GAMEPAD_DPAD_DOWN
+        | GAMEINPUT_GAMEPAD_DPAD_LEFT
+        | GAMEINPUT_GAMEPAD_DPAD_RIGHT
+        | GAMEINPUT_GAMEPAD_LEFT_SHOULDER
+        | GAMEINPUT_GAMEPAD_RIGHT_SHOULDER
+        | GAMEINPUT_GAMEPAD_LEFT_THUMBSTICK
+        | GAMEINPUT_GAMEPAD_RIGHT_THUMBSTICK,
+    menu_button_label: 0,
+    view_button_label: 0,
+    a_button_label: 0,
+    b_button_label: 0,
+    x_button_label: 0,
+    y_button_label: 0,
+    dpad_up_label: 0,
+    dpad_down_label: 0,
+    dpad_left_label: 0,
+    dpad_right_label: 0,
+    left_shoulder_label: 0,
+    right_shoulder_label: 0,
+    left_thumbstick_button_label: 0,
+    right_thumbstick_button_label: 0,
+    paddle_left_1_label: 0,
+    paddle_left_2_label: 0,
+    paddle_right_1_label: 0,
+    paddle_right_2_label: 0,
+};
+
+const VIRTUAL_GAMEPAD_LOCAL_ID: [u8; 32] = [
+    0x41, 0x4C, 0x56, 0x47, 0x41, 0x4D, 0x45, 0x50, 0x41, 0x44, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0, 0x01,
+];
+
+static VIRTUAL_GAMEPAD_DEVICE_INFO: SyncGameInputDeviceInfo =
+    SyncGameInputDeviceInfo(GameInputDeviceInfo {
+        info_size: std::mem::size_of::<GameInputDeviceInfo>() as u32,
+        vendor_id: 0x045E,
+        product_id: 0x02FF,
+        revision_number: 0x0100,
+        interface_number: 0,
+        collection_number: 0,
+        usage: GameInputUsage {
+            page: 0x0001,
+            id: 0x0005,
+        },
+        hardware_version: GameInputVersion {
+            major: 1,
+            minor: 0,
+            build: 0,
+            revision: 0,
+        },
+        firmware_version: GameInputVersion {
+            major: 1,
+            minor: 0,
+            build: 0,
+            revision: 0,
+        },
+        device_id: VIRTUAL_GAMEPAD_LOCAL_ID,
+        device_root_id: VIRTUAL_GAMEPAD_LOCAL_ID,
+        device_family: GAMEINPUT_FAMILY_VIRTUAL,
+        capabilities: 0,
+        supported_input: GAMEINPUT_KIND_GAMEPAD,
+        supported_rumble_motors: 0x0000_0003,
+        input_report_count: 0,
+        output_report_count: 0,
+        feature_report_count: 0,
+        controller_axis_count: 6,
+        controller_button_count: 14,
+        controller_switch_count: 0,
+        touch_point_count: 0,
+        touch_sensor_count: 0,
+        force_feedback_motor_count: 0,
+        haptic_feedback_motor_count: 0,
+        device_string_count: 0,
+        device_descriptor_size: 0,
+        input_report_info: ptr::null(),
+        output_report_info: ptr::null(),
+        feature_report_info: ptr::null(),
+        controller_axis_info: ptr::null(),
+        controller_button_info: ptr::null(),
+        controller_switch_info: ptr::null(),
+        keyboard_info: ptr::null(),
+        mouse_info: ptr::null(),
+        touch_sensor_info: ptr::null(),
+        motion_info: ptr::null(),
+        arcade_stick_info: ptr::null(),
+        flight_stick_info: ptr::null(),
+        gamepad_info: &VIRTUAL_GAMEPAD_INFO,
+        racing_wheel_info: ptr::null(),
+        ui_navigation_info: ptr::null(),
+        force_feedback_motor_info: ptr::null(),
+        haptic_feedback_motor_info: ptr::null(),
+        display_name: &VIRTUAL_GAMEPAD_DISPLAY_NAME.0,
+        device_strings: ptr::null(),
+        device_descriptor_data: ptr::null(),
+    });
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioInputComKind {
     XAudio2Engine,
@@ -183,6 +467,7 @@ pub enum AudioInputComKind {
     XAudio2SourceVoice,
     GameInput,
     GameInputReading,
+    GameInputDevice,
 }
 
 /// Live Win64 COM instance allocated by [`AudioInputComBridge`].
@@ -304,6 +589,14 @@ struct ReadingEntry {
     gamepad_state: GameInputGamepadState,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DeviceCallbackEntry {
+    stopped: bool,
+}
+
+#[cfg(test)]
+type TestKeyboardProbe = (bool, Box<dyn Fn(u16) -> bool + Send + Sync>);
+
 struct BridgeState {
     next_id: u64,
     xaudio2_instances: BTreeMap<u64, ()>,
@@ -311,6 +604,9 @@ struct BridgeState {
     source_voices: BTreeMap<u64, SourceVoiceState>,
     game_inputs: BTreeMap<u64, ()>,
     readings: BTreeMap<u64, ReadingEntry>,
+    device_callbacks: BTreeMap<u64, DeviceCallbackEntry>,
+    virtual_gamepad_device_ptr: Option<usize>,
+    fallback_packet_number: u32,
     mixer: AudioMixerEngine,
     engine_started: bool,
     xaudio2_instances_created: u64,
@@ -334,6 +630,9 @@ pub struct AudioInputComBridge {
     live_com_objects: AtomicU64,
     total_com_created: AtomicU64,
     total_com_released: AtomicU64,
+    keyboard_fallback_enabled: bool,
+    #[cfg(test)]
+    test_keyboard_probe: Mutex<Option<TestKeyboardProbe>>,
     #[cfg(all(windows, target_arch = "x86_64"))]
     xinput_poller: Option<Win32XInputPoller>,
     #[cfg(target_os = "linux")]
@@ -408,6 +707,9 @@ impl AudioInputComBridge {
                 source_voices: BTreeMap::new(),
                 game_inputs: BTreeMap::new(),
                 readings: BTreeMap::new(),
+                device_callbacks: BTreeMap::new(),
+                virtual_gamepad_device_ptr: None,
+                fallback_packet_number: 0,
                 mixer: AudioMixerEngine::new(32_768),
                 engine_started: false,
                 xaudio2_instances_created: 0,
@@ -426,6 +728,9 @@ impl AudioInputComBridge {
             live_com_objects: AtomicU64::new(0),
             total_com_created: AtomicU64::new(0),
             total_com_released: AtomicU64::new(0),
+            keyboard_fallback_enabled: poll_hardware,
+            #[cfg(test)]
+            test_keyboard_probe: Mutex::new(None),
             #[cfg(all(windows, target_arch = "x86_64"))]
             xinput_poller,
             #[cfg(target_os = "linux")]
@@ -567,6 +872,7 @@ impl AudioInputComBridge {
             AudioInputComKind::XAudio2SourceVoice => VTBL_SOURCE_VOICE.0.as_ptr(),
             AudioInputComKind::GameInput => VTBL_GAME_INPUT.0.as_ptr(),
             AudioInputComKind::GameInputReading => VTBL_GAME_INPUT_READING.0.as_ptr(),
+            AudioInputComKind::GameInputDevice => VTBL_GAME_INPUT_DEVICE.0.as_ptr(),
         };
         let obj = Box::new(AudioInputComObject {
             lp_vtbl: vtbl,
@@ -640,6 +946,11 @@ impl AudioInputComBridge {
             }
             AudioInputComKind::GameInputReading => {
                 g.readings.remove(&id);
+            }
+            AudioInputComKind::GameInputDevice => {
+                if g.virtual_gamepad_device_ptr == Some(addr) {
+                    g.virtual_gamepad_device_ptr = None;
+                }
             }
         }
     }
@@ -1195,7 +1506,114 @@ impl AudioInputComBridge {
         ts.max(1)
     }
 
-    /// Captures a new `IGameInputReading` handle from the current [`InputRuntime`] slot.
+    /// Acquires (or `AddRef`s) the singleton virtual `IGameInputDevice` COM object for this bridge.
+    ///
+    /// While at least one caller holds a reference, repeated calls return the exact same pointer
+    /// identity so apps comparing `reading->GetDevice()` against `RegisterDeviceCallback` match.
+    pub fn acquire_virtual_gamepad_device_com(&self) -> *mut AudioInputComObject {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(addr) = g.virtual_gamepad_device_ptr {
+            let raw = addr as *mut AudioInputComObject;
+            // SAFETY: `virtual_gamepad_device_ptr` is cleared under `self.state` in `cleanup_handle`
+            // before `Box::from_raw` frees the object, so while present under lock `raw` is readable.
+            let obj = unsafe { &*raw };
+            if obj.magic == COM_MAGIC && checked_inc_live_ref(&obj.ref_count).is_some() {
+                return raw;
+            }
+        }
+        let id = g.next_id;
+        g.next_id += 1;
+        let obj = Box::new(AudioInputComObject {
+            lp_vtbl: VTBL_GAME_INPUT_DEVICE.0.as_ptr(),
+            magic: COM_MAGIC,
+            kind: AudioInputComKind::GameInputDevice,
+            ref_count: AtomicU32::new(1),
+            handle_id: id,
+            bridge: (self as *const Self),
+        });
+        let raw = Box::into_raw(obj);
+        self.live_com_objects.fetch_add(1, Ordering::AcqRel);
+        self.total_com_created.fetch_add(1, Ordering::AcqRel);
+        g.pinned_com_ptrs.insert(raw as usize, id);
+        g.virtual_gamepad_device_ptr = Some(raw as usize);
+        raw
+    }
+
+    /// Registers a device callback token for `IGameInput::RegisterDeviceCallback`.
+    pub fn register_device_callback_token(&self) -> u64 {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let token = g.next_id.max(1);
+        g.next_id = token + 1;
+        g.device_callbacks
+            .insert(token, DeviceCallbackEntry { stopped: false });
+        token
+    }
+
+    /// Marks a registered callback token as stopped (`IGameInput::StopCallback`).
+    pub fn stop_device_callback(&self, token: u64) {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = g.device_callbacks.get_mut(&token) {
+            entry.stopped = true;
+        }
+    }
+
+    /// Unregisters a callback token (`IGameInput::UnregisterCallback`).
+    pub fn unregister_device_callback(&self, token: u64) -> bool {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.device_callbacks.remove(&token).is_some()
+    }
+
+    #[cfg(test)]
+    fn set_test_keyboard_probe(
+        &self,
+        focused: bool,
+        probe: impl Fn(u16) -> bool + Send + Sync + 'static,
+    ) {
+        *self
+            .test_keyboard_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((focused, Box::new(probe)));
+    }
+
+    fn poll_focused_keyboard_fallback(&self) -> Option<GameInputGamepadState> {
+        #[cfg(test)]
+        {
+            let guard = self
+                .test_keyboard_probe
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((focused, ref probe)) = *guard {
+                return focused.then(|| map_keyboard_keys_to_gameinput_state(probe));
+            }
+        }
+        if !self.keyboard_fallback_enabled {
+            return None;
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            if win32_keyboard_fallback::is_current_process_foreground() {
+                return Some(map_keyboard_keys_to_gameinput_state(
+                    win32_keyboard_fallback::is_vk_down,
+                ));
+            }
+        }
+        None
+    }
+
+    /// Captures a new `IGameInputReading` handle from the current [`InputRuntime`] slot,
+    /// falling back to focused-window keyboard input when physical XInput is neutral or absent.
     pub fn game_input_get_current_reading_handle(&self, input_kind: u32) -> Result<u64, i32> {
         if (input_kind & GAMEINPUT_KIND_GAMEPAD) == 0 && input_kind != 0 {
             return Err(E_INVALIDARG);
@@ -1203,11 +1621,58 @@ impl AudioInputComBridge {
         #[cfg(target_os = "linux")]
         self.input_access()?;
         self.sync_live_hardware_non_clobbering();
-        let reading = self
+        let (reading, gamepad_state) = match self
             .input
             .game_input_get_current_reading(self.current_gamepad_slot(), &self.recorder)
-            .map_err(|_| E_FAIL)?;
-        let gamepad_state = reading_to_gameinput_gamepad(&reading);
+        {
+            Ok(reading) => {
+                let mut gamepad_state = reading_to_gameinput_gamepad(&reading);
+                if gamepad_state_is_neutral(&gamepad_state) {
+                    if let Some(kb_state) = self.poll_focused_keyboard_fallback() {
+                        gamepad_state = kb_state;
+                    }
+                }
+                (reading, gamepad_state)
+            }
+            Err(_) => {
+                let kb_state = self.poll_focused_keyboard_fallback().ok_or(E_FAIL)?;
+                let packet_number = {
+                    let mut g = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.fallback_packet_number = g.fallback_packet_number.wrapping_add(1).max(1);
+                    g.fallback_packet_number
+                };
+                let left_mag = (kb_state.left_thumbstick_x * kb_state.left_thumbstick_x
+                    + kb_state.left_thumbstick_y * kb_state.left_thumbstick_y)
+                    .sqrt()
+                    .min(1.0);
+                let right_mag = (kb_state.right_thumbstick_x * kb_state.right_thumbstick_x
+                    + kb_state.right_thumbstick_y * kb_state.right_thumbstick_y)
+                    .sqrt()
+                    .min(1.0);
+                let reading = GameInputReading {
+                    slot: 0,
+                    timestamp_us: self.input.monotonic_timestamp_us().max(1),
+                    packet_number,
+                    buttons: 0,
+                    left_trigger: kb_state.left_trigger,
+                    right_trigger: kb_state.right_trigger,
+                    left_stick: crate::input::NormalizedStick {
+                        x: kb_state.left_thumbstick_x,
+                        y: kb_state.left_thumbstick_y,
+                        magnitude: left_mag,
+                    },
+                    right_stick: crate::input::NormalizedStick {
+                        x: kb_state.right_thumbstick_x,
+                        y: kb_state.right_thumbstick_y,
+                        magnitude: right_mag,
+                    },
+                };
+                (reading, kb_state)
+            }
+        };
         let mut g = self
             .state
             .lock()
@@ -1331,6 +1796,103 @@ impl AudioInputComBridge {
                 }
             }
         }
+    }
+}
+
+/// Returns `true` when no buttons, triggers, or thumbstick axes are active.
+#[must_use]
+pub fn gamepad_state_is_neutral(state: &GameInputGamepadState) -> bool {
+    state.buttons == 0
+        && state.left_trigger == 0.0
+        && state.right_trigger == 0.0
+        && state.left_thumbstick_x == 0.0
+        && state.left_thumbstick_y == 0.0
+        && state.right_thumbstick_x == 0.0
+        && state.right_thumbstick_y == 0.0
+}
+
+/// Maps Win32 virtual-key states into a [`GameInputGamepadState`] for focused-window fallback.
+#[must_use]
+pub fn map_keyboard_keys_to_gameinput_state<F>(mut is_key_down: F) -> GameInputGamepadState
+where
+    F: FnMut(u16) -> bool,
+{
+    let mut state = GameInputGamepadState::default();
+    if is_key_down(VK_RETURN) || is_key_down(VK_SPACE) {
+        state.buttons |= GAMEINPUT_GAMEPAD_A;
+    }
+    if is_key_down(VK_ESCAPE) || is_key_down(VK_BACK) {
+        state.buttons |= GAMEINPUT_GAMEPAD_B;
+    }
+    if is_key_down(VK_X) {
+        state.buttons |= GAMEINPUT_GAMEPAD_X;
+    }
+    if is_key_down(VK_Y) {
+        state.buttons |= GAMEINPUT_GAMEPAD_Y;
+    }
+    if is_key_down(VK_Q) {
+        state.buttons |= GAMEINPUT_GAMEPAD_LEFT_SHOULDER;
+    }
+    if is_key_down(VK_E) {
+        state.buttons |= GAMEINPUT_GAMEPAD_RIGHT_SHOULDER;
+    }
+    if is_key_down(VK_UP) {
+        state.buttons |= GAMEINPUT_GAMEPAD_DPAD_UP;
+    }
+    if is_key_down(VK_DOWN) {
+        state.buttons |= GAMEINPUT_GAMEPAD_DPAD_DOWN;
+    }
+    if is_key_down(VK_LEFT) {
+        state.buttons |= GAMEINPUT_GAMEPAD_DPAD_LEFT;
+    }
+    if is_key_down(VK_RIGHT) {
+        state.buttons |= GAMEINPUT_GAMEPAD_DPAD_RIGHT;
+    }
+    if is_key_down(VK_TAB) {
+        state.buttons |= GAMEINPUT_GAMEPAD_VIEW;
+    }
+    if is_key_down(VK_M) {
+        state.buttons |= GAMEINPUT_GAMEPAD_MENU;
+    }
+    let lx = (i32::from(is_key_down(VK_D)) - i32::from(is_key_down(VK_A))) as f32;
+    let ly = (i32::from(is_key_down(VK_W)) - i32::from(is_key_down(VK_S))) as f32;
+    state.left_thumbstick_x = lx;
+    state.left_thumbstick_y = ly;
+    state
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod win32_keyboard_fallback {
+    use std::ffi::c_void;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> *mut c_void;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
+
+    pub(super) fn is_current_process_foreground() -> bool {
+        // SAFETY: Stateless Win32 user32/kernel32 queries with a valid stack out-pointer.
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                return false;
+            }
+            let mut fg_pid = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, &mut fg_pid);
+            fg_pid != 0 && fg_pid == GetCurrentProcessId()
+        }
+    }
+
+    pub(super) fn is_vk_down(vk: u16) -> bool {
+        // SAFETY: `GetAsyncKeyState` is a stateless Win32 query; bit 15 (`0x8000`) is key-down.
+        unsafe { (GetAsyncKeyState(i32::from(vk)) as u16 & 0x8000) != 0 }
     }
 }
 
@@ -1969,20 +2531,184 @@ unsafe extern "win64" fn xa2_set_debug_configuration(
 ) {
 }
 
+type FnGameInputDeviceCallback = unsafe extern "win64" fn(
+    callback_token: u64,
+    context: *mut c_void,
+    device: *mut c_void,
+    timestamp: u64,
+    current_status: u32,
+    previous_status: u32,
+);
+
+unsafe extern "win64" fn gi_get_next_or_previous_reading(
+    this: *mut c_void,
+    _reference_reading: *mut c_void,
+    _input_kind: u32,
+    _device: *mut c_void,
+    pp_reading: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(pp_reading) {
+        return if pp_reading.is_null() {
+            E_POINTER
+        } else {
+            E_INVALIDARG
+        };
+    }
+    ptr::write_unaligned(pp_reading, ptr::null_mut());
+    if as_com(this)
+        .filter(|(o, _)| o.kind == AudioInputComKind::GameInput)
+        .is_none()
+    {
+        return E_INVALIDARG;
+    }
+    GAMEINPUT_E_READING_NOT_FOUND
+}
+
+unsafe extern "win64" fn gi_register_device_callback(
+    this: *mut c_void,
+    device: *mut c_void,
+    input_filter: u32,
+    status_filter: u32,
+    enumeration_kind: u32,
+    context: *mut c_void,
+    callback_func: *const c_void,
+    callback_token: *mut u64,
+) -> i32 {
+    if !callback_token.is_null() && !is_valid_mut_ptr(callback_token) {
+        return E_INVALIDARG;
+    }
+    if !is_valid_ptr(callback_func) {
+        if is_valid_mut_ptr(callback_token) {
+            ptr::write_unaligned(callback_token, 0);
+        }
+        return E_INVALIDARG;
+    }
+    let Some((_obj, bridge)) = as_com(this).filter(|(o, _)| o.kind == AudioInputComKind::GameInput)
+    else {
+        if is_valid_mut_ptr(callback_token) {
+            ptr::write_unaligned(callback_token, 0);
+        }
+        return E_INVALIDARG;
+    };
+    let token = bridge.register_device_callback_token();
+    if is_valid_mut_ptr(callback_token) {
+        ptr::write_unaligned(callback_token, token);
+    }
+    let wants_gamepad = input_filter == 0 || (input_filter & GAMEINPUT_KIND_GAMEPAD) != 0;
+    let wants_connected = status_filter == 0 || (status_filter & GAMEINPUT_DEVICE_CONNECTED) != 0;
+    let wants_enum = enumeration_kind != GAMEINPUT_NO_ENUMERATION;
+    if wants_gamepad && wants_connected && wants_enum {
+        let dev_ptr = bridge.acquire_virtual_gamepad_device_com();
+        let matches_device_filter = device.is_null() || device == dev_ptr as *mut c_void;
+        if matches_device_filter {
+            let ts = bridge.game_input_current_timestamp();
+            // SAFETY: Caller supplied a valid Win64 `GameInputDeviceCallback` function pointer.
+            let cb: FnGameInputDeviceCallback = std::mem::transmute(callback_func);
+            cb(
+                token,
+                context,
+                dev_ptr as *mut c_void,
+                ts,
+                GAMEINPUT_DEVICE_CONNECTED,
+                GAMEINPUT_DEVICE_NO_STATUS,
+            );
+        }
+        // Drop our temporary borrowed reference; if the callback called `AddRef`, the device stays alive.
+        let _ = bridge.release_com_ptr(dev_ptr);
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn gi_stop_callback(this: *mut c_void, callback_token: u64) {
+    if let Some((_obj, bridge)) =
+        as_com(this).filter(|(o, _)| o.kind == AudioInputComKind::GameInput)
+    {
+        bridge.stop_device_callback(callback_token);
+    }
+}
+
+unsafe extern "win64" fn gi_unregister_callback(
+    this: *mut c_void,
+    callback_token: u64,
+    _timeout_in_microseconds: u64,
+) -> u8 {
+    if let Some((_obj, bridge)) =
+        as_com(this).filter(|(o, _)| o.kind == AudioInputComKind::GameInput)
+    {
+        u8::from(bridge.unregister_device_callback(callback_token))
+    } else {
+        0
+    }
+}
+
 unsafe extern "win64" fn gi_stub_e_notimpl(_this: *mut c_void) -> i32 {
     E_NOTIMPL
 }
 
 unsafe extern "win64" fn gi_stub_void(_this: *mut c_void) {}
 
-unsafe extern "win64" fn gi_stub_false(_this: *mut c_void) -> u8 {
+unsafe extern "win64" fn gir_get_device(this: *mut c_void, p_device: *mut *mut c_void) {
+    if !is_valid_mut_ptr(p_device) {
+        return;
+    }
+    ptr::write_unaligned(p_device, ptr::null_mut());
+    if let Some((_obj, bridge)) =
+        as_com(this).filter(|(o, _)| o.kind == AudioInputComKind::GameInputReading)
+    {
+        let dev = bridge.acquire_virtual_gamepad_device_com();
+        ptr::write_unaligned(p_device, dev as *mut c_void);
+    }
+}
+
+// ---- IGameInputDevice ----
+
+unsafe extern "win64" fn gid_get_device_info(this: *mut c_void) -> *const GameInputDeviceInfo {
+    if as_com(this)
+        .filter(|(o, _)| o.kind == AudioInputComKind::GameInputDevice)
+        .is_some()
+    {
+        &VIRTUAL_GAMEPAD_DEVICE_INFO.0
+    } else {
+        ptr::null()
+    }
+}
+
+unsafe extern "win64" fn gid_get_device_status(this: *mut c_void) -> u32 {
+    if as_com(this)
+        .filter(|(o, _)| o.kind == AudioInputComKind::GameInputDevice)
+        .is_some()
+    {
+        GAMEINPUT_DEVICE_CONNECTED
+    } else {
+        GAMEINPUT_DEVICE_NO_STATUS
+    }
+}
+
+unsafe extern "win64" fn gid_get_battery_state(
+    _this: *mut c_void,
+    p_state: *mut GameInputBatteryState,
+) {
+    if is_valid_mut_ptr(p_state) {
+        ptr::write_unaligned(p_state, GameInputBatteryState::default());
+    }
+}
+
+unsafe extern "win64" fn gid_stub_false(_this: *mut c_void) -> u8 {
     0
 }
 
-unsafe extern "win64" fn gir_get_device(_this: *mut c_void, p_device: *mut *mut c_void) {
-    if is_valid_mut_ptr(p_device) {
-        ptr::write_unaligned(p_device, ptr::null_mut());
-    }
+unsafe extern "win64" fn gid_stub_void(_this: *mut c_void) {}
+
+unsafe extern "win64" fn gid_stub_e_notimpl(_this: *mut c_void) -> i32 {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn gid_set_haptic_motor_state(
+    _this: *mut c_void,
+    _motor_index: u32,
+    _params: *const c_void,
+) -> i32 {
+    S_OK
 }
 
 unsafe extern "win64" fn gir_stub_false(_this: *mut c_void, _out: *mut c_void) -> u8 {
@@ -2103,15 +2829,15 @@ static VTBL_GAME_INPUT: ComVTable<22> = ComVTable([
     com_release as *const () as *const c_void,         // 2 Release
     gi_get_current_timestamp as *const () as *const c_void, // 3 GetCurrentTimestamp
     gi_get_current_reading as *const () as *const c_void, // 4 GetCurrentReading
-    gi_stub_e_notimpl as *const () as *const c_void,   // 5 GetNextReading
-    gi_stub_e_notimpl as *const () as *const c_void,   // 6 GetPreviousReading
+    gi_get_next_or_previous_reading as *const () as *const c_void, // 5 GetNextReading
+    gi_get_next_or_previous_reading as *const () as *const c_void, // 6 GetPreviousReading
     gi_stub_e_notimpl as *const () as *const c_void,   // 7 GetTemporalReading
     gi_stub_e_notimpl as *const () as *const c_void,   // 8 RegisterReadingCallback
-    gi_stub_e_notimpl as *const () as *const c_void,   // 9 RegisterDeviceCallback
+    gi_register_device_callback as *const () as *const c_void, // 9 RegisterDeviceCallback
     gi_stub_e_notimpl as *const () as *const c_void,   // 10 RegisterSystemButtonCallback
     gi_stub_e_notimpl as *const () as *const c_void,   // 11 RegisterKeyboardLayoutCallback
-    gi_stub_void as *const () as *const c_void,        // 12 StopCallback
-    gi_stub_false as *const () as *const c_void,       // 13 UnregisterCallback
+    gi_stop_callback as *const () as *const c_void,    // 12 StopCallback
+    gi_unregister_callback as *const () as *const c_void, // 13 UnregisterCallback
     gi_stub_e_notimpl as *const () as *const c_void,   // 14 CreateDispatcher
     gi_stub_e_notimpl as *const () as *const c_void,   // 15 CreateAggregateDevice
     gi_stub_e_notimpl as *const () as *const c_void,   // 16 FindDeviceFromId
@@ -2120,6 +2846,32 @@ static VTBL_GAME_INPUT: ComVTable<22> = ComVTable([
     gi_stub_e_notimpl as *const () as *const c_void,   // 19 FindDeviceFromPlatformString
     gi_stub_e_notimpl as *const () as *const c_void,   // 20 EnableOemDeviceSupport
     gi_stub_void as *const () as *const c_void,        // 21 SetFocusPolicy
+]);
+
+// Spec: Windows SDK `GameInput.h` `IGameInputDevice` vtable (v0, 22 slots, 0..=21).
+static VTBL_GAME_INPUT_DEVICE: ComVTable<22> = ComVTable([
+    com_query_interface as *const () as *const c_void, // 0 QueryInterface
+    com_add_ref as *const () as *const c_void,         // 1 AddRef
+    com_release as *const () as *const c_void,         // 2 Release
+    gid_get_device_info as *const () as *const c_void, // 3 GetDeviceInfo
+    gid_get_device_status as *const () as *const c_void, // 4 GetDeviceStatus
+    gid_get_battery_state as *const () as *const c_void, // 5 GetBatteryState
+    gid_stub_e_notimpl as *const () as *const c_void,  // 6 CreateForceFeedbackEffect
+    gid_stub_false as *const () as *const c_void,      // 7 IsForceFeedbackMotorPoweredOn
+    gid_stub_void as *const () as *const c_void,       // 8 SetForceFeedbackMotorGain
+    gid_set_haptic_motor_state as *const () as *const c_void, // 9 SetHapticMotorState
+    gid_stub_void as *const () as *const c_void,       // 10 SetRumbleState
+    gid_stub_void as *const () as *const c_void,       // 11 SetInputSynchronizationState
+    gid_stub_void as *const () as *const c_void,       // 12 SendInputSynchronizationHint
+    gid_stub_void as *const () as *const c_void,       // 13 PowerOff
+    gid_stub_e_notimpl as *const () as *const c_void,  // 14 CreateRawDeviceReport
+    gid_stub_e_notimpl as *const () as *const c_void,  // 15 GetRawDeviceFeature
+    gid_stub_e_notimpl as *const () as *const c_void,  // 16 SetRawDeviceFeature
+    gid_stub_e_notimpl as *const () as *const c_void,  // 17 SendRawDeviceOutput
+    gid_stub_e_notimpl as *const () as *const c_void,  // 18 SendRawDeviceOutputWithResponse
+    gid_stub_e_notimpl as *const () as *const c_void,  // 19 ExecuteRawDeviceIoControl
+    gid_stub_false as *const () as *const c_void,      // 20 AcquireExclusiveRawDeviceAccess
+    gid_stub_void as *const () as *const c_void,       // 21 ReleaseExclusiveRawDeviceAccess
 ]);
 
 // Spec: Windows SDK `GameInput.h` `IGameInputReading` vtable (25 slots, 0..=24).
@@ -2599,5 +3351,237 @@ mod tests {
             voice_destroy_voice(sv);
         }
         assert_eq!(unsafe { com_release(xa2) }, 0);
+    }
+
+    #[test]
+    fn game_input_device_discovery_callbacks_and_next_previous_reading_abi() {
+        assert_eq!(VTBL_GAME_INPUT_DEVICE.0.len(), 22);
+        assert_eq!(offset_of!(GameInputDeviceInfo, vendor_id), 4);
+        assert_eq!(offset_of!(GameInputDeviceInfo, product_id), 6);
+        assert_eq!(offset_of!(GameInputDeviceInfo, device_id), 32);
+        assert_eq!(offset_of!(GameInputDeviceInfo, device_family), 96);
+        assert_eq!(offset_of!(GameInputDeviceInfo, supported_input), 104);
+        assert_eq!(offset_of!(GameInputDeviceInfo, gamepad_info), 256);
+        assert_eq!(offset_of!(GameInputDeviceInfo, display_name), 296);
+
+        struct CallbackCapture {
+            calls: u32,
+            token: u64,
+            device: *mut c_void,
+            timestamp: u64,
+            current_status: u32,
+            previous_status: u32,
+        }
+
+        unsafe extern "win64" fn on_device(
+            token: u64,
+            context: *mut c_void,
+            device: *mut c_void,
+            timestamp: u64,
+            current_status: u32,
+            previous_status: u32,
+        ) {
+            let cap = &mut *(context as *mut CallbackCapture);
+            cap.calls += 1;
+            cap.token = token;
+            cap.device = device;
+            cap.timestamp = timestamp;
+            cap.current_status = current_status;
+            cap.previous_status = previous_status;
+            // Retain the device via COM AddRef, matching real GameInput clients.
+            let _ = com_add_ref(device);
+        }
+
+        let input = Arc::new(InputRuntime::new());
+        let bridge = AudioInputComBridge::with_hardware_polling(test_recorder(), input, false);
+        let gi = bridge.alloc_game_input_com() as *mut c_void;
+        assert!(!gi.is_null());
+
+        let mut capture = CallbackCapture {
+            calls: 0,
+            token: 0,
+            device: ptr::null_mut(),
+            timestamp: 0,
+            current_status: 0,
+            previous_status: 0xFFFF,
+        };
+        let mut token = 0u64;
+        let hr = unsafe {
+            gi_register_device_callback(
+                gi,
+                ptr::null_mut(),
+                GAMEINPUT_KIND_GAMEPAD,
+                GAMEINPUT_DEVICE_CONNECTED,
+                GAMEINPUT_BLOCKING_ENUMERATION,
+                (&mut capture as *mut CallbackCapture).cast::<c_void>(),
+                on_device as *const () as *const c_void,
+                &mut token,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        assert_ne!(token, 0);
+        assert_eq!(capture.calls, 1);
+        assert_eq!(capture.token, token);
+        assert!(!capture.device.is_null());
+        assert!(capture.timestamp >= 1);
+        assert_eq!(capture.current_status, GAMEINPUT_DEVICE_CONNECTED);
+        assert_eq!(capture.previous_status, GAMEINPUT_DEVICE_NO_STATUS);
+
+        // Inspect IGameInputDevice::GetDeviceInfo and GetDeviceStatus.
+        let info_ptr = unsafe { gid_get_device_info(capture.device) };
+        assert!(!info_ptr.is_null());
+        let info = unsafe { &*info_ptr };
+        assert_eq!(info.info_size as usize, size_of::<GameInputDeviceInfo>());
+        assert_eq!(info.supported_input, GAMEINPUT_KIND_GAMEPAD);
+        assert!(!info.gamepad_info.is_null());
+        assert!(!info.display_name.is_null());
+        assert_eq!(
+            unsafe { gid_get_device_status(capture.device) },
+            GAMEINPUT_DEVICE_CONNECTED
+        );
+
+        // IGameInputReading::GetDevice must return the same virtual device identity (AddRef'd).
+        let mut reading: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                gi_get_current_reading(gi, GAMEINPUT_KIND_GAMEPAD, capture.device, &mut reading)
+            },
+            S_OK
+        );
+        assert!(!reading.is_null());
+        let mut reading_dev: *mut c_void = ptr::null_mut();
+        unsafe {
+            gir_get_device(reading, &mut reading_dev);
+        }
+        assert_eq!(
+            reading_dev, capture.device,
+            "IGameInputReading::GetDevice must match the virtual IGameInputDevice from RegisterDeviceCallback"
+        );
+
+        // GetNextReading / GetPreviousReading must zero out-pointer and return GAMEINPUT_E_READING_NOT_FOUND.
+        let mut next_reading = 0xDEAD_BEEFusize as *mut c_void;
+        assert_eq!(
+            unsafe {
+                gi_get_next_or_previous_reading(
+                    gi,
+                    reading,
+                    GAMEINPUT_KIND_GAMEPAD,
+                    capture.device,
+                    &mut next_reading,
+                )
+            },
+            GAMEINPUT_E_READING_NOT_FOUND
+        );
+        assert!(next_reading.is_null());
+
+        // StopCallback + UnregisterCallback lifecycle.
+        unsafe {
+            gi_stop_callback(gi, token);
+        }
+        assert_eq!(unsafe { gi_unregister_callback(gi, token, 0) }, 1);
+        assert_eq!(unsafe { gi_unregister_callback(gi, token, 0) }, 0);
+
+        // Release all COM pointers and verify zero leaks.
+        assert_eq!(unsafe { com_release(reading_dev) }, 1);
+        assert_eq!(unsafe { com_release(capture.device) }, 0);
+        assert_eq!(unsafe { com_release(reading) }, 0);
+        assert_eq!(unsafe { com_release(gi) }, 0);
+        let stats = bridge.stats();
+        assert_eq!(stats.live_com_objects, 0);
+        assert_eq!(stats.total_com_created, stats.total_com_released);
+    }
+
+    #[test]
+    fn game_input_focused_keyboard_fallback_maps_keys_and_respects_focus_and_xinput() {
+        // Pure mapping check for all mapped keys.
+        let mapped = map_keyboard_keys_to_gameinput_state(|vk| {
+            matches!(
+                vk,
+                VK_RETURN
+                    | VK_ESCAPE
+                    | VK_X
+                    | VK_Y
+                    | VK_Q
+                    | VK_E
+                    | VK_UP
+                    | VK_RIGHT
+                    | VK_TAB
+                    | VK_M
+                    | VK_W
+                    | VK_A
+            )
+        });
+        assert_eq!(
+            mapped.buttons,
+            GAMEINPUT_GAMEPAD_A
+                | GAMEINPUT_GAMEPAD_B
+                | GAMEINPUT_GAMEPAD_X
+                | GAMEINPUT_GAMEPAD_Y
+                | GAMEINPUT_GAMEPAD_LEFT_SHOULDER
+                | GAMEINPUT_GAMEPAD_RIGHT_SHOULDER
+                | GAMEINPUT_GAMEPAD_DPAD_UP
+                | GAMEINPUT_GAMEPAD_DPAD_RIGHT
+                | GAMEINPUT_GAMEPAD_VIEW
+                | GAMEINPUT_GAMEPAD_MENU
+        );
+        assert_eq!(mapped.left_thumbstick_x, -1.0);
+        assert_eq!(mapped.left_thumbstick_y, 1.0);
+
+        let alt_mapped = map_keyboard_keys_to_gameinput_state(|vk| {
+            matches!(vk, VK_SPACE | VK_BACK | VK_DOWN | VK_LEFT | VK_S | VK_D)
+        });
+        assert_eq!(
+            alt_mapped.buttons,
+            GAMEINPUT_GAMEPAD_A
+                | GAMEINPUT_GAMEPAD_B
+                | GAMEINPUT_GAMEPAD_DPAD_DOWN
+                | GAMEINPUT_GAMEPAD_DPAD_LEFT
+        );
+        assert_eq!(alt_mapped.left_thumbstick_x, 1.0);
+        assert_eq!(alt_mapped.left_thumbstick_y, -1.0);
+
+        let input = Arc::new(InputRuntime::new());
+        let bridge =
+            AudioInputComBridge::with_hardware_polling(test_recorder(), Arc::clone(&input), false);
+
+        // 1. Neutral physical XInput + focused keyboard -> keyboard fallback produces buttons + stick.
+        bridge.set_test_keyboard_probe(true, |vk| matches!(vk, VK_SPACE | VK_W));
+        let rid1 = bridge
+            .game_input_get_current_reading_handle(GAMEINPUT_KIND_GAMEPAD)
+            .unwrap();
+        let st1 = bridge.reading_get_gamepad_state(rid1).unwrap();
+        assert_eq!(st1.buttons, GAMEINPUT_GAMEPAD_A);
+        assert_eq!(st1.left_thumbstick_y, 1.0);
+
+        // 2. Unfocused window -> keyboard fallback must NOT leak desktop keypresses.
+        bridge.set_test_keyboard_probe(false, |vk| matches!(vk, VK_SPACE | VK_W));
+        let rid2 = bridge
+            .game_input_get_current_reading_handle(GAMEINPUT_KIND_GAMEPAD)
+            .unwrap();
+        let st2 = bridge.reading_get_gamepad_state(rid2).unwrap();
+        assert!(gamepad_state_is_neutral(&st2));
+
+        // 3. Active physical XInput takes priority over focused keyboard fallback.
+        bridge.set_test_keyboard_probe(true, |vk| vk == VK_SPACE);
+        let _ = input.push_input(
+            0,
+            XInputGamepad {
+                buttons: XINPUT_GAMEPAD_B,
+                ..XInputGamepad::default()
+            },
+        );
+        let rid3 = bridge
+            .game_input_get_current_reading_handle(GAMEINPUT_KIND_GAMEPAD)
+            .unwrap();
+        let st3 = bridge.reading_get_gamepad_state(rid3).unwrap();
+        assert_eq!(st3.buttons, GAMEINPUT_GAMEPAD_B);
+
+        // 4. Disconnected slot 0 + focused keyboard fallback still produces a valid reading.
+        let _ = input.set_connected(0, false);
+        let rid4 = bridge
+            .game_input_get_current_reading_handle(GAMEINPUT_KIND_GAMEPAD)
+            .unwrap();
+        let st4 = bridge.reading_get_gamepad_state(rid4).unwrap();
+        assert_eq!(st4.buttons, GAMEINPUT_GAMEPAD_A);
     }
 }
